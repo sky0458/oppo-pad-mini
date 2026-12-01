@@ -1,0 +1,77 @@
+package io.github.externalvnc.controller;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Bitmap;
+import io.github.externalvnc.R;
+import io.github.externalvnc.common.BusinessException;
+import java.util.function.Consumer;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.view.View;
+import io.github.externalvnc.common.DesktopViewport;
+
+final class RemoteFrameView extends View {
+    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final DesktopImage image;
+    private final Consumer<BusinessException> errors;
+    private Bitmap failedImage;
+    private boolean diagnosticPattern;
+
+    RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors) {
+        super(context);
+        this.image = image;
+        this.errors = errors;
+        setBackgroundColor(Color.BLACK);
+    }
+
+    boolean drawFailed() { return failedImage != null && failedImage == image.bitmap; }
+
+    void retryDrawing() {
+        failedImage = null;
+        invalidate();
+    }
+
+    boolean showsPattern() { return diagnosticPattern; }
+
+    void setPattern(boolean enabled) {
+        diagnosticPattern = enabled;
+        invalidate();
+    }
+
+    @Override protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        if (diagnosticPattern) {
+            int[] colors = {0xffff3030, 0xff30ff30, 0xff3030ff, 0xffffffff};
+            for (int i = 0; i < colors.length; i++) {
+                paint.setColor(colors[i]);
+                canvas.drawRect(i * getWidth() / 4f, 0, (i + 1) * getWidth() / 4f, getHeight(), paint);
+            }
+            return;
+        }
+        if (image.bitmap != null && !drawFailed()) {
+            DesktopViewport v = image.viewport(getWidth(), getHeight());
+            paint.setColor(Color.WHITE);
+            try {
+                canvas.drawBitmap(image.bitmap, new Rect(v.x, v.y, v.x + v.width, v.y + v.height),
+                        new RectF(v.left, v.top, v.right, v.bottom), paint);
+                failedImage = null;
+                return;
+            } catch (RuntimeException error) {
+                failedImage = image.bitmap;
+                post(() -> {
+                    if (isShown() && drawFailed())
+                        errors.accept(new BusinessException(BusinessException.Code.RENDER_FAILED, error));
+                });
+            }
+        }
+        String message = drawFailed() ? getResources().getString(R.string.error_render) : image.message;
+        if (message != null) {
+            paint.setColor(0xff80ebd0);
+            paint.setTextSize(Math.max(24, getWidth() / 42f));
+            canvas.drawText(message, getWidth() * .05f, getHeight() / 2f, paint);
+        }
+    }
+}
