@@ -5,6 +5,7 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.RefreshReason;
 
 /** One authenticated remote desktop transport. Input submissions are ordered and nonblocking. */
 public interface RemoteConnection extends AutoCloseable {
@@ -26,6 +27,7 @@ public interface RemoteConnection extends AutoCloseable {
     boolean selectAppleDisplay(Long id);
     boolean requestDesktopResize(int width, int height);
     boolean requestFullRefresh();
+    default boolean requestRefresh(RefreshReason reason) { return requestFullRefresh(); }
     void setPointerViewport(int x, int y, int width, int height);
     void sendAbsoluteMove(int x, int y);
     void sendRelativeMove(float dx, float dy);

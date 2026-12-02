@@ -3,6 +3,8 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameRate;
+import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
@@ -29,11 +31,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.LockSupport;
 import java.util.zip.Inflater;
 import java.util.zip.DataFormatException;
 import javax.crypto.Cipher;
@@ -47,8 +47,6 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class RfbClient implements RemoteConnection {
     private static final int MAX_PIXELS = 16_777_216;
-    private static final long FRAME_IDLE_NS = TimeUnit.SECONDS.toNanos(5);
-    private static final long REFRESH_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(8);
     private final String host, username, password;
     private final AuthMode authMode;
     private final int port;
@@ -102,15 +100,14 @@ public final class RfbClient implements RemoteConnection {
     private byte[] compressedScratch = new byte[0];
     private byte[] decodedScratch = new byte[0];
     private int framebufferUpdates;
-    private volatile long lastUpdateRequestNanos;
-    private final Object refreshLock = new Object();
-    private long lastPixelsNanos, refreshQueuedNanos, pixelFrames;
-    private boolean fullRefreshQueued, refreshWritten, appleSubscriptionQueued;
+    private final FramebufferRequestCoordinator requests = new FramebufferRequestCoordinator(
+            timers, () -> enqueueOutbound(this::sendNextRequest), System::nanoTime);
+    private volatile long generation;
+    private long pixelFrames;
+    private FrameCoverage coverage;
     private FrameRefreshState refreshState = FrameRefreshState.CURRENT;
-    private ScheduledFuture<?> frameMonitor;
 
     private record FrameSize(int width, int height) { }
-    private enum RefreshReason { INITIAL, MANUAL, IDLE, LAYOUT, WAKE }
 
     public RfbClient(String host, int port, String username, String password,
                      AuthMode authMode, DesktopEvents listener) {
@@ -150,20 +147,15 @@ public final class RfbClient implements RemoteConnection {
             output = new DataOutputStream(new BufferedOutputStream(progress.output(connection.getOutputStream()), 65536));
             negotiate(in);
             connection.setSoTimeout(0);
+            requests.start(appleServer);
             while (active.get()) {
-                long requestWaitStart = System.nanoTime();
                 int kind = in.readUnsignedByte();
+                long decodeStart = System.nanoTime();
+                long firstByteNs = requests.beginMessage(kind == 0, progress.lastRead);
                 switch (kind) {
                     case 0:
-                        // DesktopSize invalidates the local pixel buffer. Ask for a full
-                        // repaint rather than waiting for incremental damage that may never arrive.
-                        long decodeStart = System.nanoTime();
-                        if (readFramebufferUpdate(in, decodeStart - requestWaitStart, decodeStart)) {
-                            queueFullRefresh(RefreshReason.LAYOUT);
-                        } else if (!appleServer) {
-                            paceFrameRequests();
-                            requestUpdate(true);
-                        }
+                        if (readFramebufferUpdate(in, firstByteNs, decodeStart))
+                            requests.offer(RefreshReason.DESKTOP_RESIZE, generation);
                         break;
                     case 1: // SetColorMapEntries
                         in.readUnsignedByte();
@@ -184,7 +176,7 @@ public final class RfbClient implements RemoteConnection {
                         break;
                     case 0x51: // Apple DisplayInfo2 server message
                         if (!appleServer) throw protocolError("Unexpected Apple display message");
-                        if (readAppleDisplayInfo2(in, 0, 0)) queueFullRefresh(RefreshReason.LAYOUT);
+                        if (readAppleDisplayInfo2(in, 0, 0)) requests.offer(RefreshReason.DESKTOP_RESIZE, generation);
                         break;
                     case 0x14: // Apple StateChange: [pad][payloadSize:u16][flags:u16][status:u16]...
                         if (!appleServer) throw protocolError("Unexpected Apple state message");
@@ -195,12 +187,13 @@ public final class RfbClient implements RemoteConnection {
                             int flags = in.readUnsignedShort(), state = in.readUnsignedShort();
                             skip(in, size - 4);
                             listener.onDiagnostic(LogLevel.DEBUG, "Apple session state=" + state + " flags=" + flags);
-                            if (state == 4) queueAppleSubscription(); // Tickle after the screen goes idle.
-                            if (state == 6) queueFullRefresh(RefreshReason.WAKE);
+                            if (state == 4) requests.offer(RefreshReason.APPLE_REARM, generation); // Tickle after the screen goes idle.
+                            if (state == 6) requests.offer(RefreshReason.SUBSCRIPTION_REBIND, generation);
                         } else skip(in, size);
                         break;
                     default: throw protocolError("Unsupported RFB message " + kind);
                 }
+                requests.endMessage(kind == 0);
             }
         } catch (BusinessException error) {
             finish(error);
@@ -306,7 +299,10 @@ public final class RfbClient implements RemoteConnection {
             }
             listener.onDiagnostic(LogLevel.DEBUG, "Apple SetMode control request sent (0a 00 00 01)");
         }
-        if (!startFrameUpdates()) return;
+        if (closed.get()) return;
+        ready.set(true);
+        if (closed.get()) { ready.set(false); return; }
+        listener.onNegotiated(selectedMode, fastColor, appleServer);
         listener.onDiagnostic(LogLevel.INFO, "ServerInit desktop=" + width + "x" + height + " (connected)");
         listener.onConnected(new String(name, StandardCharsets.UTF_8), width, height);
         listener.onPointerMoved(cursorX, cursorY, width, height);
@@ -373,7 +369,6 @@ public final class RfbClient implements RemoteConnection {
             if (appleServer && !incremental) writeAppleSubscription(size);
             output.flush();
             metrics.requested(!incremental);
-            lastUpdateRequestNanos = System.nanoTime();
             return size;
         }
     }
@@ -390,89 +385,25 @@ public final class RfbClient implements RemoteConnection {
         output.writeShort(size.height);
     }
 
-    private synchronized boolean startFrameUpdates() {
-        if (closed.get()) return false;
-        lastPixelsNanos = System.nanoTime();
-        ready.set(true);
-        if (!enqueueOutbound(() -> sendFullRefresh(RefreshReason.INITIAL, 0))) return false;
-        frameMonitor = timers.scheduleWithFixedDelay(this::checkFrameProgress, 250, 250, TimeUnit.MILLISECONDS);
-        return true;
-    }
-
-    private void checkFrameProgress() {
-        synchronized (refreshLock) {
-            if (!ready.get()) return;
-            long now = System.nanoTime();
-            if (refreshState == FrameRefreshState.REFRESHING && now - refreshQueuedNanos >= REFRESH_TIMEOUT_NS) {
-                listener.onDiagnostic(LogLevel.WARN, "Frame update timed out requestWritten=" + refreshWritten
-                        + " lastPixelFrame=" + pixelFrames);
-                setRefreshState(FrameRefreshState.STALLED);
-            } else if (refreshState == FrameRefreshState.CURRENT && now - lastPixelsNanos >= FRAME_IDLE_NS) {
-                queueFullRefresh(RefreshReason.IDLE);
+    private void sendNextRequest() throws IOException {
+        FramebufferRequestCoordinator.Request request = requests.take();
+        if (request == null) return;
+        RefreshReason reason = request.reason();
+        if (reason == RefreshReason.APPLE_REARM) {
+            synchronized (writeLock) {
+                writeAppleSubscription(frameSize);
+                output.flush();
+            }
+            listener.onDiagnostic(LogLevel.DEBUG, "Apple framebuffer subscription renewed");
+        } else {
+            boolean full = reason != RefreshReason.INCREMENTAL;
+            FrameSize size = requestUpdate(!full);
+            if (full) {
+                listener.onDiagnostic(LogLevel.DEBUG, "Full frame request sent reason=" + reason
+                        + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
             }
         }
-    }
-
-    private boolean queueFullRefresh(RefreshReason reason) {
-        synchronized (refreshLock) {
-            if (!ready.get()) return false;
-            if (fullRefreshQueued) return true;
-            boolean newAttempt = refreshState == FrameRefreshState.CURRENT || reason == RefreshReason.MANUAL;
-            long queuedAt = newAttempt ? System.nanoTime() : refreshQueuedNanos;
-            fullRefreshQueued = true;
-            if (!enqueueOutbound(() -> {
-                synchronized (refreshLock) { fullRefreshQueued = false; }
-                sendFullRefresh(reason, queuedAt);
-            })) {
-                fullRefreshQueued = false;
-                return false;
-            }
-            if (newAttempt) {
-                refreshQueuedNanos = queuedAt;
-                refreshWritten = false;
-                setRefreshState(FrameRefreshState.REFRESHING);
-            }
-            return true;
-        }
-    }
-
-    private void sendFullRefresh(RefreshReason reason, long queuedAt) throws IOException {
-        long afterFrame;
-        synchronized (refreshLock) { afterFrame = pixelFrames; }
-        FrameSize size = requestUpdate(false);
-        synchronized (refreshLock) {
-            if (queuedAt != 0 && refreshQueuedNanos == queuedAt) refreshWritten = true;
-        }
-        listener.onDiagnostic(LogLevel.DEBUG, "Full frame request sent reason=" + reason + " afterPixelFrame="
-                + afterFrame + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
-    }
-
-    private void queueAppleSubscription() {
-        synchronized (refreshLock) {
-            if (fullRefreshQueued || appleSubscriptionQueued) return;
-            appleSubscriptionQueued = true;
-            if (!enqueueOutbound(() -> {
-                try {
-                    synchronized (writeLock) {
-                        writeAppleSubscription(frameSize);
-                        output.flush();
-                    }
-                    listener.onDiagnostic(LogLevel.DEBUG, "Apple framebuffer subscription renewed");
-                } finally {
-                    synchronized (refreshLock) { appleSubscriptionQueued = false; }
-                }
-            })) appleSubscriptionQueued = false;
-        }
-    }
-
-    private long recordPixelFrame() {
-        synchronized (refreshLock) {
-            lastPixelsNanos = System.nanoTime();
-            if (refreshState != FrameRefreshState.CURRENT)
-                listener.onDiagnostic(LogLevel.DEBUG, "Frame updates resumed pixelFrame=" + (pixelFrames + 1));
-            setRefreshState(FrameRefreshState.CURRENT);
-            return ++pixelFrames;
-        }
+        requests.sent(request, System.nanoTime());
     }
 
     private void setRefreshState(FrameRefreshState next) {
@@ -481,17 +412,10 @@ public final class RfbClient implements RemoteConnection {
         listener.onFrameRefreshState(next);
     }
 
-    private void paceFrameRequests() {
-        long interval = 1_000_000_000L / targetFps;
-        long remaining = interval - (System.nanoTime() - lastUpdateRequestNanos);
-        if (remaining > 0 && remaining <= interval) LockSupport.parkNanos(remaining);
-    }
-
     public void setTargetFps(int fps) {
-        if (fps != 30 && fps != 60 && fps != 90)
-            throw new IllegalArgumentException("FPS must be 30, 60 or 90");
-        targetFps = fps;
-        listener.onDiagnostic(LogLevel.DEBUG, "Target frame request rate=" + fps + " FPS (server/network may be slower)");
+        targetFps = FrameRate.normalize(fps);
+        requests.setFps(targetFps);
+        listener.onDiagnostic(LogLevel.DEBUG, "Target FPS=" + targetFps);
     }
 
     public int getTargetFps() { return targetFps; }
@@ -548,7 +472,7 @@ public final class RfbClient implements RemoteConnection {
                 output.flush();
             }
             listener.onDiagnostic(LogLevel.DEBUG, "Apple SetDisplay " + (id == null ? "all" : Long.toString(id)));
-            queueFullRefresh(RefreshReason.LAYOUT);
+            requests.offer(RefreshReason.SUBSCRIPTION_REBIND, generation);
         });
     }
 
@@ -578,7 +502,11 @@ public final class RfbClient implements RemoteConnection {
 
     /** Manually request a full screen update if the server sent a blank/incomplete frame. */
     public boolean requestFullRefresh() {
-        return queueFullRefresh(RefreshReason.MANUAL);
+        return requestRefresh(RefreshReason.USER_REFRESH);
+    }
+
+    @Override public boolean requestRefresh(RefreshReason reason) {
+        return ready.get() && requests.offer(reason, generation);
     }
 
     private synchronized void resize(int w, int h) throws IOException {
@@ -586,6 +514,8 @@ public final class RfbClient implements RemoteConnection {
             throw protocolError("Invalid framebuffer " + w + "x" + h);
         width = w; height = h;
         pixels = new int[w * h];
+        coverage = new FrameCoverage(w, h);
+        listener.onFrameGeneration(++generation);
         frameSize = new FrameSize(w, h);
         cursorX = clampPointerX(w / 2);
         cursorY = clampPointerY(h / 2);
@@ -739,15 +669,17 @@ public final class RfbClient implements RemoteConnection {
     }
 
     /** Returns true when a changed display or size needs a full update. */
-    private boolean readFramebufferUpdate(DataInputStream in, long waitNanos, long decodeStart)
+    private boolean readFramebufferUpdate(DataInputStream in, long firstByteNs, long decodeStart)
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
         int rawRects = 0, zlibRects = 0, copyRects = 0, resizeRects = 0;
-        List<FrameRegion> patches = listener.usesFrameRegions() ? new ArrayList<>() : null;
+        List<FrameRegion> patches = coverage.complete() && listener.usesFrameRegions()
+                ? new ArrayList<>() : null;
         int[] initialBuffer = pixels;
         int[] lastPixelBuffer = null;
-        long rawPixels = 0, nonBlackRawPixels = 0, nonZeroPaddingBytes = 0;
+        long dirtyPixels = 0;
+        byte[] rawLine = null;
         for (int i = 0; i < count; i++) {
             int x = in.readUnsignedShort(), y = in.readUnsignedShort();
             int w = in.readUnsignedShort(), h = in.readUnsignedShort();
@@ -809,51 +741,51 @@ public final class RfbClient implements RemoteConnection {
                 throw protocolError("Rectangle outside framebuffer");
             if (encoding == 0) {
                 rawRects++;
-                rawPixels += (long) w * h;
                 int stride = bytesPerPixel();
-                byte[] line = new byte[w * stride];
+                if (rawLine == null || rawLine.length < w * stride) rawLine = new byte[w * stride];
                 for (int row = 0; row < h; row++) {
-                    in.readFully(line);
+                    in.readFully(rawLine, 0, w * stride);
                     int at = (y + row) * width + x;
                     for (int col = 0, p = 0; col < w; col++, p += stride) {
-                        int color = decodePixel(line, p);
-                        if ((color & 0x00ffffff) != 0) nonBlackRawPixels++;
-                        if (!fastColor && line[p + 3] != 0) nonZeroPaddingBytes++;
-                        pixels[at + col] = color;
+                        pixels[at + col] = decodePixel(rawLine, p);
                     }
                 }
+                coverage.mark(x, y, w, h);
             } else if (encoding == 6) {
                 zlibRects++;
                 readZlibRegion(in, x, y, w, h);
+                coverage.mark(x, y, w, h);
             } else if (encoding == 1) {
                 copyRects++;
                 int sourceX = in.readUnsignedShort(), sourceY = in.readUnsignedShort();
                 if (sourceX + w > width || sourceY + h > height)
                     throw protocolError("CopyRect source outside framebuffer");
-                int[] tmp = new int[w * h];
-                for (int row = 0; row < h; row++)
-                    System.arraycopy(pixels, (sourceY + row) * width + sourceX, tmp, row * w, w);
-                for (int row = 0; row < h; row++)
-                    System.arraycopy(tmp, row * w, pixels, (y + row) * width + x, w);
+                coverage.copy(sourceX, sourceY, x, y, w, h, pixels);
             } else throw protocolError("Unsupported framebuffer encoding " + encoding);
+            if (lastPixelBuffer != pixels) dirtyPixels = 0;
             lastPixelBuffer = pixels;
-            if (patches != null) patches.add(snapshotRegion(x, y, w, h));
+            dirtyPixels += (long) w * h;
+            if (patches != null) {
+                if (initialBuffer != pixels || patches.size() >= 128 || dirtyPixels > pixels.length) patches = null;
+                else patches.add(snapshotRegion(x, y, w, h));
+            }
         }
-        boolean hasPixels = lastPixelBuffer != null && lastPixelBuffer == pixels;
-        long sequence = hasPixels ? recordPixelFrame() : 0;
-        listener.onFrameTiming(TimeUnit.NANOSECONDS.toMillis(waitNanos),
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - decodeStart), count);
+        boolean hasPixels = lastPixelBuffer == pixels;
+        long elapsed = System.nanoTime() - decodeStart;
+        if (hasPixels) {
+            metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / pixels.length));
+        }
+        listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
+                TimeUnit.NANOSECONDS.toMillis(elapsed), count);
         framebufferUpdates++;
         if (framebufferUpdates <= 8 || framebufferUpdates % 60 == 0 || resizeRects > 0)
             listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + framebufferUpdates + " rects=" + count
-                    + " raw=" + rawRects + " zlib=" + zlibRects
-                    + " copy=" + copyRects + " desktopSize=" + resizeRects
-                    + " pixelFrame=" + sequence + " rawPixels=" + rawPixels + " nonBlackWire=" + nonBlackRawPixels
-                    + " nonZero4thByte=" + nonZeroPaddingBytes + " size=" + width + "x" + height);
-        if (hasPixels) {
-            // A mid-update DesktopSize invalidates all regions collected for the old buffer.
-            if (patches != null && initialBuffer == pixels) listener.onFrameRegions(width, height, patches, pixels);
-            else listener.onFrame(width, height, pixels);
+                    + " raw=" + rawRects + " zlib=" + zlibRects + " copy=" + copyRects
+                    + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
+        if (hasPixels && coverage.complete()) {
+            setRefreshState(FrameRefreshState.CURRENT);
+            if (initialBuffer != pixels) patches = null;
+            listener.onValidatedFrame(generation, ++pixelFrames, width, height, patches, pixels);
         }
         return resizeRects > 0;
     }
@@ -1057,7 +989,7 @@ public final class RfbClient implements RemoteConnection {
         failure = error;
         active.set(false);
         ready.set(false);
-        if (frameMonitor != null) frameMonitor.cancel(false);
+        requests.stop();
         outbound.shutdownNow();
         dialer.close();
     }

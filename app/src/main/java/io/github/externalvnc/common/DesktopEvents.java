@@ -13,6 +13,14 @@ public interface DesktopEvents {
     /** currentPixels is reader-owned, usable synchronously to seed or recover the render queue. */
     default void onFrameRegions(int width, int height, List<FrameRegion> regions,
                                 int[] currentPixels) { }
+    /** The reader reports generation invalidation before delivering any new-generation pixels. */
+    default void onFrameGeneration(long generation) { }
+    default void onValidatedFrame(long generation, long sequence, int width, int height,
+                                  List<FrameRegion> regions, int[] currentPixels) {
+        if (regions == null) onFrame(width, height, currentPixels);
+        else onFrameRegions(width, height, regions, currentPixels);
+    }
+    default void onNegotiated(AuthMode mode, boolean fastColor, boolean serverPush) { }
     /** Called locally before sending the mouse packet, so the cursor remains responsive. */
     default void onPointerMoved(int x, int y, int width, int height) { }
     default void onResizeCapabilityChanged(boolean supported) { }
