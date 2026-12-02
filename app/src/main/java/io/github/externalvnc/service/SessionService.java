@@ -119,6 +119,7 @@ public final class SessionService {
     private final ArrayDeque<Long> renderRecoveries = new ArrayDeque<>(2);
     private volatile Events current;
     private volatile Subscription output;
+    private volatile boolean renderBlocked;
     private State state = State.IDLE;
     private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, expectDraws, autoReconnect = true;
     private String profileId, desktop;
@@ -220,6 +221,7 @@ public final class SessionService {
         endpointFamily = null;
         health = ConnectionHealth.HEALTHY;
         frameRefreshState = FrameRefreshState.CURRENT;
+        renderBlocked = false;
         resetOutput(FrameSyncState.WAITING_SEED);
         Events events = new Events(++epoch);
         current = events;
@@ -519,6 +521,7 @@ public final class SessionService {
 
     public void attach(Observer observer) {
         session.focus(false);
+        renderBlocked = false;
         output = new Subscription(observer);
         waitingForFrame(FrameSyncState.WAITING_SEED);
         observer.onState(state);
@@ -621,9 +624,10 @@ public final class SessionService {
         long now = clock.getAsLong();
         while (!renderRecoveries.isEmpty() && now - renderRecoveries.peekFirst() >= 30 * SECOND)
             renderRecoveries.removeFirst();
+        renderBlocked = renderRecoveries.size() >= 2;
         resetOutput(FrameSyncState.DESYNCED);
         notifyTransport(false);
-        if (renderRecoveries.size() >= 2) return false;
+        if (renderBlocked) return false;
         renderRecoveries.addLast(now);
         return session.redraw(RefreshReason.RENDER_RECOVERY);
     }
@@ -643,6 +647,7 @@ public final class SessionService {
     public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
     public boolean refreshAndRebuild() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
+        renderBlocked = false;
         resetOutput(FrameSyncState.DESYNCED);
         notifyTransport(false);
         return requestFullRefresh();
@@ -673,7 +678,7 @@ public final class SessionService {
 
         synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
                                   List<FrameRegion> regions, int[] framebuffer) {
-            if (output != this || current != origin || gen != origin.generation) return;
+            if (output != this || current != origin || gen != origin.generation || renderBlocked) return;
             int dirty = regions == null ? framebuffer.length
                     : regions.stream().mapToInt(region -> region.argb.length).sum();
             boolean overloaded = frames.size() >= 4 || storedPixels + dirty > framebuffer.length;
