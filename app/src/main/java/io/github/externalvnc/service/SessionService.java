@@ -22,10 +22,16 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.TransportProgress;
+import io.github.externalvnc.domain.AdaptiveQualityController;
+import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
+import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.ReconnectBudget;
@@ -43,7 +49,9 @@ public final class SessionService {
 
     public record TransportStatus(long epoch, FrameSyncState sync, ConnectionHealth health,
                                   boolean serverPush, boolean fastColor, int targetFps,
-                                  int retryAttempt, int retrySeconds, SessionMetrics.Sample sample) { }
+                                  int retryAttempt, int retrySeconds, SessionMetrics.Sample sample,
+                                  Stage qualityStage, Reason lastAdjustment, int previousFps,
+                                  TransportProgress progress) { }
 
     public interface Observer {
         void onState(State state);
@@ -79,6 +87,10 @@ public final class SessionService {
         }
     }
 
+    @FunctionalInterface public interface DiagnosticLog {
+        void accept(LogLevel level, String category, String message);
+    }
+
     @FunctionalInterface public interface DelayScheduler {
         /** Schedules a command on the UI dispatcher and returns its cancellation action. */
         Runnable schedule(long delayMillis, Runnable task);
@@ -98,7 +110,7 @@ public final class SessionService {
     private final ViewerPreferences preferences;
     private final List<Consumer<Status>> stateObservers = new ArrayList<>();
     private final Executor reader, ui;
-    private final BiConsumer<LogLevel, String> log;
+    private final DiagnosticLog log;
     private final Consumer<BusinessException> logFailure;
     private final DelayScheduler delays;
     private final LongSupplier clock;
@@ -111,7 +123,11 @@ public final class SessionService {
     private String profileId, desktop;
     private long id, epoch, connectedAt, synchronizedAt, retryAt, retryToken;
     private long appliedGeneration = -1, appliedSequence, drawnSequence, lastDraw;
-    private int targetFps;
+    private int targetFps, previousFps;
+    private long sampledWindow;
+    private AdaptiveQualityController quality;
+    private Stage qualityStage = Stage.UNKNOWN;
+    private Reason lastAdjustment = Reason.NONE;
     private Runnable cancelTick, cancelRetry;
     private BusinessException failure;
     private ConnectionProfile profileSnapshot;
@@ -127,6 +143,13 @@ public final class SessionService {
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                           ViewerPreferences preferences, Executor reader, Executor ui,
                           BiConsumer<LogLevel, String> log, Consumer<BusinessException> logFailure) {
+        this(session, profiles, passwords, preferences, reader, ui,
+                (level, category, message) -> log.accept(level, message), logFailure);
+    }
+
+    public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
+                          ViewerPreferences preferences, Executor reader, Executor ui,
+                          DiagnosticLog log, Consumer<BusinessException> logFailure) {
         this(session, profiles, passwords, preferences, reader, ui, log, logFailure, System::nanoTime,
                 Math::random, (delay, task) -> {
                     var future = TIMERS.schedule(() -> ui.execute(task), delay, TimeUnit.MILLISECONDS);
@@ -136,7 +159,7 @@ public final class SessionService {
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                           ViewerPreferences preferences, Executor reader, Executor ui,
-                          BiConsumer<LogLevel, String> log, Consumer<BusinessException> logFailure,
+                          DiagnosticLog log, Consumer<BusinessException> logFailure,
                           LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays) {
         this.session = session;
         this.profiles = profiles;
@@ -173,6 +196,7 @@ public final class SessionService {
             sessionSettings = preferences.read();
             fastColor = sessionSettings.fastColor;
             targetFps = sessionSettings.targetFps;
+            autoReconnect = sessionSettings.quality.autoReconnect();
             startTransport(false);
             if (active()) scheduleTick();
         } catch (BusinessException error) {
@@ -198,10 +222,12 @@ public final class SessionService {
         resetOutput(FrameSyncState.WAITING_SEED);
         Events events = new Events(++epoch);
         current = events;
+        if (retrying) targetFps = sessionSettings.quality.reconnectFps(targetFps);
+        resetQuality();
         try {
             Runnable run = session.start(profileSnapshot, credentials.username, credentials.password,
                     credentials.mode, targetFps, fastColor, events);
-            log.accept(LogLevel.DEBUG, "TCP dial mode=" + connectionMode + " epoch=" + epoch
+            diagnostic(LogLevel.DEBUG, retrying ? "RECONNECT" : "RFB", "TCP dial mode=" + connectionMode + " epoch=" + epoch
                     + " retry=" + budget.attempts());
             publish(retrying ? State.RECONNECTING : State.CONNECTING);
             reader.execute(() -> {
@@ -254,6 +280,9 @@ public final class SessionService {
         cancelRetry();
         retryAt = now + (immediate ? 0 : delay);
         long token = retryToken;
+        diagnostic(LogLevel.INFO, "RECONNECT", "Waiting attempt=" + (budget.attempts() + 1)
+                + " delayMs=" + (immediate ? 0 : delay / 1_000_000)
+                + " reason=" + (failure == null ? "MANUAL" : failure.code()));
         publish(State.RECONNECT_WAIT);
         if (state != State.RECONNECT_WAIT || token != retryToken) return;
         cancelRetry = delays.schedule(Math.max(0, (retryAt - now + 999_999L) / 1_000_000L),
@@ -351,6 +380,9 @@ public final class SessionService {
         }
         if (budget.running() && sync == FrameSyncState.SYNCED && now - synchronizedAt >= 60 * SECOND)
             budget.reset();
+        if (state == State.CONNECTED && current != null) {
+            updateQuality(now);
+        }
         if (state == State.CONNECTED && output != null && current != null) {
             SessionMetrics.Sample recent = current.metrics.snapshot(true);
             if (sync == FrameSyncState.SYNCED && appliedSequence > drawnSequence
@@ -365,7 +397,8 @@ public final class SessionService {
     public TransportStatus transportStatus() {
         int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
         return new TransportStatus(epoch, sync, health, serverPush, fastColor, targetFps,
-                budget.attempts(), seconds, current == null ? null : current.metrics.snapshot(false));
+                budget.attempts(), seconds, current == null ? null : current.metrics.snapshot(false),
+                qualityStage, lastAdjustment, previousFps, current == null ? null : current.progress);
     }
 
     private void notifyTransport(boolean periodic) {
@@ -378,7 +411,7 @@ public final class SessionService {
             target.observer.onPerformance(sample.receiveFps(), sample.firstByteP90Ms(), sample.decodeP90Ms());
             if (clock.getAsLong() - target.lastLog >= 2 * SECOND) {
                 target.lastLog = clock.getAsLong();
-                log.accept(LogLevel.DEBUG, "Session epoch=" + epoch + " health=" + health + " sync=" + sync
+                diagnostic(LogLevel.DEBUG, "QUALITY", "Sample health=" + health + " sync=" + sync
                         + " target=" + targetFps + " rxFps=" + sample.receiveFps()
                         + " applyFps=" + sample.applyFps() + " drawFps=" + sample.drawFps()
                         + " rxMbps=" + sample.rxMbps() + " txMbps=" + sample.txMbps()
@@ -397,7 +430,58 @@ public final class SessionService {
 
     public void observeState(Consumer<Status> observer) { stateObservers.add(observer); }
     public void stopObservingState(Consumer<Status> observer) { stateObservers.remove(observer); }
-    public ViewerSettings viewerSettings() { return active() ? sessionSettings : preferences.read(); }
+    public ViewerSettings viewerSettings() { return active() || canRetry() ? sessionSettings : preferences.read(); }
+
+    public void changeQuality(QualitySettings next) {
+        preferences.save(preferences.read().withQuality(next));
+        if (!active() && !canRetry()) return;
+        QualitySettings previous = sessionSettings.quality;
+        sessionSettings = sessionSettings.withQuality(next);
+        autoReconnect = next.autoReconnect();
+        if (previous.mode() != next.mode() || previous.fixedFps() != next.fixedFps()
+                || previous.maximumFps() != next.maximumFps()) {
+            int old = targetFps;
+            setTargetFps(next.initialFps());
+            resetQuality();
+            recordAdjustment(old, Reason.USER_CHANGED);
+        }
+        if (!autoReconnect && (state == State.RECONNECT_WAIT || state == State.RECONNECTING)) {
+            BusinessException reason = failure == null ? new BusinessException(Code.CONNECTION_FAILED) : failure;
+            fail(reason);
+        } else notifyTransport(false);
+    }
+
+    private void resetQuality() {
+        quality = new AdaptiveQualityController(sessionSettings.quality, targetFps);
+        qualityStage = sessionSettings.quality.fixedFps() == 0 ? Stage.WARMING_UP : Stage.FIXED;
+        lastAdjustment = Reason.NONE;
+        previousFps = targetFps;
+        sampledWindow = current == null ? 0 : current.metrics.completedWindows();
+    }
+
+    private void updateQuality(long now) {
+        long window = current.metrics.completedWindows();
+        if (window == sampledWindow) return;
+        sampledWindow = window;
+        var decision = quality.evaluate(current.metrics.snapshot(true), current.progress, now);
+        qualityStage = decision.stage();
+        if (targetFps != decision.fps()) {
+            int old = targetFps;
+            setTargetFps(decision.fps());
+            recordAdjustment(old, decision.reason());
+        }
+    }
+
+    private void recordAdjustment(int previous, Reason reason) {
+        previousFps = previous;
+        lastAdjustment = reason;
+        diagnostic(LogLevel.INFO, "QUALITY", "Mode=" + sessionSettings.quality.mode()
+                + " previous=" + previous + " target=" + targetFps + " reason=" + reason);
+    }
+
+    private void diagnostic(LogLevel level, String category, String message) {
+        log.accept(level, category, "session=" + id + " epoch=" + epoch + " " + message);
+    }
 
     public void disconnect() {
         if (!active() && !canRetry()) return;
@@ -470,6 +554,8 @@ public final class SessionService {
             synchronizedAt = lastDraw = clock.getAsLong();
             sync = FrameSyncState.SYNCED;
             session.synchronizedFrame(true);
+            diagnostic(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=" + frame.generation
+                    + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
             notifyTransport(false);
         }
     }
@@ -541,7 +627,10 @@ public final class SessionService {
     public boolean supportsDisplaySwitch() { return session.canSwitch(); }
     public boolean selectAppleDisplay(Long id) { return session.selectDisplay(id); }
     public List<RemoteDisplay> getRemoteDisplays() { return session.displays(); }
-    public void setTargetFps(int fps) { targetFps = fps; session.setTargetFps(fps); }
+    private void setTargetFps(int fps) {
+        targetFps = FrameRate.normalize(fps);
+        session.setTargetFps(targetFps);
+    }
 
     private final class Subscription {
         final Observer observer;
@@ -608,6 +697,7 @@ public final class SessionService {
         final long epoch;
         final SessionMetrics metrics = new SessionMetrics(clock);
         volatile long generation;
+        volatile TransportProgress progress;
         int cursorX, cursorY;
         boolean cursorPending, manualReconnect;
         long fallbackSequence;
@@ -668,10 +758,14 @@ public final class SessionService {
             if (current == this && target != null) target.enqueue(this, gen, sequence, w, h, regions, pixels);
         }
 
+        @Override public void onTransportProgress(TransportProgress snapshot) { progress = snapshot; }
+
         @Override public void onHealthChanged(ConnectionHealth next) {
             ui.execute(() -> {
                 if (current != this) return;
                 health = next;
+                diagnostic(next == ConnectionHealth.STALLED ? LogLevel.WARN : LogLevel.INFO,
+                        "HEALTH", "State=" + next);
                 notifyTransport(false);
             });
         }
@@ -706,6 +800,9 @@ public final class SessionService {
 
         @Override public void onError(BusinessException problem) { error = problem; }
         @Override public void onDisconnected() { } // The reader wrapper publishes termination after runBlocking returns.
-        @Override public void onDiagnostic(LogLevel level, String message) { log.accept(level, message); }
+        @Override public void onDiagnostic(LogLevel level, String message) { onDiagnostic(level, "RFB", message); }
+        @Override public void onDiagnostic(LogLevel level, String category, String message) {
+            log.accept(level, category, "epoch=" + epoch + " " + message);
+        }
     }
 }

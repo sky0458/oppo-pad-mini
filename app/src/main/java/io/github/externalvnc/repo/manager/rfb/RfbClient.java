@@ -11,6 +11,7 @@ import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.ConnectionHealth;
+import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Work;
 
@@ -80,7 +81,7 @@ public final class RfbClient implements RemoteConnection {
     private final OutboundScheduler outbound;
     private final Object terminationLock = new Object();
     private volatile boolean closing, writingInput, wireHeld;
-    private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince;
+    private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince, lastPixel;
     private final TransportHealthWatchdog health = new TransportHealthWatchdog();
     private volatile ConnectionHealth healthState = ConnectionHealth.HEALTHY;
     private volatile ScheduledFuture<?> authDeadline, watchdog;
@@ -428,7 +429,7 @@ public final class RfbClient implements RemoteConnection {
             if (request.healthProbe() || request.manual() || (full && waitingForSeedSince != 0))
                 health.flushedProbe(System.nanoTime(), priorProgress);
             if (full) {
-                listener.onDiagnostic(LogLevel.DEBUG, "Full frame request sent reason=" + reason
+                listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC", "Full frame request sent reason=" + reason
                         + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
             }
         }
@@ -437,10 +438,13 @@ public final class RfbClient implements RemoteConnection {
 
     private void checkHealth() {
         if (!ready.get() || closing) return;
-        TransportHealthWatchdog.Decision next = health.check(System.nanoTime(),
-                new TransportHealthWatchdog.Progress(progress.lastRead, lastProtocol,
-                        progress.readingSince, progress.writingSince, messageSince, lastInteraction,
-                        waitingForSeedSince));
+        long now = System.nanoTime();
+        var snapshot = new TransportHealthWatchdog.Progress(progress.lastRead, lastProtocol,
+                progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
+        listener.onTransportProgress(new TransportProgress(age(now, snapshot.read()), age(now, snapshot.protocol()),
+                age(now, lastPixel), age(now, snapshot.messageSince()), age(now, snapshot.readingSince()),
+                age(now, snapshot.writingSince())));
+        TransportHealthWatchdog.Decision next = health.check(now, snapshot);
         if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, generation);
         else requests.clearHealthIntent();
         if (healthState != next.health()) {
@@ -451,6 +455,10 @@ public final class RfbClient implements RemoteConnection {
             setRefreshState(FrameRefreshState.STALLED);
             finish(new BusinessException(Code.TRANSPORT_STALLED));
         }
+    }
+
+    private static long age(long now, long timestamp) {
+        return timestamp == 0 ? -1 : Math.max(0, TimeUnit.NANOSECONDS.toMillis(now - timestamp));
     }
 
     private void setRefreshState(FrameRefreshState next) {
@@ -821,6 +829,7 @@ public final class RfbClient implements RemoteConnection {
         boolean hasPixels = lastPixelBuffer == pixels;
         long elapsed = System.nanoTime() - decodeStart;
         if (hasPixels) {
+            lastPixel = System.nanoTime();
             metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / pixels.length));
         }
         listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
@@ -914,6 +923,7 @@ public final class RfbClient implements RemoteConnection {
     private synchronized void signalBacklog() {
         if (closing || !ready.get()) return;
         requestedFailure = new BusinessException(Code.INPUT_BACKLOG);
+        listener.onDiagnostic(LogLevel.WARN, "INPUT_QUEUE", "Capacity reached while accepting ordered input");
         closeAfterInput();
     }
 
@@ -1073,6 +1083,6 @@ public final class RfbClient implements RemoteConnection {
         outbound.stop();
         writer.shutdownNow();
         if (wireHeld || writingInput)
-            listener.onDiagnostic(LogLevel.WARN, "Remote input release could not be confirmed");
+            listener.onDiagnostic(LogLevel.WARN, "INPUT_QUEUE", "Remote input release could not be confirmed");
     }
 }

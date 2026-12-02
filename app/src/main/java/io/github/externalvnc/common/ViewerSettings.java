@@ -10,19 +10,33 @@ public final class ViewerSettings {
 
     public final boolean directTouch, immersiveMouse, fastColor;
     public final int targetFps;
+    public final QualitySettings quality;
     public final float cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity;
 
     public ViewerSettings(boolean directTouch, boolean immersiveMouse, boolean fastColor, int targetFps,
                           float cursorScale, float mouseSpeed, float mouseWheelSpeed,
                           float touchScrollSpeed, float buttonOpacity) {
+        this(directTouch, immersiveMouse, new QualitySettings(QualityMode.AUTO, FrameRate.normalize(targetFps),
+                0, fastColor ? QualitySettings.Color.RGB565 : QualitySettings.Color.RGB888, true),
+                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity);
+    }
+
+    public ViewerSettings(boolean directTouch, boolean immersiveMouse, QualitySettings quality,
+                          float cursorScale, float mouseSpeed, float mouseWheelSpeed,
+                          float touchScrollSpeed, float buttonOpacity) {
         this.directTouch = directTouch;
         this.immersiveMouse = immersiveMouse;
-        this.fastColor = fastColor;
-        this.targetFps = targetFps;
+        this.quality = quality;
+        this.fastColor = quality.fastColor();
+        this.targetFps = quality.initialFps();
         this.cursorScale = cursorScale;
         this.mouseSpeed = mouseSpeed;
         this.mouseWheelSpeed = mouseWheelSpeed;
         this.touchScrollSpeed = touchScrollSpeed;
         this.buttonOpacity = buttonOpacity;
+    }
+    public ViewerSettings withQuality(QualitySettings value) {
+        return new ViewerSettings(directTouch, immersiveMouse, value, cursorScale, mouseSpeed,
+                mouseWheelSpeed, touchScrollSpeed, buttonOpacity);
     }
 }

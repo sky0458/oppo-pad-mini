@@ -44,7 +44,7 @@ public final class VncApplication extends Application {
         RemoteSession session = new RemoteSession(new RfbConnections(getSystemService(ConnectivityManager.class)));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
-                (level, message) -> diagnostics.log(level, "RFB", message),
+                diagnostics::log,
                 error -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", AppLog.safeFailure(error)));
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();

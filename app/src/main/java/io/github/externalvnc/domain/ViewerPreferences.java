@@ -1,10 +1,11 @@
 package io.github.externalvnc.domain;
 
+import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 
 public final class ViewerPreferences {
-    private static final ViewerSettings DEFAULTS = new ViewerSettings(true, true, true, 30, 1f, 2f, 2.5f,
+    private static final ViewerSettings DEFAULTS = new ViewerSettings(true, true, QualitySettings.DEFAULT, 1f, 2f, 2.5f,
             ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED, ViewerSettings.DEFAULT_BUTTON_OPACITY);
     private final ViewerSettingsStore store;
 
@@ -14,8 +15,7 @@ public final class ViewerPreferences {
     public void save(ViewerSettings settings) { store.save(normalize(settings)); }
 
     private static ViewerSettings normalize(ViewerSettings value) {
-        return new ViewerSettings(value.directTouch, value.immersiveMouse, value.fastColor,
-                value.targetFps == 60 || value.targetFps == 90 ? value.targetFps : DEFAULTS.targetFps,
+        return new ViewerSettings(value.directTouch, value.immersiveMouse, value.quality,
                 bounded(value.cursorScale, .5f, 2f, DEFAULTS.cursorScale),
                 bounded(value.mouseSpeed, .5f, 4f, DEFAULTS.mouseSpeed),
                 bounded(value.mouseWheelSpeed, .5f, 5f, DEFAULTS.mouseWheelSpeed),

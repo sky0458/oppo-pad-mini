@@ -2,6 +2,10 @@ package io.github.externalvnc.repo.database;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.Map;
+import io.github.externalvnc.common.FrameRate;
+import io.github.externalvnc.common.QualityMode;
+import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 
@@ -14,21 +18,55 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
     }
 
     @Override public ViewerSettings read(ViewerSettings defaults) {
-        return new ViewerSettings(prefs.getBoolean("directTouch", defaults.directTouch),
-                prefs.getBoolean("immersiveMouse", defaults.immersiveMouse),
-                prefs.getBoolean("fastColor", defaults.fastColor), prefs.getInt("targetFps", defaults.targetFps),
-                prefs.getFloat("cursorScale", defaults.cursorScale), prefs.getFloat("mouseSpeed", defaults.mouseSpeed),
-                prefs.getFloat("scrollSpeed", defaults.mouseWheelSpeed),
-                prefs.getFloat("touchScrollSpeed", defaults.touchScrollSpeed),
-                prefs.getFloat("buttonOpacity", defaults.buttonOpacity));
+        Map<String, ?> values = prefs.getAll();
+        boolean legacy = !values.containsKey("qualityMode") && values.containsKey("targetFps");
+        QualitySettings quality;
+        if (legacy) {
+            int old = value(values, "targetFps", FrameRate.DEFAULT);
+            boolean fast = value(values, "fastColor", defaults.fastColor);
+            boolean oldRate = old == 30 || old == 60 || old == 90;
+            quality = new QualitySettings(QualityMode.AUTO, oldRate ? old : FrameRate.DEFAULT, 0,
+                    fast ? QualitySettings.Color.RGB565 : QualitySettings.Color.RGB888, true);
+            saveQuality(prefs.edit(), quality).apply();
+        } else {
+            quality = new QualitySettings(option(values, "qualityMode", defaults.quality.mode()),
+                    value(values, "manualFpsEnabled", false) ? value(values, "manualFps", FrameRate.DEFAULT) : 0,
+                    value(values, "maxFps", 0), option(values, "colorPreference", defaults.quality.color()),
+                    value(values, "autoReconnect", defaults.quality.autoReconnect()));
+        }
+        return new ViewerSettings(value(values, "directTouch", defaults.directTouch),
+                value(values, "immersiveMouse", defaults.immersiveMouse), quality,
+                value(values, "cursorScale", defaults.cursorScale), value(values, "mouseSpeed", defaults.mouseSpeed),
+                value(values, "scrollSpeed", defaults.mouseWheelSpeed),
+                value(values, "touchScrollSpeed", defaults.touchScrollSpeed),
+                value(values, "buttonOpacity", defaults.buttonOpacity));
     }
 
     @Override public void save(ViewerSettings settings) {
-        prefs.edit().putBoolean("directTouch", settings.directTouch)
-                .putBoolean("immersiveMouse", settings.immersiveMouse).putBoolean("fastColor", settings.fastColor)
-                .putInt("targetFps", settings.targetFps).putFloat("cursorScale", settings.cursorScale)
-                .putFloat("mouseSpeed", settings.mouseSpeed).putFloat("scrollSpeed", settings.mouseWheelSpeed)
-                .putFloat("touchScrollSpeed", settings.touchScrollSpeed)
+        saveQuality(prefs.edit(), settings.quality)
+                .putBoolean("directTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
+                .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
+                .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)
                 .putFloat("buttonOpacity", settings.buttonOpacity).apply();
+    }
+
+    private static SharedPreferences.Editor saveQuality(SharedPreferences.Editor edit, QualitySettings quality) {
+        return edit.putString("qualityMode", quality.mode().name())
+                .putBoolean("manualFpsEnabled", quality.fixedFps() != 0)
+                .putInt("manualFps", quality.fixedFps()).putInt("maxFps", quality.maximumFps())
+                .putString("colorPreference", quality.color().name()).putBoolean("autoReconnect", quality.autoReconnect())
+                .putInt("targetFps", quality.initialFps()).putBoolean("fastColor", quality.fastColor());
+    }
+
+    private static <T> T value(Map<String, ?> values, String key, T fallback) {
+        Object value = values.get(key);
+        if (!fallback.getClass().isInstance(value)) return fallback;
+        @SuppressWarnings("unchecked") T typed = (T) value;
+        return typed;
+    }
+
+    private static <T extends Enum<T>> T option(Map<String, ?> values, String key, T fallback) {
+        try { return Enum.valueOf(fallback.getDeclaringClass(), value(values, key, "")); }
+        catch (IllegalArgumentException invalid) { return fallback; }
     }
 }
