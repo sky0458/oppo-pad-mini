@@ -6,6 +6,7 @@ import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
+import io.github.externalvnc.common.SessionMetrics;
 
 import io.github.externalvnc.repo.RemoteConnection;
 import io.github.externalvnc.common.BusinessException;
@@ -53,6 +54,8 @@ public final class RfbClient implements RemoteConnection {
     private final int port;
     private final DesktopEvents listener;
     private final TcpDialer dialer;
+    private final SessionMetrics metrics;
+    private final SocketProgress progress;
     private final Object writeLock = new Object();
     private final AtomicBoolean active = new AtomicBoolean();
     private final AtomicBoolean ready = new AtomicBoolean();
@@ -123,6 +126,9 @@ public final class RfbClient implements RemoteConnection {
         this.authMode = authMode;
         this.listener = listener;
         this.dialer = dialer;
+        SessionMetrics provided = listener.metrics();
+        metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
+        progress = new SocketProgress(metrics, System::nanoTime);
     }
 
     public void runBlocking() {
@@ -140,8 +146,8 @@ public final class RfbClient implements RemoteConnection {
             listener.onTcpConnected(family);
             connection.setTcpNoDelay(true);
             connection.setSoTimeout(15000); // Avoid hanging forever during authentication.
-            DataInputStream in = new DataInputStream(new BufferedInputStream(connection.getInputStream(), 65536));
-            output = new DataOutputStream(new BufferedOutputStream(connection.getOutputStream(), 65536));
+            DataInputStream in = new DataInputStream(new BufferedInputStream(progress.input(connection.getInputStream()), 65536));
+            output = new DataOutputStream(new BufferedOutputStream(progress.output(connection.getOutputStream()), 65536));
             negotiate(in);
             connection.setSoTimeout(0);
             while (active.get()) {
@@ -366,6 +372,7 @@ public final class RfbClient implements RemoteConnection {
             output.writeShort(size.width); output.writeShort(size.height);
             if (appleServer && !incremental) writeAppleSubscription(size);
             output.flush();
+            metrics.requested(!incremental);
             lastUpdateRequestNanos = System.nanoTime();
             return size;
         }

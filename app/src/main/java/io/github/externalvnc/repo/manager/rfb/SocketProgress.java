@@ -1,0 +1,65 @@
+package io.github.externalvnc.repo.manager.rfb;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.function.LongSupplier;
+import io.github.externalvnc.common.SessionMetrics;
+
+/** Tracks actual socket operations underneath the protocol's buffered streams. */
+final class SocketProgress {
+    private final SessionMetrics metrics;
+    private final LongSupplier clock;
+    volatile long lastRead, readingSince, writingSince;
+
+    SocketProgress(SessionMetrics metrics, LongSupplier clock) {
+        this.metrics = metrics;
+        this.clock = clock;
+        lastRead = clock.getAsLong();
+    }
+
+    InputStream input(InputStream socket) {
+        return new InputStream() {
+            private final byte[] single = new byte[1];
+
+            @Override public int read() throws IOException {
+                return read(single, 0, 1) < 0 ? -1 : single[0] & 0xff;
+            }
+
+            @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+                readingSince = clock.getAsLong();
+                try {
+                    int count = socket.read(bytes, offset, length);
+                    if (count > 0) {
+                        lastRead = clock.getAsLong();
+                        metrics.read(count);
+                    }
+                    return count;
+                } finally {
+                    readingSince = 0;
+                }
+            }
+        };
+    }
+
+    OutputStream output(OutputStream socket) {
+        return new OutputStream() {
+            private final byte[] single = new byte[1];
+
+            @Override public void write(int value) throws IOException {
+                single[0] = (byte) value;
+                write(single, 0, 1);
+            }
+
+            @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                writingSince = clock.getAsLong();
+                try {
+                    socket.write(bytes, offset, length);
+                    metrics.written(length);
+                } finally {
+                    writingSince = 0;
+                }
+            }
+        };
+    }
+}
