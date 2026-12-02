@@ -47,8 +47,7 @@ public final class RemoteSession {
 
     public boolean key(int sym, boolean down) {
         if (!acceptsInput() || sym == 0) return false;
-        transport.sendKey(sym, down);
-        return true;
+        return transport.sendKey(sym, down).accepted();
     }
     public void move(int x, int y) { if (acceptsInput()) transport.sendAbsoluteMove(x, y); }
     public void moveRelative(float dx, float dy) { if (acceptsInput()) transport.sendRelativeMove(dx, dy); }

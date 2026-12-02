@@ -6,6 +6,7 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.InputResult;
 
 /** One authenticated remote desktop transport. Input submissions are ordered and nonblocking. */
 public interface RemoteConnection extends AutoCloseable {
@@ -29,12 +30,12 @@ public interface RemoteConnection extends AutoCloseable {
     boolean requestFullRefresh();
     default boolean requestRefresh(RefreshReason reason) { return requestFullRefresh(); }
     void setPointerViewport(int x, int y, int width, int height);
-    void sendAbsoluteMove(int x, int y);
-    void sendRelativeMove(float dx, float dy);
-    void setButtons(int mask);
-    void click(int button);
-    void scrollSteps(boolean up, int count);
-    void sendKey(int keysym, boolean pressed);
+    InputResult sendAbsoluteMove(int x, int y);
+    InputResult sendRelativeMove(float dx, float dy);
+    InputResult setButtons(int mask);
+    InputResult click(int button);
+    InputResult scrollSteps(boolean up, int count);
+    InputResult sendKey(int keysym, boolean pressed);
     void releaseInput();
     void closeAfterInput();
     @Override void close();

@@ -9,6 +9,9 @@ import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.SessionMetrics;
+import io.github.externalvnc.common.InputResult;
+import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
+import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Work;
 
 import io.github.externalvnc.repo.RemoteConnection;
 import io.github.externalvnc.common.BusinessException;
@@ -26,11 +29,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashSet;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,20 +69,21 @@ public final class RfbClient implements RemoteConnection {
     static {
         timers.setRemoveOnCancelPolicy(true);
     }
-    private static final class Motion {
-        int x, y;
-        final int buttons;
-        Motion(int buttons) { this.buttons = buttons; }
-    }
-    private Motion pendingMotion;
-    private final Set<Integer> keysDown = ConcurrentHashMap.newKeySet();
-    /** Every interactive write runs here, never on Android's main thread. */
-    private final ExecutorService outbound = Executors.newSingleThreadExecutor(task -> {
+    private final Set<Integer> keysDown = new LinkedHashSet<>(); // Accepted, including queued keys.
+    private final Set<Integer> wireKeys = new LinkedHashSet<>(); // Writer only.
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "rfb-outbound");
         thread.setDaemon(true);
         return thread;
     });
-    private BusinessException failure;
+    private final OutboundScheduler outbound;
+    private final Object terminationLock = new Object();
+    private volatile boolean closing, writingInput, wireHeld;
+    private volatile long lastInteraction;
+    private int wireButtons;
+    private volatile ScheduledFuture<?> closeDeadline;
+    private volatile BusinessException requestedFailure;
+    private volatile BusinessException failure;
     private volatile DataOutputStream output;
     private volatile int width, height, cursorX, cursorY;
     private volatile FrameSize frameSize;
@@ -126,6 +130,7 @@ public final class RfbClient implements RemoteConnection {
         SessionMetrics provided = listener.metrics();
         metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
         progress = new SocketProgress(metrics, System::nanoTime);
+        outbound = new OutboundScheduler(writer, this::sendWork, metrics, System::nanoTime);
     }
 
     public void runBlocking() {
@@ -827,49 +832,76 @@ public final class RfbClient implements RemoteConnection {
         void run() throws IOException;
     }
 
-    /** Queue a network write without blocking Android's UI or pointer-input callbacks. */
     private boolean enqueueOutbound(OutboundTask task) {
-        if (!active.get() || !ready.get()) return false;
-        try {
-            outbound.execute(() -> {
-                if (!active.get() || !ready.get()) return;
-                try {
-                    task.run();
-                } catch (IOException error) {
-                    finish(new BusinessException(Code.CONNECTION_FAILED, error));
-                } catch (RuntimeException error) {
-                    finish(new BusinessException(Code.INTERNAL_ERROR, error));
-                }
-            });
-            return true;
-        } catch (RejectedExecutionException ignored) {
-            return false;
-        }
+        if (!ready.get() || closing) return false;
+        InputResult result = outbound.offer(new Work(Kind.CONTROL, 0, 0, 0, 0, 1,
+                false, ignored -> task.run()), true);
+        if (result == InputResult.REJECTED) timers.execute(this::signalBacklog);
+        return result.accepted();
     }
 
-    /** Must run on the outbound worker; called only by enqueueOutbound tasks. */
-    private void writePointer(int x, int y, int buttons) throws IOException {
-        synchronized (writeLock) {
-            if (!ready.get() || output == null) return;
-            output.writeByte(5);
-            output.writeByte(buttons);
-            output.writeShort(x);
-            output.writeShort(y);
-            output.flush();
-        }
-    }
-
-    public synchronized void sendPointer(int x, int y, int buttons) {
+    private void sendWork(Work work) {
         if (!ready.get()) return;
-        pendingMotion = null;
-        buttonMask = buttons;
-        updateCursor(x, y);
-        final int atX = cursorX, atY = cursorY;
-        enqueueOutbound(() -> writePointer(atX, atY, buttons));
+        long start = System.nanoTime();
+        if (work.input()) metrics.inputStarted(start - work.queuedAt);
+        long readBefore = progress.lastRead;
+        writingInput = work.input() || work.kind == Kind.CLEANUP;
+        try {
+            work.write.run(work.count);
+            if (work.input()) metrics.inputSent(System.nanoTime() - start);
+            if (work.meaningful && readBefore == progress.lastRead) lastInteraction = start;
+        } catch (IOException error) {
+            finish(new BusinessException(Code.CONNECTION_FAILED, error));
+        } catch (RuntimeException error) {
+            finish(new BusinessException(Code.INTERNAL_ERROR, error));
+        } finally {
+            writingInput = false;
+        }
     }
 
-    @Override public synchronized void setButtons(int buttons) {
-        if (buttons != buttonMask) sendPointer(cursorX, cursorY, buttons);
+    private InputResult submit(Work work, boolean release) {
+        if (!ready.get() || closing) return InputResult.CLOSED;
+        InputResult result = outbound.offer(work, release);
+        if (result == InputResult.REJECTED && work.kind != Kind.MOVE) signalBacklog();
+        return result;
+    }
+
+    private synchronized void signalBacklog() {
+        if (closing || !ready.get()) return;
+        requestedFailure = new BusinessException(Code.INPUT_BACKLOG);
+        closeAfterInput();
+    }
+
+    private void pointerPacket(int x, int y, int buttons) throws IOException {
+        output.writeByte(5);
+        output.writeByte(buttons);
+        output.writeShort(x);
+        output.writeShort(y);
+    }
+
+    private void writePointer(int x, int y, int buttons) throws IOException {
+        pointerPacket(x, y, buttons);
+        output.flush();
+        wireButtons = buttons;
+        wireHeld = wireButtons != 0 || !wireKeys.isEmpty();
+    }
+
+    private Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful) {
+        return new Work(kind, x, y, buttons, 0, 1, meaningful, ignored -> writePointer(x, y, buttons));
+    }
+
+    synchronized InputResult sendPointer(int x, int y, int buttons) {
+        if (!ready.get() || closing) return InputResult.CLOSED;
+        updateCursor(x, y);
+        int previous = buttonMask;
+        InputResult result = submit(pointer(Kind.INPUT, cursorX, cursorY, buttons, buttons != previous),
+                (previous & ~buttons) != 0);
+        if (result.accepted()) buttonMask = buttons;
+        return result;
+    }
+
+    @Override public synchronized InputResult setButtons(int buttons) {
+        return buttons == buttonMask ? InputResult.IGNORED : sendPointer(cursorX, cursorY, buttons);
     }
 
     private void updateCursor(int x, int y) {
@@ -878,119 +910,119 @@ public final class RfbClient implements RemoteConnection {
         listener.onPointerMoved(cursorX, cursorY, width, height);
     }
 
-    @Override public synchronized void sendRelativeMove(float dx, float dy) {
-        if (!ready.get()) return;
+    @Override public synchronized InputResult sendRelativeMove(float dx, float dy) {
+        if (!ready.get() || closing) return InputResult.CLOSED;
         float accumulatedX = dx + motionRemainderX, accumulatedY = dy + motionRemainderY;
         int wholeX = Math.round(accumulatedX), wholeY = Math.round(accumulatedY);
         motionRemainderX = accumulatedX - wholeX;
         motionRemainderY = accumulatedY - wholeY;
-        if (wholeX != 0 || wholeY != 0) sendAbsoluteMove(cursorX + wholeX, cursorY + wholeY);
+        return wholeX == 0 && wholeY == 0 ? InputResult.IGNORED
+                : sendAbsoluteMove(cursorX + wholeX, cursorY + wholeY);
     }
 
-    /** Only consecutive motion events share a queue slot. A button, key or wheel seals it. */
-    @Override public synchronized void sendAbsoluteMove(int x, int y) {
-        if (!ready.get()) return;
+    @Override public synchronized InputResult sendAbsoluteMove(int x, int y) {
+        if (!ready.get() || closing) return InputResult.CLOSED;
         updateCursor(x, y);
-        if (pendingMotion == null) {
-            Motion motion = new Motion(buttonMask);
-            pendingMotion = motion;
-            if (!enqueueOutbound(() -> flushMotion(motion))) {
-                pendingMotion = null;
-                return;
-            }
-        }
-        pendingMotion.x = cursorX;
-        pendingMotion.y = cursorY;
+        return submit(pointer(Kind.MOVE, cursorX, cursorY, buttonMask, false), false);
     }
 
-    private void flushMotion(Motion motion) throws IOException {
-        int x, y;
-        synchronized (this) {
-            if (pendingMotion == motion) pendingMotion = null;
-            x = motion.x;
-            y = motion.y;
-        }
-        writePointer(x, y, motion.buttons);
-    }
-
-    public synchronized void click(int button) {
-        pendingMotion = null;
-        final int atX = cursorX, atY = cursorY, previousButtons = buttonMask;
-        enqueueOutbound(() -> {
-            writePointer(atX, atY, previousButtons | button);
-            writePointer(atX, atY, previousButtons);
-        });
+    @Override public synchronized InputResult click(int button) {
+        int atX = cursorX, atY = cursorY, previous = buttonMask;
+        return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, ignored -> {
+            pointerPacket(atX, atY, previous | button);
+            pointerPacket(atX, atY, previous);
+            output.flush();
+        }), false);
     }
 
     public void scroll(boolean up) { scrollSteps(up, 1); }
 
-    /** Send a wheel burst as one outbound task to keep high-speed scrolling responsive. */
-    public synchronized void scrollSteps(boolean up, int count) {
-        pendingMotion = null;
-        final int steps = Math.max(1, Math.min(8, count));
-        final int atX = cursorX, atY = cursorY, previous = buttonMask;
-        enqueueOutbound(() -> {
-            synchronized (writeLock) {
-                if (!ready.get() || output == null) return;
-                for (int i = 0; i < steps; i++) {
-                    output.writeByte(5); output.writeByte(previous | (up ? 8 : 16));
-                    output.writeShort(atX); output.writeShort(atY);
-                    output.writeByte(5); output.writeByte(previous);
-                    output.writeShort(atX); output.writeShort(atY);
-                }
-                output.flush();
+    @Override public synchronized InputResult scrollSteps(boolean up, int count) {
+        int steps = Math.max(1, Math.min(8, count));
+        int atX = cursorX, atY = cursorY, previous = buttonMask, wheel = up ? 8 : 16;
+        return submit(new Work(Kind.WHEEL, atX, atY, previous, wheel, steps, true, merged -> {
+            for (int i = 0; i < merged; i++) {
+                pointerPacket(atX, atY, previous | wheel);
+                pointerPacket(atX, atY, previous);
             }
-        });
+            output.flush();
+        }), false);
     }
 
-    public synchronized void sendKey(int keysym, boolean pressed) {
-        pendingMotion = null;
-        if (!ready.get() || keysym == 0) return;
-        if (pressed) keysDown.add(keysym);
-        else if (!keysDown.remove(keysym)) return;
-        enqueueOutbound(() -> {
-            synchronized (writeLock) {
-                if (!ready.get() || output == null) return;
-                output.writeByte(4);
-                output.writeByte(pressed ? 1 : 0);
-                output.writeShort(0);
-                output.writeInt(keysym);
-                output.flush();
-            }
-        });
+    @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
+        if (keysym == 0 || (!pressed && !keysDown.contains(keysym))) return InputResult.IGNORED;
+        InputResult result = submit(new Work(Kind.INPUT, 0, 0, 0, 0, 1, true,
+                ignored -> writeKey(keysym, pressed)), !pressed);
+        if (result.accepted()) {
+            if (pressed) keysDown.add(keysym);
+            else keysDown.remove(keysym);
+        }
+        return result;
     }
 
-    public void releaseAllKeys() {
-        for (Integer keysym : new ArrayList<>(keysDown)) sendKey(keysym, false);
+    private void writeKey(int keysym, boolean pressed) throws IOException {
+        output.writeByte(4);
+        output.writeByte(pressed ? 1 : 0);
+        output.writeShort(0);
+        output.writeInt(keysym);
+        output.flush();
+        if (pressed) wireKeys.add(keysym);
+        else wireKeys.remove(keysym);
+        wireHeld = wireButtons != 0 || !wireKeys.isEmpty();
     }
 
     @Override public synchronized void releaseInput() {
-        pendingMotion = null;
-        setButtons(0);
-        releaseAllKeys();
+        if (closing || !ready.get()) return;
+        motionRemainderX = motionRemainderY = 0;
+        if (keysDown.isEmpty() && buttonMask == 0) return;
+        if (queueRelease(false)) clearInput();
+        else signalBacklog();
+    }
+
+    private boolean queueRelease(boolean end) {
+        List<Integer> keys = new ArrayList<>(keysDown);
+        int x = cursorX, y = cursorY, buttons = buttonMask;
+        return outbound.offer(new Work(end ? Kind.CLEANUP : Kind.CONTROL, x, y, buttons, 0, 1,
+                false, ignored -> {
+                    if (buttons != 0) writePointer(x, y, 0);
+                    for (int key : keys) writeKey(key, false);
+                    if (end) finish(requestedFailure);
+                }), true).accepted();
+    }
+
+    private void clearInput() {
+        keysDown.clear();
+        buttonMask = 0;
         motionRemainderX = motionRemainderY = 0;
     }
 
     @Override public synchronized void closeAfterInput() {
-        releaseInput();
-        if (enqueueOutbound(this::close)) {
-            // Bound cleanup if a stalled socket prevents the last key-up from flushing.
-            timers.schedule(this::close, 500, TimeUnit.MILLISECONDS);
+        if (closing || closed.get()) return;
+        closing = true;
+        if (ready.get() && queueRelease(true)) {
+            clearInput();
+            synchronized (terminationLock) {
+                if (!closed.get()) closeDeadline = timers.schedule(this::close, 500, TimeUnit.MILLISECONDS);
+            }
         } else close();
     }
 
-    @Override public void close() {
-        finish(null);
-    }
+    @Override public void close() { finish(null); }
 
-    // Either thread may terminate the transport. The reader publishes the single outcome.
-    private synchronized void finish(BusinessException error) {
-        if (!closed.compareAndSet(false, true)) return;
-        failure = error;
-        active.set(false);
-        ready.set(false);
-        requests.stop();
-        outbound.shutdownNow();
+    // Never hold a writer or input lock while cancelling a blocked socket.
+    private void finish(BusinessException error) {
+        synchronized (terminationLock) {
+            if (!closed.compareAndSet(false, true)) return;
+            failure = requestedFailure == null ? error : requestedFailure;
+            active.set(false);
+            ready.set(false);
+            if (closeDeadline != null) closeDeadline.cancel(false);
+        }
         dialer.close();
+        requests.stop();
+        boolean pendingInput = outbound.stop();
+        writer.shutdownNow();
+        if (wireHeld || (writingInput && (error != null || pendingInput)))
+            listener.onDiagnostic(LogLevel.WARN, "Remote input release could not be confirmed");
     }
 }
