@@ -3,6 +3,7 @@ package io.github.externalvnc.service;
 import java.util.List;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.domain.SavedProfiles;
 import io.github.externalvnc.domain.ViewerPreferences;
@@ -30,9 +31,10 @@ public final class ProfileService {
     public void markConnected(String id, long time) { profiles.markConnected(id, time); }
 
     public ConnectionProfile save(String id, String name, String host, String port, String username,
-                                  AuthMode mode, String password, boolean remember) {
+                                  AuthMode mode, ConnectionMode connectionMode, String password,
+                                  boolean remember) {
         ConnectionProfile old = profiles.find(id);
-        ConnectionProfile updated = profiles.edit(old, name, host, port, username, mode);
+        ConnectionProfile updated = profiles.edit(old, name, host, port, username, mode, connectionMode);
         profiles.save(updated);
         try {
             passwords.update(updated.id, password, remember);

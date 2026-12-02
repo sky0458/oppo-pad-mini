@@ -5,7 +5,9 @@ import java.util.UUID;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.TailnetAddresses;
 import io.github.externalvnc.repo.ProfileStore;
 
 public final class SavedProfiles {
@@ -17,16 +19,18 @@ public final class SavedProfiles {
     public ConnectionProfile find(String id) { return store.find(id); }
 
     public ConnectionProfile edit(ConnectionProfile old, String name, String host, String portText,
-                                  String username, AuthMode mode) {
+                                  String username, AuthMode mode, ConnectionMode connectionMode) {
         if (host.isEmpty() || host.length() > 253 || username.length() > 256 || name.length() > 100)
             throw new BusinessException(Code.INVALID_PROFILE);
+        if (connectionMode == ConnectionMode.TAILSCALE && !TailnetAddresses.isSupportedHost(host))
+            throw new BusinessException(Code.TAILNET_ADDRESS_INVALID);
         int port;
         try {
             port = Integer.parseInt(portText);
             if (port < 1 || port > 65535) throw new NumberFormatException();
         } catch (NumberFormatException error) { throw new BusinessException(Code.INVALID_PORT, error); }
         return new ConnectionProfile(old == null ? UUID.randomUUID().toString() : old.id,
-                name.isEmpty() ? "Mac 连接" : name, host, port, username, mode,
+                name.isEmpty() ? "Mac 连接" : name, host, port, username, mode, connectionMode,
                 old == null ? System.currentTimeMillis() : old.createdAt, old == null ? 0 : old.lastConnectedAt);
     }
 

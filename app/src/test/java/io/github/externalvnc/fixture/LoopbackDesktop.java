@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
-/** A static 8x4 RGB565 desktop. It sends pixels only when the viewer requests a full repaint. */
+/** A static 8x4 RGB565 desktop with optional 4x4 displays. Pixels are sent on full repaints. */
 public final class LoopbackDesktop implements AutoCloseable {
     // RFC 2409 1024-bit MODP group for a loopback Apple authentication exchange.
     private static final BigInteger PRIME = new BigInteger(
@@ -37,20 +37,38 @@ public final class LoopbackDesktop implements AutoCloseable {
             "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381" +
             "FFFFFFFFFFFFFFFF", 16);
 
+    private enum Layout { NONE, EXTENDED, APPLE }
+
+    public static final int FIRST_DISPLAY = 101;
+    public static final int SECOND_DISPLAY = 202;
+
     private final String username, password;
+    private final boolean appleServer;
+    private volatile Layout layout = Layout.NONE;
+    private volatile int pixelOffset;
     private final ServerSocket server;
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final List<Socket> clients = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> error = new AtomicReference<>();
     public final AtomicInteger authentications = new AtomicInteger(), repaints = new AtomicInteger();
     public final List<String> input = new CopyOnWriteArrayList<>();
+    public final List<Integer> displaySelections = new CopyOnWriteArrayList<>();
     public final CountDownLatch disconnected = new CountDownLatch(1);
 
     public LoopbackDesktop() throws IOException { this(null, null); }
 
     public LoopbackDesktop(String username, String password) throws IOException {
+        this(username, password, false);
+    }
+
+    public static LoopbackDesktop appleServer() throws IOException {
+        return new LoopbackDesktop(null, null, true);
+    }
+
+    private LoopbackDesktop(String username, String password, boolean appleServer) throws IOException {
         this.username = username;
         this.password = password;
+        this.appleServer = appleServer;
         server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
         workers.submit(() -> {
             try {
@@ -67,12 +85,16 @@ public final class LoopbackDesktop implements AutoCloseable {
 
     public int port() { return server.getLocalPort(); }
 
+    public void advertiseExtendedLayout() { layout = Layout.EXTENDED; }
+    public void advertiseAppleLayout() { layout = Layout.APPLE; }
+    public void changePixels() { pixelOffset = 1; }
+
     private void serve(Socket socket) {
         try (Socket client = socket) {
             client.setSoTimeout(15000);
             DataInputStream in = new DataInputStream(client.getInputStream());
             DataOutputStream out = new DataOutputStream(client.getOutputStream());
-            out.write("RFB 003.008\n".getBytes(StandardCharsets.US_ASCII));
+            out.write((appleServer ? "RFB 003.889\n" : "RFB 003.008\n").getBytes(StandardCharsets.US_ASCII));
             in.readFully(new byte[12]);
             int securityType = password == null ? 1 : username == null ? 2 : 30;
             out.write(new byte[]{1, (byte) securityType});
@@ -100,6 +122,7 @@ public final class LoopbackDesktop implements AutoCloseable {
             assertEquals(2, in.readUnsignedByte());
             in.readUnsignedByte();
             in.readFully(new byte[in.readUnsignedShort() * 4]);
+            int selectedDisplay = 0;
             for (int type; (type = in.read()) != -1;) {
                 switch (type) {
                     case 3:
@@ -107,15 +130,7 @@ public final class LoopbackDesktop implements AutoCloseable {
                         in.readFully(new byte[8]);
                         if (!incremental) {
                             repaints.incrementAndGet();
-                            out.write(new byte[]{0, 0, 0, 1});
-                            out.writeInt(0);
-                            out.writeShort(8);
-                            out.writeShort(4);
-                            out.writeInt(0);
-                            for (int pixel = 0; pixel < 32; pixel++) {
-                                out.writeByte(pixel);
-                                out.writeByte(0xf8);
-                            }
+                            sendFrame(out, selectedDisplay);
                         }
                         break;
                     case 4:
@@ -127,11 +142,29 @@ public final class LoopbackDesktop implements AutoCloseable {
                         int buttons = in.readUnsignedByte();
                         input.add("pointer " + buttons + " " + in.readUnsignedShort() + " " + in.readUnsignedShort());
                         break;
+                    case 0x09:
+                        assertTrue(appleServer);
+                        assertEquals(0, in.readUnsignedByte());
+                        assertEquals(1, in.readUnsignedShort());
+                        assertEquals(0, in.readInt());
+                        assertEquals(0, in.readInt());
+                        assertTrue(in.readUnsignedShort() > 0);
+                        assertEquals(4, in.readUnsignedShort());
+                        break;
                     case 10:
                         assertEquals(30, securityType);
                         assertEquals(0, in.readUnsignedByte());
                         assertEquals(0, in.readUnsignedByte());
                         assertEquals(1, in.readUnsignedByte());
+                        break;
+                    case 0x0d:
+                        assertTrue(appleServer);
+                        boolean all = in.readBoolean();
+                        assertEquals(0, in.readUnsignedShort());
+                        selectedDisplay = in.readInt();
+                        assertTrue(all ? selectedDisplay == 0
+                                : selectedDisplay == FIRST_DISPLAY || selectedDisplay == SECOND_DISPLAY);
+                        displaySelections.add(selectedDisplay);
                         break;
                     default: fail("Unexpected client message " + type);
                 }
@@ -144,6 +177,68 @@ public final class LoopbackDesktop implements AutoCloseable {
             clients.remove(socket);
             disconnected.countDown();
         }
+    }
+
+    private void sendFrame(DataOutputStream out, int selectedDisplay) throws IOException {
+        Layout current = layout;
+        int width = selectedDisplay == 0 ? 8 : 4;
+        out.writeByte(0);
+        out.writeByte(0);
+        out.writeShort(current == Layout.NONE ? 1 : 2);
+        if (current == Layout.EXTENDED) {
+            rectangle(out, width, -308);
+            out.writeInt(2 << 24); // Screen count and padding.
+            extendedScreen(out, FIRST_DISPLAY, 4);
+            extendedScreen(out, SECOND_DISPLAY, 0);
+        } else if (current == Layout.APPLE) {
+            rectangle(out, width, 1105);
+            out.writeShort(20 + 2 * 56);
+            out.writeShort(1);
+            out.writeInt(0);
+            out.writeShort(width);
+            out.writeShort(4);
+            out.writeInt(selectedDisplay == 0 ? -1 : selectedDisplay);
+            out.writeInt(0);
+            out.writeShort(2);
+            appleScreen(out, FIRST_DISPLAY, 4, false);
+            appleScreen(out, SECOND_DISPLAY, 0, true);
+        }
+        rectangle(out, width, 0);
+        int offset = pixelOffset;
+        for (int pixel = 0; pixel < width * 4; pixel++) {
+            out.writeByte((pixel + offset) & 31);
+            out.writeByte(0xf8);
+        }
+    }
+
+    private static void rectangle(DataOutputStream out, int width, int encoding) throws IOException {
+        out.writeInt(0); // Origin or reason and status.
+        out.writeShort(width);
+        out.writeShort(4);
+        out.writeInt(encoding);
+    }
+
+    private static void extendedScreen(DataOutputStream out, int id, int x) throws IOException {
+        out.writeInt(id);
+        out.writeShort(x);
+        out.writeShort(0);
+        out.writeShort(4);
+        out.writeShort(4);
+        out.writeInt(0);
+    }
+
+    private static void appleScreen(DataOutputStream out, int id, int x, boolean primary) throws IOException {
+        out.writeDouble(1);
+        out.writeDouble(1);
+        out.writeInt(id);
+        for (int geometry = 0; geometry < 2; geometry++) {
+            out.writeShort(0);
+            out.writeShort(x);
+            out.writeShort(4);
+            out.writeShort(x + 4);
+        }
+        out.writeInt(primary ? 1 : 0);
+        out.write(new byte[16]);
     }
 
     private boolean checkVncPassword(DataInputStream in, DataOutputStream out) throws Exception {

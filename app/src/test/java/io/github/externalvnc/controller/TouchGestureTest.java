@@ -59,7 +59,7 @@ public class TouchGestureTest implements TouchGesture.Input {
         gesture.move(21, 35);
         gesture.up(21, 35, 100);
         assertEquals(Arrays.asList("at 10,5", "buttons 1", "at 16,5", "buttons 0", "at 16,5",
-                "scroll true 2"), events);
+                "scroll true 3"), events);
     }
 
     @Test public void relativeTouchpadRetainsMotionLongPressDragAndTwoFingerRightClick() {
@@ -72,5 +72,33 @@ public class TouchGestureTest implements TouchGesture.Input {
         gesture.fingerLifted();
         gesture.up(4, 2, 100);
         assertEquals(Arrays.asList("buttons 1", "move 3.0,8.0", "buttons 0", "click 4"), events);
+    }
+
+    @Test public void sameSwipeUsesNewDefaultAndRespectsConfiguredSpeed() {
+        gesture.down(50, 30, false, viewport);
+        gesture.secondFinger(50, 40);
+        gesture.scrollTo(50, 10);
+        gesture.scrollTo(50, 2);
+        gesture.fingerLifted();
+        gesture.up(50, 2, 100);
+
+        gesture.setScrollSpeed(2.5f);
+        gesture.down(50, 30, false, viewport);
+        gesture.secondFinger(50, 40);
+        gesture.scrollTo(50, 10);
+        gesture.scrollTo(50, 2);
+        gesture.fingerLifted();
+        gesture.up(50, 2, 100);
+        assertEquals(Arrays.asList("scroll true 4", "scroll true 1", "scroll true 2", "scroll true 1"), events);
+    }
+
+    @Test public void touchSlopPreservesTwoFingerRightClickAtMaximumSpeed() {
+        gesture.setScrollSpeed(8f);
+        gesture.down(50, 30, false, viewport);
+        gesture.secondFinger(50, 40);
+        gesture.scrollTo(50, 36);
+        gesture.fingerLifted();
+        gesture.up(50, 36, 100);
+        assertEquals(Arrays.asList("click 4"), events);
     }
 }

@@ -18,13 +18,17 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 prefs.getBoolean("immersiveMouse", defaults.immersiveMouse),
                 prefs.getBoolean("fastColor", defaults.fastColor), prefs.getInt("targetFps", defaults.targetFps),
                 prefs.getFloat("cursorScale", defaults.cursorScale), prefs.getFloat("mouseSpeed", defaults.mouseSpeed),
-                prefs.getFloat("scrollSpeed", defaults.scrollSpeed));
+                prefs.getFloat("scrollSpeed", defaults.mouseWheelSpeed),
+                prefs.getFloat("touchScrollSpeed", defaults.touchScrollSpeed),
+                prefs.getFloat("buttonOpacity", defaults.buttonOpacity));
     }
 
     @Override public void save(ViewerSettings settings) {
         prefs.edit().putBoolean("directTouch", settings.directTouch)
                 .putBoolean("immersiveMouse", settings.immersiveMouse).putBoolean("fastColor", settings.fastColor)
                 .putInt("targetFps", settings.targetFps).putFloat("cursorScale", settings.cursorScale)
-                .putFloat("mouseSpeed", settings.mouseSpeed).putFloat("scrollSpeed", settings.scrollSpeed).apply();
+                .putFloat("mouseSpeed", settings.mouseSpeed).putFloat("scrollSpeed", settings.mouseWheelSpeed)
+                .putFloat("touchScrollSpeed", settings.touchScrollSpeed)
+                .putFloat("buttonOpacity", settings.buttonOpacity).apply();
     }
 }

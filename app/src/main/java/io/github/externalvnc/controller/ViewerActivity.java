@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Display;
 import android.view.Gravity;
@@ -39,6 +40,7 @@ import io.github.externalvnc.app.AppLog;
 import io.github.externalvnc.app.VncApplication;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
+import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.ViewerSettings;
@@ -50,6 +52,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     static final String EXTRA_SESSION_ID = "sessionId";
     static final int RESULT_CONNECTION_LOST = RESULT_FIRST_USER;
     private static final String EXTRA_DIAGNOSTICS = "externalDiagnostics";
+    private static final String INITIAL_REMOTE_DISPLAY = "initialRemoteDisplay";
+
+    // A local crop can be replaced by Apple switching when that layout arrives later.
+    private enum InitialRemoteDisplay { WAITING, CROPPED, DONE }
 
     static Intent sessionIntent(Context context, long id) {
         return new Intent(context, ViewerActivity.class).putExtra(EXTRA_SESSION_ID, id);
@@ -65,10 +71,14 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<Display> displays = new ArrayList<>();
     private final DesktopImage image = new DesktopImage();
+    private InitialRemoteDisplay initialRemoteDisplay = InitialRemoteDisplay.WAITING;
     private SessionService sessions;
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
     private boolean directTouch, resumed, restoring, recoveringFrame;
+    private long nextFrameDrawMs, lastDrawLogMs;
+    private boolean frameDrawPosted;
+    private final Runnable drawFrame = this::drawLatestFrame;
 
     private DisplayManager displayManager;
     private Spinner displaySelector;
@@ -94,7 +104,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private int targetFps = 30;
     private float cursorScale = 1f;
     private float mouseSpeed = 2f;
-    private float scrollSpeed = 2.5f;
+    private float mouseWheelSpeed;
     private boolean immersiveMouse = true;
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -114,7 +124,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         targetFps = options.targetFps;
         cursorScale = options.cursorScale;
         mouseSpeed = options.mouseSpeed;
-        scrollSpeed = options.scrollSpeed;
+        mouseWheelSpeed = options.mouseWheelSpeed;
         immersiveMouse = options.immersiveMouse;
         restoring = !diagnosticMode && savedInstanceState != null
                 && savedInstanceState.getLong("session") == sessionId;
@@ -122,14 +132,16 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             directTouch = savedInstanceState.getBoolean("directTouch", directTouch);
             targetFps = savedInstanceState.getInt("targetFps", targetFps);
             immersiveMouse = savedInstanceState.getBoolean("immersiveMouse", immersiveMouse);
+            initialRemoteDisplay = InitialRemoteDisplay.valueOf(
+                    savedInstanceState.getString(INITIAL_REMOTE_DISPLAY, InitialRemoteDisplay.WAITING.name()));
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         displayManager = (DisplayManager) getSystemService(DISPLAY_SERVICE);
         displayManager.registerDisplayListener(this, ui);
-        buildInterface();
+        buildInterface(diagnosticMode ? 1f : options.buttonOpacity);
         refreshDisplays();
         image.cursorScale = cursorScale;
-        touchpad.setScrollSpeed(scrollSpeed);
+        touchpad.setScrollSpeeds(options.touchScrollSpeed, mouseWheelSpeed);
         updateCaptureButton();
         if (restoring) {
             setScaleMode(savedInstanceState.getInt("scale"));
@@ -176,6 +188,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         out.putInt("cropY", image.cropY);
         out.putInt("cropWidth", image.cropWidth);
         out.putInt("cropHeight", image.cropHeight);
+        out.putString(INITIAL_REMOTE_DISPLAY, initialRemoteDisplay.name());
         out.putBoolean("drawer", drawerOpen);
         out.putBoolean("keyboard", keyboardVisible);
         out.putBoolean("directTouch", directTouch);
@@ -183,12 +196,12 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         out.putBoolean("immersiveMouse", immersiveMouse);
     }
 
-    private void buildInterface() {
+    private void buildInterface(float buttonOpacity) {
         FrameLayout screen = new FrameLayout(this);
         screen.setBackgroundColor(0xff1f2b38);
         setContentView(screen);
 
-        padOutput = new DesktopOutput(this, image, this::showDrawingFailure);
+        padOutput = new DesktopOutput(this, image, this::showDrawingFailure, this::logDrawnFrame);
         padOutput.setId(R.id.pad_desktop);
         screen.addView(padOutput, new FrameLayout.LayoutParams(-1, -1));
         touchpad = new TouchpadView(this, image, this);
@@ -218,6 +231,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
         floatingMenuButton = new FloatingActionButton(this);
         floatingMenuButton.setId(R.id.session_tools);
+        floatingMenuButton.setAlpha(buttonOpacity);
         floatingMenuButton.setImageResource(R.drawable.ic_settings);
         floatingMenuButton.setContentDescription(getText(R.string.session_controls));
         floatingMenuButton.setOnClickListener(view -> openDrawer());
@@ -227,6 +241,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         screen.addView(floatingMenuButton, fabParams);
 
         floatingKeyboardButton = new FloatingActionButton(this);
+        floatingKeyboardButton.setId(R.id.session_keyboard);
+        floatingKeyboardButton.setAlpha(buttonOpacity);
         floatingKeyboardButton.setImageResource(R.drawable.ic_keyboard);
         floatingKeyboardButton.setContentDescription(getText(R.string.session_keyboard));
         floatingKeyboardButton.setOnClickListener(view -> toggleOnscreenKeyboard());
@@ -290,6 +306,13 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         statusLabel = label("", 14);
         statusLabel.setTextColor(Ui.color(this, com.google.android.material.R.attr.colorOnSurfaceVariant));
         layout.addView(statusLabel);
+        if (!diagnosticMode && sessions.endpointFamily() != null) {
+            TextView endpoint = label(getString(R.string.session_endpoint,
+                    getString(Ui.connectionLabel(sessions.connectionMode())),
+                    getString(Ui.endpointLabel(sessions.endpointFamily()))), 14);
+            endpoint.setTextColor(statusLabel.getCurrentTextColor());
+            layout.addView(endpoint);
+        }
 
         section(layout, R.string.local_display);
         LinearLayout monitors = row(layout);
@@ -322,10 +345,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             scaleButton = button(imageRow, getResources().getStringArray(R.array.scale_modes)[0], 1);
             scaleButton.setOnClickListener(view -> setScaleMode((scaleMode + 1) % 3));
             Button redraw = button(imageRow, getString(R.string.session_redraw), 1);
-            redraw.setOnClickListener(view -> {
-                activeOutput().frame.retryDrawing();
-                if (!sessions.requestFullRefresh()) status(getString(R.string.session_disconnected));
-            });
+            redraw.setOnClickListener(view -> recoverImage());
             LinearLayout performance = row(layout);
             fpsButton = button(performance, fpsLabel(), 1);
             fpsButton.setOnClickListener(view -> showFpsSettings());
@@ -431,20 +451,20 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 .setTitle("Mac 远端显示器")
                 .setItems(choices.toArray(new String[0]), (dialog, selected) -> {
                     if (selected == 0) {
-                        applyRemoteViewport(0, 0, 0, 0);
-                        if (appleSwitch) sessions.selectAppleDisplay(null);
-                        sessions.requestFullRefresh();
+                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
+                        if (!sessions.supportsDisplaySwitch() || !requestRemoteDisplay(null)) {
+                            applyRemoteViewport(0, 0, 0, 0);
+                            sessions.requestFullRefresh();
+                        }
                         status("显示完整远端桌面。" );
                     } else if (selected <= remote.size()) {
                         RemoteDisplay d = remote.get(selected - 1);
+                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
                         if (appleSwitch) {
-                            applyRemoteViewport(0, 0, 0, 0);
-                            if (!sessions.selectAppleDisplay(d.id))
+                            if (!requestRemoteDisplay(d.id))
                                 status("Mac 不接受显示器切换请求，请查看日志。");
-                            else {
-                                sessions.requestFullRefresh();
+                            else
                                 status("已请求切换到 Mac 显示器 " + selected + "，等待服务器更新。" );
-                            }
                         } else {
                             applyRemoteViewport(d.x, d.y, d.width, d.height);
                             status("已裁切远端显示器 " + selected
@@ -456,6 +476,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                         if (w <= 1 || h <= 0) { status("远端尺寸尚不可用。" ); return; }
                         int half = w / 2;
                         boolean right = selected == remote.size() + 3;
+                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
                         applyRemoteViewport(right ? half : 0, 0,
                                 right ? w - half : half, h);
                         status("已按左右两半裁切；仅适用于远端正在输出组合画面的情况。" );
@@ -500,6 +521,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                                 || (long) x + w > sessions.getFramebufferWidth()
                                 || (long) y + h > sessions.getFramebufferHeight())
                             throw new NumberFormatException();
+                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
                         applyRemoteViewport(x, y, w, h);
                         status("已显示远端区域 (" + x + "," + y + ") " + w + "×" + h);
                     } catch (NumberFormatException error) {
@@ -510,12 +532,41 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void applyRemoteViewport(int x, int y, int w, int h) {
         cancelInput();
+        setRemoteViewport(x, y, w, h);
+    }
+
+    private void setRemoteViewport(int x, int y, int w, int h) {
         image.cropX = x;
         image.cropY = y;
         image.cropWidth = w;
         image.cropHeight = h;
         sessions.setPointerViewport(x, y, w, h);
         activeOutput().redraw();
+    }
+
+    private boolean requestRemoteDisplay(Long id) {
+        cancelInput();
+        if (!sessions.selectAppleDisplay(id)) return false;
+        setRemoteViewport(0, 0, 0, 0);
+        return true;
+    }
+
+    private void selectDefaultRemoteDisplay() {
+        if (initialRemoteDisplay == InitialRemoteDisplay.DONE) return;
+        boolean canSwitch = sessions.supportsDisplaySwitch();
+        List<RemoteDisplay> remote = sessions.getRemoteDisplays();
+        if (remote.size() < 2) return;
+        RemoteDisplay first = remote.get(0);
+        if (canSwitch) {
+            initialRemoteDisplay = InitialRemoteDisplay.DONE;
+            requestRemoteDisplay(first.id);
+        } else if (initialRemoteDisplay == InitialRemoteDisplay.WAITING && image.bitmap != null
+                && first.x >= 0 && first.y >= 0
+                && (long) first.x + first.width <= image.bitmap.getWidth()
+                && (long) first.y + first.height <= image.bitmap.getHeight()) {
+            initialRemoteDisplay = InitialRemoteDisplay.CROPPED;
+            applyRemoteViewport(first.x, first.y, first.width, first.height);
+        }
     }
 
     private boolean controlsFocused() {
@@ -797,7 +848,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         }
         final ExternalPresentation next;
         try {
-            next = new ExternalPresentation(this, display, image, this::showDrawingFailure);
+            next = new ExternalPresentation(this, display, image, this::showDrawingFailure, this::logDrawnFrame);
             next.show();
         } catch (RuntimeException error) {
             reportFailure("DISPLAY", new BusinessException(Code.DISPLAY_FAILED, error));
@@ -916,7 +967,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         try {
             image.apply(frame);
             recoveringFrame = false;
-            activeOutput().redraw();
+            if (initialRemoteDisplay == InitialRemoteDisplay.WAITING) selectDefaultRemoteDisplay();
+            scheduleFrameDraw();
             if (resized) updateInputFocus();
         } catch (RuntimeException error) {
             image.bitmap = null;
@@ -926,9 +978,49 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             openDrawer();
             if (!recoveringFrame) {
                 recoveringFrame = true;
-                sessions.recoverFrame();
+                recoverImage();
             }
         }
+    }
+
+    private void recoverImage() {
+        image.rebuildOnNextSeed = true;
+        lastDrawLogMs = 0;
+        activeOutput().frame.retryDrawing();
+        if (!sessions.recoverFrame()) status(getString(R.string.session_disconnected));
+    }
+
+    private void scheduleFrameDraw() {
+        if (frameDrawPosted) return;
+        if (SystemClock.uptimeMillis() >= nextFrameDrawMs) drawLatestFrame();
+        else frameDrawPosted = ui.postAtTime(drawFrame, nextFrameDrawMs);
+    }
+
+    private void drawLatestFrame() {
+        frameDrawPosted = false;
+        if (!hasCurrentSession() || !sessions.attachedTo(this)) return;
+        nextFrameDrawMs = SystemClock.uptimeMillis() + (1000L + targetFps - 1) / targetFps;
+        activeOutput().redraw();
+    }
+
+    private void logDrawnFrame(long sequence) {
+        if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
+        long now = SystemClock.uptimeMillis();
+        if (lastDrawLogMs != 0 && now - lastDrawLogMs < 2000) return;
+        lastDrawLogMs = now;
+        diagnostics.log(LogLevel.DEBUG, "RENDER", "Frame drawn=" + sequence);
+    }
+
+    @Override public void onFrameRefreshState(FrameRefreshState state) {
+        if (state == FrameRefreshState.REFRESHING) return;
+        boolean stalled = state == FrameRefreshState.STALLED;
+        if (image.frameStalled == stalled) return;
+        image.frameStalled = stalled;
+        lastDrawLogMs = 0;
+        DesktopOutput output = activeOutput();
+        diagnostics.log(LogLevel.DEBUG, "RENDER", "Frame refresh=" + state + " applied="
+                + image.frameSequence + " drawn=" + output.frame.lastDrawnFrame());
+        output.redraw();
     }
 
     @Override public void onCursor(int x, int y) {
@@ -941,6 +1033,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         int count = sessions.getRemoteDisplays().size();
         remoteDisplaysButton.setText(count == 0 ? getString(R.string.remote_displays)
                 : getString(R.string.remote_display_count, count));
+        selectDefaultRemoteDisplay();
     }
 
     @Override public void onPerformance(float fps, long waitMs, long decodeMs) {
@@ -1026,7 +1119,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             case MotionEvent.ACTION_SCROLL:
                 float wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
                 if (wheel != 0) scroll(wheel > 0, Math.max(1, Math.min(8,
-                        Math.round(Math.abs(wheel) * scrollSpeed))));
+                        Math.round(Math.abs(wheel) * mouseWheelSpeed))));
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 cancelInput();
@@ -1057,6 +1150,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override protected void onDestroy() {
+        ui.removeCallbacks(drawFrame);
         if (displayManager != null) displayManager.unregisterDisplayListener(this);
         cancelInput();
         if (sessions != null && sessions.attachedTo(this)) {

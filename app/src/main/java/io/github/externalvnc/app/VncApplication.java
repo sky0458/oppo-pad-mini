@@ -2,6 +2,7 @@ package io.github.externalvnc.app;
 
 import android.app.Application;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
 import android.util.Log;
 import android.os.Handler;
 import android.os.Looper;
@@ -14,7 +15,7 @@ import io.github.externalvnc.domain.SavedPasswords;
 import io.github.externalvnc.repo.database.ProfileRepository;
 import io.github.externalvnc.repo.database.CredentialVault;
 import io.github.externalvnc.service.ProfileService;
-import io.github.externalvnc.repo.manager.rfb.RfbClient;
+import io.github.externalvnc.repo.manager.rfb.RfbConnections;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.common.BusinessException;
 
@@ -40,7 +41,8 @@ public final class VncApplication extends Application {
         ViewerPreferences preferences = new ViewerPreferences(new LocalViewerSettings(this));
         profiles = new ProfileService(savedProfiles, savedPasswords, preferences);
         Handler main = new Handler(Looper.getMainLooper());
-        sessions = new SessionService(new RemoteSession(RfbClient::new), savedProfiles, savedPasswords, preferences,
+        RemoteSession session = new RemoteSession(new RfbConnections(getSystemService(ConnectivityManager.class)));
+        sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
                 (level, message) -> diagnostics.log(level, "RFB", message),
                 error -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR

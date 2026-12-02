@@ -19,10 +19,13 @@ import org.junit.Test;
 import org.junit.After;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.ConnectionCredentials;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.SavedPasswords;
@@ -41,7 +44,8 @@ public class SessionServiceTest {
     private final Map<String, ConnectionProfile> profiles = new HashMap<>();
     private final Map<String, String> passwords = new HashMap<>();
     private final List<BusinessException> errors = new ArrayList<>();
-    private final SessionService service = createService(new RemoteSession(RfbClient::new), reader);
+    private final SessionService service = createService(new RemoteSession((profile, user, pass, mode, events) ->
+            new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader);
 
     private SessionService createService(RemoteSession session, Executor executor) {
         ProfileStore profileStore = new ProfileStore() {
@@ -67,7 +71,8 @@ public class SessionServiceTest {
     }
 
     private void profile(String id, int port, String username, AuthMode mode) {
-        profiles.put(id, new ConnectionProfile(id, id, "127.0.0.1", port, username, mode, 0, 0));
+        profiles.put(id, new ConnectionProfile(id, id, "127.0.0.1", port, username, mode,
+                ConnectionMode.DIRECT, 0, 0));
     }
 
     @After public void release() {
@@ -78,11 +83,13 @@ public class SessionServiceTest {
     private static final class Output implements SessionService.Observer {
         SessionService.Frame frame;
         int frames;
+        FrameRefreshState refreshState = FrameRefreshState.CURRENT;
         @Override public void onState(SessionService.State state) { }
         @Override public void onFrame(SessionService.Frame next) { frame = next; frames++; }
         @Override public void onCursor(int x, int y) { }
         @Override public void onDisplaysChanged() { }
         @Override public void onPerformance(float fps, long wait, long decode) { }
+        @Override public void onFrameRefreshState(FrameRefreshState state) { refreshState = state; }
     }
 
     private void dispatchUntil(BooleanSupplier condition) throws InterruptedException {
@@ -101,6 +108,8 @@ public class SessionServiceTest {
             profile("profile", server.port(), "", AuthMode.AUTO);
             service.start("profile", null);
             dispatchUntil(() -> old.frame != null);
+            assertEquals(ConnectionMode.DIRECT, service.connectionMode());
+            assertEquals(EndpointFamily.IPV4, service.endpointFamily());
             assertEquals(32, old.frame.pixels.length);
             assertEquals(0xffff0000, old.frame.pixels[0]);
             assertEquals(0xffff00ff, old.frame.pixels[31]);
@@ -141,9 +150,9 @@ public class SessionServiceTest {
 
     @Test public void overloadedDeltasCollapseToFullImageAndOldCallbacksCannotReachNextSession() {
         AtomicReference<DesktopEvents> events = new AtomicReference<>();
-        RemoteSession domain = new RemoteSession((host, port, user, pass, mode, listener) -> {
+        RemoteSession domain = new RemoteSession((profile, user, pass, mode, listener) -> {
             events.set(listener);
-            return new RfbClient(host, port, user, pass, mode, listener);
+            return new RfbClient(profile.host, profile.port, user, pass, mode, listener);
         });
         SessionService viewer = createService(domain, task -> {});
         profile("first", 5900, "", AuthMode.AUTO);
@@ -170,17 +179,21 @@ public class SessionServiceTest {
         first.onError(new BusinessException(BusinessException.Code.CONNECTION_FAILED));
         first.onDisconnected();
         first.onFrame(5, 1, buffer);
+        first.onTcpConnected(EndpointFamily.IPV6);
+        first.onFrameRefreshState(FrameRefreshState.STALLED);
         events.get().onConnected("second", 5, 1);
         while (!ui.isEmpty()) ui.remove().run();
         assertEquals(1, output.frames);
         assertEquals("second", viewer.desktop());
+        assertEquals(FrameRefreshState.CURRENT, output.refreshState);
+        assertNull(viewer.endpointFamily());
         assertTrue(errors.isEmpty());
         assertEquals(SessionService.State.CONNECTED, viewer.state());
         viewer.disconnect();
     }
 
     @Test public void missingExplicitCredentialsFailBeforeOpeningTransport() {
-        SessionService noTransport = createService(new RemoteSession((h, p, u, pass, m, l) -> {
+        SessionService noTransport = createService(new RemoteSession((profile, user, pass, mode, events) -> {
             throw new AssertionError("Opened transport without required credentials");
         }), reader);
         profile("mac", 5900, "", AuthMode.MAC_ACCOUNT);

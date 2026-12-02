@@ -92,7 +92,8 @@ final class ConnectionCards extends RecyclerView.Adapter<ConnectionCards.Card> {
         String host = profile.host;
         if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";
         card.detail.setText(context.getString(R.string.profile_details,
-                host + ":" + profile.port, context.getString(Ui.authLabel(profile.authMode))));
+                host + ":" + profile.port, context.getString(Ui.connectionLabel(profile.connectionMode)),
+                context.getString(Ui.authLabel(profile.authMode))));
         card.more.setContentDescription(context.getString(R.string.profile_actions, profile.name));
         card.itemView.setOnClickListener(view -> connect.accept(profile));
         card.more.setOnClickListener(view -> actions.accept(view, profile));

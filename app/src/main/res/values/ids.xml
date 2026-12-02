@@ -6,6 +6,7 @@
     <item name="port" type="id"/>
     <item name="username" type="id"/>
     <item name="auth_mode" type="id"/>
+    <item name="connection_mode" type="id"/>
     <item name="connection_menu" type="id"/>
 
     <item name="navigation_drawer" type="id"/>
@@ -21,4 +22,5 @@
     <item name="profile_password" type="id"/>
     <item name="remember_password" type="id"/>
     <item name="session_tools" type="id"/>
+    <item name="session_keyboard" type="id"/>
 </resources>

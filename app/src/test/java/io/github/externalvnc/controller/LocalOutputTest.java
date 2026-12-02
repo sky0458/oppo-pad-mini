@@ -7,21 +7,30 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.os.Bundle;
 import android.os.Looper;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.ListView;
 import android.widget.Spinner;
 
+import androidx.appcompat.app.AlertDialog;
+
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.app.VncApplication;
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.FrameRefreshState;
+import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.fixture.LoopbackDesktop;
 import io.github.externalvnc.service.SessionService;
 
@@ -78,7 +87,7 @@ public class LocalOutputTest {
     private static Intent connect(LoopbackDesktop server) throws Exception {
         VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
         ConnectionProfile profile = app.profiles().save(null, "Test", "127.0.0.1",
-                Integer.toString(server.port()), "", AuthMode.AUTO, "", false);
+                Integer.toString(server.port()), "", AuthMode.AUTO, ConnectionMode.DIRECT, "", false);
         long id = app.sessions().start(profile.id, null);
         idleUntil(() -> app.sessions().state() == SessionService.State.CONNECTED);
         return ViewerActivity.sessionIntent(app, id);
@@ -100,6 +109,25 @@ public class LocalOutputTest {
     private static void openControls(ViewerActivity activity) {
         assertTrue(activity.findViewById(R.id.session_tools).performClick());
         shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void chooseRemoteDisplay(ViewerActivity activity, int count, int choice) {
+        openControls(activity);
+        String label = count == 0 ? activity.getString(R.string.remote_displays)
+                : activity.getString(R.string.remote_display_count, count);
+        Button displays = button(activity.getWindow().getDecorView(), label);
+        assertNotNull(displays);
+        assertTrue(displays.performClick());
+        AlertDialog picker = (AlertDialog) ShadowDialog.getLatestDialog();
+        ListView list = picker.getListView();
+        assertTrue(list.performItemClick(null, choice, list.getItemIdAtPosition(choice)));
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void rotate(ActivityController<ViewerActivity> window) {
+        Configuration landscape = new Configuration(window.get().getResources().getConfiguration());
+        landscape.orientation = Configuration.ORIENTATION_LANDSCAPE;
+        window.configurationChange(landscape);
     }
 
     @Implements(Presentation.class)
@@ -159,6 +187,13 @@ public class LocalOutputTest {
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
             ViewerActivity activity = window.get();
             idleUntil(() -> image(activity).bitmap != null);
+            assertEquals(.5f, activity.findViewById(R.id.session_tools).getAlpha(), 0);
+            View keyboard = activity.findViewById(R.id.session_keyboard);
+            assertEquals(.5f, keyboard.getAlpha(), 0);
+            assertTrue(keyboard.performClick());
+            assertTrue(keyboard.isSelected());
+            assertTrue(keyboard.performClick());
+            assertFalse(keyboard.isSelected());
             SessionService sessions = ((VncApplication) activity.getApplication()).sessions();
             activity.findViewById(R.id.control_surface).requestFocus();
             assertTrue(activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT)));
@@ -166,6 +201,159 @@ public class LocalOutputTest {
             assertFalse(sessions.key(112, true));
             idleUntil(() -> server.input.size() >= 2);
             assertEquals(Arrays.asList("key 65505 1", "key 65505 0"), server.input);
+        }
+    }
+
+    @Test public void lateLayoutCropsFirstDisplayAndManualChoiceSurvivesRotation() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = new LoopbackDesktop();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null);
+            assertEquals(0, image(activity).cropWidth);
+
+            server.advertiseExtendedLayout();
+            assertTrue(app.sessions().requestFullRefresh());
+            idleUntil(() -> image(activity).cropWidth == 4);
+            assertEquals(4, image(activity).cropX);
+            assertEquals(4, image(activity).viewport(400, 400).remoteX(0));
+            assertEquals(4, app.sessions().getInteractionWidth());
+
+            chooseRemoteDisplay(activity, 2, 2);
+            assertEquals(0, image(activity).cropX);
+            assertEquals(4, image(activity).cropWidth);
+            rotate(window);
+            ViewerActivity rotated = window.get();
+            assertNotSame(activity, rotated);
+            idleUntil(() -> image(rotated).bitmap != null);
+            assertEquals(0, image(rotated).viewport(400, 400).remoteX(0));
+            assertEquals(4, image(rotated).cropWidth);
+            assertEquals(1, server.authentications.get());
+        }
+    }
+
+    @Test public void redrawRebuildsTheBitmapAndClearsStallWhenFreshPixelsArrive() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null && server.repaints.get() >= 2);
+            DesktopImage image = image(activity);
+            android.graphics.Bitmap previous = image.bitmap;
+            long sequence = image.frameSequence;
+            assertEquals(0xffff0000, previous.getPixel(0, 0));
+
+            activity.onFrameRefreshState(FrameRefreshState.STALLED);
+            assertTrue(image.frameStalled);
+            assertSame(previous, image.bitmap);
+            server.changePixels();
+            openControls(activity);
+            tap(activity, R.string.session_redraw);
+
+            idleUntil(() -> image.bitmap != previous && !image.frameStalled);
+            assertTrue(image.frameSequence > sequence);
+            assertEquals(0xffff0008, image.bitmap.getPixel(0, 0));
+            DesktopOutput output = activity.findViewById(R.id.pad_desktop);
+            android.graphics.Bitmap canvasBitmap = android.graphics.Bitmap.createBitmap(
+                    32, 16, android.graphics.Bitmap.Config.ARGB_8888);
+            try {
+                output.frame.layout(0, 0, 32, 16);
+                output.frame.draw(new android.graphics.Canvas(canvasBitmap));
+                assertEquals(image.frameSequence, output.frame.lastDrawnFrame());
+            } finally {
+                canvasBitmap.recycle();
+            }
+            assertEquals(1, server.authentications.get());
+            assertEquals(SessionService.State.CONNECTED,
+                    ((VncApplication) activity.getApplication()).sessions().state());
+        }
+    }
+
+    @Test public void appleLayoutUpgradesCropAndSelectsMenuFirstInsteadOfPrimary() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {
+            server.advertiseExtendedLayout();
+            Intent intent = connect(server);
+            idleUntil(() -> app.sessions().getRemoteDisplays().size() == 2);
+            try (ActivityController<ViewerActivity> window = showViewer(intent)) {
+                ViewerActivity activity = window.get();
+                idleUntil(() -> image(activity).cropWidth == 4);
+                assertEquals(4, image(activity).cropX);
+
+                server.advertiseAppleLayout();
+                assertTrue(app.sessions().requestFullRefresh());
+                idleUntil(() -> !server.displaySelections.isEmpty()
+                        && image(activity).bitmap.getWidth() == 4);
+                assertFalse(app.sessions().getRemoteDisplays().get(0).primary);
+                assertTrue(app.sessions().getRemoteDisplays().get(1).primary);
+                assertEquals(0, image(activity).cropWidth);
+                assertEquals(4, app.sessions().getInteractionWidth());
+
+                rotate(window);
+                idleUntil(() -> image(window.get()).bitmap != null);
+                assertEquals(4, image(window.get()).bitmap.getWidth());
+                assertEquals(1, server.authentications.get());
+            }
+            assertTrue(server.disconnected.await(5, TimeUnit.SECONDS));
+            assertEquals(List.of(LoopbackDesktop.FIRST_DISPLAY), server.displaySelections);
+        }
+    }
+
+    @Test public void manualFullDesktopBeforeAppleLayoutTakesPriority() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {
+            try (ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+                ViewerActivity activity = window.get();
+                idleUntil(() -> image(activity).bitmap != null);
+                chooseRemoteDisplay(activity, 0, 0);
+                server.advertiseAppleLayout();
+                assertTrue(app.sessions().requestFullRefresh());
+                idleUntil(() -> button(activity.getWindow().getDecorView(),
+                        activity.getString(R.string.remote_display_count, 2)) != null);
+                assertEquals(8, app.sessions().getInteractionWidth());
+                assertEquals(0, image(activity).cropWidth);
+            }
+            assertTrue(server.disconnected.await(5, TimeUnit.SECONDS));
+            assertTrue(server.displaySelections.isEmpty());
+        }
+    }
+
+    @Test public void newSessionUsesSavedOpacityAndIndependentMouseWheelSpeed() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        ViewerSettings defaults = app.profiles().settings();
+        app.profiles().saveSettings(new ViewerSettings(defaults.directTouch, false, defaults.fastColor,
+                defaults.targetFps, defaults.cursorScale, defaults.mouseSpeed, 3f, 8f, .75f));
+        try (LoopbackDesktop server = new LoopbackDesktop();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            assertEquals(.75f, activity.findViewById(R.id.session_tools).getAlpha(), 0);
+            assertEquals(.75f, activity.findViewById(R.id.session_keyboard).getAlpha(), 0);
+            idleUntil(() -> image(activity).bitmap != null);
+            View surface = activity.findViewById(R.id.control_surface);
+            surface.layout(0, 0, 320, 160);
+            surface.requestFocus();
+
+            MotionEvent.PointerProperties mouse = new MotionEvent.PointerProperties();
+            mouse.id = 0;
+            mouse.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+            MotionEvent.PointerCoords position = new MotionEvent.PointerCoords();
+            position.x = 160;
+            position.y = 80;
+            position.setAxisValue(MotionEvent.AXIS_VSCROLL, 1f);
+            MotionEvent wheel = MotionEvent.obtain(1, 2, MotionEvent.ACTION_SCROLL, 1,
+                    new MotionEvent.PointerProperties[]{mouse}, new MotionEvent.PointerCoords[]{position},
+                    0, 0, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+            try {
+                assertTrue(surface.onGenericMotionEvent(wheel));
+                boolean handled = ReflectionHelpers.callInstanceMethod(activity, "handleCapturedPointer",
+                        ReflectionHelpers.ClassParameter.from(View.class, surface),
+                        ReflectionHelpers.ClassParameter.from(MotionEvent.class, wheel));
+                assertTrue(handled);
+            } finally {
+                wheel.recycle();
+            }
+            assertTrue(app.sessions().key(97, true));
+            idleUntil(() -> server.input.contains("key 97 1"));
+            assertEquals(6, server.input.stream().filter(event -> event.startsWith("pointer 8 ")).count());
         }
     }
 

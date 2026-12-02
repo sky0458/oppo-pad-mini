@@ -4,8 +4,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Looper;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.EditText;
 
 import androidx.appcompat.app.AlertDialog;
@@ -14,6 +16,8 @@ import androidx.drawerlayout.widget.DrawerLayout;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.navigation.NavigationView;
+import com.google.android.material.slider.Slider;
+import com.google.android.material.textfield.MaterialAutoCompleteTextView;
 
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -24,9 +28,12 @@ import io.github.externalvnc.R;
 import io.github.externalvnc.app.MainActivity;
 import io.github.externalvnc.app.VncApplication;
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.fixture.LoopbackDesktop;
+import io.github.externalvnc.repo.database.ProfileRepository;
 import io.github.externalvnc.service.SessionService;
 
 import org.junit.Test;
@@ -155,6 +162,7 @@ public class ConnectionsActivityTest {
             assertEquals(1, list(activity).getAdapter().getItemCount());
             ConnectionProfile profile = app(activity).profiles().list().get(0);
             assertEquals(AuthMode.AUTO, profile.authMode);
+            assertEquals(ConnectionMode.DIRECT, profile.connectionMode);
 
             EditText search = activity.findViewById(R.id.connection_search);
             search.setText("other");
@@ -180,11 +188,126 @@ public class ConnectionsActivityTest {
             MainActivity activity = window.get();
             activity.getPreferences(Context.MODE_PRIVATE).edit()
                     .putInt("targetFps", 60).putFloat("mouseSpeed", 3f)
+                    .putFloat("scrollSpeed", 3.5f)
                     .putBoolean("immersiveMouse", false).apply();
             ViewerSettings saved = app(activity).profiles().settings();
             assertEquals(60, saved.targetFps);
             assertEquals(3f, saved.mouseSpeed, 0);
+            assertEquals(3.5f, saved.mouseWheelSpeed, 0);
+            assertEquals(4f, saved.touchScrollSpeed, 0);
+            assertEquals(.5f, saved.buttonOpacity, 0);
             assertFalse(saved.immersiveMouse);
+        }
+    }
+
+    @Test public void opacityAndTouchScrollSettingsPersistWhenReopeningSettings() {
+        float opacity, speed;
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = window.get();
+            openSettings(activity);
+            Slider buttons = settingsSlider(activity, R.string.settings_button_opacity);
+            Slider scrolling = settingsSlider(activity, R.string.settings_touch_scroll_speed);
+            assertEquals(20f, buttons.getValueFrom(), 0);
+            assertEquals(100f, buttons.getValueTo(), 0);
+            assertEquals(50f, buttons.getValue(), 0);
+            assertEquals(.5f, scrolling.getValueFrom(), 0);
+            assertEquals(8f, scrolling.getValueTo(), 0);
+            assertEquals(4f, scrolling.getValue(), 0);
+
+            KeyEvent right = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);
+            assertTrue(buttons.onKeyDown(right.getKeyCode(), right));
+            assertTrue(scrolling.onKeyDown(right.getKeyCode(), right));
+            opacity = buttons.getValue();
+            speed = scrolling.getValue();
+            assertTrue(opacity > 50f);
+            assertTrue(speed > 4f);
+        }
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = window.get();
+            openSettings(activity);
+            assertEquals(opacity, settingsSlider(activity, R.string.settings_button_opacity).getValue(), 0);
+            assertEquals(speed, settingsSlider(activity, R.string.settings_touch_scroll_speed).getValue(), 0);
+            assertEquals(2.5f, settingsSlider(activity, R.string.settings_scroll_speed).getValue(), 0);
+        }
+    }
+
+    private static void openSettings(MainActivity activity) {
+        NavigationView navigation = activity.findViewById(R.id.navigation_items);
+        assertTrue(navigation.getMenu().performIdentifierAction(R.id.navigation_settings, 0));
+        layout(activity);
+    }
+
+    private static Slider settingsSlider(MainActivity activity, int label) {
+        String name = activity.getString(label);
+        Slider result = slider(activity.getWindow().getDecorView(), name);
+        assertNotNull(name, result);
+        return result;
+    }
+
+    private static Slider slider(View view, String name) {
+        if (view instanceof Slider control && android.text.TextUtils.equals(name, control.getContentDescription()))
+            return control;
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                Slider result = slider(group.getChildAt(i), name);
+                if (result != null) return result;
+            }
+        }
+        return null;
+    }
+
+    @Test public void upgradesSavedProfilesAsDirectWithoutChangingMetadata() {
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            Context context = window.get();
+            context.getSharedPreferences("vnc_profiles_v1", Context.MODE_PRIVATE).edit()
+                    .putString("defaultId", "existing")
+                    .putString("profiles", """
+                            [{"id":"existing","name":"Studio","host":"studio.local","port":5901,
+                              "username":"fixture","authMode":"MAC_ACCOUNT","createdAt":42,"lastConnectedAt":60}]
+                            """).commit();
+            ProfileRepository store = new ProfileRepository(context);
+            ConnectionProfile old = store.find("existing");
+            assertEquals(ConnectionMode.DIRECT, old.connectionMode);
+            assertEquals(AuthMode.MAC_ACCOUNT, old.authMode);
+            assertEquals("fixture", old.username);
+            assertEquals("studio.local", old.host);
+            assertEquals(5901, old.port);
+            assertEquals(42, old.createdAt);
+            assertEquals(60, old.lastConnectedAt);
+            assertEquals("existing", store.defaultId());
+        }
+    }
+
+    @Test public void tailnetProfileValidatesHostPersistsMethodAndShowsMissingVpn() throws Exception {
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = window.get();
+            activity.findViewById(R.id.add_connection).performClick();
+            AlertDialog editor = dialog();
+            MaterialAutoCompleteTextView mode = editor.findViewById(R.id.connection_mode);
+            assertNotNull(mode);
+            mode.setText(activity.getString(R.string.connection_tailscale), false);
+            mode.getOnItemClickListener().onItemClick(null, null, ConnectionMode.TAILSCALE.ordinal(), 0);
+            field(editor, R.id.host).setText("studio.local");
+            submit(editor);
+            assertTrue(editor.isShowing());
+            assertTrue(app(activity).profiles().list().isEmpty());
+            field(editor, R.id.host).setText("192.168.50.25");
+            submit(editor);
+            assertFalse(editor.isShowing());
+            ProfileRepository store = new ProfileRepository(activity);
+            ConnectionProfile profile = store.list().get(0);
+            assertEquals(ConnectionMode.TAILSCALE, profile.connectionMode);
+            assertEquals("192.168.50.25", profile.host);
+            assertEquals(5900, profile.port);
+            app(activity).profiles().markConnected(profile.id, 123);
+            assertEquals(ConnectionMode.TAILSCALE, new ProfileRepository(activity).find(profile.id).connectionMode);
+
+            tapFirstProfile(activity);
+            idleUntil(() -> app(activity).sessions().state() == SessionService.State.FAILED && dialog().isShowing());
+            assertEquals(BusinessException.Code.TAILNET_VPN_UNAVAILABLE, app(activity).sessions().failure().code());
+            assertEquals(activity.getString(R.string.open_tailscale),
+                    dialog().getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+            assertNull(shadowOf(activity).getNextStartedActivityForResult());
         }
     }
 
@@ -194,7 +317,7 @@ public class ConnectionsActivityTest {
             MainActivity home = main.get();
             VncApplication app = app(home);
             ConnectionProfile profile = app.profiles().save(null, "Fixture", "127.0.0.1",
-                    Integer.toString(server.port()), "", AuthMode.AUTO, "", false);
+                    Integer.toString(server.port()), "", AuthMode.AUTO, ConnectionMode.DIRECT, "", false);
             main.pause().resume();
             tapFirstProfile(home);
             idleUntil(() -> app.sessions().state() == SessionService.State.FAILED && dialog().isShowing());
@@ -231,7 +354,7 @@ public class ConnectionsActivityTest {
             MainActivity home = main.get();
             VncApplication app = app(home);
             app.profiles().save(null, "Fixture", "127.0.0.1", Integer.toString(listener.getLocalPort()),
-                    "", AuthMode.AUTO, "", false);
+                    "", AuthMode.AUTO, ConnectionMode.DIRECT, "", false);
             main.pause().resume();
             tapFirstProfile(home);
             try (Socket pending = listener.accept()) {

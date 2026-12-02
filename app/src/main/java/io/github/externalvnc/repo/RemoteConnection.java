@@ -2,13 +2,14 @@ package io.github.externalvnc.repo;
 
 import java.util.List;
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.RemoteDisplay;
 
 /** One authenticated remote desktop transport. Input submissions are ordered and nonblocking. */
 public interface RemoteConnection extends AutoCloseable {
     interface Factory {
-        RemoteConnection create(String host, int port, String username, String password,
+        RemoteConnection create(ConnectionProfile profile, String username, String password,
                                 AuthMode mode, DesktopEvents events);
     }
 

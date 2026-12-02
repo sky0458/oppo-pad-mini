@@ -21,6 +21,7 @@ import io.github.externalvnc.R;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionCredentials;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 
 /** Forms emit values on explicit submission. They never load a password into a field. */
@@ -30,7 +31,7 @@ final class ProfileDialogs {
 
     interface Save {
         void submit(String name, String host, String port, String username,
-                    AuthMode mode, String password, boolean remember);
+                    AuthMode mode, ConnectionMode connectionMode, String password, boolean remember);
     }
 
     private ProfileDialogs() { }
@@ -39,8 +40,26 @@ final class ProfileDialogs {
         LinearLayout fields = form(context);
         Field name = field(fields, R.id.profile_name, R.string.profile_name, TEXT,
                 profile == null ? "" : profile.name);
+
+        ConnectionMode[] connectionModes = ConnectionMode.values();
+        String[] connectionLabels = new String[connectionModes.length];
+        for (int i = 0; i < connectionModes.length; i++)
+            connectionLabels[i] = context.getString(Ui.connectionLabel(connectionModes[i]));
+        int[] connection = {profile == null ? ConnectionMode.DIRECT.ordinal() : profile.connectionMode.ordinal()};
+        MaterialAutoCompleteTextView connectionMenu = dropdown(fields, R.id.connection_mode,
+                R.string.profile_connection_mode, connectionLabels, connection[0]);
         Field host = field(fields, R.id.host, R.string.profile_host,
                 TEXT | InputType.TYPE_TEXT_VARIATION_URI, profile == null ? "" : profile.host);
+        Runnable updateHostHint = () -> host.layout.setHint(context.getString(
+                connectionModes[connection[0]] == ConnectionMode.TAILSCALE
+                        ? R.string.profile_tailnet_host : R.string.profile_host));
+        connectionMenu.setOnItemClickListener((parent, view, position, id) -> {
+            connection[0] = position;
+            host.layout.setError(null);
+            updateHostHint.run();
+        });
+        updateHostHint.run();
+
         Field port = field(fields, R.id.port, R.string.profile_port, InputType.TYPE_CLASS_NUMBER,
                 profile == null ? "5900" : Integer.toString(profile.port));
 
@@ -48,14 +67,8 @@ final class ProfileDialogs {
         String[] labels = new String[modes.length];
         for (int i = 0; i < modes.length; i++) labels[i] = context.getString(Ui.authLabel(modes[i]));
         int[] selection = {profile == null ? AuthMode.AUTO.ordinal() : profile.authMode.ordinal()};
-        TextInputLayout authBox = inputBox(fields, R.string.profile_auth);
-        authBox.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
-        MaterialAutoCompleteTextView auth = new MaterialAutoCompleteTextView(authBox.getContext());
-        auth.setId(R.id.auth_mode);
-        auth.setInputType(InputType.TYPE_NULL);
-        auth.setAdapter(new ArrayAdapter<>(authBox.getContext(), android.R.layout.simple_list_item_1, labels));
-        auth.setText(labels[selection[0]], false);
-        authBox.addView(auth, new LinearLayout.LayoutParams(-1, -2));
+        MaterialAutoCompleteTextView auth = dropdown(fields, R.id.auth_mode, R.string.profile_auth,
+                labels, selection[0]);
 
         Field username = field(fields, R.id.username, R.string.profile_username, TEXT,
                 profile == null ? "" : profile.username);
@@ -91,12 +104,14 @@ final class ProfileDialogs {
             error.clear();
             try {
                 save.submit(name.value().trim(), host.value().trim(), port.value().trim(), username.value().trim(),
-                        modes[selection[0]], remember.isChecked() ? password.value() : "", remember.isChecked());
+                        modes[selection[0]], connectionModes[connection[0]],
+                        remember.isChecked() ? password.value() : "", remember.isChecked());
                 dialog.dismiss();
             } catch (BusinessException failure) {
                 int message = Ui.failureLabel(failure);
                 if (failure.code() == BusinessException.Code.INVALID_PORT) port.error(message);
-                else if (failure.code() == BusinessException.Code.INVALID_PROFILE && host.value().trim().isEmpty())
+                else if (failure.code() == BusinessException.Code.TAILNET_ADDRESS_INVALID
+                        || (failure.code() == BusinessException.Code.INVALID_PROFILE && host.value().trim().isEmpty()))
                     host.error(message);
                 else error.show(message);
             }
@@ -184,6 +199,19 @@ final class ProfileDialogs {
         }
         layout.addView(input, new LinearLayout.LayoutParams(-1, -2));
         return new Field(layout, input);
+    }
+
+    private static MaterialAutoCompleteTextView dropdown(LinearLayout fields, int id, int hint,
+                                                         String[] labels, int selected) {
+        TextInputLayout box = inputBox(fields, hint);
+        box.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
+        MaterialAutoCompleteTextView menu = new MaterialAutoCompleteTextView(box.getContext());
+        menu.setId(id);
+        menu.setInputType(InputType.TYPE_NULL);
+        menu.setAdapter(new ArrayAdapter<>(box.getContext(), android.R.layout.simple_list_item_1, labels));
+        menu.setText(labels[selected], false);
+        box.addView(menu, new LinearLayout.LayoutParams(-1, -2));
+        return menu;
     }
 
     private record Field(TextInputLayout layout, TextInputEditText input) {

@@ -1,12 +1,12 @@
 # OPPO Pad Mini · 远程桌面
 
-在 Android 平板上通过 VNC 操作家里的 Mac。打开应用，填写 Mac 的局域网地址，远端桌面就显示在当前屏幕上。接入独立 HDMI 显示器后，可以把同一会话的画面移到外屏，继续用 Pad 控制。应用使用 Android 标准接口，最低支持 Android 8.0（API 26）。
+在 Android 平板上通过 VNC 操作家里的 Mac。应用支持局域网地址和 Tailscale 跨网连接，默认将远端桌面显示在当前屏幕。接入独立 HDMI 显示器后，可以把同一会话的画面移到外屏，继续用 Pad 控制。应用使用 Android 标准接口，最低支持 Android 8.0（API 26）。
 
 ## 在 Pad 上连接 Mac
 
 1. 在 Mac 的「系统设置 → 通用 → 共享 → 屏幕共享」开启共享，并授权要登录的本地用户。终端命令 `id -un` 可以查看当前用户的短用户名。
-2. 让 Pad 和 Mac 接入同一局域网。已经通过 WireGuard 或 ZeroTier 互通的设备也可以使用隧道内地址。RFB 画面和输入采用明文传输，请将 TCP 5900 留在可信网络内。
-3. 安装固定签名的 `external-vnc-test.apk`。在 VNC 管理页点右下角的 `+`，填写主机、端口（默认 5900）和认证方式，再保存。需要时可拖动 `+` 调整位置。
+2. 同一局域网使用「直接地址」。已经通过 WireGuard 或 ZeroTier 互通的设备也可以使用隧道内地址。RFB 画面和输入采用明文传输，请将 TCP 5900 留在可信网络内。
+3. 安装固定签名的 `external-vnc-test.apk`。在 VNC 管理页点右下角的 `+`，填写连接方式、主机、端口（默认 5900）和认证方式，再保存。需要时可拖动 `+` 调整位置。
 4. 点击连接卡片发起连接。缺少凭据时，按提示补填并重试。连接成功后进入远程画面，右上角的齿轮打开会话控制，键盘图标打开 87 键远端键盘。返回时确认断开即可回到管理页。
 
 | 认证方式 | 适用配置 |
@@ -22,6 +22,29 @@
 
 若看到 `AUTH_REQUIRED`，按界面标出的字段填写。Mac 账号认证使用本地短用户名和 Mac 登录密码，VNC 专用密码使用服务端独立配置的密码。服务端拒绝、认证方式不兼容和网络失败会分别提示。
 
+## Tailscale 跨网连接
+
+1. 在 Pad 和 Mac 上安装并连接 Tailscale，将它们加入同一个 Tailnet。确认 Pad 可访问 Mac 的 TCP 5900，并在 Mac 开启屏幕共享。若启用了应用排除列表，确保本应用走 Tailscale VPN。 [Android 安装](https://tailscale.com/kb/1079/install-android) · [macOS 安装](https://tailscale.com/kb/1016/install-mac)
+2. 在「添加连接」中选择「Tailscale」。填写 Mac 的完整 MagicDNS 主机名（如 `studio.example.ts.net`），或填写它的 Tailscale IP。完整主机名可同时返回 IPv6 和 IPv4。 [MagicDNS](https://tailscale.com/kb/1081/magicdns)
+3. 点击保存的卡片。应用通过 Pad 的 Tailnet VPN 解析并连接，优先尝试可用的 IPv6 端点。IPv6 快速失败时立即尝试 IPv4，等待 250 毫秒仍未连通时也会启动 IPv4。最快连通的 TCP 连接用于 VNC 登录。
+
+Tailscale 负责加密、NAT 打洞和中继回退。会话控制显示实际使用的 VNC 端点地址族。实测 P2P 时，让 Pad 和 Mac 接入不同网络，在 Tailscale 的设备诊断中 Ping 对端，或在装有 CLI 的 Mac 上运行以下命令，将示例地址换成 Pad 的 Tailscale IP。 [连接类型](https://tailscale.com/kb/1257/connection-types)
+
+```sh
+tailscale ping --until-direct 100.101.102.103
+tailscale status
+```
+
+Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer Relay 时正在使用中继。分别确认直连可用时和只可中继时能登录 Mac、显示画面并操作键鼠。在「应用反馈」切到 DEBUG 可查看拨号方式、选中的端点地址族和拨号耗时。
+
+### 连接 Tailscale 子网中的主机
+
+如果 Mac 位于子网路由器后面，在连接配置中选「Tailscale」，填 Mac 的内网 IP 和屏幕共享端口，默认 5900。子网路由器负责发布网段，管理员批准该路由并允许 Pad 访问目标端口。应用会检查 Android VPN 中到目标 IP 的具体路由，并把连接绑定到同一 VPN。 [Tailscale 子网路由](https://tailscale.com/kb/1019/subnets)
+
+看到 `TAILNET_ROUTE_UNAVAILABLE` 时，检查该网段是否已批准并下发到 Pad。看到 `TAILNET_TCP_FAILED` 时，检查目标 Mac 的屏幕共享、TCP 端口、防火墙和 Tailnet 访问规则。
+
+如果 Pad 通过 FlClash 使用 Mihomo 的 Tailscale 出站，请开启 TUN，将目标网段指向该出站，并把这条规则放在通用局域网直连规则之前。支持此选项的内核可在出站配置中设置 `accept-routes: true`。在本应用选择「直接地址」，由 FlClash 的 VPN 路由接管连接。 [Mihomo Tailscale 出站](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/tailscale.go)
+
 ## 本地显示与远端显示器
 
 | 操作 | 画面和会话 |
@@ -29,10 +52,12 @@
 | 默认连接 | 「本地显示」为「当前屏幕（Pad）」。连接时无需接入 HDMI。 |
 | 插入或切换 HDMI | 插入后继续显示在原屏幕。在「本地显示」选中外屏并点「使用此屏」，待窗口成功打开后，Pad 切为全屏触控板。外屏可显示为独立窗口时才会列出。 |
 | 回到 Pad | 选择「当前屏幕（Pad）」并点「使用此屏」，或拔下正在使用的外屏。已有画面、光标位置和远端连接继续使用。 |
-| 横竖屏旋转 | 保留会话和已选本地输出。窗口重建后会请求完整刷新，静止桌面也能恢复。应用进程退出后需重新连接。 |
-| 选择 Mac 的屏幕 | 在「远端显示器」选择服务端提供的显示器。Apple 屏幕共享支持时使用 `DisplayInfo` 和 `SetDisplay`，普通 VNC 可按 `ExtendedDesktopSize` 布局、手动区域或左右半幅裁切组合桌面。 |
+| 横竖屏旋转 | 保留会话、本地输出和所选远端屏幕。窗口重建后会请求完整刷新，静止桌面也能恢复。应用进程退出后需重新连接。 |
+| 选择 Mac 的屏幕 | 新会话收到多屏布局后，默认选择「远端显示器」菜单中的「显示器 1」。Apple 屏幕共享支持时使用 `DisplayInfo` 和 `SetDisplay`，普通 VNC 根据 `ExtendedDesktopSize` 布局裁切。单屏或缺少多屏布局时显示服务端画面，菜单也可选完整桌面、手动区域或左右半幅。 |
 
 「画面」可选适应、裁切铺满和拉伸。适应模式可能留有黑边。画面、光标和直接触控使用同一套视口坐标，选中远端组合桌面的子区域时也会带上区域偏移。「远端分辨率」需要服务端支持 `SetDesktopSize`，macOS 内置屏幕共享可在 Mac 系统设置中调整分辨率。
+
+远程页右上角的齿轮和键盘按钮默认使用 50% 不透明度。「设置 → 画面 → 右上角按钮不透明度」可设为 20%–100%，下次连接生效。
 
 ## 触摸、实体键鼠与快捷键
 
@@ -46,12 +71,16 @@
 
 打开本地菜单、进入其他窗口、切换输出或断开时，会取消当前手势，并在连接可用时释放远端已按下的键和鼠标按钮。连接配置、密码框和本地弹窗接收本地输入。
 
+在「设置 → 输入」可分别调整双指滚动速度和鼠标滚轮速度。双指滚动默认 4×，可调 0.5×–8×，同时用于直接触控和触控板。
+
 ## 帧率与诊断
 
-- 请求帧率上限默认为 30 FPS，可在设置或会话控制中选择 60 或 90 FPS。变化 FPS 统计实际收到的画面更新，静止桌面的读数会降低。
+- 帧率上限默认为 30 FPS，可在设置或会话控制中选择 60 或 90 FPS。该设置限制普通 VNC 的增量请求和 Pad 的绘制频率。macOS 推送频率由服务端决定。变化 FPS 统计实际收到的画面更新，静止桌面的读数会降低。
 - 客户端支持 zlib、Raw、CopyRect、DesktopSize 和 ExtendedDesktopSize。默认使用 16 位 RGB565，在「设置」关闭省流画质后，下次连接使用 32 位原彩。鼠标速度、滚动倍率和光标大小均可调整。
-- 黑屏时可在会话控制中点「重绘」请求完整更新。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
-- 「应用反馈」可查看、复制、导出轮转日志，并即时切换级别。默认 WARN，设置跨重启保留。排查连接、解码或帧率时可选 DEBUG 再复现。日志写入应用私有目录，导出使用系统文件选择器。
+- 连续 5 秒未收到像素更新时，客户端会补发完整帧请求。请求排队后 8 秒仍无像素时保留上一帧，并显示「画面更新超时」。收到新像素后自动恢复。「会话控制 → 重绘」可再次请求完整更新，并用下一次有效更新重建本地位图。
+- macOS 屏幕共享的完整帧请求会同时启用 Apple 画面推送，切屏和锁屏后的 `Tickle` 可重新订阅。普通 VNC 使用增量轮询。 [Apple 更新协议参考](https://github.com/peetinc/noVNC-ARD/blob/d699293635083c9e0c30c8f9480993865653772a/ard/ard-patch.js#L951)
+- 主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
+- 「应用反馈」可查看、复制、导出轮转日志，并即时切换级别。默认 WARN，设置跨重启保留。排查卡帧时可暂时选 DEBUG，查看完整请求的发送记录、解码帧编号和 Pad 绘制帧编号。日志写入应用私有目录，导出使用系统文件选择器。
 
 ## 构建与验证
 
@@ -61,7 +90,7 @@
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖坐标换算、触摸、日志和认证。回环 RFB 服务端验证实际帧请求、输入顺序和断开时的释放报文。Robolectric 测试在模拟 Android 窗口上连接桌面、切换输出和重建 Activity。
+开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖坐标换算、触摸、日志、认证和 IPv6 优先拨号。回环 RFB 服务端验证实际帧请求、输入顺序和断开时的释放报文，以及 IPv4 回退后的单次认证。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、输出切换和 Activity 重建。
 
 实机验收时，用 Pad 连同一局域网的 Mac，检查横竖屏、接入与拔下 HDMI、鼠标捕获和系统保留快捷键。记录 Pad 型号、ColorOS 与 macOS 版本、使用的认证方式和具体组合键。Mac 双屏私有扩展、ColorOS 独立外屏与物理键鼠的兼容性取决于设备。
 
@@ -93,13 +122,14 @@ base64 < "$EXTERNALVNC_TEST_KEYSTORE" | tr -d '\r\n' | \
 
 连接管理使用 Material 3。`ConnectionsActivity` 管理配置和设置，`ViewerActivity` 承载会话与输入。`ProfileService` 管理配置，`SessionService` 在开始连接时读取参数并维护运行状态。`domain/` 负责输入权限及配置规则。RFB Socket 和认证实现在 `repo/manager/rfb/`，配置及凭据实现在 `repo/database/`。覆盖安装沿用现有启动入口和无障碍组件标识。 [AGENTS.md](AGENTS.md)
 
-第一阶段交付局域网 Pad 显示和可选外屏。后续阶段包括 IPv6 优先的跨网直连与打洞、回退链路、30 FPS 实机流畅度优化，以及 ColorOS 外设快捷键覆盖。当前协议实现支持 RFB 3.3、3.7、3.8 和部分 Apple 扩展。TLS、VeNCrypt、Apple 认证类型 33/35/36，以及 Tight、ZRLE、H.264 编码仍待实现。
+当前支持局域网和 Tailscale 跨网连接、Pad 显示及可选外屏。后续阶段包括 30 FPS 实机流畅度优化及 ColorOS 外设快捷键覆盖。当前协议实现支持 RFB 3.3、3.7、3.8 和部分 Apple 扩展。TLS、VeNCrypt、Apple 认证类型 33/35/36，以及 Tight、ZRLE、H.264 编码仍待实现。
 
 ## 开源依据与许可证
 
 - 标准 RFB 报文与 Apple DH 扩展。 [RFC 6143](https://www.rfc-editor.org/rfc/rfc6143) · [RFB 扩展规范](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst)
 - 会话、画面与输入职责划分。 [AVNC 架构说明](https://github.com/gujjwal00/avnc/blob/1e209d630d106d1901f6d8bec671da6c41c2f18a/app/src/main/java/com/gaurav/avnc/Architecture.kt)
 - Android Material 3 组件，采用 Apache-2.0 许可证。 [Material Components for Android](https://github.com/material-components/material-components-android)
-- Android 多屏窗口、移动端输入和 Apple 显示器扩展。 [Presentation](https://developer.android.com/reference/android/app/Presentation) · [DroidVM](https://github.com/Droid-VM/DroidVM) · [CrossDesk](https://github.com/kunkundi/crossdesk) · [noVNC-ARD](https://github.com/peetinc/noVNC-ARD)
+- Android 多屏窗口、移动端输入和 Apple 显示器扩展。 [Presentation](https://developer.android.com/reference/android/app/Presentation) · [DroidVM](https://github.com/Droid-VM/DroidVM) · [noVNC-ARD](https://github.com/peetinc/noVNC-ARD)
+- 跨网连接参考 CrossDesk 和 MiniRTC 对连接建立、直连优先与中继回退的处理。Pad 端通过 Android VPN 使用独立安装的 Tailscale。 [CrossDesk](https://github.com/kunkundi/crossdesk/tree/57208a4504188303925b49df5c755a87143f752b) · [MiniRTC](https://github.com/kunkundi/minirtc/tree/3eff9f0f73) · [Tailscale](https://github.com/tailscale/tailscale)
 
 本仓库的 Java RFB 客户端独立实现，项目采用 MIT 许可证。 [LICENSE](LICENSE)

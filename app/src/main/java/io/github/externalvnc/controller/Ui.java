@@ -9,6 +9,8 @@ import com.google.android.material.color.MaterialColors;
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.ConnectionMode;
+import io.github.externalvnc.common.EndpointFamily;
 
 /** View helpers shared by the management and remote screens. */
 final class Ui {
@@ -49,6 +51,17 @@ final class Ui {
         return mode == AuthMode.VNC_PASSWORD ? R.string.auth_vnc : R.string.profile_password;
     }
 
+    static int connectionLabel(ConnectionMode mode) {
+        return switch (mode) {
+            case DIRECT -> R.string.connection_direct;
+            case TAILSCALE -> R.string.connection_tailscale;
+        };
+    }
+
+    static int endpointLabel(EndpointFamily family) {
+        return family == EndpointFamily.IPV6 ? R.string.endpoint_ipv6 : R.string.endpoint_ipv4;
+    }
+
     static int failureLabel(BusinessException failure) {
         BusinessException.MissingCredentials missing = failure.missingCredentials();
         if (missing != null) {
@@ -68,6 +81,11 @@ final class Ui {
             case AUTH_REJECTED -> R.string.error_auth_rejected;
             case SESSION_BUSY -> R.string.error_session_busy;
             case CONNECTION_FAILED -> R.string.error_connection_failed;
+            case TAILNET_ADDRESS_INVALID -> R.string.error_tailnet_address;
+            case TAILNET_VPN_UNAVAILABLE -> R.string.error_tailnet_vpn;
+            case TAILNET_DNS_FAILED -> R.string.error_tailnet_dns;
+            case TAILNET_ROUTE_UNAVAILABLE -> R.string.error_tailnet_route;
+            case TAILNET_TCP_FAILED -> R.string.error_tailnet_tcp;
             case PROTOCOL_ERROR -> R.string.error_protocol;
             case DISPLAY_FAILED -> R.string.error_display;
             case RENDER_FAILED -> R.string.error_render;

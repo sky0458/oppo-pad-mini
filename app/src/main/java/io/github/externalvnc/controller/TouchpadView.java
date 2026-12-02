@@ -25,7 +25,7 @@ final class TouchpadView extends View {
     private boolean padOutput = true, directTouch = true;
     private boolean hoverKnown, ignoringMouseDown;
     private int mouseMask;
-    private float hoverX, hoverY, scrollSpeed = 2.5f;
+    private float hoverX, hoverY, mouseWheelSpeed;
 
     TouchpadView(Context context, DesktopImage image, TouchGesture.Input input) {
         super(context);
@@ -46,9 +46,9 @@ final class TouchpadView extends View {
         invalidate();
     }
 
-    void setScrollSpeed(float speed) {
-        scrollSpeed = speed;
-        gesture.setScrollSpeed(speed);
+    void setScrollSpeeds(float touchSpeed, float wheelSpeed) {
+        gesture.setScrollSpeed(touchSpeed);
+        mouseWheelSpeed = wheelSpeed;
     }
     void setCaptureListener(Consumer<Boolean> listener) { captureListener = listener; }
 
@@ -156,7 +156,7 @@ final class TouchpadView extends View {
         if (action == MotionEvent.ACTION_SCROLL) {
             float wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
             if (wheel != 0) input.scroll(wheel > 0,
-                    Math.max(1, Math.min(8, Math.round(Math.abs(wheel) * scrollSpeed))));
+                    Math.max(1, Math.min(8, Math.round(Math.abs(wheel) * mouseWheelSpeed))));
         }
         return true;
     }

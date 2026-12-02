@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.List;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.repo.RemoteConnection;
@@ -18,11 +19,11 @@ public final class RemoteSession {
 
     public RemoteSession(RemoteConnection.Factory connections) { this.connections = connections; }
 
-    public Runnable start(String host, int port, String username, String password, AuthMode mode,
+    public Runnable start(ConnectionProfile profile, String username, String password, AuthMode mode,
                           int fps, boolean fastColor, DesktopEvents events) {
         if (transport != null) throw new IllegalStateException("Session already running");
         mode.requireCredentials(username, password, BusinessException.AuthPhase.PREFLIGHT);
-        transport = connections.create(host, port, username, password, mode, events);
+        transport = connections.create(profile, username, password, mode, events);
         transport.setTargetFps(fps);
         transport.setFastColor(fastColor);
         return transport::runBlocking;

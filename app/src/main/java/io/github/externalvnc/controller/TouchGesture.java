@@ -1,6 +1,7 @@
 package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.ViewerSettings;
 
 /** One touchscreen gesture. Local coordinates are converted against the image visible at touch-down. */
 public final class TouchGesture {
@@ -12,14 +13,14 @@ public final class TouchGesture {
         void scroll(boolean up, int steps);
     }
 
-    private enum Phase { IDLE, TAP, MOVE, DRAG, HELD, TWO_FINGERS, FINISHING }
+    private enum Phase { IDLE, TAP, MOVE, DRAG, HELD, TWO_FINGERS, SCROLLING, FINISHING }
     private final Input input;
     private final float slop;
     private Phase phase = Phase.IDLE;
     private DesktopViewport viewport;
     private boolean direct, twoFingerTap;
     private float startX, startY, lastX, lastY, wheel;
-    private float scrollSpeed = 2.5f;
+    private float scrollSpeed = ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED;
 
     public TouchGesture(Input input, float slop) {
         this.input = input;
@@ -84,20 +85,25 @@ public final class TouchGesture {
     }
 
     public void scrollTo(float centerX, float centerY) {
-        if (phase != Phase.TWO_FINGERS) return;
-        if (Math.hypot(centerX - startX, centerY - startY) > slop) twoFingerTap = false;
+        if (phase == Phase.TWO_FINGERS) {
+            if (Math.hypot(centerX - startX, centerY - startY) > slop) twoFingerTap = false;
+            if (Math.abs(centerY - startY) <= slop) return;
+            phase = Phase.SCROLLING;
+        }
+        if (phase != Phase.SCROLLING) return;
         wheel += centerY - lastY;
         lastY = centerY;
         float threshold = 30f / scrollSpeed;
         int steps = Math.min(8, (int) (Math.abs(wheel) / threshold));
         if (steps > 0) {
-            twoFingerTap = false;
             input.scroll(wheel < 0, steps);
             wheel -= Math.copySign(steps * threshold, wheel);
         }
     }
 
-    public void fingerLifted() { if (phase == Phase.TWO_FINGERS) phase = Phase.FINISHING; }
+    public void fingerLifted() {
+        if (phase == Phase.TWO_FINGERS || phase == Phase.SCROLLING) phase = Phase.FINISHING;
+    }
 
     public void up(float x, float y, long durationMs) {
         if (phase == Phase.TAP || phase == Phase.DRAG) move(x, y);

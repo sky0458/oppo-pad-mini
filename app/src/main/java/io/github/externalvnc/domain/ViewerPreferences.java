@@ -4,7 +4,8 @@ import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 
 public final class ViewerPreferences {
-    private static final ViewerSettings DEFAULTS = new ViewerSettings(true, true, true, 30, 1f, 2f, 2.5f);
+    private static final ViewerSettings DEFAULTS = new ViewerSettings(true, true, true, 30, 1f, 2f, 2.5f,
+            ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED, ViewerSettings.DEFAULT_BUTTON_OPACITY);
     private final ViewerSettingsStore store;
 
     public ViewerPreferences(ViewerSettingsStore store) { this.store = store; }
@@ -15,11 +16,15 @@ public final class ViewerPreferences {
     private static ViewerSettings normalize(ViewerSettings value) {
         return new ViewerSettings(value.directTouch, value.immersiveMouse, value.fastColor,
                 value.targetFps == 60 || value.targetFps == 90 ? value.targetFps : DEFAULTS.targetFps,
-                bounded(value.cursorScale, 2f, DEFAULTS.cursorScale), bounded(value.mouseSpeed, 4f, DEFAULTS.mouseSpeed),
-                bounded(value.scrollSpeed, 5f, DEFAULTS.scrollSpeed));
+                bounded(value.cursorScale, .5f, 2f, DEFAULTS.cursorScale),
+                bounded(value.mouseSpeed, .5f, 4f, DEFAULTS.mouseSpeed),
+                bounded(value.mouseWheelSpeed, .5f, 5f, DEFAULTS.mouseWheelSpeed),
+                bounded(value.touchScrollSpeed, ViewerSettings.MIN_TOUCH_SCROLL_SPEED,
+                        ViewerSettings.MAX_TOUCH_SCROLL_SPEED, DEFAULTS.touchScrollSpeed),
+                bounded(value.buttonOpacity, ViewerSettings.MIN_BUTTON_OPACITY, 1f, DEFAULTS.buttonOpacity));
     }
 
-    private static float bounded(float value, float max, float fallback) {
-        return Float.isFinite(value) ? Math.max(.5f, Math.min(max, value)) : fallback;
+    private static float bounded(float value, float min, float max, float fallback) {
+        return Float.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
     }
 }

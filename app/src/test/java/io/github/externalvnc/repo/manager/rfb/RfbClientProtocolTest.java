@@ -1,8 +1,8 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.AuthMode;
-import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.FrameRefreshState;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.LogLevel;
@@ -18,12 +18,15 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.zip.Deflater;
 
 import static org.junit.Assert.*;
@@ -37,40 +40,22 @@ public class RfbClientProtocolTest {
         assertEquals(0xff7b7d7b, RfbClient.decodeRgb565(0x7bef));
     }
 
-    @Test public void appleDisplayInfoAllowsSwitchingPhysicalScreens() throws Exception {
+    @Test public void applePushRestartsAfterTickleAndSameSizeDisplaySwitch() throws Exception {
         ExecutorService threads = Executors.newFixedThreadPool(2);
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            CountDownLatch displaysReceived = new CountDownLatch(1);
-            CountDownLatch displaySelected = new CountDownLatch(1);
-            CountDownLatch layoutUpdated = new CountDownLatch(1);
-            AtomicReference<String> failure = new AtomicReference<>();
-            AtomicReference<java.util.List<RemoteDisplay>> reported = new AtomicReference<>();
+            BlockingQueue<Integer> pixels = new LinkedBlockingQueue<>();
+            AtomicReference<BusinessException> failure = new AtomicReference<>();
             Future<?> serverFuture = threads.submit(() -> {
                 try (Socket socket = server.accept()) {
-                    socket.setSoTimeout(10000);
+                    socket.setSoTimeout(4000);
                     DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
                     DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-                    out.write("RFB 003.889\n".getBytes(StandardCharsets.US_ASCII)); out.flush();
-                    byte[] greeting = new byte[12]; in.readFully(greeting);
-                    assertEquals("RFB 003.008\n", new String(greeting, StandardCharsets.US_ASCII));
-                    out.writeByte(1); out.writeByte(1); out.flush();
-                    assertEquals(1, in.readUnsignedByte());
-                    out.writeInt(0); out.flush();
-                    assertEquals(1, in.readUnsignedByte());
-                    out.writeShort(8); out.writeShort(4); out.write(new byte[16]);
-                    out.writeInt(5); out.write("apple".getBytes(StandardCharsets.US_ASCII));
-                    out.flush();
-                    byte[] pixelFormat = new byte[20]; in.readFully(pixelFormat);
-                    assertEquals(2, in.readUnsignedByte());
-                    assertEquals(0, in.readUnsignedByte());
-                    assertEquals(7, in.readUnsignedShort());
-                    int[] encodings = new int[7];
-                    for (int i = 0; i < encodings.length; i++) encodings[i] = in.readInt();
+                    int[] encodings = initializeDesktop(in, out, true, 8, 4);
                     assertTrue(Arrays.stream(encodings).anyMatch(id -> id == 1101));
                     assertTrue(Arrays.stream(encodings).anyMatch(id -> id == 1105));
-                    assertFalse(readUpdateRequestIncremental(in));
+                    readAppleFullRefresh(in, 8, 4);
 
-                    // Apple DisplayInfo rectangle: two physical screens, IDs 101/202.
+                    // Legacy display list, then the newer layout with the active screen's size.
                     out.writeByte(0); out.writeByte(0); out.writeShort(1);
                     writeRectangleHeader(out, 0, 0, 8, 4, 1101);
                     out.writeShort(8); out.writeShort(4); out.writeShort(2); out.writeShort(0);
@@ -79,85 +64,104 @@ public class RfbClientProtocolTest {
                         out.writeInt(0); out.write(new byte[16]);
                     }
                     out.flush();
-                    // The framebuffer reader and outbound input worker are independent:
-                    // either message may win the socket write lock first.
-                    boolean gotIncremental = false, gotSelect = false;
-                    for (int message = 0; message < 2; message++) {
-                        int type = in.readUnsignedByte();
-                        if (type == 3) {
-                            assertEquals(1, in.readUnsignedByte());
-                            assertEquals(0, in.readUnsignedShort());
-                            assertEquals(0, in.readUnsignedShort());
-                            assertEquals(8, in.readUnsignedShort());
-                            assertEquals(4, in.readUnsignedShort());
-                            gotIncremental = true;
-                        } else if (type == 0x0d) {
-                            assertEquals(0, in.readUnsignedByte()); // switch one screen
-                            assertEquals(0, in.readUnsignedShort());
-                            assertEquals(202, in.readInt());
-                            gotSelect = true;
-                        } else fail("Unexpected outbound message type " + type);
-                    }
-                    assertTrue(gotIncremental);
-                    assertTrue(gotSelect);
-                    displaySelected.countDown();
+                    readAppleFullRefresh(in, 8, 4);
+                    sendDisplayInfo2(out, 101, 4, 4);
+                    readAppleFullRefresh(in, 4, 4);
 
-                    // Apple DisplayInfo2: new framebuffer 4x4, two monitor identities.
-                    out.writeByte(0); out.writeByte(0); out.writeShort(1);
-                    writeRectangleHeader(out, 0, 0, 4, 4, 1105);
-                    out.writeShort(20 + 2 * 56);
-                    out.writeShort(1); out.writeInt(0); // version and header reserved
-                    out.writeShort(4); out.writeShort(4); // framebuffer width/height
-                    out.writeInt(202); out.writeInt(0); out.writeShort(2);
-                    for (int n = 0; n < 2; n++) {
-                        out.writeLong(Double.doubleToLongBits(1.0));
-                        out.writeLong(Double.doubleToLongBits(1.0));
-                        out.writeInt(n == 0 ? 101 : 202);
-                        out.writeShort(0); out.writeShort(n * 4);
-                        out.writeShort(4); out.writeShort((n + 1) * 4);
-                        out.writeShort(0); out.writeShort(n * 4);
-                        out.writeShort(4); out.writeShort((n + 1) * 4);
-                        out.writeInt(n == 0 ? 1 : 0);
-                        out.write(new byte[16]);
-                    }
+                    // A repeated layout must not send another full request. A Tickle still
+                    // renews the push subscription so the server can deliver changed pixels.
+                    sendDisplayInfo2(out, 101, 4, 4);
+                    out.writeByte(0x14); out.writeByte(0); out.writeShort(4);
+                    out.writeShort(0); out.writeShort(4);
                     out.flush();
-                    assertFalse(readUpdateRequestIncremental(in)); // new screen requires full repaint
-                    layoutUpdated.countDown();
+                    readAppleSubscription(in, 4, 4);
+                    sendPixelUpdate(out, 0xf800);
+
+                    assertEquals(0x0d, in.readUnsignedByte());
+                    assertEquals(0, in.readUnsignedByte());
+                    assertEquals(0, in.readUnsignedShort());
+                    assertEquals(202, in.readInt());
+                    readAppleFullRefresh(in, 4, 4);
+                    sendDisplayInfo2(out, 202, 4, 4); // Same geometry, different screen.
+                    readAppleFullRefresh(in, 4, 4);
+                    sendPixelUpdate(out, 0x07e0);
+
+                    readAppleFullRefresh(in, 4, 4); // Manual redraw also re-enables push.
+                    sendPixelUpdate(out, 0x001f);
                     assertEquals(-1, in.read());
                     return null;
                 }
             });
-            RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "",
-                    AuthMode.AUTO, new DesktopEvents() {
-                @Override public void onConnected(String name, int w, int h) { }
-                @Override public void onFrame(int w, int h, int[] pixels) { }
-                @Override public void onError(BusinessException errorValue) { failure.set(errorValue.getMessage()); }
-                @Override public void onDisconnected() { }
-                @Override public void onDiagnostic(LogLevel level, String message) { }
-                @Override public void onRemoteDisplaysChanged(
-                        java.util.List<RemoteDisplay> displays, boolean canSwitch) {
-                    if (canSwitch && displays.size() == 2) {
-                        reported.set(displays);
-                        displaysReceived.countDown();
-                    }
+            try (RfbClient client = recordingClient(server, pixels, failure, state -> { })) {
+                Future<?> clientFuture = threads.submit(client::runBlocking);
+                try {
+                    assertEquals(Integer.valueOf(0xffff0000), pixels.poll(6, TimeUnit.SECONDS));
+                    assertTrue(client.supportsDisplaySwitch());
+                    assertEquals(101, client.getRemoteDisplays().get(0).id);
+                    assertTrue(client.selectAppleDisplay(202L));
+                    assertEquals(Integer.valueOf(0xff00ff00), pixels.poll(6, TimeUnit.SECONDS));
+                    assertEquals(4, client.getFramebufferWidth());
+                    assertTrue(client.requestFullRefresh());
+                    assertEquals(Integer.valueOf(0xff0000ff), pixels.poll(6, TimeUnit.SECONDS));
+                } finally {
+                    client.close();
+                    clientFuture.get(6, TimeUnit.SECONDS);
+                }
+            }
+            serverFuture.get(6, TimeUnit.SECONDS);
+            assertNull(failure.get());
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test public void idleRecoveryReportsStallUntilNewPixelsArriveOnSameSocket() throws Exception {
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            BlockingQueue<Integer> pixels = new LinkedBlockingQueue<>();
+            BlockingQueue<FrameRefreshState> states = new LinkedBlockingQueue<>();
+            CountDownLatch stalled = new CountDownLatch(1);
+            CountDownLatch pollingResumed = new CountDownLatch(1);
+            AtomicReference<BusinessException> failure = new AtomicReference<>();
+            Future<?> serverFuture = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(9000);
+                    DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                    initializeDesktop(in, out, false, 2, 2);
+                    assertFalse(readUpdateRequestIncremental(in));
+                    sendPixelUpdate(out, 0xf800);
+                    assertTrue(readUpdateRequestIncremental(in));
+                    assertFalse(readUpdateRequestIncremental(in)); // Watchdog full refresh while reader waits.
+                    out.writeInt(0); // Empty FramebufferUpdate.
+                    out.flush();
+                    assertTrue(readUpdateRequestIncremental(in));
+                    assertTrue(stalled.await(11, TimeUnit.SECONDS));
+                    sendPixelUpdate(out, 0x07e0);
+                    assertTrue(readUpdateRequestIncremental(in));
+                    pollingResumed.countDown();
+                    assertEquals(-1, in.read());
+                    return null;
                 }
             });
-            Future<?> clientFuture = threads.submit(client::runBlocking);
-            try {
-                assertTrue(displaysReceived.await(10, TimeUnit.SECONDS));
-                assertTrue(client.supportsDisplaySwitch());
-                assertEquals(101, client.getRemoteDisplays().get(0).id);
-                assertTrue(client.selectAppleDisplay(202L));
-                assertTrue(displaySelected.await(10, TimeUnit.SECONDS));
-                assertTrue(layoutUpdated.await(10, TimeUnit.SECONDS));
-                assertEquals(4, client.getFramebufferWidth());
-                assertEquals(4, client.getFramebufferHeight());
-                assertEquals(4, reported.get().get(1).width);
-            } finally {
-                client.close();
-                clientFuture.get(10, TimeUnit.SECONDS);
+            try (RfbClient client = recordingClient(server, pixels, failure, state -> {
+                states.offer(state);
+                if (state == FrameRefreshState.STALLED) stalled.countDown();
+            })) {
+                Future<?> clientFuture = threads.submit(client::runBlocking);
+                try {
+                    assertEquals(Integer.valueOf(0xffff0000), pixels.poll(6, TimeUnit.SECONDS));
+                    assertEquals(FrameRefreshState.REFRESHING, states.poll(8, TimeUnit.SECONDS));
+                    assertEquals(FrameRefreshState.STALLED, states.poll(11, TimeUnit.SECONDS));
+                    assertEquals(FrameRefreshState.CURRENT, states.poll(6, TimeUnit.SECONDS));
+                    assertEquals(Integer.valueOf(0xff00ff00), pixels.poll(6, TimeUnit.SECONDS));
+                    assertTrue(pollingResumed.await(6, TimeUnit.SECONDS));
+                } finally {
+                    client.close();
+                    clientFuture.get(6, TimeUnit.SECONDS);
+                }
             }
-            serverFuture.get(10, TimeUnit.SECONDS);
+            serverFuture.get(6, TimeUnit.SECONDS);
             assertNull(failure.get());
         } finally {
             threads.shutdownNow();
@@ -380,6 +384,93 @@ public class RfbClientProtocolTest {
         } finally {
             threads.shutdownNow();
         }
+    }
+
+    private static RfbClient recordingClient(ServerSocket server, BlockingQueue<Integer> pixels,
+                                             AtomicReference<BusinessException> failure,
+                                             Consumer<FrameRefreshState> refreshState) {
+        return new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, new DesktopEvents() {
+            @Override public void onConnected(String name, int w, int h) { }
+            @Override public void onFrame(int w, int h, int[] frame) { pixels.offer(frame[0]); }
+            @Override public void onFrameRefreshState(FrameRefreshState state) { refreshState.accept(state); }
+            @Override public void onError(BusinessException error) { failure.set(error); }
+            @Override public void onDisconnected() { }
+            @Override public void onDiagnostic(LogLevel level, String message) { }
+        });
+    }
+
+    private static int[] initializeDesktop(DataInputStream in, DataOutputStream out,
+                                           boolean apple, int width, int height) throws Exception {
+        out.writeBytes(apple ? "RFB 003.889\n" : "RFB 003.008\n");
+        out.flush();
+        byte[] greeting = new byte[12];
+        in.readFully(greeting);
+        assertEquals("RFB 003.008\n", new String(greeting, StandardCharsets.US_ASCII));
+        out.writeByte(1); out.writeByte(1); out.flush();
+        assertEquals(1, in.readUnsignedByte());
+        out.writeInt(0); out.flush();
+        assertEquals(1, in.readUnsignedByte());
+        out.writeShort(width); out.writeShort(height); out.write(new byte[16]);
+        out.writeInt(3); out.writeBytes("Mac"); out.flush();
+        byte[] pixelFormat = new byte[20];
+        in.readFully(pixelFormat);
+        assertEquals(0, pixelFormat[0]);
+        assertEquals(2, in.readUnsignedByte());
+        assertEquals(0, in.readUnsignedByte());
+        int[] encodings = new int[in.readUnsignedShort()];
+        for (int i = 0; i < encodings.length; i++) encodings[i] = in.readInt();
+        return encodings;
+    }
+
+    private static void sendDisplayInfo2(DataOutputStream out, int activeId, int width, int height)
+            throws Exception {
+        out.writeByte(0); out.writeByte(0); out.writeShort(1);
+        writeRectangleHeader(out, 0, 0, width, height, 1105);
+        out.writeShort(20 + 2 * 56);
+        out.writeShort(1); out.writeShort(width); out.writeShort(height);
+        out.writeShort(width); out.writeShort(height);
+        out.writeInt(activeId); out.writeInt(0); out.writeShort(2);
+        for (int n = 0; n < 2; n++) {
+            out.writeDouble(1); out.writeDouble(1);
+            out.writeInt(n == 0 ? 101 : 202);
+            for (int geometry = 0; geometry < 2; geometry++) {
+                out.writeShort(0); out.writeShort(4 * n);
+                out.writeShort(4); out.writeShort(4 * (n + 1));
+            }
+            out.writeInt(n == 0 ? 1 : 0);
+            out.write(new byte[16]);
+        }
+        out.flush();
+    }
+
+    private static void sendPixelUpdate(DataOutputStream out, int color565) throws Exception {
+        out.writeByte(0); out.writeByte(0); out.writeShort(1);
+        writeRectangleHeader(out, 0, 0, 1, 1, 0);
+        out.writeByte(color565);
+        out.writeByte(color565 >>> 8);
+        out.flush();
+    }
+
+    private static void readAppleFullRefresh(DataInputStream in, int width, int height) throws Exception {
+        assertEquals(3, in.readUnsignedByte());
+        assertEquals(0, in.readUnsignedByte());
+        readUpdateRegion(in, width, height);
+        readAppleSubscription(in, width, height);
+    }
+
+    private static void readAppleSubscription(DataInputStream in, int width, int height) throws Exception {
+        assertEquals(0x09, in.readUnsignedByte());
+        assertEquals(0, in.readUnsignedByte());
+        assertEquals(1, in.readUnsignedShort());
+        assertEquals(0, in.readInt());
+        readUpdateRegion(in, width, height);
+    }
+
+    private static void readUpdateRegion(DataInputStream in, int width, int height) throws Exception {
+        assertEquals(0, in.readUnsignedShort());
+        assertEquals(0, in.readUnsignedShort());
+        assertEquals(width, in.readUnsignedShort());
+        assertEquals(height, in.readUnsignedShort());
     }
 
     private static void writeRectangleHeader(DataOutputStream out,

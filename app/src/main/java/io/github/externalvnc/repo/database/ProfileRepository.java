@@ -1,6 +1,7 @@
 package io.github.externalvnc.repo.database;
 
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.repo.ProfileStore;
 import java.util.UUID;
@@ -44,7 +45,8 @@ public final class ProfileRepository implements ProfileStore {
             String host = previous.getString("host", legacy.getString("host", ""));
             if (!host.trim().isEmpty()) {
                 ConnectionProfile initial = new ConnectionProfile(UUID.randomUUID().toString(),
-                        host, host, port, "", AuthMode.AUTO, System.currentTimeMillis(), 0);
+                        host, host, port, "", AuthMode.AUTO, ConnectionMode.DIRECT,
+                        System.currentTimeMillis(), 0);
                 profiles.add(initial);
                 defaultId = initial.id;
             }
@@ -100,7 +102,14 @@ public final class ProfileRepository implements ProfileStore {
         AuthMode mode;
         try { mode = AuthMode.valueOf(value.optString("authMode", "AUTO")); }
         catch (IllegalArgumentException ignored) { mode = AuthMode.AUTO; }
-        return new ConnectionProfile(id, name, host, port, username, mode,
+        ConnectionMode connectionMode;
+        try {
+            connectionMode = value.has("connectionMode")
+                    ? ConnectionMode.valueOf(value.getString("connectionMode")) : ConnectionMode.DIRECT;
+        } catch (IllegalArgumentException invalid) {
+            throw new JSONException("Invalid connection mode");
+        }
+        return new ConnectionProfile(id, name, host, port, username, mode, connectionMode,
                 value.optLong("createdAt", System.currentTimeMillis()), value.optLong("lastConnectedAt", 0));
     }
 
@@ -110,7 +119,8 @@ public final class ProfileRepository implements ProfileStore {
             for (ConnectionProfile profile : next) all.put(new JSONObject()
                     .put("id", profile.id).put("name", profile.name).put("host", profile.host)
                     .put("port", profile.port).put("username", profile.username)
-                    .put("authMode", profile.authMode.name()).put("createdAt", profile.createdAt)
+                    .put("authMode", profile.authMode.name()).put("connectionMode", profile.connectionMode.name())
+                    .put("createdAt", profile.createdAt)
                     .put("lastConnectedAt", profile.lastConnectedAt));
         } catch (JSONException error) {
             throw new IllegalStateException("Invalid profile data", error);

@@ -1,5 +1,6 @@
 package io.github.externalvnc.controller;
 
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -60,6 +61,7 @@ public class ConnectionsActivity extends AppCompatActivity {
     private static final String ATTEMPT = "pendingAttempt";
     private static final String ADD_X = "addX";
     private static final String ADD_Y = "addY";
+    private static final String TAILSCALE_PACKAGE = "com.tailscale.ipn";
 
     private ProfileService profiles;
     private SessionService sessions;
@@ -276,9 +278,9 @@ public class ConnectionsActivity extends AppCompatActivity {
         String id = profile == null ? null : profile.id;
         if (profileDialog != null) profileDialog.dismiss();
         AlertDialog editor = ProfileDialogs.edit(this, profile, id != null && profiles.hasPassword(id),
-                (name, host, port, username, mode, password, remember) -> {
+                (name, host, port, username, mode, connectionMode, password, remember) -> {
                     try {
-                        profiles.save(id, name, host, port, username, mode, password, remember);
+                        profiles.save(id, name, host, port, username, mode, connectionMode, password, remember);
                         refreshProfiles();
                     } catch (BusinessException error) {
                         log(error);
@@ -375,8 +377,13 @@ public class ConnectionsActivity extends AppCompatActivity {
                     .setMessage(Ui.failureLabel(error)).setNegativeButton(android.R.string.cancel, null);
             if (profile != null) {
                 builder.setNeutralButton(R.string.profile_edit, (d, which) -> openProfileEditor(profile));
-                if (error.code() == BusinessException.Code.CONNECTION_FAILED)
-                    builder.setPositiveButton(R.string.connection_retry, (d, which) -> connect(profile.id, null));
+                switch (error.code()) {
+                    case TAILNET_VPN_UNAVAILABLE, TAILNET_ROUTE_UNAVAILABLE ->
+                            builder.setPositiveButton(R.string.open_tailscale, (d, which) -> openTailscale());
+                    case CONNECTION_FAILED, TAILNET_DNS_FAILED, TAILNET_TCP_FAILED ->
+                            builder.setPositiveButton(R.string.connection_retry, (d, which) -> connect(profile.id, null));
+                    default -> { }
+                }
             }
             dialog = builder.create();
         }
@@ -386,6 +393,17 @@ public class ConnectionsActivity extends AppCompatActivity {
             if (connectionDialog == dialog) connectionDialog = null;
         });
         dialog.show();
+    }
+
+    private void openTailscale() {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(TAILSCALE_PACKAGE);
+        if (launch != null) {
+            try {
+                startActivity(launch);
+                return;
+            } catch (ActivityNotFoundException ignored) { }
+        }
+        Toast.makeText(this, R.string.tailscale_install, Toast.LENGTH_LONG).show();
     }
 
     private void dismissConnectionDialog() {

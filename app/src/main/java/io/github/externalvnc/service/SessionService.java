@@ -10,8 +10,11 @@ import java.util.function.Consumer;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionCredentials;
+import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EndpointFamily;
+import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RemoteDisplay;
@@ -34,15 +37,18 @@ public final class SessionService {
         void onCursor(int x, int y);
         void onDisplaysChanged();
         void onPerformance(float fps, long waitMs, long decodeMs);
+        default void onFrameRefreshState(FrameRefreshState state) { }
     }
 
     /** A complete seed or ordered immutable dirty regions from a single reader update. */
     public static final class Frame {
+        public final long sequence;
         public final int width, height;
         public final int[] pixels;
         public final List<FrameRegion> regions;
 
-        private Frame(int width, int height, int[] pixels, List<FrameRegion> regions) {
+        private Frame(long sequence, int width, int height, int[] pixels, List<FrameRegion> regions) {
+            this.sequence = sequence;
             this.width = width;
             this.height = height;
             this.pixels = pixels;
@@ -66,6 +72,9 @@ public final class SessionService {
     private long id, connectedAt;
     private BusinessException failure;
     private ViewerSettings sessionSettings;
+    private ConnectionMode connectionMode;
+    private EndpointFamily endpointFamily;
+    private FrameRefreshState frameRefreshState = FrameRefreshState.CURRENT;
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                           ViewerPreferences preferences, Executor reader, Executor ui,
@@ -87,11 +96,15 @@ public final class SessionService {
         desktop = null;
         failure = null;
         connectedAt = 0;
+        connectionMode = null;
+        endpointFamily = null;
+        frameRefreshState = FrameRefreshState.CURRENT;
         resetOutput();
         try {
             ConnectionProfile profile = profiles.find(profileId);
             if (profile == null || profile.host.trim().isEmpty())
                 throw new BusinessException(BusinessException.Code.INVALID_PROFILE);
+            connectionMode = profile.connectionMode;
             AuthMode mode = profile.authMode;
             if (mode == AuthMode.AUTO && credentials != null && credentials.mode != null)
                 mode = credentials.mode;
@@ -101,9 +114,10 @@ public final class SessionService {
             String password = passwords.forConnection(profileId, credentials == null ? null : credentials.password);
             sessionSettings = preferences.read();
             Events events = new Events();
-            Runnable run = session.start(profile.host, profile.port, username, password, mode,
+            Runnable run = session.start(profile, username, password, mode,
                     sessionSettings.targetFps, sessionSettings.fastColor, events);
             current = events;
+            log.accept(LogLevel.DEBUG, "TCP dial mode=" + connectionMode);
             publish(State.CONNECTING);
             reader.execute(run);
         } catch (BusinessException error) {
@@ -146,6 +160,7 @@ public final class SessionService {
         output = new Subscription(observer);
         observer.onState(state);
         if (state == State.CONNECTED && attachedTo(observer)) {
+            observer.onFrameRefreshState(frameRefreshState);
             current.deliverCursor();
             session.redraw();
         }
@@ -179,15 +194,18 @@ public final class SessionService {
     public State state() { return state; }
     public String profileId() { return profileId; }
     public String desktop() { return desktop; }
+    public ConnectionMode connectionMode() { return connectionMode; }
+    public EndpointFamily endpointFamily() { return endpointFamily; }
     public long id() { return id; }
     public long connectedAt() { return connectedAt; }
     public BusinessException failure() { return failure; }
     public boolean attachedTo(Observer observer) { return output != null && output.observer == observer; }
     public boolean acceptsInput() { return session.acceptsInput(); }
     public void focus(boolean value) { session.focus(value); }
-    public void recoverFrame() {
+    public boolean recoverFrame() {
+        if (state != State.CONNECTED) return false;
         resetOutput();
-        session.redraw();
+        return session.redraw();
     }
 
     public void releaseInput() { session.releaseInput(); }
@@ -218,16 +236,16 @@ public final class SessionService {
 
         Subscription(Observer observer) { this.observer = observer; }
 
-        synchronized void enqueue(int w, int h, List<FrameRegion> regions, int[] framebuffer) {
+        synchronized void enqueue(long sequence, int w, int h, List<FrameRegion> regions, int[] framebuffer) {
             if (output != this) return;
             if (regions == null || w != width || h != height || frames.size() >= 4) {
                 frames.clear();
                 FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
-                int[] seed = only != null && only.width == w && only.height == h
+                int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
                         ? only.argb : framebuffer.clone();
-                frames.add(new Frame(w, h, seed, null));
+                frames.add(new Frame(sequence, w, h, seed, null));
             } else {
-                frames.add(new Frame(w, h, null, regions));
+                frames.add(new Frame(sequence, w, h, null, regions));
             }
             width = w;
             height = h;
@@ -258,8 +276,15 @@ public final class SessionService {
         private int cursorX, cursorY;
         private boolean cursorPending;
         private long periodStart = System.nanoTime(), waitMs, decodeMs;
+        private long frameSequence;
         private int frames;
         private BusinessException error;
+
+        @Override public void onTcpConnected(EndpointFamily family) {
+            ui.execute(() -> {
+                if (current == this) endpointFamily = family;
+            });
+        }
 
         @Override public void onConnected(String name, int width, int height) {
             ui.execute(() -> {
@@ -278,9 +303,11 @@ public final class SessionService {
         }
 
         @Override public void onFrameRegions(int w, int h, List<FrameRegion> regions, int[] pixels) {
+            if (current != this) return;
+            long sequence = ++frameSequence;
             Subscription target = output;
-            if (current != this || target == null) return;
-            target.enqueue(w, h, regions, pixels);
+            if (target == null) return;
+            target.enqueue(sequence, w, h, regions, pixels);
             frames++;
             long now = System.nanoTime();
             if (now - periodStart >= 2_000_000_000L) {
@@ -290,7 +317,7 @@ public final class SessionService {
                     if (current == this && output == target)
                         target.observer.onPerformance(fps, wait, decode);
                 });
-                log.accept(LogLevel.DEBUG, "Frame wait=" + wait + "ms decode=" + decode + "ms");
+                log.accept(LogLevel.DEBUG, "Frame decoded=" + sequence + " wait=" + wait + "ms decode=" + decode + "ms");
                 frames = 0;
                 periodStart = now;
             }
@@ -299,6 +326,14 @@ public final class SessionService {
         @Override public void onFrameTiming(long wait, long decode, int count) {
             waitMs = wait;
             decodeMs = decode;
+        }
+
+        @Override public void onFrameRefreshState(FrameRefreshState next) {
+            ui.execute(() -> {
+                if (current != this || state != State.CONNECTED) return;
+                frameRefreshState = next;
+                if (output != null) output.observer.onFrameRefreshState(next);
+            });
         }
 
         @Override public synchronized void onPointerMoved(int x, int y, int w, int h) {

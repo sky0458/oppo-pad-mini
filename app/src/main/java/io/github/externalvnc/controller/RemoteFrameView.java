@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.BusinessException;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -17,17 +18,21 @@ final class RemoteFrameView extends View {
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
     private final DesktopImage image;
     private final Consumer<BusinessException> errors;
+    private final LongConsumer drawn;
     private Bitmap failedImage;
     private boolean diagnosticPattern;
+    private long lastDrawnFrame;
 
-    RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors) {
+    RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors, LongConsumer drawn) {
         super(context);
         this.image = image;
         this.errors = errors;
+        this.drawn = drawn;
         setBackgroundColor(Color.BLACK);
     }
 
     boolean drawFailed() { return failedImage != null && failedImage == image.bitmap; }
+    long lastDrawnFrame() { return lastDrawnFrame; }
 
     void retryDrawing() {
         failedImage = null;
@@ -58,7 +63,6 @@ final class RemoteFrameView extends View {
                 canvas.drawBitmap(image.bitmap, new Rect(v.x, v.y, v.x + v.width, v.y + v.height),
                         new RectF(v.left, v.top, v.right, v.bottom), paint);
                 failedImage = null;
-                return;
             } catch (RuntimeException error) {
                 failedImage = image.bitmap;
                 post(() -> {
@@ -66,6 +70,18 @@ final class RemoteFrameView extends View {
                         errors.accept(new BusinessException(BusinessException.Code.RENDER_FAILED, error));
                 });
             }
+            if (!drawFailed()) {
+                if (lastDrawnFrame != image.frameSequence) {
+                    lastDrawnFrame = image.frameSequence;
+                    drawn.accept(lastDrawnFrame);
+                }
+                if (image.frameStalled) drawStallMessage(canvas);
+                return;
+            }
+        }
+        if (image.frameStalled && !drawFailed()) {
+            drawStallMessage(canvas);
+            return;
         }
         String message = drawFailed() ? getResources().getString(R.string.error_render) : image.message;
         if (message != null) {
@@ -73,5 +89,17 @@ final class RemoteFrameView extends View {
             paint.setTextSize(Math.max(24, getWidth() / 42f));
             canvas.drawText(message, getWidth() * .05f, getHeight() / 2f, paint);
         }
+    }
+
+    private void drawStallMessage(Canvas canvas) {
+        String message = getResources().getString(R.string.session_frame_stalled);
+        int margin = Ui.dp(getContext(), 12);
+        int padding = Ui.dp(getContext(), 10);
+        paint.setTextSize(Ui.dp(getContext(), 14));
+        paint.setColor(0xdd101820);
+        canvas.drawRoundRect(margin, margin, margin + 2f * padding + paint.measureText(message),
+                margin + Ui.dp(getContext(), 36), padding, padding, paint);
+        paint.setColor(Color.WHITE);
+        canvas.drawText(message, margin + padding, margin + Ui.dp(getContext(), 23), paint);
     }
 }

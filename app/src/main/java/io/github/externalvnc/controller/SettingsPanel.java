@@ -7,6 +7,7 @@ import android.widget.ScrollView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.slider.LabelFormatter;
 import com.google.android.material.slider.Slider;
 
 import java.util.function.Consumer;
@@ -19,7 +20,7 @@ final class SettingsPanel extends ScrollView {
     private final LinearLayout settings;
     private final Consumer<ViewerSettings> onChanged;
     private final MaterialSwitch fastColor, directTouch, immersiveMouse;
-    private final Slider mouseSpeed, scrollSpeed, cursorScale;
+    private final Slider mouseSpeed, mouseWheelSpeed, touchScrollSpeed, cursorScale, buttonOpacity;
     private final MaterialButton accessibilityButton;
     private int fps;
 
@@ -47,12 +48,18 @@ final class SettingsPanel extends ScrollView {
                         })
                 .setNegativeButton(android.R.string.cancel, null).show());
         fastColor = toggle(R.string.settings_16bit, initial.fastColor);
+        buttonOpacity = slider(R.string.settings_button_opacity, Math.round(initial.buttonOpacity * 100),
+                Math.round(ViewerSettings.MIN_BUTTON_OPACITY * 100), 100, this::percent);
+        buttonOpacity.setStepSize(1f);
 
         section(R.string.settings_input);
         directTouch = toggle(R.string.settings_direct_touch, initial.directTouch);
         immersiveMouse = toggle(R.string.settings_capture, initial.immersiveMouse);
         mouseSpeed = slider(R.string.settings_mouse_speed, initial.mouseSpeed, 4f);
-        scrollSpeed = slider(R.string.settings_scroll_speed, initial.scrollSpeed, 5f);
+        mouseWheelSpeed = slider(R.string.settings_scroll_speed, initial.mouseWheelSpeed, 5f);
+        touchScrollSpeed = slider(R.string.settings_touch_scroll_speed, initial.touchScrollSpeed,
+                ViewerSettings.MIN_TOUCH_SCROLL_SPEED, ViewerSettings.MAX_TOUCH_SCROLL_SPEED,
+                v -> context.getString(R.string.settings_multiplier, v));
         cursorScale = slider(R.string.settings_cursor_scale, initial.cursorScale, 2f);
         accessibilityButton = action(R.string.settings_accessibility);
         accessibilityButton.setOnClickListener(view -> accessibility.run());
@@ -93,22 +100,30 @@ final class SettingsPanel extends ScrollView {
     }
 
     private Slider slider(int label, float value, float max) {
+        return slider(label, value, .5f, max, v -> percent(v * 100));
+    }
+
+    private Slider slider(int label, float value, float min, float max, LabelFormatter formatter) {
         Context context = getContext();
         android.widget.TextView title = Ui.text(context, "", com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
         Slider slider = new Slider(context);
-        slider.setValueFrom(.5f);
+        slider.setValueFrom(min);
         slider.setValueTo(max);
         slider.setValue(value);
         slider.setContentDescription(context.getText(label));
-        slider.setLabelFormatter(v -> context.getString(R.string.settings_percent, Math.round(v * 100)));
-        title.setText(context.getText(label) + " · " + context.getString(R.string.settings_percent, Math.round(value * 100)));
+        slider.setLabelFormatter(formatter);
+        title.setText(context.getText(label) + " · " + formatter.getFormattedValue(value));
         slider.addOnChangeListener((view, next, fromUser) -> {
-            title.setText(context.getText(label) + " · " + context.getString(R.string.settings_percent, Math.round(next * 100)));
+            title.setText(context.getText(label) + " · " + formatter.getFormattedValue(next));
             if (fromUser) publish();
         });
         settings.addView(title);
         settings.addView(slider);
         return slider;
+    }
+
+    private String percent(float value) {
+        return getContext().getString(R.string.settings_percent, Math.round(value));
     }
 
     private MaterialButton action(int title) {
@@ -121,6 +136,7 @@ final class SettingsPanel extends ScrollView {
 
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
-                fastColor.isChecked(), fps, cursorScale.getValue(), mouseSpeed.getValue(), scrollSpeed.getValue()));
+                fastColor.isChecked(), fps, cursorScale.getValue(), mouseSpeed.getValue(),
+                mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f));
     }
 }
