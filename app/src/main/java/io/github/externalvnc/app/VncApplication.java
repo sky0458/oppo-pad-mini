@@ -3,6 +3,7 @@ package io.github.externalvnc.app;
 import android.app.Application;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
+import android.net.Network;
 import android.util.Log;
 import android.os.Handler;
 import android.os.Looper;
@@ -41,12 +42,23 @@ public final class VncApplication extends Application {
         ViewerPreferences preferences = new ViewerPreferences(new LocalViewerSettings(this));
         profiles = new ProfileService(savedProfiles, savedPasswords, preferences);
         Handler main = new Handler(Looper.getMainLooper());
-        RemoteSession session = new RemoteSession(new RfbConnections(getSystemService(ConnectivityManager.class)));
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        RemoteSession session = new RemoteSession(new RfbConnections(connectivity));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
                 diagnostics::log,
                 error -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", AppLog.safeFailure(error)));
+        if (connectivity != null) {
+            try {
+                connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) { sessions.defaultNetworkChanged(); }
+                    @Override public void onLost(Network network) { sessions.defaultNetworkChanged(); }
+                }, main);
+            } catch (SecurityException error) {
+                diagnostics.log(LogLevel.WARN, "QUALITY", "Android network change callback unavailable");
+            }
+        }
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
             try {

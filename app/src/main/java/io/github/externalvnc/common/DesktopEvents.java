@@ -30,6 +30,7 @@ public interface DesktopEvents {
     default void onFrameTiming(long serverWaitMs, long readDecodeMs, int updateRects) { }
     default void onTransportProgress(TransportProgress progress) { }
     default void onDiagnostic(LogLevel level, String category, String message) { onDiagnostic(level, message); }
+    default void onInputBacklog() { }
     default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
     void onError(BusinessException error);

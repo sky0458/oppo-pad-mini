@@ -17,25 +17,27 @@ public final class SessionMetrics {
                          int collapsedFrames, int dirtyPercent, int inputCount, int inputPeak,
                          int renderDepth, long renderAgeMs, int inputDepth, long inputAgeMs,
                          long firstByteP90Ms, long decodeP90Ms, long applyP90Ms,
-                         long inputWaitP90Ms, long inputWaitP95Ms, long sendP90Ms) {
-        private float rate(int count) { return elapsedNs > 0 ? count * 1e9f / elapsedNs : -1; }
+                         long inputWaitP90Ms, long inputWaitP95Ms, long sendP90Ms,
+                         int renderPeak, long peakRenderAgeMs, long decodeP50Ms, long decodeP95Ms,
+                         long applyP50Ms, long applyP95Ms, long inputWaitP50Ms) {
+        private float rate(int count) { return elapsedNs >= WINDOW_NS ? count * 1e9f / elapsedNs : -1; }
         public float receiveFps() { return rate(received); }
         public float applyFps() { return rate(applied); }
         public float drawFps() { return rate(drawn); }
-        public float rxMbps() { return elapsedNs > 0 ? rxBytes * 8000f / elapsedNs : -1; }
-        public float txMbps() { return elapsedNs > 0 ? txBytes * 8000f / elapsedNs : -1; }
+        public float rxMbps() { return elapsedNs >= WINDOW_NS ? rxBytes * 8000f / elapsedNs : -1; }
+        public float txMbps() { return elapsedNs >= WINDOW_NS ? txBytes * 8000f / elapsedNs : -1; }
     }
 
     private static final class Bucket {
-        long interval = -1, rx, tx, dirty;
-        int received, applied, drawn, requests, full, collapsed, input, inputPeak;
+        long interval = -1, rx, tx, dirty, oldestRenderMs;
+        int received, applied, drawn, requests, full, collapsed, input, inputPeak, renderPeak;
         final int[] firstByte = new int[LATENCY_MS.length], decode = firstByte.clone(),
                 apply = firstByte.clone(), wait = firstByte.clone(), send = firstByte.clone();
 
         void reset(long next) {
             interval = next;
-            rx = tx = dirty = 0;
-            received = applied = drawn = requests = full = collapsed = input = inputPeak = 0;
+            rx = tx = dirty = oldestRenderMs = 0;
+            received = applied = drawn = requests = full = collapsed = input = inputPeak = renderPeak = 0;
             for (int[] histogram : new int[][]{firstByte, decode, apply, wait, send})
                 Arrays.fill(histogram, 0);
         }
@@ -52,6 +54,8 @@ public final class SessionMetrics {
             collapsed += source.collapsed;
             input += source.input;
             inputPeak = Math.max(inputPeak, source.inputPeak);
+            renderPeak = Math.max(renderPeak, source.renderPeak);
+            oldestRenderMs = Math.max(oldestRenderMs, source.oldestRenderMs);
             for (int i = 0; i < LATENCY_MS.length; i++) {
                 firstByte[i] += source.firstByte[i];
                 decode[i] += source.decode[i];
@@ -110,6 +114,9 @@ public final class SessionMetrics {
     }
     public synchronized void collapsed() { current().collapsed++; }
     public synchronized void renderQueue(int depth, long oldestAtNs) {
+        Bucket bucket = current();
+        bucket.renderPeak = Math.max(bucket.renderPeak, depth);
+        bucket.oldestRenderMs = Math.max(bucket.oldestRenderMs, age(clock.getAsLong(), oldestRender, renderDepth));
         renderDepth = depth;
         oldestRender = oldestAtNs;
     }
@@ -149,7 +156,10 @@ public final class SessionMetrics {
                 : (int) (total.dirty / total.received), total.input, Math.max(total.inputPeak, inputDepth),
                 renderDepth, age(now, oldestRender, renderDepth), inputDepth, age(now, oldestInput, inputDepth),
                 percentile(total.firstByte, 90), percentile(total.decode, 90), percentile(total.apply, 90),
-                percentile(total.wait, 90), percentile(total.wait, 95), percentile(total.send, 90));
+                percentile(total.wait, 90), percentile(total.wait, 95), percentile(total.send, 90),
+                Math.max(total.renderPeak, renderDepth), Math.max(total.oldestRenderMs, age(now, oldestRender, renderDepth)),
+                percentile(total.decode, 50), percentile(total.decode, 95), percentile(total.apply, 50),
+                percentile(total.apply, 95), percentile(total.wait, 50));
     }
 
     public long completedWindows() { return (clock.getAsLong() - start) / WINDOW_NS; }

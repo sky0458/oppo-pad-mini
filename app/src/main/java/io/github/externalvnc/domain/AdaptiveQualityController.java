@@ -30,7 +30,7 @@ public final class AdaptiveQualityController {
         if (policy.fixedFps() != 0) return result(Stage.FIXED, Reason.NONE);
         if (sample.elapsedNs() == 0) return result(Stage.UNKNOWN, Reason.NONE);
         double period = 1000.0 / fps;
-        boolean agePressure = sample.renderDepth() >= 3 && sample.renderAgeMs() > Math.max(2 * period, 100);
+        boolean agePressure = sample.renderPeak() >= 3 && sample.peakRenderAgeMs() > Math.max(2 * period, 100);
         boolean render = agePressure || sample.collapsedFrames() > 0 || sample.applyP90Ms() > .7 * period;
         boolean ongoing = progress != null && progress.messageAgeMs() > Math.max(1.5 * period, 80)
                 && sample.rxBytes() > 0;
@@ -56,7 +56,7 @@ public final class AdaptiveQualityController {
                     blockedUntil = now + 30 * SECOND;
                     return down(now, Reason.PROBE_REVERTED);
                 }
-                int steps = highInput >= 2 || collapses >= 2 || (agePressure && sample.renderDepth() >= 4) ? 2 : 1;
+                int steps = highInput >= 2 || collapses >= 2 || (agePressure && sample.renderPeak() >= 4) ? 2 : 1;
                 int lower = RATES[Math.max(0, Arrays.binarySearch(RATES, fps) - steps)];
                 if (fps > policy.mode().minimumFps) {
                     fps = Math.max(policy.mode().minimumFps, lower);

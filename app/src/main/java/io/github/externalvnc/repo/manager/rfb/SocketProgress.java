@@ -22,6 +22,8 @@ final class SocketProgress {
         return new InputStream() {
             private final byte[] single = new byte[1];
 
+            @Override public int available() throws IOException { return socket.available(); }
+
             @Override public int read() throws IOException {
                 return read(single, 0, 1) < 0 ? -1 : single[0] & 0xff;
             }
@@ -45,6 +47,12 @@ final class SocketProgress {
     OutputStream output(OutputStream socket) {
         return new OutputStream() {
             private final byte[] single = new byte[1];
+
+            @Override public void flush() throws IOException {
+                writingSince = clock.getAsLong();
+                try { socket.flush(); }
+                finally { writingSince = 0; }
+            }
 
             @Override public void write(int value) throws IOException {
                 single[0] = (byte) value;

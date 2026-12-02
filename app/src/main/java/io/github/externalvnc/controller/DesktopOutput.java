@@ -3,7 +3,6 @@ package io.github.externalvnc.controller;
 import android.content.Context;
 import android.widget.FrameLayout;
 import java.util.function.Consumer;
-import java.util.function.LongConsumer;
 import io.github.externalvnc.common.BusinessException;
 
 /** The same two lightweight drawing layers are used in both Android windows. */
@@ -11,7 +10,7 @@ final class DesktopOutput extends FrameLayout {
     final RemoteFrameView frame;
     final RemoteCursorView cursor;
 
-    DesktopOutput(Context context, DesktopImage image, Consumer<BusinessException> errors, LongConsumer drawn) {
+    DesktopOutput(Context context, DesktopImage image, Consumer<BusinessException> errors, RemoteFrameView.DrawListener drawn) {
         super(context);
         frame = new RemoteFrameView(context, image, errors, drawn);
         cursor = new RemoteCursorView(context, image);

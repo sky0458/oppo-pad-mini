@@ -6,7 +6,6 @@ import android.graphics.Bitmap;
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.BusinessException;
 import java.util.function.Consumer;
-import java.util.function.LongConsumer;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -15,15 +14,17 @@ import android.view.View;
 import io.github.externalvnc.common.DesktopViewport;
 
 final class RemoteFrameView extends View {
+    interface DrawListener { void drawn(RemoteFrameView view, long sequence); }
+
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
     private final DesktopImage image;
     private final Consumer<BusinessException> errors;
-    private final LongConsumer drawn;
+    private final RemoteFrameView.DrawListener drawn;
     private Bitmap failedImage;
     private boolean diagnosticPattern;
     private long lastDrawnEpoch, lastDrawnGeneration, lastDrawnFrame;
 
-    RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors, LongConsumer drawn) {
+    RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors, RemoteFrameView.DrawListener drawn) {
         super(context);
         this.image = image;
         this.errors = errors;
@@ -76,7 +77,7 @@ final class RemoteFrameView extends View {
                     lastDrawnEpoch = image.frameEpoch;
                     lastDrawnGeneration = image.frameGeneration;
                     lastDrawnFrame = image.frameSequence;
-                    drawn.accept(lastDrawnFrame);
+                    drawn.drawn(this, lastDrawnFrame);
                 }
                 if (image.overlay != null || image.frameStalled) drawStallMessage(canvas);
                 return;

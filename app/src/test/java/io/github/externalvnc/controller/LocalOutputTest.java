@@ -232,6 +232,42 @@ public class LocalOutputTest {
         }
     }
 
+    @Test public void hdmiRemovalAndRotationDuringRecoveryKeepOneViewerAndLogicalSession() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = new LoopbackDesktop();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null);
+            SessionService sessions = app.sessions();
+            long id = sessions.id(), epoch = image(activity).frameEpoch;
+            VirtualDisplay external = plugIn(activity);
+            try {
+                Spinner outputs = activity.findViewById(R.id.local_display);
+                idleUntil(() -> outputs.getCount() == 2);
+                openControls(activity);
+                outputs.setSelection(1);
+                tap(activity, R.string.apply_output);
+                assertEquals(View.GONE, activity.findViewById(R.id.pad_desktop).getVisibility());
+                server.changePixels();
+                server.dropClients();
+                idleUntil(() -> sessions.state() == SessionService.State.RECONNECT_WAIT);
+                assertFalse(sessions.acceptsInput());
+                assertNotNull(image(activity).bitmap);
+                assertTrue(image(activity).overlay.contains(activity.getString(R.string.session_stale_overlay, "").trim()));
+                rotate(window);
+                ViewerActivity rotated = window.get();
+                assertFalse(rotated.isFinishing());
+                assertEquals(id, sessions.id());
+                external.release();
+                idleUntil(() -> rotated.findViewById(R.id.pad_desktop).getVisibility() == View.VISIBLE);
+                if (sessions.state() == SessionService.State.RECONNECT_WAIT) assertTrue(sessions.retryNow());
+                idleUntil(() -> image(rotated).frameEpoch > epoch && image(rotated).bitmap != null);
+                assertEquals(0xffff0008, image(rotated).bitmap.getPixel(0, 0));
+                assertEquals(2, server.authentications.get());
+            } finally { external.release(); }
+        }
+    }
+
     @Test public void redrawRebuildsTheBitmapAndClearsStallWhenFreshPixelsArrive() throws Exception {
         try (LoopbackDesktop server = new LoopbackDesktop();
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
@@ -249,7 +285,8 @@ public class LocalOutputTest {
             openControls(activity);
             tap(activity, R.string.session_redraw);
 
-            idleUntil(() -> image.bitmap != previous && !image.frameStalled);
+            idleUntil(() -> image.bitmap != previous && !image.frameStalled
+                    && image.bitmap.getPixel(0, 0) == 0xffff0008);
             assertTrue(image.frameSequence > sequence);
             assertEquals(0xffff0008, image.bitmap.getPixel(0, 0));
             DesktopOutput output = activity.findViewById(R.id.pad_desktop);

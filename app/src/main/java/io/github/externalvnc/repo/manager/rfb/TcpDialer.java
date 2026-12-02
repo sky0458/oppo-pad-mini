@@ -38,6 +38,7 @@ final class TcpDialer implements AutoCloseable {
     }
 
     private static final int TIMEOUT_MS = 8000;
+    private static final int MAX_PARALLEL = 4;
     private static final long STAGGER_NS = TimeUnit.MILLISECONDS.toNanos(250);
     // Some platform DNS calls ignore interruption. The shared pool bounds leftover resolver work.
     private static final ThreadPoolExecutor DNS = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
@@ -59,7 +60,7 @@ final class TcpDialer implements AutoCloseable {
 
     TcpDialer(NetworkAccess network) {
         this.network = network;
-        workers = Executors.newFixedThreadPool(4, task -> {
+        workers = Executors.newFixedThreadPool(MAX_PARALLEL, task -> {
             Thread thread = new Thread(task, "vnc-dial");
             thread.setDaemon(true);
             return thread;
@@ -130,12 +131,13 @@ final class TcpDialer implements AutoCloseable {
             long now = System.nanoTime();
             if (now >= deadline)
                 throw new BusinessException(dialFailure(), new SocketTimeoutException("TCP dial timed out"));
-            if (next < addresses.size() && now >= nextStart) {
+            if (pending < MAX_PARALLEL && next < addresses.size() && now >= nextStart) {
                 start(addresses.get(next++), port, deadline);
                 pending++;
                 nextStart = now + STAGGER_NS;
             }
-            long wakeAt = next < addresses.size() ? Math.min(deadline, nextStart) : deadline;
+            long wakeAt = pending < MAX_PARALLEL && next < addresses.size()
+                    ? Math.min(deadline, nextStart) : deadline;
             Result result = results.poll(wakeAt - System.nanoTime(), TimeUnit.NANOSECONDS);
             if (result == null) continue;
             if (result == CANCELLED) throw new SocketException("Dial closed");

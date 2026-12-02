@@ -20,6 +20,7 @@ final class FramebufferRequestCoordinator {
     private final BooleanSupplier postWriter;
     private final LongSupplier clock;
     private ScheduledFuture<?> wake;
+    private long wakeVersion;
     private boolean enabled, stopped, push, writerQueued, readingMessage, ordinary, waitFull;
     private long lastOrdinary, lastUser, lastProbe, layoutGeneration = -1;
     private boolean sentOrdinary, sentUser, sentProbe, ambiguousNext;
@@ -77,6 +78,9 @@ final class FramebufferRequestCoordinator {
             ordinary = false;
             waitFull = false;
         }
+        // A non-frame message proves liveness. The next rate-limited repaint is allowed,
+        // while an ordinary damage request may still be waiting on the server.
+        if (!pixelMessage && waitFull) waitFull = false;
         arm();
     }
 
@@ -122,6 +126,7 @@ final class FramebufferRequestCoordinator {
 
     synchronized void stop() {
         stopped = true;
+        wakeVersion++;
         pending.clear();
         if (wake != null) wake.cancel(false);
         wake = null;
@@ -154,6 +159,7 @@ final class FramebufferRequestCoordinator {
     }
 
     private void arm() {
+        long version = ++wakeVersion;
         if (wake != null) wake.cancel(false);
         wake = null;
         if (!enabled || stopped || readingMessage || writerQueued) return;
@@ -162,11 +168,12 @@ final class FramebufferRequestCoordinator {
         for (RefreshReason reason : pending) delay = Math.min(delay, delay(reason, now));
         if (delay != Long.MAX_VALUE) {
             // Signal the existing writer. Timer callbacks never write to the socket.
-            wake = timer.schedule(this::post, delay, TimeUnit.NANOSECONDS);
+            wake = timer.schedule(() -> post(version), delay, TimeUnit.NANOSECONDS);
         }
     }
 
-    private synchronized void post() {
+    private synchronized void post(long version) {
+        if (version != wakeVersion) return;
         wake = null;
         if (writerQueued || next(clock.getAsLong()) == null) {
             arm();

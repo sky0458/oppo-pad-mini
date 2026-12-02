@@ -29,4 +29,17 @@ public class SessionMetricsTest {
         clock.set(25_000_000_000L);
         assertEquals(0, metrics.snapshot(false).rxBytes());
     }
+
+    @Test public void completedWindowRetainsQueuePressureAfterTheMainThreadCatchesUp() {
+        AtomicLong clock = new AtomicLong();
+        SessionMetrics metrics = new SessionMetrics(clock::get);
+        metrics.renderQueue(3, clock.get());
+        clock.set(800_000_000);
+        metrics.renderQueue(0, 0);
+        clock.set(SessionMetrics.WINDOW_NS);
+        SessionMetrics.Sample sample = metrics.snapshot(true);
+        assertEquals(0, sample.renderDepth());
+        assertEquals(3, sample.renderPeak());
+        assertEquals(800, sample.peakRenderAgeMs());
+    }
 }

@@ -55,8 +55,6 @@
     <string name="session_endpoint">%1$s · %2$s VNC 端点</string>
     <string name="endpoint_ipv4" translatable="false">IPv4</string>
     <string name="endpoint_ipv6" translatable="false">IPv6</string>
-    <string name="fps_idle">变化 FPS —</string>
-    <string name="frame_performance">变化 %1$.1f FPS\n等 %2$d ms / 解 %3$d ms</string>
     <string name="remote_displays">远端显示器</string>
     <string name="remote_display_count">远端显示器（%1$d）</string>
     <string name="direct_touch">触摸模式 · 直接触控</string>
@@ -131,7 +129,6 @@
     <string name="settings_diagnostics">诊断</string>
     <string name="settings_fps">帧率上限</string>
     <string name="settings_fps_value">%1$d FPS</string>
-    <string name="settings_16bit">16 位省流画质</string>
     <string name="settings_button_opacity">右上角按钮不透明度</string>
     <string name="settings_direct_touch">使用直接触控</string>
     <string name="settings_capture">自动抓取实体鼠标</string>
@@ -196,10 +193,14 @@
     <string name="session_retry_running">正在进行第 %1$d/%2$d 次重连…</string>
     <string name="session_retry_reason">%1$s\n原因 · %2$s</string>
     <string name="session_stale_overlay">画面已过期 · %1$s</string>
-    <string name="session_slow">传输缓慢，仍在接收画面…</string>
+    <string name="session_slow">画面读取或处理缓慢，连接仍在进行…</string>
     <string name="session_local_recovery">正在恢复本地画面…</string>
     <string name="session_waiting_refresh">已请求刷新，等待新画面…</string>
     <string name="session_display_fallback">上次选择的远端显示器已不可用，已切回默认显示。</string>
     <string name="error_input_backlog">输入拥塞，正在恢复连接。</string>
     <string name="error_reconnect_exhausted">自动重连已停止。可立即重连或断开。</string>
+    <string name="session_cancel_retry">取消重连并返回</string>
+    <string name="quality_reason_input">输入排队耗时较高</string>
+    <string name="quality_progress">最近读取 %1$s ms · 协议 %2$s ms · 像素 %3$s ms\n消息处理 %4$s ms · Socket 写阻塞 %5$s ms</string>
+    <string name="session_local_recovery_limit">本地画面恢复失败。可刷新画面或立即重连。</string>
 </resources>

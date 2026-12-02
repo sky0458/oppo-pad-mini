@@ -99,7 +99,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private AppLog diagnostics;
     private TextView statusLabel;
     private Button scaleButton, captureButton;
-    private Button fpsButton, refreshButton, retryButton, statsButton;
+    private Button fpsButton, refreshButton, retryButton, statsButton, exitButton;
     private TextView advancedStats, endpoint;
     private boolean expandedStats;
     private Button remoteDisplaysButton;
@@ -402,8 +402,12 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         }
         captureButton = button(input, "", 1);
         captureButton.setOnClickListener(view -> toggleCapture());
-        Button exit = button(row(layout), getString(diagnosticMode ? R.string.diagnostic_exit : R.string.disconnect), 1);
-        exit.setOnClickListener(view -> leaveViewer());
+        exitButton = button(row(layout), getString(diagnosticMode ? R.string.diagnostic_exit : R.string.disconnect), 1);
+        exitButton.setOnClickListener(view -> {
+            if (sessions.state() == SessionService.State.RECONNECT_WAIT
+                    || sessions.state() == SessionService.State.RECONNECTING) sessions.disconnect();
+            else leaveViewer();
+        });
 
         touchpad.setCaptureListener(hasCapture -> {
 
@@ -450,7 +454,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void showResolutionOptions() {
-        if (!sessions.active()) { status("请先连接 VNC 再选择远端分辨率。"); return; }
+        if (sessions.state() != SessionService.State.CONNECTED || !sessions.supportsRemoteResize()) {
+            showResolutionHelp();
+            return;
+        }
         String[] options = {"1280 × 720", "1600 × 900", "1920 × 1080",
                 "2560 × 1440", "2880 × 1800", "3840 × 2160", "自定义…"};
         new MaterialAlertDialogBuilder(this)
@@ -910,7 +917,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         openDrawer();
         reportFailure("RENDER", error);
         prepareImageRecovery();
-        sessions.recoverFrame();
+        if (!sessions.recoverFrame()) status(getString(R.string.session_local_recovery_limit));
     }
 
     private void returnToPad() {
@@ -1021,6 +1028,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             showDrawingFailure(new BusinessException(Code.RENDER_FAILED, error));
             return;
         }
+        image.frameStalled = false;
         sessions.frameApplied(frame, System.nanoTime() - started);
         if (resized && (image.cropWidth > 0 || image.cropHeight > 0)) {
             var valid = image.viewport(frame.width, frame.height);
@@ -1056,8 +1064,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         activeOutput().redraw();
     }
 
-    private void logDrawnFrame(long sequence) {
-        if (activeOutput().frame.lastDrawnFrame() != sequence) return;
+    private void logDrawnFrame(RemoteFrameView view, long sequence) {
+        if (!resumed || activeOutput().frame != view) return;
         sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence);
         if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
         long now = SystemClock.uptimeMillis();
@@ -1067,6 +1075,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onFrameRefreshState(FrameRefreshState state) {
+        if (state == FrameRefreshState.REFRESHING) return;
         boolean stalled = state == FrameRefreshState.STALLED;
         if (image.frameStalled == stalled) return;
         image.frameStalled = stalled;
@@ -1080,6 +1089,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             case RECONNECTING -> getString(R.string.session_retry_running, info.retryAttempt(), SessionService.MAX_RETRIES);
             case FAILED -> sessions.failure() == null ? null : getString(Ui.failureLabel(sessions.failure()));
             case CONNECTED -> {
+                if (info.inputCongested()) yield getString(R.string.error_input_backlog);
                 if (info.health() == ConnectionHealth.SLOW) yield getString(R.string.session_slow);
                 if (image.frameStalled) yield getString(R.string.session_frame_stalled);
                 if (info.sync() == FrameSyncState.DESYNCED) yield getString(R.string.session_local_recovery);
@@ -1111,6 +1121,9 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             }
         }
         refreshButton.setEnabled(sessions.state() == SessionService.State.CONNECTED);
+        boolean retrying = sessions.state() == SessionService.State.RECONNECT_WAIT
+                || sessions.state() == SessionService.State.RECONNECTING;
+        exitButton.setText(retrying ? R.string.session_cancel_retry : R.string.disconnect);
         retryButton.setEnabled(sessions.canRetry());
         updateOverlay(info);
         if (sessions.state() == SessionService.State.RECONNECT_WAIT || sessions.state() == SessionService.State.RECONNECTING
@@ -1153,7 +1166,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         int reason = switch (info.lastAdjustment()) {
             case NONE -> 0;
             case USER_CHANGED -> R.string.quality_reason_user;
-            case INPUT_BACKLOG -> R.string.error_input_backlog;
+            case INPUT_BACKLOG -> R.string.quality_reason_input;
             case LOCAL_RENDER_PRESSURE -> R.string.quality_reason_render;
             case RECEIVE_DECODE_PRESSURE -> R.string.quality_reason_decode;
             case RECOVERY_PROBE -> R.string.quality_reason_probe;
@@ -1163,11 +1176,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 info.previousFps(), targetFps));
         fpsStatus.setText(text);
         if (expandedStats) {
-            advancedStats.setText(sample == null ? getString(R.string.quality_unknown)
+            String stats = sample == null ? getString(R.string.quality_unknown)
                     : getString(R.string.quality_diagnostics,
                     latency(sample.firstByteP90Ms()), latency(sample.decodeP90Ms()), latency(sample.applyP90Ms()),
                     sample.renderDepth(), sample.renderAgeMs(), sample.collapsedFrames(), sample.fullRequests(),
-                    sample.inputDepth(), sample.inputAgeMs(), latency(sample.inputWaitP95Ms()), latency(sample.sendP90Ms())));
+                    sample.inputDepth(), sample.inputAgeMs(), latency(sample.inputWaitP95Ms()), latency(sample.sendP90Ms()));
+            if (info.progress() != null) {
+                var progress = info.progress();
+                stats += "\n" + getString(R.string.quality_progress, latency(progress.readAgeMs()),
+                        latency(progress.protocolAgeMs()), latency(progress.pixelAgeMs()),
+                        latency(progress.messageAgeMs()), latency(progress.writeBlockedMs()));
+            }
+            advancedStats.setText(stats);
         }
     }
 

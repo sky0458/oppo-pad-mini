@@ -46,6 +46,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     private final boolean appleServer;
     private volatile Layout layout = Layout.NONE;
     private volatile int pixelOffset;
+    private volatile boolean holdGreeting;
     private final ServerSocket server;
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final List<Socket> clients = new CopyOnWriteArrayList<>();
@@ -53,6 +54,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     public final AtomicInteger authentications = new AtomicInteger(), repaints = new AtomicInteger();
     public final List<String> input = new CopyOnWriteArrayList<>();
     public final List<Integer> displaySelections = new CopyOnWriteArrayList<>();
+    public final CountDownLatch greetingHeld = new CountDownLatch(1), greetingCancelled = new CountDownLatch(1);
     public final CountDownLatch disconnected = new CountDownLatch(1);
 
     public LoopbackDesktop() throws IOException { this(null, null); }
@@ -89,11 +91,23 @@ public final class LoopbackDesktop implements AutoCloseable {
     public void advertiseAppleLayout() { layout = Layout.APPLE; }
     public void changePixels() { pixelOffset = 1; }
 
+    public void holdFutureGreetings() { holdGreeting = true; }
+
+    public void dropClients() throws IOException {
+        for (Socket client : clients) client.close();
+    }
+
     private void serve(Socket socket) {
         try (Socket client = socket) {
             client.setSoTimeout(15000);
             DataInputStream in = new DataInputStream(client.getInputStream());
             DataOutputStream out = new DataOutputStream(client.getOutputStream());
+            if (holdGreeting) {
+                greetingHeld.countDown();
+                assertEquals(-1, in.read());
+                greetingCancelled.countDown();
+                return;
+            }
             out.write((appleServer ? "RFB 003.889\n" : "RFB 003.008\n").getBytes(StandardCharsets.US_ASCII));
             in.readFully(new byte[12]);
             int securityType = password == null ? 1 : username == null ? 2 : 30;

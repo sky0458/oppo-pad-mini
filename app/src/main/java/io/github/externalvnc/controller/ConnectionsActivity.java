@@ -222,11 +222,15 @@ public class ConnectionsActivity extends AppCompatActivity {
                     () -> startActivity(ViewerActivity.diagnosticsIntent(this)), feedback::show);
             content.addView(settingsPage, new FrameLayout.LayoutParams(-1, -1));
         }
-        if (settingsPage != null) {
+        if (settings) {
             settingsPage.setAccessibilityStatus(sessions.keyboardFilterEnabled());
-            settingsPage.setVisibility(settings ? View.VISIBLE : View.GONE);
+        } else {
+            if (settingsPage != null) {
+                content.removeView(settingsPage);
+                settingsPage = null;
+            }
+            refreshProfiles();
         }
-        if (!settings) refreshProfiles();
     }
 
     private void hideSearchKeyboard() {

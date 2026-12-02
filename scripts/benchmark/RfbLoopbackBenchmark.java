@@ -1,0 +1,171 @@
+import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.repo.manager.rfb.RfbClient;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Controlled changing RAW desktop. Delay and rate limits apply to the mock peer's reply path. */
+public final class RfbLoopbackBenchmark {
+    private static final int WIDTH = 320, HEIGHT = 180, PATCH_W = 40, PATCH_H = 24, KEYS = 100;
+    private static final int MEASUREMENT_MS = 4000;
+    private final AtomicLong bytesToClient = new AtomicLong(), bytesFromClient = new AtomicLong();
+    private final AtomicInteger frames = new AtomicInteger(), requests = new AtomicInteger(), full = new AtomicInteger();
+    private final AtomicLongArray submitted = new AtomicLongArray(KEYS);
+    private final List<Long> keyDelays = Collections.synchronizedList(new ArrayList<>());
+    private final CountDownLatch seed = new CountDownLatch(1);
+    private final AtomicReference<Throwable> error = new AtomicReference<>();
+    private volatile long start = Long.MAX_VALUE, end = Long.MAX_VALUE;
+    private volatile boolean stopped;
+
+    public static void main(String[] args) throws Exception {
+        int fps = Integer.parseInt(args[0]), delayMs = Integer.parseInt(args[1]), mbps = Integer.parseInt(args[2]);
+        new RfbLoopbackBenchmark().run(fps, delayMs, mbps);
+    }
+
+    private void run(int fps, int delayMs, int mbps) throws Exception {
+        var threads = Executors.newFixedThreadPool(4);
+        try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var client = new RfbClient(InetAddress.getLoopbackAddress().getHostAddress(), server.getLocalPort(),
+                     "", "", AuthMode.AUTO, new DesktopEvents() {
+                @Override public void onConnected(String name, int width, int height) { }
+                @Override public void onFrame(int width, int height, int[] pixels) {
+                    seed.countDown();
+                    if (measuring()) frames.incrementAndGet();
+                }
+                @Override public void onError(BusinessException problem) { error.compareAndSet(null, problem); }
+                @Override public void onDisconnected() { }
+                @Override public void onDiagnostic(LogLevel level, String message) { }
+             })) {
+            var peer = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    serve(socket, threads, delayMs, mbps);
+                }
+                return null;
+            });
+            client.setFastColor(true);
+            client.setTargetFps(fps);
+            var reader = threads.submit(client::runBlocking);
+            if (!seed.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("Seed timeout", error.get());
+            Thread.sleep(1000);
+            start = System.nanoTime();
+            end = start + TimeUnit.MILLISECONDS.toNanos(MEASUREMENT_MS);
+            for (int i = 0; i < KEYS; i++) {
+                long next = start + i * TimeUnit.MILLISECONDS.toNanos(MEASUREMENT_MS / KEYS);
+                TimeUnit.NANOSECONDS.sleep(Math.max(0, next - System.nanoTime()));
+                submitted.set(i, System.nanoTime());
+                client.sendKey(i + 32, true);
+                client.sendKey(i + 32, false);
+            }
+            TimeUnit.NANOSECONDS.sleep(Math.max(0, end - System.nanoTime()));
+            stopped = true;
+            client.close();
+            reader.get(4, TimeUnit.SECONDS);
+            peer.get(4, TimeUnit.SECONDS);
+            if (error.get() != null) throw new IllegalStateException("RFB peer failed", error.get());
+            Collections.sort(keyDelays);
+            double p95 = keyDelays.isEmpty() ? -1 : keyDelays.get((keyDelays.size() * 95 + 99) / 100 - 1) / 1e6;
+            System.out.printf(java.util.Locale.ROOT, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f%n",
+                    fps, delayMs, mbps, frames.get(), requests.get(), full.get(), bytesToClient.get(),
+                    bytesFromClient.get(), keyDelays.size(), p95);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    private void serve(Socket socket, ExecutorService threads, int delayMs, int mbps) throws Exception {
+        socket.setTcpNoDelay(true);
+        var in = new DataInputStream(socket.getInputStream());
+        var out = new DataOutputStream(socket.getOutputStream());
+        out.writeBytes("RFB 003.008\n");
+        in.readFully(new byte[12]);
+        out.writeShort(0x0101);
+        if (in.readUnsignedByte() != 1) throw new IOException("Unexpected security type");
+        out.writeInt(0);
+        if (in.readUnsignedByte() != 1) throw new IOException("Expected shared session");
+        out.writeShort(WIDTH); out.writeShort(HEIGHT); out.write(new byte[16]); out.writeInt(0);
+        in.readFully(new byte[20]);
+        if (in.readUnsignedByte() != 2) throw new IOException("Expected encodings");
+        in.readUnsignedByte();
+        in.readFully(new byte[in.readUnsignedShort() * 4]);
+
+        var replies = new ArrayBlockingQueue<Boolean>(4);
+        var writer = threads.submit(() -> writeFrames(out, replies, delayMs, mbps));
+        try {
+            for (int type; (type = in.read()) != -1;) {
+                switch (type) {
+                    case 3 -> {
+                        boolean incremental = in.readBoolean();
+                        in.readFully(new byte[8]);
+                        if (measuring()) {
+                            (incremental ? requests : full).incrementAndGet();
+                            bytesFromClient.addAndGet(10);
+                        }
+                        if (!replies.offer(incremental)) throw new IOException("Too many outstanding requests");
+                    }
+                    case 4 -> {
+                        boolean pressed = in.readBoolean();
+                        in.readUnsignedShort();
+                        int key = in.readInt() - 32;
+                        if (measuring()) bytesFromClient.addAndGet(8);
+                        if (pressed && key >= 0 && key < KEYS)
+                            keyDelays.add(System.nanoTime() - submitted.get(key));
+                    }
+                    default -> throw new IOException("Unexpected client message " + type);
+                }
+            }
+        } finally {
+            writer.cancel(true);
+        }
+    }
+
+    private void writeFrames(DataOutputStream out, ArrayBlockingQueue<Boolean> replies, int delayMs, int mbps) {
+        byte[] fullFrame = new byte[WIDTH * HEIGHT * 2], patch = new byte[PATCH_W * PATCH_H * 2];
+        try {
+            for (int n = 0; !stopped; n++) {
+                boolean incremental = replies.take();
+                int w = incremental ? PATCH_W : WIDTH, h = incremental ? PATCH_H : HEIGHT;
+                byte[] raw = incremental ? patch : fullFrame;
+                java.util.Arrays.fill(raw, (byte) n);
+                if (delayMs > 0) Thread.sleep(delayMs);
+                out.writeInt(1);
+                out.writeShort(incremental ? n % (WIDTH - w) : 0);
+                out.writeShort(incremental ? n % (HEIGHT - h) : 0);
+                out.writeShort(w); out.writeShort(h); out.writeInt(0);
+                if (measuring()) bytesToClient.addAndGet(16);
+                for (int offset = 0; offset < raw.length; offset += 2048) {
+                    int bytes = Math.min(2048, raw.length - offset);
+                    if (mbps > 0) TimeUnit.NANOSECONDS.sleep(bytes * 8000L / mbps);
+                    out.write(raw, offset, bytes);
+                    if (measuring()) bytesToClient.addAndGet(bytes);
+                }
+            }
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+        } catch (IOException bad) {
+            if (!stopped) error.compareAndSet(null, bad);
+        }
+    }
+
+    private boolean measuring() {
+        long now = System.nanoTime();
+        return now >= start && now < end;
+    }
+}

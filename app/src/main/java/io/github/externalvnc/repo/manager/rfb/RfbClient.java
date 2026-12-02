@@ -52,7 +52,8 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class RfbClient implements RemoteConnection {
     private static final int MAX_PIXELS = 16_777_216;
-    private final String host, username, password;
+    private final String host;
+    private volatile String username, password;
     private final AuthMode authMode;
     private final int port;
     private final DesktopEvents listener;
@@ -63,6 +64,7 @@ public final class RfbClient implements RemoteConnection {
     private final AtomicBoolean active = new AtomicBoolean();
     private final AtomicBoolean ready = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean backlogScheduled = new AtomicBoolean();
     private static final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, task -> {
         Thread thread = new Thread(task, "rfb-timers");
         thread.setDaemon(true);
@@ -156,11 +158,15 @@ public final class RfbClient implements RemoteConnection {
             connection.setSoTimeout(15000); // Avoid hanging forever during authentication.
             DataInputStream in = new DataInputStream(new BufferedInputStream(progress.input(connection.getInputStream()), 65536));
             output = new DataOutputStream(new BufferedOutputStream(progress.output(connection.getOutputStream()), 65536));
-            authDeadline = timers.schedule(() -> {
-                if (!ready.get()) finish(new BusinessException(Code.CONNECTION_FAILED,
-                        new java.net.SocketTimeoutException("Authentication deadline")));
-            }, 15, TimeUnit.SECONDS);
+            synchronized (terminationLock) {
+                if (closed.get()) return;
+                authDeadline = timers.schedule(() -> {
+                    if (!ready.get()) finish(new BusinessException(Code.CONNECTION_FAILED,
+                            new java.net.SocketTimeoutException("Authentication deadline")));
+                }, 15, TimeUnit.SECONDS);
+            }
             negotiate(in);
+            username = password = "";
             authDeadline.cancel(false);
             if (!ready.get()) return;
             connection.setSoTimeout(0);
@@ -889,7 +895,8 @@ public final class RfbClient implements RemoteConnection {
         if (!ready.get() || closing) return false;
         InputResult result = outbound.offer(new Work(Kind.CONTROL, 0, 0, 0, 0, 1,
                 false, ignored -> task.run()), true);
-        if (result == InputResult.REJECTED) timers.execute(this::signalBacklog);
+        if (result == InputResult.REJECTED && backlogScheduled.compareAndSet(false, true))
+            timers.execute(this::signalBacklog);
         return result.accepted();
     }
 
@@ -924,6 +931,7 @@ public final class RfbClient implements RemoteConnection {
         if (closing || !ready.get()) return;
         requestedFailure = new BusinessException(Code.INPUT_BACKLOG);
         listener.onDiagnostic(LogLevel.WARN, "INPUT_QUEUE", "Capacity reached while accepting ordered input");
+        listener.onInputBacklog();
         closeAfterInput();
     }
 
@@ -1072,6 +1080,7 @@ public final class RfbClient implements RemoteConnection {
         synchronized (terminationLock) {
             if (!closed.compareAndSet(false, true)) return;
             failure = requestedFailure == null ? error : requestedFailure;
+            username = password = "";
             active.set(false);
             ready.set(false);
             if (closeDeadline != null) closeDeadline.cancel(false);
