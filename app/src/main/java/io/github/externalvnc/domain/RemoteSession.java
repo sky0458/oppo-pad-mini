@@ -7,6 +7,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.repo.RemoteConnection;
 
 /** The foreground control area is the only owner of permission to forward interactive input.
@@ -15,7 +16,7 @@ public final class RemoteSession {
     private final RemoteConnection.Factory connections;
     private RemoteConnection transport;
     private boolean ready;
-    private boolean controlFocused;
+    private boolean controlFocused, synchronizedFrame;
 
     public RemoteSession(RemoteConnection.Factory connections) { this.connections = connections; }
 
@@ -30,11 +31,19 @@ public final class RemoteSession {
     }
 
     public void connected() { ready = true; }
-    public void end() {
-        if (transport != null) transport.closeAfterInput();
+    public void end(boolean graceful) {
+        if (transport != null) {
+            if (graceful) transport.closeAfterInput();
+            else transport.close();
+        }
         transport = null;
         ready = false;
-        controlFocused = false;
+        synchronizedFrame = false;
+    }
+
+    public void synchronizedFrame(boolean valid) {
+        if (synchronizedFrame && !valid) releaseInput();
+        synchronizedFrame = valid;
     }
 
     public void focus(boolean focused) {
@@ -43,7 +52,7 @@ public final class RemoteSession {
     }
 
     public void releaseInput() { if (ready) transport.releaseInput(); }
-    public boolean acceptsInput() { return ready && controlFocused; }
+    public boolean acceptsInput() { return ready && synchronizedFrame && controlFocused; }
 
     public boolean key(int sym, boolean down) {
         if (!acceptsInput() || sym == 0) return false;
@@ -62,7 +71,7 @@ public final class RemoteSession {
     public void viewport(int x, int y, int w, int h) {
         if (ready) transport.setPointerViewport(x, y, w, h);
     }
-    public boolean redraw() { return ready && transport.requestFullRefresh(); }
+    public boolean redraw(RefreshReason reason) { return ready && transport.requestRefresh(reason); }
     public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
     public boolean canResize() { return ready && transport.supportsRemoteResize(); }
     public boolean canSwitch() { return ready && transport.supportsDisplaySwitch(); }

@@ -4,57 +4,93 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
+import java.util.function.LongSupplier;
 
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.ConnectionCredentials;
+import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.domain.ReconnectBudget;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.SavedPasswords;
 import io.github.externalvnc.domain.SavedProfiles;
 import io.github.externalvnc.domain.ViewerPreferences;
 
-/** Owns one connection per process. Public commands and observer callbacks run on the UI thread. */
+/** Owns one logical session. Public commands and observer callbacks are serialized on the UI dispatcher. */
 public final class SessionService {
-    public enum State { IDLE, CONNECTING, CONNECTED, DISCONNECTED, FAILED }
+    public enum State { IDLE, CONNECTING, CONNECTED, RECONNECT_WAIT, RECONNECTING, DISCONNECTED, FAILED }
 
     public record Status(long id, String profileId, State state, long connectedAt,
                          BusinessException failure) { }
+
+    public record TransportStatus(long epoch, FrameSyncState sync, ConnectionHealth health,
+                                  boolean serverPush, boolean fastColor, int targetFps,
+                                  int retryAttempt, int retrySeconds, SessionMetrics.Sample sample) { }
 
     public interface Observer {
         void onState(State state);
         void onFrame(Frame frame);
         void onCursor(int x, int y);
         void onDisplaysChanged();
-        void onPerformance(float fps, long waitMs, long decodeMs);
+        default void onPerformance(float fps, long waitMs, long decodeMs) { }
         default void onFrameRefreshState(FrameRefreshState state) { }
+        default void onTransportStatus(TransportStatus status) { }
+        default void onRenderRecovery() { }
     }
 
-    /** A complete seed or ordered immutable dirty regions from a single reader update. */
+    /** Complete seed or immutable dirty regions from a validated generation. */
     public static final class Frame {
-        public final long sequence;
+        public final long epoch, generation, sequence;
         public final int width, height;
         public final int[] pixels;
         public final List<FrameRegion> regions;
+        private final long queuedAt;
+        private final int storedPixels;
 
-        private Frame(long sequence, int width, int height, int[] pixels, List<FrameRegion> regions) {
+        private Frame(long epoch, long generation, long sequence, int width, int height,
+                      int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels) {
+            this.epoch = epoch;
+            this.generation = generation;
             this.sequence = sequence;
             this.width = width;
             this.height = height;
             this.pixels = pixels;
             this.regions = regions;
+            this.queuedAt = queuedAt;
+            this.storedPixels = storedPixels;
         }
     }
+
+    @FunctionalInterface public interface DelayScheduler {
+        /** Schedules a command on the UI dispatcher and returns its cancellation action. */
+        Runnable schedule(long delayMillis, Runnable task);
+    }
+
+    private static final long SECOND = 1_000_000_000L;
+    private static final ScheduledThreadPoolExecutor TIMERS = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "vnc-session-timers");
+        thread.setDaemon(true);
+        return thread;
+    });
+    static { TIMERS.setRemoveOnCancelPolicy(true); }
 
     private final RemoteSession session;
     private final SavedProfiles profiles;
@@ -64,21 +100,44 @@ public final class SessionService {
     private final Executor reader, ui;
     private final BiConsumer<LogLevel, String> log;
     private final Consumer<BusinessException> logFailure;
+    private final DelayScheduler delays;
+    private final LongSupplier clock;
+    private final ReconnectBudget budget;
+    private final ArrayDeque<Long> renderRecoveries = new ArrayDeque<>(2);
     private volatile Events current;
     private volatile Subscription output;
     private State state = State.IDLE;
-    private boolean keyboardFilterEnabled;
+    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, autoReconnect = true;
     private String profileId, desktop;
-    private long id, connectedAt;
+    private long id, epoch, connectedAt, synchronizedAt, retryAt, retryToken;
+    private long appliedGeneration = -1, appliedSequence, drawnSequence, lastDraw;
+    private int targetFps;
+    private Runnable cancelTick, cancelRetry;
     private BusinessException failure;
+    private ConnectionProfile profileSnapshot;
+    private ConnectionCredentials credentials;
+    private AuthMode effectiveAuth;
     private ViewerSettings sessionSettings;
     private ConnectionMode connectionMode;
     private EndpointFamily endpointFamily;
+    private ConnectionHealth health = ConnectionHealth.DISCONNECTED;
+    private FrameSyncState sync = FrameSyncState.WAITING_SEED;
     private FrameRefreshState frameRefreshState = FrameRefreshState.CURRENT;
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                           ViewerPreferences preferences, Executor reader, Executor ui,
                           BiConsumer<LogLevel, String> log, Consumer<BusinessException> logFailure) {
+        this(session, profiles, passwords, preferences, reader, ui, log, logFailure, System::nanoTime,
+                Math::random, (delay, task) -> {
+                    var future = TIMERS.schedule(() -> ui.execute(task), delay, TimeUnit.MILLISECONDS);
+                    return () -> future.cancel(false);
+                });
+    }
+
+    public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
+                          ViewerPreferences preferences, Executor reader, Executor ui,
+                          BiConsumer<LogLevel, String> log, Consumer<BusinessException> logFailure,
+                          LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays) {
         this.session = session;
         this.profiles = profiles;
         this.passwords = passwords;
@@ -87,94 +146,306 @@ public final class SessionService {
         this.ui = ui;
         this.log = log;
         this.logFailure = logFailure;
+        this.clock = clock;
+        this.delays = delays;
+        budget = new ReconnectBudget(jitter);
     }
 
-    public long start(String profileId, ConnectionCredentials credentials) {
-        if (active()) throw new BusinessException(BusinessException.Code.SESSION_BUSY);
+    public long start(String profileId, ConnectionCredentials overrides) {
+        if (active()) throw new BusinessException(Code.SESSION_BUSY);
         long attempt = ++id;
         this.profileId = profileId;
         desktop = null;
         failure = null;
         connectedAt = 0;
         connectionMode = null;
-        endpointFamily = null;
-        frameRefreshState = FrameRefreshState.CURRENT;
-        resetOutput();
+        authenticated = false;
+        budget.reset();
+        session.focus(false);
+        renderRecoveries.clear();
         try {
-            ConnectionProfile profile = profiles.find(profileId);
-            if (profile == null || profile.host.trim().isEmpty())
-                throw new BusinessException(BusinessException.Code.INVALID_PROFILE);
-            connectionMode = profile.connectionMode;
-            AuthMode mode = profile.authMode;
-            if (mode == AuthMode.AUTO && credentials != null && credentials.mode != null)
-                mode = credentials.mode;
-            String username = credentials != null && credentials.username != null
-                    ? credentials.username.trim() : profile.username.trim();
-            if (mode == AuthMode.VNC_PASSWORD) username = "";
-            String password = passwords.forConnection(profileId, credentials == null ? null : credentials.password);
+            profileSnapshot = profiles.find(profileId);
+            if (profileSnapshot == null || profileSnapshot.host.trim().isEmpty())
+                throw new BusinessException(Code.INVALID_PROFILE);
+            connectionMode = profileSnapshot.connectionMode;
+            credentials = credentialsFor(profileSnapshot.authMode, overrides);
+            effectiveAuth = credentials.mode;
             sessionSettings = preferences.read();
-            Events events = new Events();
-            Runnable run = session.start(profile, username, password, mode,
-                    sessionSettings.targetFps, sessionSettings.fastColor, events);
-            current = events;
-            log.accept(LogLevel.DEBUG, "TCP dial mode=" + connectionMode);
-            publish(State.CONNECTING);
-            reader.execute(run);
+            fastColor = sessionSettings.fastColor;
+            targetFps = sessionSettings.targetFps;
+            startTransport(false);
+            if (active()) scheduleTick();
         } catch (BusinessException error) {
             fail(error);
-        } catch (RuntimeException error) {
-            current = null;
-            session.end();
-            fail(new BusinessException(BusinessException.Code.INTERNAL_ERROR, error));
         }
         return attempt;
     }
 
+    private ConnectionCredentials credentialsFor(AuthMode configured, ConnectionCredentials overrides) {
+        AuthMode mode = configured == AuthMode.AUTO && overrides != null && overrides.mode != null
+                ? overrides.mode : configured;
+        String username = overrides != null && overrides.username != null
+                ? overrides.username.trim() : profileSnapshot.username.trim();
+        if (mode == AuthMode.VNC_PASSWORD) username = "";
+        return new ConnectionCredentials(mode, username,
+                passwords.forConnection(profileId, overrides == null ? null : overrides.password));
+    }
+
+    private void startTransport(boolean retrying) {
+        endpointFamily = null;
+        health = ConnectionHealth.HEALTHY;
+        frameRefreshState = FrameRefreshState.CURRENT;
+        resetOutput(FrameSyncState.WAITING_SEED);
+        Events events = new Events(++epoch);
+        current = events;
+        try {
+            Runnable run = session.start(profileSnapshot, credentials.username, credentials.password,
+                    credentials.mode, targetFps, fastColor, events);
+            log.accept(LogLevel.DEBUG, "TCP dial mode=" + connectionMode + " epoch=" + epoch
+                    + " retry=" + budget.attempts());
+            publish(retrying ? State.RECONNECTING : State.CONNECTING);
+            reader.execute(() -> {
+                if (current != events) return;
+                try {
+                    run.run();
+                } catch (RuntimeException error) {
+                    events.onError(new BusinessException(Code.INTERNAL_ERROR, error));
+                } finally {
+                    ui.execute(() -> transportEnded(events));
+                }
+            });
+        } catch (BusinessException error) {
+            fail(error);
+        } catch (RuntimeException error) {
+            fail(new BusinessException(Code.INTERNAL_ERROR, error));
+        }
+    }
+
+    private void transportEnded(Events events) {
+        if (current != events) return;
+        current = null;
+        session.end(false);
+        resetOutput(FrameSyncState.WAITING_SEED);
+        health = ConnectionHealth.DISCONNECTED;
+        BusinessException error = events.error;
+        if (!authenticated || (error != null && !retryable(error.code()))) {
+            fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
+            return;
+        }
+        if (!autoReconnect && !events.manualReconnect) {
+            fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
+            return;
+        }
+        if (error != null) {
+            logFailure.accept(error);
+            failure = error;
+        }
+        budget.begin(clock.getAsLong());
+        queueRetry(events.manualReconnect);
+    }
+
+    private void queueRetry(boolean immediate) {
+        long now = clock.getAsLong();
+        long delay = budget.nextDelay(now);
+        if (delay < 0) {
+            fail(new BusinessException(Code.RECONNECT_EXHAUSTED));
+            return;
+        }
+        cancelRetry();
+        retryAt = now + (immediate ? 0 : delay);
+        long token = retryToken;
+        publish(State.RECONNECT_WAIT);
+        if (state != State.RECONNECT_WAIT || token != retryToken) return;
+        cancelRetry = delays.schedule(Math.max(0, (retryAt - now + 999_999L) / 1_000_000L),
+                () -> retryWhenReady(token));
+    }
+
+    private void retryWhenReady(long token) {
+        if (token != retryToken || state != State.RECONNECT_WAIT) return;
+        cancelRetry();
+        if (!budget.canAttempt(clock.getAsLong())) {
+            fail(new BusinessException(Code.RECONNECT_EXHAUSTED));
+            return;
+        }
+        budget.attempted();
+        startTransport(true);
+    }
+
+    private void cancelRetry() {
+        retryToken++;
+        if (cancelRetry != null) cancelRetry.run();
+        cancelRetry = null;
+        retryAt = 0;
+    }
+
+    public boolean canRetry() {
+        return authenticated && (state == State.CONNECTED || state == State.RECONNECT_WAIT
+                || (state == State.FAILED && failure != null && retryable(failure.code())));
+    }
+
+    public boolean retryNow() {
+        if (!canRetry()) return false;
+        if (state == State.RECONNECT_WAIT) {
+            retryWhenReady(retryToken);
+        } else if (state == State.CONNECTED) {
+            current.manualReconnect = true;
+            resetOutput(FrameSyncState.WAITING_SEED);
+            session.end(true);
+        } else {
+            try {
+                credentials = credentialsFor(effectiveAuth, null);
+                failure = null;
+                budget.reset();
+                budget.begin(clock.getAsLong());
+                queueRetry(true);
+                if (active()) scheduleTick();
+            } catch (BusinessException error) {
+                fail(error);
+            }
+        }
+        return true;
+    }
+
+    private static boolean retryable(Code code) {
+        return switch (code) {
+            case CONNECTION_FAILED, TRANSPORT_STALLED, INPUT_BACKLOG, RECONNECT_EXHAUSTED,
+                    TAILNET_VPN_UNAVAILABLE, TAILNET_DNS_FAILED, TAILNET_ROUTE_UNAVAILABLE,
+                    TAILNET_TCP_FAILED -> true;
+            default -> false;
+        };
+    }
+
     private void fail(BusinessException error) {
+        current = null;
+        session.end(false);
+        clearRecovery();
         failure = error;
         logFailure.accept(error);
         publish(State.FAILED);
     }
 
-    public Status status() { return new Status(id, profileId, state, connectedAt, failure); }
-
-    public void observeState(Consumer<Status> observer) { stateObservers.add(observer); }
-
-    public void stopObservingState(Consumer<Status> observer) { stateObservers.remove(observer); }
-
-    public ViewerSettings viewerSettings() {
-        return active() ? sessionSettings : preferences.read();
+    private void clearRecovery() {
+        credentials = null;
+        cancelRetry();
+        if (cancelTick != null) cancelTick.run();
+        cancelTick = null;
+        synchronizedAt = 0;
     }
 
+    private void scheduleTick() {
+        if (cancelTick != null) return;
+        long logicalId = id;
+        cancelTick = delays.schedule(1000, () -> {
+            if (id != logicalId || !active()) return;
+            cancelTick = null;
+            tick();
+            if (active()) scheduleTick();
+        });
+    }
+
+    private void tick() {
+        long now = clock.getAsLong();
+        if ((state == State.RECONNECTING || state == State.RECONNECT_WAIT) && budget.expired(now)) {
+            fail(new BusinessException(Code.RECONNECT_EXHAUSTED));
+            return;
+        }
+        if (budget.running() && sync == FrameSyncState.SYNCED && now - synchronizedAt >= 60 * SECOND)
+            budget.reset();
+        if (state == State.CONNECTED && output != null && current != null) {
+            SessionMetrics.Sample recent = current.metrics.snapshot(true);
+            if (sync == FrameSyncState.SYNCED && appliedSequence > drawnSequence
+                    && now - lastDraw >= 3 * SECOND && recent.received() >= 3
+                    && recoverFrame()) output.observer.onRenderRecovery();
+        }
+        notifyTransport(true);
+    }
+
+    public Status status() { return new Status(id, profileId, state, connectedAt, failure); }
+    public FrameSyncState frameSync() { return sync; }
+    public TransportStatus transportStatus() {
+        int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
+        return new TransportStatus(epoch, sync, health, serverPush, fastColor, targetFps,
+                budget.attempts(), seconds, current == null ? null : current.metrics.snapshot(false));
+    }
+
+    private void notifyTransport(boolean periodic) {
+        Subscription target = output;
+        if (target == null) return;
+        TransportStatus info = transportStatus();
+        target.observer.onTransportStatus(info);
+        if (periodic && info.sample() != null) {
+            SessionMetrics.Sample sample = info.sample();
+            target.observer.onPerformance(sample.receiveFps(), sample.firstByteP90Ms(), sample.decodeP90Ms());
+            if (clock.getAsLong() - target.lastLog >= 2 * SECOND) {
+                target.lastLog = clock.getAsLong();
+                log.accept(LogLevel.DEBUG, "Session epoch=" + epoch + " health=" + health + " sync=" + sync
+                        + " target=" + targetFps + " rxFps=" + sample.receiveFps()
+                        + " applyFps=" + sample.applyFps() + " drawFps=" + sample.drawFps()
+                        + " rxMbps=" + sample.rxMbps() + " txMbps=" + sample.txMbps()
+                        + " ordinary=" + sample.requests() + " full=" + sample.fullRequests()
+                        + " firstByteP90Ms=" + sample.firstByteP90Ms() + " decodeP90Ms=" + sample.decodeP90Ms()
+                        + " renderDepth=" + sample.renderDepth() + " renderAgeMs=" + sample.renderAgeMs()
+                        + " dirtyPct=" + sample.dirtyPercent() + " collapsed=" + sample.collapsedFrames()
+                        + " applyP90Ms=" + sample.applyP90Ms()
+                        + " inputDepth=" + sample.inputDepth() + " inputAgeMs=" + sample.inputAgeMs()
+                        + " inputPeak=" + sample.inputPeak() + " inputP90Ms=" + sample.inputWaitP90Ms()
+                        + " inputP95Ms=" + sample.inputWaitP95Ms() + " sendP90Ms=" + sample.sendP90Ms()
+                        + " retries=" + budget.attempts());
+            }
+        }
+    }
+
+    public void observeState(Consumer<Status> observer) { stateObservers.add(observer); }
+    public void stopObservingState(Consumer<Status> observer) { stateObservers.remove(observer); }
+    public ViewerSettings viewerSettings() { return active() ? sessionSettings : preferences.read(); }
+
     public void disconnect() {
-        if (!active()) return;
+        if (!active() && !canRetry()) return;
         current = null;
-        session.end();
-        resetOutput();
+        session.focus(false);
+        session.end(true);
+        clearRecovery();
+        profileSnapshot = null;
+        health = ConnectionHealth.DISCONNECTED;
+        resetOutput(FrameSyncState.WAITING_SEED);
         publish(State.DISCONNECTED);
     }
 
     public void attach(Observer observer) {
-        if (output != null) releaseInput();
         session.focus(false);
         output = new Subscription(observer);
+        waitingForFrame(FrameSyncState.WAITING_SEED);
         observer.onState(state);
-        if (state == State.CONNECTED && attachedTo(observer)) {
+        if (state == State.CONNECTED && attachedTo(observer) && current != null) {
             observer.onFrameRefreshState(frameRefreshState);
             current.deliverCursor();
-            session.redraw();
+            session.redraw(RefreshReason.SUBSCRIPTION_REBIND);
         }
+        notifyTransport(false);
     }
 
     public void detach(Observer observer) {
         if (attachedTo(observer)) {
             session.focus(false);
+            waitingForFrame(FrameSyncState.WAITING_SEED);
             output = null;
+            if (current != null) current.metrics.renderQueue(0, 0);
         }
     }
 
-    private void resetOutput() {
+    private void waitingForFrame(FrameSyncState next) {
+        session.synchronizedFrame(false);
+        sync = next;
+        appliedGeneration = -1;
+        appliedSequence = drawnSequence = 0;
+        lastDraw = clock.getAsLong();
+        synchronizedAt = 0;
+    }
+
+    private void resetOutput(FrameSyncState next) {
         if (output != null) output = new Subscription(output.observer);
+        if (current != null) current.metrics.renderQueue(0, 0);
+        waitingForFrame(next);
     }
 
     private void publish(State next) {
@@ -182,6 +453,34 @@ public final class SessionService {
         Status update = status();
         if (output != null) output.observer.onState(next);
         for (Consumer<Status> observer : new ArrayList<>(stateObservers)) observer.accept(update);
+        notifyTransport(false);
+    }
+
+    public boolean acceptsFrame(Frame frame) {
+        Events events = current;
+        return events != null && frame.epoch == events.epoch && frame.generation == events.generation;
+    }
+
+    public void frameApplied(Frame frame, long durationNs) {
+        if (!acceptsFrame(frame) || state != State.CONNECTED || current.manualReconnect) return;
+        current.metrics.applied(durationNs);
+        appliedSequence = frame.sequence;
+        if (frame.pixels != null && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation)) {
+            appliedGeneration = frame.generation;
+            synchronizedAt = lastDraw = clock.getAsLong();
+            sync = FrameSyncState.SYNCED;
+            session.synchronizedFrame(true);
+            notifyTransport(false);
+        }
+    }
+
+    public void frameDrawn(long epoch, long generation, long sequence) {
+        Events events = current;
+        if (events == null || state != State.CONNECTED || events.epoch != epoch
+                || events.generation != generation || sequence <= drawnSequence) return;
+        events.metrics.drawn(generation, sequence);
+        drawnSequence = sequence;
+        lastDraw = clock.getAsLong();
     }
 
     public boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
@@ -190,7 +489,8 @@ public final class SessionService {
         keyboardFilterEnabled = enabled;
     }
 
-    public boolean active() { return state == State.CONNECTING || state == State.CONNECTED; }
+    public boolean active() { return state == State.CONNECTING || state == State.CONNECTED
+            || state == State.RECONNECT_WAIT || state == State.RECONNECTING; }
     public State state() { return state; }
     public String profileId() { return profileId; }
     public String desktop() { return desktop; }
@@ -200,85 +500,122 @@ public final class SessionService {
     public long connectedAt() { return connectedAt; }
     public BusinessException failure() { return failure; }
     public boolean attachedTo(Observer observer) { return output != null && output.observer == observer; }
-    public boolean acceptsInput() { return session.acceptsInput(); }
+    public boolean acceptsInput() {
+        return state == State.CONNECTED && current != null && !current.manualReconnect
+                && appliedGeneration == current.generation && session.acceptsInput();
+    }
     public void focus(boolean value) { session.focus(value); }
     public boolean recoverFrame() {
-        if (state != State.CONNECTED) return false;
-        resetOutput();
-        return session.redraw();
+        if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
+        long now = clock.getAsLong();
+        while (!renderRecoveries.isEmpty() && now - renderRecoveries.peekFirst() >= 30 * SECOND)
+            renderRecoveries.removeFirst();
+        if (renderRecoveries.size() >= 2) return false;
+        renderRecoveries.addLast(now);
+        resetOutput(FrameSyncState.DESYNCED);
+        notifyTransport(false);
+        return session.redraw(RefreshReason.RENDER_RECOVERY);
     }
 
     public void releaseInput() { session.releaseInput(); }
-    public boolean key(int sym, boolean down) { return session.key(sym, down); }
-    public void move(int x, int y) { session.move(x, y); }
-    public void sendRelativeMove(float dx, float dy) { session.moveRelative(dx, dy); }
-    public void setButtons(int mask) { session.buttons(mask); }
-    public void click(int button) { session.click(button); }
-    public void scrollSteps(boolean up, int steps) { session.scroll(up, steps); }
+    public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
+    public void move(int x, int y) { if (acceptsInput()) session.move(x, y); }
+    public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
+    public void setButtons(int mask) { if (acceptsInput()) session.buttons(mask); }
+    public void click(int button) { if (acceptsInput()) session.click(button); }
+    public void scrollSteps(boolean up, int steps) { if (acceptsInput()) session.scroll(up, steps); }
     public int getFramebufferWidth() { return session.frameWidth(); }
     public int getFramebufferHeight() { return session.frameHeight(); }
     public int getInteractionWidth() { return session.interactionWidth(); }
     public int getInteractionHeight() { return session.interactionHeight(); }
     public void setPointerViewport(int x, int y, int w, int h) { session.viewport(x, y, w, h); }
-    public boolean requestFullRefresh() { return session.redraw(); }
+    public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
+    public boolean refreshAndRebuild() {
+        if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
+        resetOutput(FrameSyncState.DESYNCED);
+        notifyTransport(false);
+        return requestFullRefresh();
+    }
     public boolean requestDesktopResize(int w, int h) { return session.resize(w, h); }
     public boolean supportsRemoteResize() { return session.canResize(); }
     public boolean supportsDisplaySwitch() { return session.canSwitch(); }
     public boolean selectAppleDisplay(Long id) { return session.selectDisplay(id); }
     public List<RemoteDisplay> getRemoteDisplays() { return session.displays(); }
-    public void setTargetFps(int fps) { session.setTargetFps(fps); }
+    public void setTargetFps(int fps) { targetFps = fps; session.setTargetFps(fps); }
 
     private final class Subscription {
         final Observer observer;
         final ArrayDeque<Frame> frames = new ArrayDeque<>(4);
         boolean scheduled;
-        int width, height;
+        long lastLog, generation = -1;
+        int storedPixels;
 
         Subscription(Observer observer) { this.observer = observer; }
 
-        synchronized void enqueue(long sequence, int w, int h, List<FrameRegion> regions, int[] framebuffer) {
-            if (output != this) return;
-            if (regions == null || w != width || h != height || frames.size() >= 4) {
+        synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
+                                  List<FrameRegion> regions, int[] framebuffer) {
+            if (output != this || current != origin || gen != origin.generation) return;
+            int dirty = regions == null ? framebuffer.length
+                    : regions.stream().mapToInt(region -> region.argb.length).sum();
+            boolean overloaded = frames.size() >= 4 || storedPixels + dirty > framebuffer.length;
+            if (regions == null || generation != gen || overloaded) {
+                if (generation == gen && overloaded && !frames.isEmpty()) origin.metrics.collapsed();
                 frames.clear();
                 FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
                 int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
                         ? only.argb : framebuffer.clone();
-                frames.add(new Frame(sequence, w, h, seed, null));
+                frames.add(new Frame(origin.epoch, gen, sequence, w, h, seed, null,
+                        clock.getAsLong(), seed.length));
+                storedPixels = seed.length;
             } else {
-                frames.add(new Frame(sequence, w, h, null, regions));
+                frames.add(new Frame(origin.epoch, gen, sequence, w, h, null, regions,
+                        clock.getAsLong(), dirty));
+                storedPixels += dirty;
             }
-            width = w;
-            height = h;
+            generation = gen;
+            recordDepth(origin);
             if (!scheduled) {
                 scheduled = true;
-                ui.execute(this::drain);
+                ui.execute(() -> drain(origin));
             }
         }
 
-        private void drain() {
+        private void recordDepth(Events origin) {
+            Frame first = frames.peekFirst();
+            origin.metrics.renderQueue(frames.size(), first == null ? 0 : first.queuedAt);
+        }
+
+        private void drain(Events origin) {
             for (int i = 0; i < 2; i++) {
                 Frame frame;
                 synchronized (this) {
-                    if (output != this) return;
+                    if (output != this || current != origin) return;
                     frame = frames.poll();
                     if (frame == null) {
                         scheduled = false;
                         return;
                     }
+                    storedPixels -= frame.storedPixels;
+                    recordDepth(origin);
                 }
-                observer.onFrame(frame);
+                if (acceptsFrame(frame)) observer.onFrame(frame);
             }
-            ui.execute(this::drain);
+            ui.execute(() -> drain(origin));
         }
     }
 
     private final class Events implements DesktopEvents {
-        private int cursorX, cursorY;
-        private boolean cursorPending;
-        private long periodStart = System.nanoTime(), waitMs, decodeMs;
-        private long frameSequence;
-        private int frames;
-        private BusinessException error;
+        final long epoch;
+        final SessionMetrics metrics = new SessionMetrics(clock);
+        volatile long generation;
+        int cursorX, cursorY;
+        boolean cursorPending, manualReconnect;
+        long fallbackSequence;
+        BusinessException error;
+
+        Events(long epoch) { this.epoch = epoch; }
+
+        @Override public SessionMetrics metrics() { return metrics; }
 
         @Override public void onTcpConnected(EndpointFamily family) {
             ui.execute(() -> {
@@ -286,11 +623,23 @@ public final class SessionService {
             });
         }
 
+        @Override public void onNegotiated(AuthMode mode, boolean fast, boolean push) {
+            ui.execute(() -> {
+                if (current != this) return;
+                effectiveAuth = mode;
+                credentials = new ConnectionCredentials(mode, credentials.username, credentials.password);
+                fastColor = fast;
+                serverPush = push;
+            });
+        }
+
         @Override public void onConnected(String name, int width, int height) {
             ui.execute(() -> {
                 if (current != this) return;
                 session.connected();
-                connectedAt = System.currentTimeMillis();
+                authenticated = true;
+                failure = null;
+                if (connectedAt == 0) connectedAt = System.currentTimeMillis();
                 desktop = name;
                 publish(State.CONNECTED);
             });
@@ -298,34 +647,33 @@ public final class SessionService {
 
         @Override public boolean usesFrameRegions() { return current == this && output != null; }
 
-        @Override public void onFrame(int w, int h, int[] pixels) {
-            onFrameRegions(w, h, null, pixels);
+        @Override public void onFrameGeneration(long next) {
+            generation = next;
+            ui.execute(() -> {
+                if (current != this || generation != next || appliedGeneration == next) return;
+                waitingForFrame(FrameSyncState.WAITING_SEED);
+                notifyTransport(false);
+            });
         }
+
+        @Override public void onFrame(int w, int h, int[] pixels) { onFrameRegions(w, h, null, pixels); }
 
         @Override public void onFrameRegions(int w, int h, List<FrameRegion> regions, int[] pixels) {
-            if (current != this) return;
-            long sequence = ++frameSequence;
-            Subscription target = output;
-            if (target == null) return;
-            target.enqueue(sequence, w, h, regions, pixels);
-            frames++;
-            long now = System.nanoTime();
-            if (now - periodStart >= 2_000_000_000L) {
-                float fps = frames * 1_000_000_000f / (now - periodStart);
-                long wait = waitMs, decode = decodeMs;
-                ui.execute(() -> {
-                    if (current == this && output == target)
-                        target.observer.onPerformance(fps, wait, decode);
-                });
-                log.accept(LogLevel.DEBUG, "Frame decoded=" + sequence + " wait=" + wait + "ms decode=" + decode + "ms");
-                frames = 0;
-                periodStart = now;
-            }
+            onValidatedFrame(generation, ++fallbackSequence, w, h, regions, pixels);
         }
 
-        @Override public void onFrameTiming(long wait, long decode, int count) {
-            waitMs = wait;
-            decodeMs = decode;
+        @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
+                                               List<FrameRegion> regions, int[] pixels) {
+            Subscription target = output;
+            if (current == this && target != null) target.enqueue(this, gen, sequence, w, h, regions, pixels);
+        }
+
+        @Override public void onHealthChanged(ConnectionHealth next) {
+            ui.execute(() -> {
+                if (current != this) return;
+                health = next;
+                notifyTransport(false);
+            });
         }
 
         @Override public void onFrameRefreshState(FrameRefreshState next) {
@@ -357,16 +705,7 @@ public final class SessionService {
         }
 
         @Override public void onError(BusinessException problem) { error = problem; }
-        @Override public void onDisconnected() {
-            ui.execute(() -> {
-                if (current != this) return;
-                current = null;
-                session.end();
-                resetOutput();
-                if (error == null) publish(State.DISCONNECTED);
-                else fail(error);
-            });
-        }
+        @Override public void onDisconnected() { } // The reader wrapper publishes termination after runBlocking returns.
         @Override public void onDiagnostic(LogLevel level, String message) { log.accept(level, message); }
     }
 }
