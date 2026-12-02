@@ -8,8 +8,8 @@ import io.github.externalvnc.service.SessionService.Frame;
 /** Main-thread image shared by the Pad and its optional Presentation. */
 final class DesktopImage {
     Bitmap bitmap;
-    String message;
-    long frameSequence;
+    String message, overlay;
+    long frameEpoch, frameGeneration, frameSequence;
     boolean frameStalled;
     boolean rebuildOnNextSeed;
     int scaleMode, cropX, cropY, cropWidth, cropHeight, cursorX, cursorY;
@@ -33,6 +33,8 @@ final class DesktopImage {
             for (FrameRegion region : frame.regions)
                 bitmap.setPixels(region.argb, 0, region.width, region.x, region.y, region.width, region.height);
         }
+        frameEpoch = frame.epoch;
+        frameGeneration = frame.generation;
         frameSequence = frame.sequence;
         message = null;
     }

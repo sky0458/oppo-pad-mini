@@ -5,7 +5,6 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 
 import com.google.android.material.button.MaterialButton;
-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.slider.LabelFormatter;
 import com.google.android.material.slider.Slider;
@@ -14,15 +13,15 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.common.QualitySettings;
 
 final class SettingsPanel extends ScrollView {
-    private static final int[] FPS_VALUES = {30, 60, 90};
     private final LinearLayout settings;
     private final Consumer<ViewerSettings> onChanged;
-    private final MaterialSwitch fastColor, directTouch, immersiveMouse;
+    private final MaterialSwitch directTouch, immersiveMouse;
     private final Slider mouseSpeed, mouseWheelSpeed, touchScrollSpeed, cursorScale, buttonOpacity;
     private final MaterialButton accessibilityButton;
-    private int fps;
+    private QualitySettings quality;
 
     SettingsPanel(Context context, ViewerSettings initial, Consumer<ViewerSettings> changed,
                   Runnable accessibility, Runnable externalTest, Runnable feedback) {
@@ -33,21 +32,13 @@ final class SettingsPanel extends ScrollView {
         settings.setPadding(padding, 0, padding, padding);
         addView(settings, new LayoutParams(-1, -2));
 
+        quality = initial.quality;
+        section(R.string.quality_title);
+        settings.addView(new QualityControls(context, quality, value -> {
+            quality = value;
+            publish();
+        }));
         section(R.string.settings_display);
-        fps = initial.targetFps;
-        MaterialButton fpsButton = action(R.string.settings_fps);
-        updateFpsLabel(fpsButton);
-        fpsButton.setOnClickListener(view -> new MaterialAlertDialogBuilder(context)
-                .setTitle(R.string.settings_fps)
-                .setSingleChoiceItems(new String[]{"30 FPS", "60 FPS", "90 FPS"},
-                        fps == 90 ? 2 : fps == 60 ? 1 : 0, (dialog, index) -> {
-                            fps = FPS_VALUES[index];
-                            updateFpsLabel(fpsButton);
-                            publish();
-                            dialog.dismiss();
-                        })
-                .setNegativeButton(android.R.string.cancel, null).show());
-        fastColor = toggle(R.string.settings_16bit, initial.fastColor);
         buttonOpacity = slider(R.string.settings_button_opacity, Math.round(initial.buttonOpacity * 100),
                 Math.round(ViewerSettings.MIN_BUTTON_OPACITY * 100), 100, this::percent);
         buttonOpacity.setStepSize(1f);
@@ -71,11 +62,6 @@ final class SettingsPanel extends ScrollView {
 
     void setAccessibilityStatus(boolean enabled) {
         accessibilityButton.setText(enabled ? R.string.settings_accessibility_on : R.string.settings_accessibility_off);
-    }
-
-    private void updateFpsLabel(MaterialButton button) {
-        button.setText(getContext().getText(R.string.settings_fps) + " · "
-                + getContext().getString(R.string.settings_fps_value, fps));
     }
 
     private void section(int title) {
@@ -136,7 +122,7 @@ final class SettingsPanel extends ScrollView {
 
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
-                fastColor.isChecked(), fps, cursorScale.getValue(), mouseSpeed.getValue(),
+                quality, cursorScale.getValue(), mouseSpeed.getValue(),
                 mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f));
     }
 }

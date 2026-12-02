@@ -322,7 +322,7 @@ public class ConnectionsActivity extends AppCompatActivity {
     private void showAttempt(SessionService.Status status) {
         if (!resumed || isFinishing() || pendingAttempt == 0 || pendingAttempt != status.id()) return;
         switch (status.state()) {
-            case CONNECTING -> {
+            case CONNECTING, RECONNECT_WAIT, RECONNECTING -> {
                 if (connectionDialog == null || !connectionDialog.isShowing()) showProgress(status);
             }
             case CONNECTED -> {
@@ -380,7 +380,8 @@ public class ConnectionsActivity extends AppCompatActivity {
                 switch (error.code()) {
                     case TAILNET_VPN_UNAVAILABLE, TAILNET_ROUTE_UNAVAILABLE ->
                             builder.setPositiveButton(R.string.open_tailscale, (d, which) -> openTailscale());
-                    case CONNECTION_FAILED, TAILNET_DNS_FAILED, TAILNET_TCP_FAILED ->
+                    case CONNECTION_FAILED, TAILNET_DNS_FAILED, TAILNET_TCP_FAILED, TRANSPORT_STALLED,
+                            INPUT_BACKLOG, RECONNECT_EXHAUSTED ->
                             builder.setPositiveButton(R.string.connection_retry, (d, which) -> connect(profile.id, null));
                     default -> { }
                 }

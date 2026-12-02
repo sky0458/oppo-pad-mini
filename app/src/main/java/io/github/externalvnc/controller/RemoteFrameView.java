@@ -21,7 +21,7 @@ final class RemoteFrameView extends View {
     private final LongConsumer drawn;
     private Bitmap failedImage;
     private boolean diagnosticPattern;
-    private long lastDrawnFrame;
+    private long lastDrawnEpoch, lastDrawnGeneration, lastDrawnFrame;
 
     RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors, LongConsumer drawn) {
         super(context);
@@ -71,15 +71,18 @@ final class RemoteFrameView extends View {
                 });
             }
             if (!drawFailed()) {
-                if (lastDrawnFrame != image.frameSequence) {
+                if (lastDrawnFrame != image.frameSequence || lastDrawnEpoch != image.frameEpoch
+                        || lastDrawnGeneration != image.frameGeneration) {
+                    lastDrawnEpoch = image.frameEpoch;
+                    lastDrawnGeneration = image.frameGeneration;
                     lastDrawnFrame = image.frameSequence;
                     drawn.accept(lastDrawnFrame);
                 }
-                if (image.frameStalled) drawStallMessage(canvas);
+                if (image.overlay != null || image.frameStalled) drawStallMessage(canvas);
                 return;
             }
         }
-        if (image.frameStalled && !drawFailed()) {
+        if ((image.overlay != null || image.frameStalled) && !drawFailed()) {
             drawStallMessage(canvas);
             return;
         }
@@ -92,10 +95,15 @@ final class RemoteFrameView extends View {
     }
 
     private void drawStallMessage(Canvas canvas) {
-        String message = getResources().getString(R.string.session_frame_stalled);
+        String message = image.overlay == null ? getResources().getString(R.string.session_frame_stalled) : image.overlay;
         int margin = Ui.dp(getContext(), 12);
         int padding = Ui.dp(getContext(), 10);
         paint.setTextSize(Ui.dp(getContext(), 14));
+        if (getWidth() > 0) {
+            message = android.text.TextUtils.ellipsize(message, new android.text.TextPaint(paint),
+                    Math.max(0, getWidth() - 2f * (padding + margin)),
+                    android.text.TextUtils.TruncateAt.END).toString();
+        }
         paint.setColor(0xdd101820);
         canvas.drawRoundRect(margin, margin, margin + 2f * padding + paint.measureText(message),
                 margin + Ui.dp(getContext(), 36), padding, padding, paint);

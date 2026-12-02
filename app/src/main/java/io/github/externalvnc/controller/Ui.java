@@ -81,6 +81,9 @@ final class Ui {
             case AUTH_REJECTED -> R.string.error_auth_rejected;
             case SESSION_BUSY -> R.string.error_session_busy;
             case CONNECTION_FAILED -> R.string.error_connection_failed;
+            case TRANSPORT_STALLED -> R.string.session_frame_stalled;
+            case INPUT_BACKLOG -> R.string.error_input_backlog;
+            case RECONNECT_EXHAUSTED -> R.string.error_reconnect_exhausted;
             case TAILNET_ADDRESS_INVALID -> R.string.error_tailnet_address;
             case TAILNET_VPN_UNAVAILABLE -> R.string.error_tailnet_vpn;
             case TAILNET_DNS_FAILED -> R.string.error_tailnet_dns;

@@ -42,15 +42,16 @@ import io.github.externalvnc.domain.ViewerPreferences;
 
 /** Owns one logical session. Public commands and observer callbacks are serialized on the UI dispatcher. */
 public final class SessionService {
+    public static final int MAX_RETRIES = ReconnectBudget.MAX_ATTEMPTS;
     public enum State { IDLE, CONNECTING, CONNECTED, RECONNECT_WAIT, RECONNECTING, DISCONNECTED, FAILED }
 
     public record Status(long id, String profileId, State state, long connectedAt,
                          BusinessException failure) { }
 
     public record TransportStatus(long epoch, FrameSyncState sync, ConnectionHealth health,
-                                  boolean serverPush, boolean fastColor, int targetFps,
+                                  boolean serverPush, boolean fastColor, int targetFps, boolean awaitingRefresh,
                                   int retryAttempt, int retrySeconds, SessionMetrics.Sample sample,
-                                  Stage qualityStage, Reason lastAdjustment, int previousFps,
+                                  boolean degraded, Reason lastAdjustment, int previousFps,
                                   TransportProgress progress) { }
 
     public interface Observer {
@@ -119,7 +120,7 @@ public final class SessionService {
     private volatile Events current;
     private volatile Subscription output;
     private State state = State.IDLE;
-    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, autoReconnect = true;
+    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, expectDraws, autoReconnect = true;
     private String profileId, desktop;
     private long id, epoch, connectedAt, synchronizedAt, retryAt, retryToken;
     private long appliedGeneration = -1, appliedSequence, drawnSequence, lastDraw;
@@ -385,7 +386,7 @@ public final class SessionService {
         }
         if (state == State.CONNECTED && output != null && current != null) {
             SessionMetrics.Sample recent = current.metrics.snapshot(true);
-            if (sync == FrameSyncState.SYNCED && appliedSequence > drawnSequence
+            if (expectDraws && sync == FrameSyncState.SYNCED && appliedSequence > drawnSequence
                     && now - lastDraw >= 3 * SECOND && recent.received() >= 3
                     && recoverFrame()) output.observer.onRenderRecovery();
         }
@@ -397,8 +398,9 @@ public final class SessionService {
     public TransportStatus transportStatus() {
         int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
         return new TransportStatus(epoch, sync, health, serverPush, fastColor, targetFps,
+                frameRefreshState == FrameRefreshState.REFRESHING,
                 budget.attempts(), seconds, current == null ? null : current.metrics.snapshot(false),
-                qualityStage, lastAdjustment, previousFps, current == null ? null : current.progress);
+                qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, current == null ? null : current.progress);
     }
 
     private void notifyTransport(boolean periodic) {
@@ -591,6 +593,7 @@ public final class SessionService {
                 && appliedGeneration == current.generation && session.acceptsInput();
     }
     public void focus(boolean value) { session.focus(value); }
+    public void expectDraws(boolean value) { expectDraws = value; }
     public boolean recoverFrame() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
         long now = clock.getAsLong();
@@ -775,6 +778,7 @@ public final class SessionService {
                 if (current != this || state != State.CONNECTED) return;
                 frameRefreshState = next;
                 if (output != null) output.observer.onFrameRefreshState(next);
+                notifyTransport(false);
             });
         }
 

@@ -34,6 +34,7 @@ import com.google.android.material.floatingactionbutton.FloatingActionButton;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.app.AppLog;
@@ -41,6 +42,10 @@ import io.github.externalvnc.app.VncApplication;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.FrameRefreshState;
+import io.github.externalvnc.common.FrameSyncState;
+import io.github.externalvnc.common.ConnectionHealth;
+import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.ViewerSettings;
@@ -75,8 +80,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private SessionService sessions;
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
-    private boolean directTouch, resumed, restoring, recoveringFrame;
-    private long nextFrameDrawMs, lastDrawLogMs;
+    private boolean directTouch, resumed, restoring, serverPush;
+    private long lastFrameDrawMs, lastDrawLogMs, activeEpoch;
+    private boolean restoreRemoteSelection, selectedAppleDisplay;
+    private Long remoteDisplayId;
     private boolean frameDrawPosted;
     private final Runnable drawFrame = this::drawLatestFrame;
 
@@ -92,7 +99,9 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private AppLog diagnostics;
     private TextView statusLabel;
     private Button scaleButton, captureButton;
-    private Button fpsButton;
+    private Button fpsButton, refreshButton, retryButton, statsButton;
+    private TextView advancedStats, endpoint;
+    private boolean expandedStats;
     private Button remoteDisplaysButton;
     private TextView fpsStatus;
     private TouchpadView touchpad;
@@ -130,10 +139,16 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 && savedInstanceState.getLong("session") == sessionId;
         if (restoring) {
             directTouch = savedInstanceState.getBoolean("directTouch", directTouch);
-            targetFps = savedInstanceState.getInt("targetFps", targetFps);
             immersiveMouse = savedInstanceState.getBoolean("immersiveMouse", immersiveMouse);
             initialRemoteDisplay = InitialRemoteDisplay.valueOf(
                     savedInstanceState.getString(INITIAL_REMOTE_DISPLAY, InitialRemoteDisplay.WAITING.name()));
+        }
+        if (restoring) {
+            selectedAppleDisplay = savedInstanceState.getBoolean("appleDisplaySelected");
+            if (savedInstanceState.containsKey("appleDisplayId"))
+                remoteDisplayId = savedInstanceState.getLong("appleDisplayId");
+            activeEpoch = savedInstanceState.getLong("transportEpoch");
+            restoreRemoteSelection = savedInstanceState.getBoolean("restoreRemoteSelection");
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         displayManager = (DisplayManager) getSystemService(DISPLAY_SERVICE);
@@ -176,7 +191,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private boolean hasCurrentSession() {
-        return sessionId != 0 && sessions.id() == sessionId && sessions.state() == SessionService.State.CONNECTED;
+        return sessionId != 0 && sessions.id() == sessionId && switch (sessions.state()) {
+            case CONNECTED, RECONNECT_WAIT, RECONNECTING -> true;
+            case FAILED -> sessions.canRetry();
+            default -> false;
+        };
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -192,7 +211,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         out.putBoolean("drawer", drawerOpen);
         out.putBoolean("keyboard", keyboardVisible);
         out.putBoolean("directTouch", directTouch);
-        out.putInt("targetFps", targetFps);
+        out.putLong("transportEpoch", activeEpoch);
+        out.putBoolean("restoreRemoteSelection", restoreRemoteSelection);
+        out.putBoolean("appleDisplaySelected", selectedAppleDisplay);
+        if (remoteDisplayId != null) out.putLong("appleDisplayId", remoteDisplayId);
         out.putBoolean("immersiveMouse", immersiveMouse);
     }
 
@@ -306,12 +328,35 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         statusLabel = label("", 14);
         statusLabel.setTextColor(Ui.color(this, com.google.android.material.R.attr.colorOnSurfaceVariant));
         layout.addView(statusLabel);
-        if (!diagnosticMode && sessions.endpointFamily() != null) {
-            TextView endpoint = label(getString(R.string.session_endpoint,
-                    getString(Ui.connectionLabel(sessions.connectionMode())),
-                    getString(Ui.endpointLabel(sessions.endpointFamily()))), 14);
+        if (!diagnosticMode) {
+            endpoint = label("", 14);
             endpoint.setTextColor(statusLabel.getCurrentTextColor());
             layout.addView(endpoint);
+
+            section(layout, R.string.quality_title);
+            fpsButton = button(row(layout), getString(R.string.quality_title), 1);
+            fpsButton.setOnClickListener(view -> showQualitySettings());
+            fpsStatus = label("", 14);
+            layout.addView(fpsStatus);
+            LinearLayout actions = row(layout);
+            refreshButton = button(actions, getString(R.string.session_redraw), 1);
+            refreshButton.setOnClickListener(view -> {
+                prepareImageRecovery();
+                if (!sessions.refreshAndRebuild()) status(getString(R.string.session_disconnected));
+            });
+            retryButton = button(actions, getString(R.string.session_retry_now), 1);
+            retryButton.setOnClickListener(view -> sessions.retryNow());
+            statsButton = button(row(layout), getString(R.string.quality_show_diagnostics), 1);
+            advancedStats = label("", 13);
+            advancedStats.setVisibility(View.GONE);
+            statsButton.setOnClickListener(view -> {
+                expandedStats = !expandedStats;
+                advancedStats.setVisibility(expandedStats ? View.VISIBLE : View.GONE);
+                statsButton.setText(expandedStats ? R.string.quality_hide_diagnostics
+                        : R.string.quality_show_diagnostics);
+                if (expandedStats) onTransportStatus(sessions.transportStatus());
+            });
+            layout.addView(advancedStats);
         }
 
         section(layout, R.string.local_display);
@@ -344,13 +389,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             LinearLayout imageRow = row(layout);
             scaleButton = button(imageRow, getResources().getStringArray(R.array.scale_modes)[0], 1);
             scaleButton.setOnClickListener(view -> setScaleMode((scaleMode + 1) % 3));
-            Button redraw = button(imageRow, getString(R.string.session_redraw), 1);
-            redraw.setOnClickListener(view -> recoverImage());
-            LinearLayout performance = row(layout);
-            fpsButton = button(performance, fpsLabel(), 1);
-            fpsButton.setOnClickListener(view -> showFpsSettings());
-            fpsStatus = label(getString(R.string.fps_idle), 13);
-            performance.addView(fpsStatus, new LinearLayout.LayoutParams(0, -2, 1));
             section(layout, R.string.session_input_section);
         }
 
@@ -390,20 +428,14 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         layout.addView(heading);
     }
 
-    private String fpsLabel() { return getString(R.string.settings_fps_value, targetFps); }
-
-    private void showFpsSettings() {
-        int[] rates = {30, 60, 90};
-        new MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.settings_fps)
-                .setSingleChoiceItems(new String[]{"30 FPS", "60 FPS", "90 FPS"},
-                        targetFps == 90 ? 2 : targetFps == 60 ? 1 : 0, (dialog, index) -> {
-                            targetFps = rates[index];
-                            sessions.setTargetFps(targetFps);
-                            fpsButton.setText(fpsLabel());
-                            dialog.dismiss();
-                        })
-                .setNegativeButton(android.R.string.cancel, null).show();
+    private void showQualitySettings() {
+        ScrollView scroll = new ScrollView(this);
+        QualityControls controls = new QualityControls(this, sessions.viewerSettings().quality, sessions::changeQuality);
+        int padding = dp(20);
+        controls.setPadding(padding, dp(6), padding, dp(12));
+        scroll.addView(controls);
+        new MaterialAlertDialogBuilder(this).setTitle(R.string.quality_title).setView(scroll)
+                .setPositiveButton(android.R.string.ok, null).show();
     }
 
     private void togglePattern() {
@@ -412,6 +444,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (!selectOutput(target)) return;
         boolean show = !activeOutput().frame.showsPattern();
         activeOutput().frame.setPattern(show);
+        updateInputFocus();
         updateOutput();
         status(getString(show ? R.string.hdmi_pattern : R.string.external_test_help));
     }
@@ -547,6 +580,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private boolean requestRemoteDisplay(Long id) {
         cancelInput();
         if (!sessions.selectAppleDisplay(id)) return false;
+        selectedAppleDisplay = true;
+        remoteDisplayId = id;
         setRemoteViewport(0, 0, 0, 0);
         return true;
     }
@@ -574,9 +609,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void updateInputFocus() {
-        if (sessions != null && sessions.attachedTo(this))
+        if (sessions != null && sessions.attachedTo(this)) {
+            sessions.expectDraws(resumed && !activeOutput().frame.showsPattern());
             sessions.focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
                     && !activeOutput().frame.drawFailed());
+        }
     }
 
     private void requestImmersiveCapture() {
@@ -605,6 +642,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override protected void onPause() {
         resumed = false;
+        sessions.expectDraws(false);
         cancelInput();
         updateInputFocus();
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
@@ -871,6 +909,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (presentation != null) returnToPad();
         openDrawer();
         reportFailure("RENDER", error);
+        prepareImageRecovery();
+        sessions.recoverFrame();
     }
 
     private void returnToPad() {
@@ -945,6 +985,9 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override public void onState(SessionService.State state) {
         if (state == SessionService.State.CONNECTED && hasCurrentSession()) {
+            long nextEpoch = sessions.transportStatus().epoch();
+            if (activeEpoch != 0 && nextEpoch != activeEpoch) restoreRemoteSelection = selectedAppleDisplay;
+            activeEpoch = nextEpoch;
             image.message = getString(restoring ? R.string.session_recovering : R.string.session_waiting);
             activeOutput().redraw();
             onDisplaysChanged();
@@ -954,56 +997,68 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             return;
         }
         cancelInput();
+        if (hasCurrentSession()) {
+            updateInputFocus();
+            return;
+        }
         hideOnscreenKeyboard();
+        image.bitmap = null;
         if (state == SessionService.State.FAILED && sessions.id() == sessionId)
             setResult(RESULT_CONNECTION_LOST, new Intent().putExtra(EXTRA_SESSION_ID, sessionId));
         finish();
     }
 
     @Override public void onFrame(SessionService.Frame frame) {
+        if (!sessions.acceptsFrame(frame)) return;
         boolean resized = image.bitmap == null || image.bitmap.getWidth() != frame.width
-                || image.bitmap.getHeight() != frame.height;
+                || image.bitmap.getHeight() != frame.height || image.frameEpoch != frame.epoch
+                || image.frameGeneration != frame.generation;
         if (resized) cancelInput();
+        long started = System.nanoTime();
         try {
             image.apply(frame);
-            recoveringFrame = false;
-            if (initialRemoteDisplay == InitialRemoteDisplay.WAITING) selectDefaultRemoteDisplay();
-            scheduleFrameDraw();
-            if (resized) updateInputFocus();
         } catch (RuntimeException error) {
-            image.bitmap = null;
-            image.message = getString(R.string.session_recovering);
-            activeOutput().redraw();
-            reportFailure("RENDER", new BusinessException(Code.RENDER_FAILED, error));
-            openDrawer();
-            if (!recoveringFrame) {
-                recoveringFrame = true;
-                recoverImage();
-            }
+            showDrawingFailure(new BusinessException(Code.RENDER_FAILED, error));
+            return;
         }
+        sessions.frameApplied(frame, System.nanoTime() - started);
+        if (resized && (image.cropWidth > 0 || image.cropHeight > 0)) {
+            var valid = image.viewport(frame.width, frame.height);
+            setRemoteViewport(valid.x, valid.y, valid.width, valid.height);
+        }
+        if (initialRemoteDisplay == InitialRemoteDisplay.WAITING) selectDefaultRemoteDisplay();
+        scheduleFrameDraw();
+        if (resized) updateInputFocus();
     }
 
-    private void recoverImage() {
+    @Override public void onRenderRecovery() {
+        prepareImageRecovery();
+        status(getString(R.string.session_local_recovery));
+    }
+
+    private void prepareImageRecovery() {
         image.rebuildOnNextSeed = true;
         lastDrawLogMs = 0;
         activeOutput().frame.retryDrawing();
-        if (!sessions.recoverFrame()) status(getString(R.string.session_disconnected));
     }
 
     private void scheduleFrameDraw() {
         if (frameDrawPosted) return;
-        if (SystemClock.uptimeMillis() >= nextFrameDrawMs) drawLatestFrame();
-        else frameDrawPosted = ui.postAtTime(drawFrame, nextFrameDrawMs);
+        long deadline = lastFrameDrawMs + (1000L + targetFps - 1) / targetFps;
+        if (!serverPush || SystemClock.uptimeMillis() >= deadline) drawLatestFrame();
+        else frameDrawPosted = ui.postAtTime(drawFrame, deadline);
     }
 
     private void drawLatestFrame() {
         frameDrawPosted = false;
         if (!hasCurrentSession() || !sessions.attachedTo(this)) return;
-        nextFrameDrawMs = SystemClock.uptimeMillis() + (1000L + targetFps - 1) / targetFps;
+        lastFrameDrawMs = SystemClock.uptimeMillis();
         activeOutput().redraw();
     }
 
     private void logDrawnFrame(long sequence) {
+        if (activeOutput().frame.lastDrawnFrame() != sequence) return;
+        sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence);
         if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
         long now = SystemClock.uptimeMillis();
         if (lastDrawLogMs != 0 && now - lastDrawLogMs < 2000) return;
@@ -1012,15 +1067,117 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onFrameRefreshState(FrameRefreshState state) {
-        if (state == FrameRefreshState.REFRESHING) return;
         boolean stalled = state == FrameRefreshState.STALLED;
         if (image.frameStalled == stalled) return;
         image.frameStalled = stalled;
-        lastDrawLogMs = 0;
-        DesktopOutput output = activeOutput();
-        diagnostics.log(LogLevel.DEBUG, "RENDER", "Frame refresh=" + state + " applied="
-                + image.frameSequence + " drawn=" + output.frame.lastDrawnFrame());
-        output.redraw();
+        updateOverlay(sessions.transportStatus());
+    }
+
+    private void updateOverlay(SessionService.TransportStatus info) {
+        String message = switch (sessions.state()) {
+            case RECONNECT_WAIT -> getString(R.string.session_retry_wait, info.retryAttempt() + 1,
+                    SessionService.MAX_RETRIES, info.retrySeconds());
+            case RECONNECTING -> getString(R.string.session_retry_running, info.retryAttempt(), SessionService.MAX_RETRIES);
+            case FAILED -> sessions.failure() == null ? null : getString(Ui.failureLabel(sessions.failure()));
+            case CONNECTED -> {
+                if (info.health() == ConnectionHealth.SLOW) yield getString(R.string.session_slow);
+                if (image.frameStalled) yield getString(R.string.session_frame_stalled);
+                if (info.sync() == FrameSyncState.DESYNCED) yield getString(R.string.session_local_recovery);
+                if (info.sync() == FrameSyncState.WAITING_SEED) yield getString(R.string.session_waiting);
+                if (info.awaitingRefresh()) yield getString(R.string.session_waiting_refresh);
+                yield null;
+            }
+            default -> null;
+        };
+        if (message != null && image.bitmap != null && (sessions.state() != SessionService.State.CONNECTED
+                || info.sync() != FrameSyncState.SYNCED)) {
+            message = getString(R.string.session_stale_overlay, message);
+        }
+        if (!Objects.equals(image.overlay, message)) {
+            image.overlay = message;
+            activeOutput().redraw();
+        }
+    }
+
+    @Override public void onTransportStatus(SessionService.TransportStatus info) {
+        if (diagnosticMode || fpsButton == null || !sessions.attachedTo(this)) return;
+        serverPush = info.serverPush();
+        if (targetFps != info.targetFps() && info.targetFps() > 0) {
+            targetFps = info.targetFps();
+            if (frameDrawPosted) {
+                ui.removeCallbacks(drawFrame);
+                frameDrawPosted = false;
+                scheduleFrameDraw();
+            }
+        }
+        refreshButton.setEnabled(sessions.state() == SessionService.State.CONNECTED);
+        retryButton.setEnabled(sessions.canRetry());
+        updateOverlay(info);
+        if (sessions.state() == SessionService.State.RECONNECT_WAIT || sessions.state() == SessionService.State.RECONNECTING
+                || sessions.state() == SessionService.State.FAILED) {
+            String message = image.overlay;
+            if (sessions.failure() != null && sessions.state() != SessionService.State.FAILED) {
+                if (message == null) message = "";
+                message = getString(R.string.session_retry_reason, message, getString(Ui.failureLabel(sessions.failure())));
+            }
+            status(message);
+        }
+        if (endpoint != null) endpoint.setText(sessions.endpointFamily() == null ? ""
+                : getString(R.string.session_endpoint, getString(Ui.connectionLabel(sessions.connectionMode())),
+                        getString(Ui.endpointLabel(sessions.endpointFamily()))));
+        QualitySettings configured = sessions.viewerSettings().quality;
+        fpsButton.setText(QualityControls.modeLabel(configured.mode()));
+        String policy = getString(configured.fixedFps() == 0 ? R.string.quality_cap_value
+                : R.string.quality_fixed_value, configured.fixedFps() == 0 ? configured.cap() : configured.fixedFps());
+        StringBuilder text = new StringBuilder(getString(serverPush ? R.string.quality_push_target
+                : R.string.quality_request_target, targetFps, policy));
+        SessionMetrics.Sample sample = info.sample();
+        text.append('\n').append(getString(R.string.quality_metrics_fps, number(sample == null ? -1 : sample.receiveFps()),
+                number(sample == null ? -1 : sample.applyFps()), number(sample == null ? -1 : sample.drawFps())));
+        text.append('\n').append(getString(R.string.quality_metrics_mbps, number(sample == null ? -1 : sample.rxMbps()),
+                number(sample == null ? -1 : sample.txMbps())));
+        if (image.bitmap != null || sessions.getFramebufferWidth() > 0) {
+            int width = sessions.getFramebufferWidth(), height = sessions.getFramebufferHeight();
+            if (image.bitmap != null && (width == 0 || height == 0)) {
+                width = image.bitmap.getWidth();
+                height = image.bitmap.getHeight();
+            }
+            text.append('\n').append(getString(R.string.quality_actual_format, width, height,
+                    getString(info.fastColor() ? R.string.quality_color_565 : R.string.quality_color_888)));
+        }
+        if (configured.fastColor() != info.fastColor()) text.append('\n').append(getText(R.string.quality_color_pending));
+        if (info.health() == ConnectionHealth.IDLE && info.sync() == FrameSyncState.SYNCED)
+            text.append('\n').append(getText(R.string.quality_idle));
+        if (info.degraded())
+            text.append('\n').append(getText(R.string.quality_degraded));
+        int reason = switch (info.lastAdjustment()) {
+            case NONE -> 0;
+            case USER_CHANGED -> R.string.quality_reason_user;
+            case INPUT_BACKLOG -> R.string.error_input_backlog;
+            case LOCAL_RENDER_PRESSURE -> R.string.quality_reason_render;
+            case RECEIVE_DECODE_PRESSURE -> R.string.quality_reason_decode;
+            case RECOVERY_PROBE -> R.string.quality_reason_probe;
+            case PROBE_REVERTED -> R.string.quality_reason_reverted;
+        };
+        if (reason != 0) text.append('\n').append(getString(R.string.quality_recent_change, getText(reason),
+                info.previousFps(), targetFps));
+        fpsStatus.setText(text);
+        if (expandedStats) {
+            advancedStats.setText(sample == null ? getString(R.string.quality_unknown)
+                    : getString(R.string.quality_diagnostics,
+                    latency(sample.firstByteP90Ms()), latency(sample.decodeP90Ms()), latency(sample.applyP90Ms()),
+                    sample.renderDepth(), sample.renderAgeMs(), sample.collapsedFrames(), sample.fullRequests(),
+                    sample.inputDepth(), sample.inputAgeMs(), latency(sample.inputWaitP95Ms()), latency(sample.sendP90Ms())));
+        }
+    }
+
+    private String number(float value) {
+        return value < 0 ? getString(R.string.quality_unknown)
+                : getString(R.string.quality_decimal, value);
+    }
+
+    private String latency(long value) {
+        return value < 0 ? getString(R.string.quality_unknown) : Long.toString(value);
     }
 
     @Override public void onCursor(int x, int y) {
@@ -1033,11 +1190,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         int count = sessions.getRemoteDisplays().size();
         remoteDisplaysButton.setText(count == 0 ? getString(R.string.remote_displays)
                 : getString(R.string.remote_display_count, count));
+        if (restoreRemoteSelection && count > 0 && sessions.supportsDisplaySwitch()) {
+            restoreRemoteSelection = false;
+            if (requestRemoteDisplay(remoteDisplayId)) return;
+            selectedAppleDisplay = false;
+            remoteDisplayId = null;
+            initialRemoteDisplay = InitialRemoteDisplay.WAITING;
+            status(getString(R.string.session_display_fallback));
+        }
         selectDefaultRemoteDisplay();
-    }
-
-    @Override public void onPerformance(float fps, long waitMs, long decodeMs) {
-        fpsStatus.setText(getString(R.string.frame_performance, fps, waitMs, decodeMs));
     }
 
     private void closePresentation() {
