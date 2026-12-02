@@ -25,6 +25,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -37,6 +39,14 @@ final class TcpDialer implements AutoCloseable {
 
     private static final int TIMEOUT_MS = 8000;
     private static final long STAGGER_NS = TimeUnit.MILLISECONDS.toNanos(250);
+    // Some platform DNS calls ignore interruption. The shared pool bounds leftover resolver work.
+    private static final ThreadPoolExecutor DNS = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(8), task -> {
+                Thread thread = new Thread(task, "vnc-dns");
+                thread.setDaemon(true);
+                return thread;
+            });
+    static { DNS.allowCoreThreadTimeOut(true); }
     private static final Result CANCELLED = new Result(null, null);
     private final NetworkAccess network;
     private final Set<Socket> sockets = new HashSet<>();
@@ -49,7 +59,7 @@ final class TcpDialer implements AutoCloseable {
 
     TcpDialer(NetworkAccess network) {
         this.network = network;
-        workers = network == null ? null : Executors.newCachedThreadPool(task -> {
+        workers = Executors.newFixedThreadPool(4, task -> {
             Thread thread = new Thread(task, "vnc-dial");
             thread.setDaemon(true);
             return thread;
@@ -57,11 +67,6 @@ final class TcpDialer implements AutoCloseable {
     }
 
     Socket connect(String host, int port) throws IOException {
-        if (network == null) {
-            Socket direct = track(new Socket());
-            direct.connect(new InetSocketAddress(host, port), TIMEOUT_MS);
-            return direct;
-        }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
         Socket winner = null;
         try {
@@ -80,7 +85,11 @@ final class TcpDialer implements AutoCloseable {
         Future<InetAddress[]> pending;
         synchronized (this) {
             if (stopped) throw new SocketException("Dial closed");
-            resolver = workers.submit(() -> network.resolve(host));
+            try {
+                resolver = DNS.submit(() -> network == null ? InetAddress.getAllByName(host) : network.resolve(host));
+            } catch (RejectedExecutionException busy) {
+                throw new BusinessException(dialFailure(), busy);
+            }
             pending = resolver;
         }
         try {
@@ -88,7 +97,7 @@ final class TcpDialer implements AutoCloseable {
         } catch (CancellationException cancelled) {
             throw new SocketException("Dial closed");
         } catch (TimeoutException timeout) {
-            Code code = TailnetAddresses.isMagicDnsName(host) ? Code.TAILNET_DNS_FAILED : Code.CONNECTION_FAILED;
+            Code code = network != null && TailnetAddresses.isMagicDnsName(host) ? Code.TAILNET_DNS_FAILED : Code.CONNECTION_FAILED;
             throw new BusinessException(code, timeout);
         } catch (ExecutionException failed) {
             Throwable cause = failed.getCause();
@@ -120,7 +129,7 @@ final class TcpDialer implements AutoCloseable {
         while (pending > 0 || next < addresses.size()) {
             long now = System.nanoTime();
             if (now >= deadline)
-                throw new BusinessException(Code.TAILNET_TCP_FAILED, new SocketTimeoutException("TCP dial timed out"));
+                throw new BusinessException(dialFailure(), new SocketTimeoutException("TCP dial timed out"));
             if (next < addresses.size() && now >= nextStart) {
                 start(addresses.get(next++), port, deadline);
                 pending++;
@@ -136,15 +145,17 @@ final class TcpDialer implements AutoCloseable {
             nextStart = System.nanoTime();
         }
         if (lastFailure instanceof RuntimeException runtime) throw runtime;
-        throw new BusinessException(Code.TAILNET_TCP_FAILED, lastFailure);
+        throw new BusinessException(dialFailure(), lastFailure);
     }
+
+    private Code dialFailure() { return network == null ? Code.CONNECTION_FAILED : Code.TAILNET_TCP_FAILED; }
 
     private synchronized void start(InetAddress address, int port, long deadline) throws SocketException {
         if (stopped) throw new SocketException("Dial closed");
         workers.execute(() -> {
             Socket socket = null;
             try {
-                socket = track(network.openSocket(address));
+                socket = track(network == null ? new Socket() : network.openSocket(address));
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) throw new SocketTimeoutException("TCP dial timed out");
                 int timeout = Math.max(1, (int) TimeUnit.NANOSECONDS.toMillis(remaining));
@@ -172,13 +183,17 @@ final class TcpDialer implements AutoCloseable {
 
     private synchronized void stop(Socket keep) {
         stopped = true;
-        if (resolver != null) resolver.cancel(true);
+        if (resolver != null) {
+            resolver.cancel(true);
+            DNS.remove((Runnable) resolver);
+            resolver = null;
+        }
         for (Socket socket : sockets) {
             if (socket != keep) closeSocket(socket);
         }
         sockets.clear();
         if (keep != null && !keep.isClosed()) sockets.add(keep);
-        if (workers != null) workers.shutdownNow();
+        workers.shutdownNow();
     }
 
     @Override public synchronized void close() {

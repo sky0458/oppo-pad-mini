@@ -28,6 +28,7 @@ public interface DesktopEvents {
     default void onRemoteDisplaysChanged(List<RemoteDisplay> screens, boolean canSwitch) { }
     /** Network wait and framebuffer read/decode time, in milliseconds. */
     default void onFrameTiming(long serverWaitMs, long readDecodeMs, int updateRects) { }
+    default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
     void onError(BusinessException error);
     void onDisconnected();

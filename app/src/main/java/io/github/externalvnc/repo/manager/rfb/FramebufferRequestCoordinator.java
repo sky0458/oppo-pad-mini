@@ -25,7 +25,7 @@ final class FramebufferRequestCoordinator {
     private boolean sentOrdinary, sentUser, sentProbe, ambiguousNext;
     private int fps = FrameRate.DEFAULT;
 
-    record Request(RefreshReason reason) { }
+    record Request(RefreshReason reason, boolean healthProbe, boolean manual) { }
 
     FramebufferRequestCoordinator(ScheduledExecutorService timer, BooleanSupplier postWriter,
                                   LongSupplier clock) {
@@ -50,6 +50,10 @@ final class FramebufferRequestCoordinator {
         pending.add(reason);
         arm();
         return true;
+    }
+
+    synchronized void clearHealthIntent() {
+        if (pending.remove(HEALTH_PROBE)) arm();
     }
 
     synchronized void setFps(int target) {
@@ -84,32 +88,35 @@ final class FramebufferRequestCoordinator {
             arm();
             return null;
         }
+        boolean full = reason != INCREMENTAL && reason != APPLE_REARM;
+        boolean manual = full && pending.contains(USER_REFRESH);
+        boolean health = full && pending.contains(HEALTH_PROBE);
         if (reason == INCREMENTAL) {
             ordinary = true;
             sentOrdinary = false;
         } else if (reason != APPLE_REARM) {
             waitFull = true;
-            if (pending.contains(USER_REFRESH)) {
+            if (manual) {
                 sentUser = true;
                 lastUser = now;
             }
-            if (reason == HEALTH_PROBE || pending.contains(HEALTH_PROBE)) {
+            if (health) {
                 sentProbe = true;
                 lastProbe = now;
             }
             pending.clear();
         }
         pending.remove(reason);
-        return new Request(reason);
+        return new Request(reason, health, manual);
     }
 
     synchronized void sent(Request request, long flushedAt) {
         if (request.reason() == INCREMENTAL) {
             lastOrdinary = flushedAt;
             sentOrdinary = true;
-        } else if (request.reason() == HEALTH_PROBE) {
-            lastProbe = flushedAt;
         }
+        if (request.healthProbe()) lastProbe = flushedAt;
+        if (request.manual()) lastUser = flushedAt;
         arm();
     }
 

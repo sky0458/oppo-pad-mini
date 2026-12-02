@@ -84,12 +84,10 @@ final class OutboundScheduler {
         return InputResult.ACCEPTED;
     }
 
-    synchronized boolean stop() {
+    synchronized void stop() {
         stopped = true;
-        boolean pendingInput = queue.stream().anyMatch(Work::input);
         queue.clear();
         recordDepth();
-        return pendingInput;
     }
 
     private void drain() {
