@@ -7,6 +7,7 @@ import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 
@@ -36,8 +37,16 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                     value(values, "autoReconnect", defaults.quality.autoReconnect()));
         }
         EncodingMode encodingMode = option(values, "encodingMode", defaults.encodingMode);
+        TrafficControlPreferences defTc = defaults.trafficControl == null
+                ? TrafficControlPreferences.defaults() : defaults.trafficControl;
+        TrafficControlPreferences trafficControl = new TrafficControlPreferences(
+                value(values, "trafficAutoEncoding", defTc.autoEncoding()),
+                value(values, "trafficWeakNetSingleDisplay", defTc.weakNetSingleDisplay()),
+                value(values, "trafficSoftBudgetMbPerMin", (float) defTc.softBudgetMbPerMin()),
+                value(values, "trafficExperimentalApplePush", defTc.experimentalApplePushControl()),
+                value(values, "trafficExperimentalEncodingSwitch", defTc.experimentalRuntimeEncodingSwitch()));
         return new ViewerSettings(value(values, "directTouch", defaults.directTouch),
-                value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode,
+                value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode, trafficControl,
                 value(values, "cursorScale", defaults.cursorScale), value(values, "mouseSpeed", defaults.mouseSpeed),
                 value(values, "scrollSpeed", defaults.mouseWheelSpeed),
                 value(values, "touchScrollSpeed", defaults.touchScrollSpeed),
@@ -45,8 +54,15 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
     }
 
     @Override public void save(ViewerSettings settings) {
+        TrafficControlPreferences tc = settings.trafficControl == null
+                ? TrafficControlPreferences.defaults() : settings.trafficControl;
         saveQuality(prefs.edit(), settings.quality)
                 .putString("encodingMode", settings.encodingMode.name())
+                .putBoolean("trafficAutoEncoding", tc.autoEncoding())
+                .putBoolean("trafficWeakNetSingleDisplay", tc.weakNetSingleDisplay())
+                .putFloat("trafficSoftBudgetMbPerMin", (float) tc.softBudgetMbPerMin())
+                .putBoolean("trafficExperimentalApplePush", tc.experimentalApplePushControl())
+                .putBoolean("trafficExperimentalEncodingSwitch", tc.experimentalRuntimeEncodingSwitch())
                 .putBoolean("directTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
                 .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
                 .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)

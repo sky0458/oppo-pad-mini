@@ -19,6 +19,9 @@ public final class ViewerPreferences {
     private static ViewerSettings normalize(ViewerSettings value) {
         return new ViewerSettings(value.directTouch, value.immersiveMouse, value.quality,
                 value.encodingMode == null ? EncodingMode.AUTO : value.encodingMode,
+                value.trafficControl == null
+                        ? io.github.externalvnc.common.TrafficControlPreferences.defaults()
+                        : value.trafficControl,
                 bounded(value.cursorScale, .5f, 2f, DEFAULTS.cursorScale),
                 bounded(value.mouseSpeed, .5f, 4f, DEFAULTS.mouseSpeed),
                 bounded(value.mouseWheelSpeed, .5f, 5f, DEFAULTS.mouseWheelSpeed),

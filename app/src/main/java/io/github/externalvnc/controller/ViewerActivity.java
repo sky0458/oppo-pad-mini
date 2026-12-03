@@ -113,6 +113,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private TextView advancedStats, endpoint;
     private boolean expandedStats;
     private Button remoteDisplaysButton;
+    private Button restoreAllDisplaysButton;
     private TextView fpsStatus;
     private TouchpadView touchpad;
     private ExternalPresentation presentation;
@@ -396,6 +397,16 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             remoteDisplaysButton.setOnClickListener(view -> showRemoteDisplays());
             Button resolution = button(remote, getString(R.string.session_resolution), 1);
             resolution.setOnClickListener(view -> showResolutionOptions());
+            restoreAllDisplaysButton = button(row(layout), getString(R.string.display_restore_all), 1);
+            restoreAllDisplaysButton.setVisibility(View.GONE);
+            restoreAllDisplaysButton.setOnClickListener(view -> {
+                cancelInput();
+                if (sessions.restoreAllDisplays()) {
+                    selectedAppleDisplay = true;
+                    remoteDisplayId = null;
+                    setRemoteViewport(0, 0, 0, 0);
+                }
+            });
             LinearLayout imageRow = row(layout);
             scaleButton = button(imageRow, getResources().getStringArray(R.array.scale_modes)[0], 1);
             scaleButton.setOnClickListener(view -> setScaleMode((scaleMode + 1) % 3));
@@ -451,7 +462,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             sessions.retryNow();
         } : null;
         QualityControls controls = new QualityControls(this, currentSettings.quality, currentSettings.encodingMode,
-                sessions::changeQuality, sessions::changeEncodingMode, reconnectNow);
+                currentSettings.trafficControl,
+                sessions::changeQuality, sessions::changeEncodingMode, sessions::changeTrafficPreferences, reconnectNow);
         int padding = dp(20);
         controls.setPadding(padding, dp(6), padding, dp(12));
         scroll.addView(controls);
@@ -1257,11 +1269,52 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
         SessionMetrics.Sample sample = info.sample();
         io.github.externalvnc.common.TrafficEstimate traffic = info.traffic();
+        io.github.externalvnc.common.TrafficControlStatus tc = info.trafficControl();
+        if (restoreAllDisplaysButton != null) {
+            boolean showRestoreAll = tc != null && tc.displayScope().canRestoreAllDisplays();
+            restoreAllDisplaysButton.setVisibility(showRestoreAll ? View.VISIBLE : View.GONE);
+        }
         text.append('\n').append(getString(R.string.quality_metrics_fps, number(sample == null ? -1 : sample.receiveFps()),
                 number(sample == null ? -1 : sample.applyFps()), number(sample == null ? -1 : sample.drawFps())));
         text.append('\n').append(getString(R.string.quality_metrics_mbps, number(sample == null ? -1 : sample.rxMbps()),
                 number(sample == null ? -1 : sample.txMbps())));
         text.append('\n').append(getString(R.string.traffic_sidebar_estimate, formatTrafficPerMin(traffic)));
+
+        if (serverPush && tc != null) {
+            var push = tc.applePush();
+            if (push.verifying()) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_verifying));
+            } else if (push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.THROTTLED_PUSH) {
+                text.append('\n').append(getString(R.string.traffic_sidebar_apple_push_throttled, push.intervalMs()));
+            } else if (push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.REQUEST_PACED) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_request_paced));
+            } else {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_default));
+            }
+        }
+        if (tc != null) {
+            if (tc.state() == io.github.externalvnc.common.TrafficControlStatus.State.PAUSED_BY_RECOVERY) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_paused_recovery));
+            } else if (tc.pressure().isStressed()) {
+                text.append('\n').append(getString(R.string.traffic_sidebar_pressure,
+                        getString(pressureTypeLabel(tc.pressure().type())),
+                        getString(pressureLevelLabel(tc.pressure().level()))));
+            }
+            if (tc.softBudgetExceededUnreachable() && tc.softBudgetMbPerMin() > 0.0) {
+                text.append('\n').append(getString(R.string.traffic_sidebar_budget_unreachable,
+                        tc.softBudgetMbPerMin()));
+            }
+            var action = tc.lastAction();
+            if (action.isActionable() && action.kind() != io.github.externalvnc.common.TrafficAction.Kind.SOFT_BUDGET_UNREACHABLE) {
+                if (action.result() == io.github.externalvnc.common.TrafficAction.Result.VERIFYING) {
+                    text.append('\n').append(getText(R.string.traffic_sidebar_action_verifying));
+                } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.EFFECTIVE) {
+                    text.append('\n').append(getString(R.string.traffic_sidebar_action_effective, action.kind().name()));
+                } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.ROLLED_BACK) {
+                    text.append('\n').append(getString(R.string.traffic_sidebar_action_rolled_back, action.kind().name()));
+                }
+            }
+        }
 
         String ratioText = encStats == null || Double.isNaN(encStats.overallCompressionRatio())
                 ? getString(R.string.quality_unknown)
@@ -1336,6 +1389,43 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                         formatDecimalTrafficBytes(traffic.sessionRxBytes()),
                         formatDecimalTrafficBytes(traffic.sessionTxBytes()),
                         formatDecimalTrafficBytes(traffic.sessionTotalBytes())));
+            }
+            if (tc != null) {
+                var pr = tc.pressure();
+                var ds = tc.displayScope();
+                String areaReduction = ds.serverReducedArea()
+                        ? getString(R.string.encoding_percent_value, ds.areaReductionPercent())
+                        : "0%";
+                io.github.externalvnc.common.RectangleProgress.Snapshot rect =
+                        pipeline == null ? null : pipeline.rectangle();
+                String rectText;
+                if (rect != null && rect.active()) {
+                    String totalStr = rect.payloadTotalBytes() >= 0L
+                            ? formatDecimalTrafficBytes(rect.payloadTotalBytes())
+                            : getString(R.string.quality_unknown);
+                    String etaStr = rect.estimatedRemainingMs() >= 0L
+                            ? latency(rect.estimatedRemainingMs())
+                            : getString(R.string.quality_unknown);
+                    rectText = getString(R.string.traffic_diag_rect_active,
+                            EncodingCapabilities.encodingName(rect.encodingId()),
+                            rect.width(), rect.height(),
+                            formatDecimalTrafficBytes(rect.payloadConsumedBytes()),
+                            totalStr, etaStr);
+                } else {
+                    rectText = getString(R.string.traffic_diag_rect_idle);
+                }
+                diag.append("\n\n").append(getString(R.string.traffic_diag_control_header));
+                diag.append('\n').append(getString(R.string.traffic_diag_control_body,
+                        tc.state().name(),
+                        getString(pressureTypeLabel(pr.type())),
+                        getString(pressureLevelLabel(pr.level())),
+                        pr.primaryReason().name(),
+                        tc.applePush().mode().name(),
+                        ds.mode().name(),
+                        areaReduction,
+                        tc.lastAction().kind().name(),
+                        tc.lastAction().result().name(),
+                        rectText));
             }
             if (recovery != null || pipeline != null) {
                 FrameRecoveryStatus r = recovery == null ? FrameRecoveryStatus.initial() : recovery;
@@ -1417,6 +1507,28 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             }
             advancedStats.setText(diag);
         }
+    }
+
+    private int pressureTypeLabel(io.github.externalvnc.common.TrafficPressure.Type type) {
+        return switch (type) {
+            case NONE -> R.string.traffic_pressure_none;
+            case NETWORK_PRESSURE -> R.string.traffic_pressure_network;
+            case DECODER_PRESSURE -> R.string.traffic_pressure_decoder;
+            case RENDER_PRESSURE -> R.string.traffic_pressure_render;
+            case INPUT_PRESSURE -> R.string.traffic_pressure_input;
+            case MIXED_PRESSURE -> R.string.traffic_pressure_mixed;
+            case UNKNOWN -> R.string.traffic_pressure_unknown;
+        };
+    }
+
+    private int pressureLevelLabel(io.github.externalvnc.common.TrafficPressure.Level level) {
+        return switch (level) {
+            case NORMAL -> R.string.traffic_level_normal;
+            case LIGHT -> R.string.traffic_level_light;
+            case MODERATE -> R.string.traffic_level_moderate;
+            case SEVERE -> R.string.traffic_level_severe;
+            case CRITICAL -> R.string.traffic_level_critical;
+        };
     }
 
     private int frameHealthLabel(FrameHealthState state) {
