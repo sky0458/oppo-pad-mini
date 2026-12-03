@@ -73,9 +73,9 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 在「设置 → 输入」可分别调整双指滚动速度和鼠标滚轮速度。双指滚动默认 4×，可调 0.5×–8×，同时用于直接触控和触控板。
 
-## 传输质量与恢复
+## 传输质量、编码策略与恢复
 
-「设置 → 传输质量」配置下次连接。会话控制中也能修改模式、帧率上限和自动重连，立即应用并保存选择。
+「设置 → 传输质量」配置下次连接。会话控制中也能修改模式、帧率上限、编码策略和自动重连。模式、帧率上限和自动重连立即应用并保存；色彩和编码策略会保存到配置，并在下次新建会话生效（不会静默中断当前连接）。
 
 | 模式 | 初始 FPS | 自动调档范围 | 下次连接默认色深 |
 | --- | ---: | --- | --- |
@@ -86,11 +86,28 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 手动固定帧率支持 5、10、15、20、30、60、90 FPS。升级时保留旧版明确保存的 30、60 或 90 FPS 和色彩偏好。要启用自适应，选择「自动调节帧率」。色彩可跟随模式，也可手选。新设的色彩在下次新建会话时生效，自动重连沿用当前会话色彩。
 
+### 编码策略与实际观测
+
+「设置 → 传输质量 → 编码策略」和会话控制中可选择以下策略：
+
+| 编码策略 | 说明与默认行为 |
+| --- | --- |
+| 自动（推荐，默认） | 在真实 macOS 实机兼容性尚未完成前，默认等价于「兼容模式」（Zlib / CopyRect / Raw），确保与 v0.12.0 行为一致。 |
+| 兼容模式 | 仅通告 Zlib、CopyRect、Raw（及必要伪编码），禁用新增像素编码，便于对比与排障。 |
+| ZRLE 优先 | 优先通告标准 RFC 6143 ZRLE（16），适用于代码、终端、文本及标准 VNC 服务端；服务端不支持时可回退到 Zlib/Raw。 |
+| Apple Thousands 优先（实验性） | 仅在识别为 Apple 屏幕共享（`RFB 003.889`）时优先通告 ARD Thousands（1002，RGB555 + Zlib）及 ZRLE，对标准 VNC 不发送 Apple 私有编码 ID。 |
+
+- 会话内切换编码策略会保存偏好并提示「下次连接生效」，可点击「立即重连以应用编码策略」显式重建连接，不自动中断当前会话。
+- 客户端声明某种编码不代表服务端实际选用。会话侧栏单独展示「实际观测编码」（尚未收到像素矩形时显示「暂未观测」）。
+- 收到 ARD Thousands（1002）时，侧栏在保留基础协商 `PixelFormat` 的同时明确标注「RGB555（ARD Thousands）」，与 16 bpp RGB565、32 bpp RGB888 区分展示。
+- 若启用 ZRLE 或 ARD Thousands 后在首帧前发生解码错误，客户端会在当前逻辑会话内自动按 `Apple Thousands → ZRLE → 兼容模式` 分级降级重连（每级最多 1 次，共享重连预算），不改写用户已保存的偏好。认证失败不触发编码降级。
+- 侧栏可展开「编码详情与诊断」，查看总压缩比（不含 CopyRect）、解码 P95、各编码矩形数/字节占比/压缩比/解码耗时，以及 RFB 应用层累计收发量与平均/峰值带宽（非整机系统流量）。
+
 普通 VNC 使用增量请求，帧率目标控制请求频率。macOS 使用主动推送时，帧率目标控制本地绘制，推送频率由服务端决定。静止画面可以维持 0 FPS。会话控制分别显示接收、应用、绘制 FPS，以及实际传输量、远端尺寸和色深。远端分辨率调整需要服务端声明 `ExtendedDesktopSize`。使用 macOS 内置屏幕共享时，可在 Mac 系统设置调整分辨率。 [Apple 更新协议参考](https://github.com/peetinc/noVNC-ARD/blob/d699293635083c9e0c30c8f9480993865653772a/ard/ard-patch.js#L951)
 
 会话失去网络进展时，可点「刷新画面」发起完整刷新。静止桌面按需等待增量更新。有交互或同步异常时，客户端会检查协议和 Socket 进展，再决定是否探测或恢复。已登录的会话遇到可恢复故障时默认重连，最多 6 次、120 秒。重连期间保留已有窗口，旧画面会标记为过期，键鼠在完整新画面应用后恢复。会话控制可立即重连，也可取消并返回主页。首次连接失败和凭据失效会提示处理。
 
-会话侧栏可展开详细诊断。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查卡帧或重连时可临时切到 DEBUG，查看帧同步、质量调档、健康检测和输入队列。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
+会话侧栏可展开详细诊断。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查卡帧或重连时可临时切到 DEBUG，查看编码协商、实际观测编码、降级原因、帧同步、质量调档、健康检测和输入队列。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
 
 ## 构建与验证
 
@@ -100,17 +117,19 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖坐标换算、触摸、日志、认证和 IPv6 优先拨号。回环 RFB 服务端验证实际帧请求、输入顺序和断开时的释放报文，以及 IPv4 回退后的单次认证。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、输出切换和 Activity 重建。
+开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands）、像素格式与 CPIXEL、编码策略与降级、坐标换算、触摸、日志、认证和 IPv6 优先拨号。回环 RFB 服务端验证多编码协商、混合矩形帧、分包 TCP、resize、解码失败自动降级、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、编码诊断侧栏、输出切换和 Activity 重建。
 
-实机验收覆盖局域网、弱网、重连、横竖屏与 HDMI 热插拔。报告包含自动化验证、回环基准和 Pad/Mac 的实测步骤。 [v0.12.0 验证报告](docs/v0.12.0-validation.md)
+- 编码架构与协议设计： [v0.13.0 编码架构设计](docs/v0.13.0-encoding-design.md)
+- 回环回归与多分辨率编码基准： [v0.13.0 编码基准报告](docs/v0.13.0-benchmark.md)
+- 自动化覆盖与实机验收清单： [v0.13.0 验证报告](docs/v0.13.0-validation.md) · [v0.12.0 验证报告](docs/v0.12.0-validation.md)
 
 ### 测试包与覆盖安装
 
-用于在 Pad 上连续升级的文件叫 `external-vnc-test.apk`。可使用 Codex 交付的同名文件，或从 GitHub Actions 主分支构建的 `external-vnc-test-apk` 产物中解压获取。包名和签名一致时，打开新 APK 更新即可保留应用数据。`external-vnc-dev-debug-apk` 供开发和 PR 验证，签名由各构建环境生成。
+用于在 Pad 上连续升级的文件叫 `external-vnc-test.apk`。可使用交付的同名文件，或从 GitHub Actions 主分支构建的 `external-vnc-test-apk` 产物中解压获取。包名和签名一致时，打开新 APK 更新即可保留应用数据。`external-vnc-dev-debug-apk` 供开发和 PR 验证，签名由各构建环境生成。
 
 遇到签名冲突时先保留旧安装，检查旧包的证书指纹，并尽量找回对应密钥。原密钥无法找回时，切换到固定签名需要一次性卸载旧包，重新录入连接配置和密码。
 
-本地构建完成后，在装有 Android SDK Build Tools 35.0.0 的环境中运行下面的命令。密钥使用上次 Codex 测试包对应的 Android debug keystore，路径指向仓库外的受限文件。签名脚本在输出前校验证书指纹。
+本地构建完成后，在装有 Android SDK Build Tools 35.0.0 的环境中运行下面的命令。密钥使用固定测试包对应的 Android debug keystore，路径指向仓库外的受限文件。签名脚本在输出前校验证书指纹。
 
 ```sh
 export EXTERNALVNC_TEST_KEYSTORE=/path/to/private/debug.keystore
@@ -130,16 +149,16 @@ base64 < "$EXTERNALVNC_TEST_KEYSTORE" | tr -d '\r\n' | \
 
 ## 代码与后续阶段
 
-连接管理使用 Material 3。`ConnectionsActivity` 管理配置和设置，`ViewerActivity` 承载会话与输入。`ProfileService` 管理配置，`SessionService` 在开始连接时读取参数并维护运行状态。`domain/` 负责输入权限及配置规则。RFB Socket 和认证实现在 `repo/manager/rfb/`，配置及凭据实现在 `repo/database/`。覆盖安装沿用现有启动入口和无障碍组件标识。 [AGENTS.md](AGENTS.md)
+连接管理使用 Material 3。`ConnectionsActivity` 管理配置和设置，`ViewerActivity` 承载会话与输入。`ProfileService` 管理配置，`SessionService` 在开始连接时读取参数并维护运行状态。`domain/` 负责输入权限、编码降级状态及配置规则。RFB Socket、认证、像素解码器（`codec/`）和编码策略（`quality/`）实现在 `repo/manager/rfb/`，配置及凭据实现在 `repo/database/`。覆盖安装沿用现有启动入口和无障碍组件标识。 [AGENTS.md](AGENTS.md)
 
-当前支持局域网和 Tailscale 跨网连接、Pad 显示及可选外屏。后续阶段包括 30 FPS 实机流畅度优化及 ColorOS 外设快捷键覆盖。当前协议实现支持 RFB 3.3、3.7、3.8 和部分 Apple 扩展。TLS、VeNCrypt、Apple 认证类型 33/35/36，以及 Tight、ZRLE、H.264 编码仍待实现。
+当前支持局域网和 Tailscale 跨网连接、Pad 显示及可选外屏。当前协议实现支持 RFB 3.3、3.7、3.8 和部分 Apple 扩展，像素编码支持 Raw（0）、CopyRect（1）、Zlib（6）、ZRLE（16）和实验性 Apple ARD Thousands（1002）。真实 macOS Screen Sharing 对 ZRLE 与 ARD Thousands 的实际选用情况需通过实机验收确认。后续阶段包括 ARD MVS（1011）、动态画质/编码切换、实机弱网流畅度优化及 ColorOS 外设快捷键覆盖。TLS、VeNCrypt、Apple 认证类型 33/35/36，以及 Tight、ARD Gray16/Halftone、H.264 编码仍待实现。
 
 ## 开源依据与许可证
 
-- 标准 RFB 报文与 Apple DH 扩展。 [RFC 6143](https://www.rfc-editor.org/rfc/rfc6143) · [RFB 扩展规范](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst)
+- 标准 RFB 报文、ZRLE（§7.7.6）与 Apple DH 扩展。 [RFC 6143](https://www.rfc-editor.org/rfc/rfc6143) · [RFB 扩展规范](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst)
 - 会话、画面与输入职责划分。 [AVNC 架构说明](https://github.com/gujjwal00/avnc/blob/1e209d630d106d1901f6d8bec671da6c41c2f18a/app/src/main/java/com/gaurav/avnc/Architecture.kt)
 - Android Material 3 组件，采用 Apache-2.0 许可证。 [Material Components for Android](https://github.com/material-components/material-components-android)
-- Android 多屏窗口、移动端输入和 Apple 显示器扩展。 [Presentation](https://developer.android.com/reference/android/app/Presentation) · [DroidVM](https://github.com/Droid-VM/DroidVM) · [noVNC-ARD](https://github.com/peetinc/noVNC-ARD)
+- Android 多屏窗口、移动端输入和 Apple 显示器/ARD Thousands（1002）扩展。 [Presentation](https://developer.android.com/reference/android/app/Presentation) · [DroidVM](https://github.com/Droid-VM/DroidVM) · [noVNC-ARD (`d699293`)](https://github.com/peetinc/noVNC-ARD/tree/d699293635083c9e0c30c8f9480993865653772a)
 - 跨网连接参考 CrossDesk 和 MiniRTC 对连接建立、直连优先与中继回退的处理。Pad 端通过 Android VPN 使用独立安装的 Tailscale。 [CrossDesk](https://github.com/kunkundi/crossdesk/tree/57208a4504188303925b49df5c755a87143f752b) · [MiniRTC](https://github.com/kunkundi/minirtc/tree/3eff9f0f73) · [Tailscale](https://github.com/tailscale/tailscale)
 
-本仓库的 Java RFB 客户端独立实现，项目采用 MIT 许可证。 [LICENSE](LICENSE)
+本仓库整体采用 MIT 许可证（[LICENSE](LICENSE)）；其中依据 `noVNC-ARD`（`d699293635083c9e0c30c8f9480993865653772a`）实现的 `ArdThousandsDecoder.java` 作为 MPL 2.0 覆盖文件保留 MPL 2.0 声明与源码分发义务，其余独立代码（含按 RFC 6143 独立实现的 `ZrleDecoder.java`）沿用 MIT 许可证。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)。
