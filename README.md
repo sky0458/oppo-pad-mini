@@ -106,9 +106,13 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 普通 VNC 使用增量请求，帧率目标控制请求频率。macOS 使用主动推送时，帧率目标控制本地绘制，推送频率由服务端决定。静止画面可以维持 0 FPS。会话控制分别显示接收、应用、绘制 FPS，以及实际传输量、远端尺寸和色深。远端分辨率调整需要服务端声明 `ExtendedDesktopSize`。使用 macOS 内置屏幕共享时，可在 Mac 系统设置调整分辨率。 [Apple 更新协议参考](https://github.com/peetinc/noVNC-ARD/blob/d699293635083c9e0c30c8f9480993865653772a/ard/ard-patch.js#L951)
 
-会话失去网络进展时，可点「刷新画面」发起完整刷新。静止桌面按需等待增量更新。有交互或同步异常时，客户端会检查协议和 Socket 进展，再决定是否探测或恢复。已登录的会话遇到可恢复故障时默认重连，最多 6 次、120 秒。重连期间保留已有窗口，旧画面会标记为过期，键鼠在完整新画面应用后恢复。会话控制可立即重连，也可取消并返回主页。首次连接失败和凭据失效会提示处理。
+会话失去网络或画面进展时，客户端将**传输连通性**与**画面链路健康**分开监测：
+- **静止桌面保护**：静止桌面保持 0 FPS 与「正常（静止画面）」状态，仅移动本地鼠标指针、收到非像素控制报文或 MVS 量化/全跳过更新都不会触发刷新或重连。
+- **分级自动恢复（L1–L4）**：检测到本地绘制/应用/发布停滞时，优先执行 L1 本地重绘或 L2 线程安全本地完整帧快照重建（不触发远端重传）；发送有意义键鼠交互后若远端推送停滞，先静默发起有界 L3 完整刷新（macOS 同步重订 `AutoFBUpdate 0x09`），仅在持续无有效像素更新且开启「自动重连」时升级至 L4 受控重连（复用最多 6 次、120 秒重连预算，不降级编码策略）。网络、推送或绘制异常不会永久锁死画面：即便自动恢复耗尽，仍保留最后可信画面并在新完整帧到达后自动恢复显示与输入。
+- **手动「刷新画面」**：解除本地耗尽状态、立刻尝试从本地完整帧缓冲重建画面，同时发送合并后的远端完整刷新（及 Apple 推送重订），全程保留当前画面不黑屏，便于区分本地渲染与远端推流问题。
+- 会话控制可随时点击「立即重连」或取消返回主页。首次连接失败和凭据失效会提示处理。
 
-会话侧栏可展开详细诊断。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查卡帧或重连时可临时切到 DEBUG，查看 MVS 协商/基线/量化/布局变更、编码观测、降级原因、帧同步、质量调档、健康检测和输入队列。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
+会话侧栏常驻显示「画面状态」与恢复摘要，展开详细诊断可查看「画面链路与恢复诊断」（画面状态与原因、最近有效像素距今、本地输出 `PAD`/`HDMI` 代次、发布/入队/应用/绘制四段帧序列号及恢复记录）。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查画面冻结、卡帧或重连时可临时切到 DEBUG，查看 `FRAME_HEALTH`、`FRAME_RECOVERY`、`APPLE_PUSH`、`FRAME_SYNC`、`RENDER`（含前台主线程无响应心跳）、`MVS`、`CODEC`、`QUALITY`、`HEALTH` 与 `INPUT_QUEUE` 受控诊断日志。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
 
 ## 构建与验证
 
@@ -118,11 +122,10 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 全部核心组件与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、像素格式与 CPIXEL、编码策略与跳级降级、坐标换算、触摸、日志、认证和 IPv6 优先拨号。回环 RFB 服务端验证 MVS 量化/Full/Partial/All-Skip、混合编码帧、分包 TCP、resize 与 `DisplayInfo2` 同尺寸切屏、解码失败自动降级、250 帧 MVS 稳定压测、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、MVS 诊断侧栏、输出切换和 Activity 重建。
+开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖画面冻结检测与 L1–L5 分级恢复状态机、本地安全快照、显式刷新意图超时、主线程心跳、解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、像素格式与 CPIXEL、编码策略与跳级降级、坐标换算、触摸、日志导出脱敏、认证和 IPv6 优先拨号。回环 RFB 服务端验证 Apple 推送停滞重订、非像素/Cursor/MVS 量化/All-Skip 防误判、混合编码与 MVS 缓存跨 L1–L3 完整性、慢速大矩形超时顺延、30 分钟静止桌面零误触发、分包 TCP、resize 与 `DisplayInfo2` 同尺寸切屏、解码失败自动降级、250 帧 MVS 压测、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、画面链路与 MVS 诊断侧栏、Pad/HDMI 切屏恢复和 Activity 重建。
 
-- MVS 架构与协议文档： [v0.14.0 MVS 架构设计](docs/v0.14.0-mvs-design.md) · [v0.14.0 MVS 协议规范与握手差异分析](docs/v0.14.0-mvs-protocol.md)
-- 性能基准与验证报告： [v0.14.0 基准报告](docs/v0.14.0-benchmark.md) · [v0.14.0 验证报告](docs/v0.14.0-validation.md)
-- 统一实机验收方案（v0.12.0–v0.14.0）： [v0.14.0 实机验收指南](docs/v0.14.0-device-acceptance.md)
+- v0.14.1 画面冻结检测与自动恢复： [故障模型与基线审计](docs/v0.14.1-freeze-failure-model.md) · [架构设计](docs/v0.14.1-frame-recovery-design.md) · [自动化验证报告](docs/v0.14.1-validation.md) · [实机验收指南](docs/v0.14.1-device-acceptance.md)
+- v0.14.0 MVS 架构、协议与基准： [MVS 架构设计](docs/v0.14.0-mvs-design.md) · [MVS 协议规范与握手差异分析](docs/v0.14.0-mvs-protocol.md) · [MVS 基准报告](docs/v0.14.0-benchmark.md) · [v0.14.0 验证报告](docs/v0.14.0-validation.md) · [v0.12.0–v0.14.0 实机验收指南](docs/v0.14.0-device-acceptance.md)
 - 历史版本文档： [v0.13.0 编码架构设计](docs/v0.13.0-encoding-design.md) · [v0.13.0 编码基准报告](docs/v0.13.0-benchmark.md) · [v0.13.0 验证报告](docs/v0.13.0-validation.md) · [v0.12.0 验证报告](docs/v0.12.0-validation.md)
 
 ### 测试包与覆盖安装
