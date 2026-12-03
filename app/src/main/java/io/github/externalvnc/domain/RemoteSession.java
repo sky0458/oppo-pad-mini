@@ -112,4 +112,14 @@ public final class RemoteSession {
         return ready ? transport.applePushStatus()
                 : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }
+    public boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean experimentalAuthorized,
+                                                long switchToken) {
+        return ready && transport.requestRuntimeEncodingSwitch(target, experimentalAuthorized, switchToken);
+    }
+    public void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) {
+        if (ready) transport.notifyFrameAppliedForEncodingSwitch(generation, sequence);
+    }
+    public void cancelRuntimeEncodingSwitch(String reason) {
+        if (ready) transport.cancelRuntimeEncodingSwitch(reason);
+    }
 }

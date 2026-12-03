@@ -27,13 +27,7 @@ public final class EncodingNegotiator {
         EncodingMode effective = EncodingPolicy.resolveEffectiveMode(configured, appleServer);
         int[] encodings = EncodingPolicy.buildEncodings(configured, appleServer, registry);
 
-        output.writeByte(2); // SetEncodings
-        output.writeByte(0); // padding
-        output.writeShort(encodings.length);
-        for (int encoding : encodings) {
-            output.writeInt(encoding);
-        }
-        output.flush();
+        writeSetEncodings(output, encodings);
 
         List<Integer> advertised = new ArrayList<>(encodings.length);
         for (int encoding : encodings) advertised.add(encoding);
@@ -46,5 +40,16 @@ public final class EncodingNegotiator {
                 configured, effective, appleServer, pixelFormat.label(),
                 registry.registeredIds(), advertised, Collections.emptySet(),
                 verified, Collections.emptySet(), 0, EncodingCapabilities.FallbackReason.NONE);
+    }
+
+    /** Writes a standard RFB SetEncodings (message type 2) packet and flushes the stream. */
+    public static void writeSetEncodings(DataOutputStream output, int[] encodings) throws IOException {
+        output.writeByte(2); // SetEncodings
+        output.writeByte(0); // padding
+        output.writeShort(encodings.length);
+        for (int encoding : encodings) {
+            output.writeInt(encoding);
+        }
+        output.flush();
     }
 }

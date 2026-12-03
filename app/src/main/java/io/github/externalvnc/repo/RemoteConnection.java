@@ -55,6 +55,10 @@ public interface RemoteConnection extends AutoCloseable {
     default io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
         return io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }
+    default boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean experimentalAuthorized,
+                                                 long switchToken) { return false; }
+    default void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) { }
+    default void cancelRuntimeEncodingSwitch(String reason) { }
     void releaseInput();
     void closeAfterInput();
     @Override void close();

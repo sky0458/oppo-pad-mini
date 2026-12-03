@@ -31,6 +31,8 @@ public interface DesktopEvents {
     }
     default void onNegotiated(AuthMode mode, boolean fastColor, boolean serverPush) { }
     default void onEncodingCapabilities(EncodingCapabilities capabilities) { }
+    default void onEncodingSwitchState(long switchToken, long switchGeneration, String state,
+                                       boolean effective, boolean serverIgnored, String reason) { }
     default void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) { }
     /** Called locally before sending the mouse packet, so the cursor remains responsive. */
     default void onPointerMoved(int x, int y, int width, int height) { }

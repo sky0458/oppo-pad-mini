@@ -142,6 +142,8 @@ public final class RfbClient implements RemoteConnection {
     private volatile ApplePushController applePush = new ApplePushController(false);
     private final AtomicBoolean pixelsSincePushSwitch = new AtomicBoolean();
     private final AtomicBoolean rectOutsideRegionSincePushSwitch = new AtomicBoolean();
+    private final io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator encodingSwitch =
+            new io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator();
 
     private record FrameSize(int width, int height) { }
 
@@ -264,6 +266,7 @@ public final class RfbClient implements RemoteConnection {
                         progress.readingSince, progress.writingSince);
                 pipeline.recordProtocolMessageCompleted(lastProtocol, kind == 0);
                 requests.endMessage(kind == 0, hadPixels);
+                flushPendingEncodingSwitchIfReady();
             }
         } catch (BusinessException error) {
             finish(error);
@@ -606,6 +609,148 @@ public final class RfbClient implements RemoteConnection {
         return applePush.status(width, height);
     }
 
+    @Override public boolean requestRuntimeEncodingSwitch(EncodingMode target,
+                                                          boolean experimentalAuthorized,
+                                                          long switchToken) {
+        if (!ready.get() || closing || encodingCapabilities == null || target == null) return false;
+        int[] nextArr = io.github.externalvnc.repo.manager.rfb.quality.EncodingPolicy.buildEncodings(
+                target, appleServer, encodings);
+        List<Integer> nextList = new ArrayList<>(nextArr.length);
+        for (int id : nextArr) nextList.add(id);
+        var plan = encodingSwitch.requestSwitch(
+                encodingCapabilities.effectiveMode(),
+                target,
+                encodingCapabilities.advertised(),
+                nextList,
+                appleServer,
+                experimentalAuthorized,
+                switchToken);
+        if (plan == null) return false;
+        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                "action=REQUESTED gen=" + plan.switchGeneration() + " token=" + switchToken
+                        + " from=" + plan.priorMode() + " to=" + plan.targetMode()
+                        + " primary=" + EncodingId.name(plan.targetPrimaryEncodingId()));
+        if (messageSince == 0L) {
+            flushPendingEncodingSwitchIfReady();
+        }
+        return true;
+    }
+
+    private void flushPendingEncodingSwitchIfReady() {
+        var plan = encodingSwitch.takeReadyForBoundaryFlush();
+        if (plan == null) return;
+        EncodingCapabilities currentCaps = encodingCapabilities;
+        if (currentCaps == null) {
+            encodingSwitch.cancel("no_capabilities");
+            return;
+        }
+        // Enable bounded transition allowance ONLY for previously-advertised pixel encodings BEFORE flush.
+        // Never resets Zlib/ZRLE Inflater or MVS cache/baseline (UT-33).
+        encodingCapabilities = currentCaps.withRuntimeSwitchPending(plan.targetMode(), plan.targetAdvertised());
+        listener.onEncodingCapabilities(encodingCapabilities);
+        int[] wireIds = toIntArray(plan.targetAdvertised());
+        boolean queued = enqueueOutbound(() -> {
+            synchronized (writeLock) {
+                EncodingNegotiator.writeSetEncodings(output, wireIds);
+            }
+            long now = System.nanoTime();
+            if (encodingSwitch.markFlushed(plan.switchGeneration(), now)) {
+                requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
+                listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                        "action=FLUSHED gen=" + plan.switchGeneration()
+                                + " target=" + plan.targetMode() + " advertised=" + plan.targetAdvertised());
+                listener.onEncodingSwitchState(plan.switchToken(), plan.switchGeneration(),
+                        "VERIFYING", false, false, "flushed");
+            }
+        });
+        if (!queued) {
+            encodingSwitch.cancel("outbound_rejected");
+            encodingCapabilities = encodingCapabilities.withRuntimeSwitchRolledBack(
+                    plan.priorMode(), plan.priorAdvertised());
+            listener.onEncodingCapabilities(encodingCapabilities);
+        }
+    }
+
+    @Override public void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) {
+        if (!ready.get() || closing) return;
+        if (encodingSwitch.onFrameApplied()) {
+            var snap = encodingSwitch.snapshot();
+            encodingMode = snap.targetMode();
+            EncodingCapabilities caps = encodingCapabilities;
+            if (caps != null) {
+                encodingCapabilities = caps.withRuntimeSwitchCommitted(snap.targetPrimaryEncodingId());
+                listener.onEncodingCapabilities(encodingCapabilities);
+            }
+            listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                    "action=EFFECTIVE gen=" + snap.switchGeneration() + " target=" + snap.targetMode()
+                            + " verified=" + EncodingId.name(snap.targetPrimaryEncodingId()));
+            listener.onEncodingSwitchState(snap.switchToken(), snap.switchGeneration(),
+                    "EFFECTIVE", true, false, "verified_effective");
+        }
+    }
+
+    @Override public void cancelRuntimeEncodingSwitch(String reason) {
+        var plan = encodingSwitch.cancel(reason);
+        if (plan == null) return;
+        EncodingCapabilities caps = encodingCapabilities;
+        if (caps != null) {
+            encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
+            listener.onEncodingCapabilities(encodingCapabilities);
+        }
+        if (ready.get() && !closing) {
+            int[] priorIds = toIntArray(plan.priorAdvertised());
+            enqueueOutbound(() -> {
+                synchronized (writeLock) {
+                    EncodingNegotiator.writeSetEncodings(output, priorIds);
+                }
+            });
+        }
+        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                "action=CANCELLED gen=" + plan.switchGeneration() + " reason=" + reason);
+        listener.onEncodingSwitchState(plan.switchToken(), plan.switchGeneration(),
+                "CANCELLED", false, false, reason);
+    }
+
+    private static int[] toIntArray(List<Integer> list) {
+        int[] out = new int[list.size()];
+        for (int i = 0; i < list.size(); i++) out[i] = list.get(i);
+        return out;
+    }
+
+    private void checkEncodingSwitchTimeout(long now) {
+        var outcome = encodingSwitch.checkTimeout(now);
+        if (outcome == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.NONE) {
+            return;
+        }
+        var plan = encodingSwitch.rollbackPlan();
+        if (plan == null) return;
+        boolean serverIgnored = outcome
+                == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_SERVER_IGNORED;
+        EncodingCapabilities caps = encodingCapabilities;
+        if (caps != null) {
+            encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
+            listener.onEncodingCapabilities(encodingCapabilities);
+        }
+        if (ready.get() && !closing) {
+            int[] priorIds = toIntArray(plan.priorAdvertised());
+            enqueueOutbound(() -> {
+                synchronized (writeLock) {
+                    EncodingNegotiator.writeSetEncodings(output, priorIds);
+                }
+                if (!serverIgnored) {
+                    requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
+                }
+            });
+        }
+        String failReason = serverIgnored ? "server_ignored_set_encodings" : "verify_timeout";
+        encodingSwitch.completeRollback(failReason);
+        listener.onDiagnostic(LogLevel.WARN, "ENCODING_SWITCH",
+                "action=ROLLED_BACK gen=" + plan.switchGeneration() + " serverIgnored=" + serverIgnored
+                        + " reason=" + failReason);
+        listener.onEncodingSwitchState(plan.switchToken(), plan.switchGeneration(),
+                "FAILED", false, serverIgnored, failReason);
+    }
+
     private void sendNextRequest() throws IOException {
         FramebufferRequestCoordinator.Request request = requests.take();
         if (request == null) return;
@@ -663,6 +808,7 @@ public final class RfbClient implements RemoteConnection {
                     "Remote refresh timed out reason=" + intentBefore.reason());
             listener.onRecoveryRefreshTimedOut(intentBefore.reason(), intentBefore.flushedAtNs());
         }
+        checkEncodingSwitchTimeout(now);
         TransportHealthWatchdog.Decision next = health.check(now, snapshot);
         if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, framebuffer.generation());
         else requests.clearHealthIntent();
@@ -1072,6 +1218,7 @@ public final class RfbClient implements RemoteConnection {
                 metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
                         result.rawReferenceBytes(), result.readNs(), result.decodeNs());
                 pipeline.recordObservedEncoding(EncodingId.name(encoding));
+                encodingSwitch.onDecodedRectangle(encoding, result.updatesPixels());
                 if (encoding == EncodingId.RAW) rawRects++;
                 else if (encoding == EncodingId.ZLIB) zlibRects++;
                 else if (encoding == EncodingId.ZRLE) zrleRects++;

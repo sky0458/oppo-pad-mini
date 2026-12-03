@@ -845,6 +845,7 @@ public final class SessionService {
         if (cleared != null) {
             diagnostic(LogLevel.INFO, "TRAFFIC_CONTROL",
                     "action=PREEMPTED reason=" + reason + " token=" + cleared.trafficActionToken());
+            if (state == State.CONNECTED) session.cancelRuntimeEncodingSwitch(reason);
         }
         if (state == State.CONNECTED && serverPush
                 && applePushStatus != null
@@ -1006,9 +1007,18 @@ public final class SessionService {
         trafficControlStatus = trafficController.status(false);
     }
 
-    /** Hook for T06 runtime EncodingSwitchCoordinator; returns false safely until wired. */
     private boolean startRuntimeEncodingSwitch(EncodingMode target, long actionToken, long now) {
-        return false;
+        Events activeEvents = current;
+        boolean authorized = sessionSettings != null
+                && sessionSettings.trafficControl.experimentalRuntimeEncodingSwitch();
+        if (activeEvents == null || !authorized || target == null) return false;
+        if (!session.requestRuntimeEncodingSwitch(target, true, actionToken)) return false;
+        activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
+                activeEvents.generation, outputGeneration, actionToken, true);
+        trafficController.beginControlTransient(now);
+        trafficController.recordActionOutcome(actionToken, TrafficAction.Result.VERIFYING,
+                "encoding_switch:" + target.name(), now);
+        return true;
     }
 
     private void recordAdjustment(int previous, Reason reason) {
@@ -1133,6 +1143,7 @@ public final class SessionService {
         }
         recoveryController.onFrameApplied(frame.epoch, frame.generation, frame.sequence,
                 frame.pixels != null, current.pipeline.snapshot(now).lastActualPixelChangeNs(), now);
+        session.notifyFrameAppliedForEncodingSwitch(frame.generation, frame.sequence);
     }
 
     public void frameDrawn(long epoch, long generation, long sequence) {
@@ -1605,6 +1616,37 @@ public final class SessionService {
                 if (current != this) return;
                 displayScope.onRemoteDisplaysChanged(displays, canSwitch);
                 if (output != null) output.observer.onDisplaysChanged();
+                notifyTransport(false);
+            });
+        }
+
+        @Override public void onEncodingSwitchState(long switchToken, long switchGeneration, String switchState,
+                                                    boolean effective, boolean serverIgnored, String reason) {
+            ui.execute(() -> {
+                if (current != this || trafficController == null) return;
+                long now = clock.getAsLong();
+                if (activeTrafficToken == null
+                        || activeTrafficToken.trafficActionToken() != switchToken
+                        || !trafficCoordinator.matchesCurrent(activeTrafficToken,
+                                logicalId, epoch, generation, outputGeneration)) {
+                    return; // Stale callback fenced by 6-tuple task identity token.
+                }
+                if ("EFFECTIVE".equals(switchState) && effective) {
+                    trafficController.recordActionOutcome(switchToken, TrafficAction.Result.EFFECTIVE, reason, now);
+                    activeTrafficToken = null;
+                    trafficCoordinator.clearActive();
+                } else if ("FAILED".equals(switchState)) {
+                    TrafficAction.Result outcome = serverIgnored
+                            ? TrafficAction.Result.UNSUPPORTED : TrafficAction.Result.ROLLED_BACK;
+                    trafficController.recordActionOutcome(switchToken, outcome, reason, now);
+                    activeTrafficToken = null;
+                    trafficCoordinator.clearActive();
+                } else if ("CANCELLED".equals(switchState)) {
+                    trafficController.recordActionOutcome(switchToken, TrafficAction.Result.CANCELLED, reason, now);
+                    activeTrafficToken = null;
+                    trafficCoordinator.clearActive();
+                }
+                trafficControlStatus = trafficController.status(false);
                 notifyTransport(false);
             });
         }
