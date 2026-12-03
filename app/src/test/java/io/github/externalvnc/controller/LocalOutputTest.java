@@ -590,4 +590,59 @@ public class LocalOutputTest {
             }
         }
     }
+
+    @Test public void padHdmiSwitchDuringRecoveryAndDiagnosticsUi() throws Exception {
+        // v0.14.1 IT-13 + FR-12 UI diagnostics verification
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null
+                    && app.sessions().frameSync() == io.github.externalvnc.common.FrameSyncState.SYNCED);
+
+            // Verify sidebar shows frame health and expanded diagnostics shows pipeline section on PAD.
+            openControls(activity);
+            android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
+            assertTrue(fpsStatus.getText().toString(),
+                    fpsStatus.getText().toString().contains("画面状态："));
+            tap(activity, R.string.quality_show_diagnostics);
+            android.widget.TextView advStats = ReflectionHelpers.getField(activity, "advancedStats");
+            String padDiag = advStats.getText().toString();
+            assertTrue(padDiag, padDiag.contains(activity.getString(R.string.frame_diag_pipeline_header)));
+            assertTrue(padDiag, padDiag.contains("PAD #"));
+            long padGen = app.sessions().pipelineSnapshot().outputGeneration();
+
+            // Trigger manual refresh/recovery and switch Pad -> HDMI while active.
+            VirtualDisplay hdmi = plugIn(activity);
+            try {
+                Spinner outputs = activity.findViewById(R.id.local_display);
+                idleUntil(() -> outputs.getCount() == 2);
+                tap(activity, R.string.session_redraw);
+                outputs.setSelection(1);
+                tap(activity, R.string.apply_output);
+                assertEquals(View.GONE, activity.findViewById(R.id.pad_desktop).getVisibility());
+
+                idleUntil(() -> app.sessions().pipelineSnapshot() != null
+                        && app.sessions().pipelineSnapshot().outputType()
+                                == io.github.externalvnc.common.FramePipelineProgress.OutputType.HDMI
+                        && app.sessions().pipelineSnapshot().outputGeneration() > padGen);
+                long hdmiGen = app.sessions().pipelineSnapshot().outputGeneration();
+                assertNotNull(image(activity).bitmap);
+                assertEquals(1, server.authentications.get());
+                assertTrue(advStats.getText().toString(), advStats.getText().toString().contains("HDMI #"));
+
+                // Unplug HDMI -> falls back cleanly to Pad with new outputGeneration and intact session.
+                hdmi.release();
+                idleUntil(() -> app.sessions().pipelineSnapshot() != null
+                        && app.sessions().pipelineSnapshot().outputType()
+                                == io.github.externalvnc.common.FramePipelineProgress.OutputType.PAD
+                        && app.sessions().pipelineSnapshot().outputGeneration() > hdmiGen);
+                assertEquals(View.VISIBLE, activity.findViewById(R.id.pad_desktop).getVisibility());
+                assertNotNull(image(activity).bitmap);
+                assertEquals(1, server.authentications.get());
+            } finally {
+                hdmi.release();
+            }
+        }
+    }
 }

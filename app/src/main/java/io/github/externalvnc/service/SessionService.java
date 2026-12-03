@@ -798,6 +798,10 @@ public final class SessionService {
     }
 
     private void waitingForFrame(FrameSyncState next) {
+        waitingForFrame(next, true);
+    }
+
+    private void waitingForFrame(FrameSyncState next, boolean resetPipelineOutput) {
         session.synchronizedFrame(false);
         sync = next;
         appliedGeneration = -1;
@@ -805,7 +809,7 @@ public final class SessionService {
         long now = clock.getAsLong();
         lastDraw = now;
         synchronizedAt = 0;
-        if (current != null) current.pipeline.resetOutputSequences(now);
+        if (resetPipelineOutput && current != null) current.pipeline.resetOutputSequences(now);
     }
 
     private void resetOutput(FrameSyncState next) {
@@ -899,8 +903,11 @@ public final class SessionService {
     }
     public void setOutputState(FramePipelineProgress.OutputType type, long generation,
                                boolean visible, boolean switching) {
-        outputType = type == null ? FramePipelineProgress.OutputType.PAD : type;
-        outputGeneration = Math.max(0L, generation);
+        FramePipelineProgress.OutputType nextType = type == null ? FramePipelineProgress.OutputType.PAD : type;
+        long nextGen = Math.max(0L, generation);
+        boolean outputChanged = nextType != outputType || nextGen != outputGeneration;
+        outputType = nextType;
+        outputGeneration = nextGen;
         expectDraws = visible;
         outputSwitching = switching;
         if (!visible) mainThreadHeartbeat.reset();
@@ -908,6 +915,7 @@ public final class SessionService {
         if (events != null) {
             events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, clock.getAsLong());
         }
+        if (outputChanged) notifyTransport(false);
     }
     public FramePipelineProgress.Snapshot pipelineSnapshot() {
         Events events = current;
@@ -1124,7 +1132,7 @@ public final class SessionService {
             recoveryController.onGenerationChanged(epoch, next, now);
             ui.execute(() -> {
                 if (current != this || generation != next || appliedGeneration == next) return;
-                waitingForFrame(FrameSyncState.WAITING_SEED);
+                waitingForFrame(FrameSyncState.WAITING_SEED, false);
                 notifyTransport(false);
             });
         }

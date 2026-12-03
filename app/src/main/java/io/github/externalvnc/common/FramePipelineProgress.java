@@ -275,6 +275,13 @@ public final class FramePipelineProgress {
 
     public synchronized void recordFrameApplied(long frameGeneration, long sequence, long nowNs) {
         if (frameGeneration != this.generation) return;
+        if (sequence > this.enqueuedSequence) {
+            this.enqueuedSequence = sequence;
+            this.lastEnqueuedNs = nowNs;
+            if (this.enqueuedSequence >= this.publishedSequence) {
+                this.publishLagSinceNs = 0L;
+            }
+        }
         if (sequence > this.appliedSequence) {
             if (this.appliedSequence <= this.drawnSequence && sequence > this.drawnSequence) {
                 this.drawLagSinceNs = nowNs;
@@ -289,6 +296,20 @@ public final class FramePipelineProgress {
 
     public synchronized void recordFrameDrawn(long frameGeneration, long sequence, long nowNs) {
         if (frameGeneration != this.generation) return;
+        if (sequence > this.enqueuedSequence) {
+            this.enqueuedSequence = sequence;
+            this.lastEnqueuedNs = nowNs;
+            if (this.enqueuedSequence >= this.publishedSequence) {
+                this.publishLagSinceNs = 0L;
+            }
+        }
+        if (sequence > this.appliedSequence) {
+            this.appliedSequence = sequence;
+            this.lastAppliedNs = nowNs;
+            if (this.appliedSequence >= this.enqueuedSequence) {
+                this.applyLagSinceNs = 0L;
+            }
+        }
         if (sequence > this.drawnSequence) {
             this.drawnSequence = sequence;
             this.lastDrawnNs = nowNs;
