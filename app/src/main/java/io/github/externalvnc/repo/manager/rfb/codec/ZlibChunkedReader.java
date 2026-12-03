@@ -38,11 +38,13 @@ public final class ZlibChunkedReader {
 
     /**
      * Inflates at least one byte into dest[off..off+len), reading additional 32 KiB compressed
-     * chunks on demand. Enforces maxInflatedBytes when positive.
+     * chunks on demand. Enforces maxInflatedBytes when positive and guards against zero-progress loops.
      */
     public int inflateSome(byte[] dest, int off, int len, long maxInflatedBytes)
             throws IOException, DataFormatException {
+        int idleSpins = 0;
         while (true) {
+            int beforeRemaining = inflater.getRemaining();
             int count = inflater.inflate(dest, off, len);
             if (count > 0) {
                 totalInflated += count;
@@ -52,16 +54,31 @@ public final class ZlibChunkedReader {
                 }
                 return count;
             }
-            if (inflater.needsInput() && remainingCompressed > 0) {
-                feedNextChunk();
-                continue;
-            }
             if (inflater.needsDictionary()) {
                 throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
                         "Unexpected zlib preset dictionary");
             }
-            throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, encodingId,
-                    "Truncated or invalid compressed stream");
+            if (inflater.finished()) {
+                throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, encodingId,
+                        "Zlib stream ended before rectangle completed");
+            }
+            if (inflater.needsInput()) {
+                if (remainingCompressed > 0) {
+                    feedNextChunk();
+                    idleSpins = 0;
+                    continue;
+                }
+                throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, encodingId,
+                        "Truncated or invalid compressed stream");
+            }
+            if (beforeRemaining == inflater.getRemaining()) {
+                if (++idleSpins > 2) {
+                    throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
+                            "No-progress compressed stream while inflating");
+                }
+            } else {
+                idleSpins = 0;
+            }
         }
     }
 
@@ -75,26 +92,45 @@ public final class ZlibChunkedReader {
 
     /**
      * Drains any remaining compressed bytes (such as the trailing zlib SYNC_FLUSH marker) and
-     * verifies that zero extra decompressed bytes remain after the rectangle boundary.
+     * ALWAYS probes the Inflater even when needsInput() is true to guarantee zero pending
+     * internal output remains after the rectangle boundary.
      */
     public void finishAndVerifyBoundary() throws IOException, DataFormatException {
-        while (remainingCompressed > 0 || !inflater.needsInput()) {
-            if (inflater.needsInput()) {
-                feedNextChunk();
-            }
-            int before = inflater.getRemaining();
+        int idleSpins = 0;
+        while (true) {
+            int beforeRemaining = inflater.getRemaining();
             int count = inflater.inflate(flushScratch);
-            if (count != 0) {
+            if (count > 0) {
                 throw new DecodeException(DecodeException.Reason.INVALID_DATA, encodingId,
                         "Extra decompressed data after rectangle boundary");
             }
-            if (inflater.finished() && (remainingCompressed > 0 || !inflater.needsInput())) {
+            if (inflater.needsDictionary()) {
                 throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
-                        "Trailing compressed bytes after finished zlib stream");
+                        "Unexpected zlib preset dictionary");
             }
-            if (!inflater.needsInput() && before == inflater.getRemaining()) {
-                throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
-                        "Invalid zlib stream boundary");
+            if (inflater.finished()) {
+                if (remainingCompressed > 0 || !inflater.needsInput()) {
+                    throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
+                            "Trailing compressed bytes after finished zlib stream");
+                }
+                return;
+            }
+            if (inflater.needsInput()) {
+                if (remainingCompressed > 0) {
+                    feedNextChunk();
+                    idleSpins = 0;
+                    continue;
+                }
+                // All compressed input for this rectangle is consumed and Inflater produced 0 bytes.
+                return;
+            }
+            if (beforeRemaining == inflater.getRemaining()) {
+                if (++idleSpins > 2) {
+                    throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
+                            "No-progress zlib stream boundary");
+                }
+            } else {
+                idleSpins = 0;
             }
         }
     }

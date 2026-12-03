@@ -917,4 +917,157 @@ public class EncodingProtocolIntegrationTest {
             serverPool.shutdownNow();
         }
     }
+
+    @Test public void pendingEncodingChangeAppliesOnAutoReconnectAndUnchangedFallbackPersists() throws Exception {
+        // FR-02 / IT-20 regression:
+        // Attempt 1 (ZRLE_PREFERRED): corrupt ZRLE -> auto-falls back to COMPATIBLE.
+        // Attempt 2 (COMPATIBLE): delivers valid frame, then server drops TCP -> auto-reconnect MUST stay on COMPATIBLE!
+        // Attempt 3 (COMPATIBLE): delivers valid frame, user calls changeEncodingMode(ZRLE_PREFERRED), then server drops TCP
+        // -> auto-reconnect MUST apply the newly chosen ZRLE_PREFERRED and reset fallback state!
+        // Attempt 4 (ZRLE_PREFERRED): valid ZRLE delivers frame cleanly!
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        ExecutorService serverPool = Executors.newCachedThreadPool();
+        BlockingQueue<Runnable> ui = new LinkedBlockingQueue<>();
+        AtomicLong nanos = new AtomicLong(1);
+        List<Socket> activeSockets = new ArrayList<>();
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+            AtomicInteger connections = new AtomicInteger();
+            List<int[]> seenEncodings = new ArrayList<>();
+            Future<?> acceptLoop = serverPool.submit(() -> {
+                while (!server.isClosed()) {
+                    Socket s;
+                    try { s = server.accept(); } catch (IOException closed) { break; }
+                    synchronized (activeSockets) { activeSockets.add(s); }
+                    int attempt = connections.incrementAndGet();
+                    serverPool.submit(() -> {
+                        Deflater def = new Deflater(Deflater.BEST_SPEED);
+                        try (Socket conn = s) {
+                            conn.setSoTimeout(5000);
+                            var in = new DataInputStream(new BufferedInputStream(conn.getInputStream()));
+                            var out = new DataOutputStream(new BufferedOutputStream(conn.getOutputStream()));
+                            int[] encs = handshake(in, out, false, 2, 2);
+                            synchronized (seenEncodings) { seenEncodings.add(encs); }
+                            assertFalse(readUpdateRequest(in, false));
+                            if (attempt == 1) {
+                                // Corrupt ZRLE triggers fallback to COMPATIBLE.
+                                out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                                rectHeader(out, 0, 0, 2, 2, EncodingId.ZRLE);
+                                out.writeInt(4);
+                                out.write(new byte[]{0x77, 0x66, 0x55, 0x44});
+                                out.flush();
+                                in.read();
+                            } else if (attempt == 2 || attempt == 3) {
+                                out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                                rectHeader(out, 0, 0, 2, 2, EncodingId.ZLIB);
+                                byte[] z = compress(def, new byte[]{0, (byte) 0xf8, 0, (byte) 0xf8, 0, (byte) 0xf8, 0, (byte) 0xf8});
+                                out.writeInt(z.length); out.write(z);
+                                out.flush();
+                                while (in.read() != -1) { }
+                            } else {
+                                out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                                rectHeader(out, 0, 0, 2, 2, EncodingId.ZRLE);
+                                byte[] zr = compress(def, new byte[]{1, 0x1f, 0x00});
+                                out.writeInt(zr.length); out.write(zr);
+                                out.flush();
+                                while (in.read() != -1) { }
+                            }
+                        } catch (IOException ignored) {
+                        } finally {
+                            def.end();
+                        }
+                    });
+                }
+            });
+
+            ConnectionProfile profile = new ConnectionProfile("p1", "Test", "127.0.0.1",
+                    server.getLocalPort(), "", AuthMode.AUTO, ConnectionMode.DIRECT, 0, 0);
+            AtomicReference<ViewerSettings> savedSettings = new AtomicReference<>(
+                    new ViewerSettings(true, true, io.github.externalvnc.common.QualitySettings.DEFAULT,
+                            EncodingMode.ZRLE_PREFERRED, 1f, 2f, 2.5f, 4f, .5f));
+            SessionService service = new SessionService(
+                    new RemoteSession((p, u, pass, m, e) -> new RfbClient(p.host, p.port, u, pass, m, e)),
+                    new SavedProfiles(new ProfileStore() {
+                        @Override public List<ConnectionProfile> list() { return List.of(profile); }
+                        @Override public ConnectionProfile find(String id) { return profile; }
+                        @Override public String defaultId() { return "p1"; }
+                        @Override public void upsert(ConnectionProfile v) { }
+                        @Override public void makeDefault(String id) { }
+                        @Override public void remove(String id) { }
+                    }),
+                    new SavedPasswords(new PasswordStore() {
+                        @Override public boolean hasSavedPassword(String id) { return false; }
+                        @Override public String load(String id) { return null; }
+                        @Override public void save(String id, String pw) { }
+                        @Override public void remove(String id) { }
+                    }),
+                    new ViewerPreferences(new ViewerSettingsStore() {
+                        @Override public ViewerSettings read(ViewerSettings d) { return savedSettings.get(); }
+                        @Override public void save(ViewerSettings v) { savedSettings.set(v); }
+                    }),
+                    reader, ui::add, (lvl, cat, msg) -> { }, err -> { },
+                    nanos::get, () -> 0.5, (delayMs, task) -> {
+                        ui.add(task);
+                        return () -> { };
+                    });
+
+            AtomicReference<SessionService.Frame> frameRef = new AtomicReference<>();
+            service.attach(new SessionService.Observer() {
+                @Override public void onState(SessionService.State state) { }
+                @Override public void onFrame(SessionService.Frame frame) { frameRef.set(frame); }
+                @Override public void onCursor(int x, int y) { }
+                @Override public void onDisplaysChanged() { }
+            });
+            try {
+                service.start("p1", null);
+                // Wait for attempt 2 (COMPATIBLE) frame (epoch == 2).
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+                while ((frameRef.get() == null || frameRef.get().epoch < 2) && System.nanoTime() < deadline) {
+                    Runnable r = ui.poll(50, TimeUnit.MILLISECONDS);
+                    if (r != null) r.run();
+                }
+                assertNotNull(frameRef.get());
+                assertEquals(2L, frameRef.get().epoch);
+                assertEquals(EncodingMode.COMPATIBLE, service.transportStatus().encoding().effectiveMode());
+
+                // Drop socket 2 without changing settings -> attempt 3 MUST preserve COMPATIBLE fallback!
+                synchronized (activeSockets) { activeSockets.get(activeSockets.size() - 1).close(); }
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+                while (frameRef.get().epoch < 3 && System.nanoTime() < deadline) {
+                    Runnable r = ui.poll(50, TimeUnit.MILLISECONDS);
+                    if (r != null) r.run();
+                }
+                assertEquals(3L, frameRef.get().epoch);
+                assertEquals(EncodingMode.COMPATIBLE, service.transportStatus().encoding().effectiveMode());
+                assertEquals(1, service.transportStatus().encoding().fallbackCount());
+
+                // Now user switches encoding mode to AUTO, then explicitly selects ZRLE_PREFERRED;
+                // drop socket 3 -> attempt 4 MUST apply the newly pending ZRLE_PREFERRED & reset fallback!
+                service.changeEncodingMode(EncodingMode.AUTO);
+                service.changeEncodingMode(EncodingMode.ARD_THOUSANDS_PREFERRED); // pending new mode (non-Apple -> ZRLE first)
+                synchronized (activeSockets) { activeSockets.get(activeSockets.size() - 1).close(); }
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+                while (frameRef.get().epoch < 4 && System.nanoTime() < deadline) {
+                    Runnable r = ui.poll(50, TimeUnit.MILLISECONDS);
+                    if (r != null) r.run();
+                }
+                assertEquals(4L, frameRef.get().epoch);
+                assertEquals(0xff0000ff, frameRef.get().pixels[0]); // ZRLE solid blue decoded!
+                assertEquals(0, service.transportStatus().encoding().fallbackCount());
+                synchronized (seenEncodings) {
+                    assertEquals(4, seenEncodings.size());
+                    assertEquals(EncodingId.ZRLE, seenEncodings.get(0)[0]);
+                    assertEquals(EncodingId.ZLIB, seenEncodings.get(1)[0]);
+                    assertEquals(EncodingId.ZLIB, seenEncodings.get(2)[0]); // Still COMPATIBLE!
+                    assertEquals(EncodingId.ZRLE, seenEncodings.get(3)[0]); // Pending change applied!
+                }
+            } finally {
+                service.disconnect();
+                server.close();
+                acceptLoop.cancel(true);
+            }
+        } finally {
+            reader.shutdownNow();
+            serverPool.shutdownNow();
+        }
+    }
 }

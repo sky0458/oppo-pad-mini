@@ -240,6 +240,10 @@ public final class SessionService {
         current = events;
         if (retrying) targetFps = sessionSettings.quality.reconnectFps(targetFps);
         resetQuality();
+        if (sessionSettings != null
+                && sessionSettings.encodingMode != encodingFallback.configuredMode()) {
+            encodingFallback.reset(sessionSettings.encodingMode);
+        }
         EncodingMode effectiveEncoding = encodingFallback.effectiveMode();
         try {
             Runnable run = session.start(profileSnapshot, credentials.username, credentials.password,
