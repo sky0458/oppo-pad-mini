@@ -38,6 +38,7 @@ public final class LoopbackDesktop implements AutoCloseable {
             "FFFFFFFFFFFFFFFF", 16);
 
     private enum Layout { NONE, EXTENDED, APPLE }
+    public enum PixelCodec { RAW, ZLIB, ZRLE, ARD_THOUSANDS }
 
     public static final int FIRST_DISPLAY = 101;
     public static final int SECOND_DISPLAY = 202;
@@ -45,6 +46,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     private final String username, password;
     private final boolean appleServer;
     private volatile Layout layout = Layout.NONE;
+    private volatile PixelCodec pixelCodec = PixelCodec.RAW;
     private volatile int pixelOffset;
     private volatile boolean holdGreeting;
     private final ServerSocket server;
@@ -54,6 +56,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     public final AtomicInteger authentications = new AtomicInteger(), repaints = new AtomicInteger();
     public final List<String> input = new CopyOnWriteArrayList<>();
     public final List<Integer> displaySelections = new CopyOnWriteArrayList<>();
+    public final List<int[]> advertisedEncodings = new CopyOnWriteArrayList<>();
     public final CountDownLatch greetingHeld = new CountDownLatch(1), greetingCancelled = new CountDownLatch(1);
     public final CountDownLatch disconnected = new CountDownLatch(1);
 
@@ -65,6 +68,10 @@ public final class LoopbackDesktop implements AutoCloseable {
 
     public static LoopbackDesktop appleServer() throws IOException {
         return new LoopbackDesktop(null, null, true);
+    }
+
+    public static LoopbackDesktop appleServer(String username, String password) throws IOException {
+        return new LoopbackDesktop(username, password, true);
     }
 
     private LoopbackDesktop(String username, String password, boolean appleServer) throws IOException {
@@ -89,6 +96,7 @@ public final class LoopbackDesktop implements AutoCloseable {
 
     public void advertiseExtendedLayout() { layout = Layout.EXTENDED; }
     public void advertiseAppleLayout() { layout = Layout.APPLE; }
+    public void usePixelCodec(PixelCodec codec) { pixelCodec = codec; }
     public void changePixels() { pixelOffset = 1; }
 
     public void holdFutureGreetings() { holdGreeting = true; }
@@ -135,53 +143,65 @@ public final class LoopbackDesktop implements AutoCloseable {
             in.readFully(new byte[20]);
             assertEquals(2, in.readUnsignedByte());
             in.readUnsignedByte();
-            in.readFully(new byte[in.readUnsignedShort() * 4]);
-            int selectedDisplay = 0;
-            for (int type; (type = in.read()) != -1;) {
-                switch (type) {
-                    case 3:
-                        boolean incremental = in.readBoolean();
-                        in.readFully(new byte[8]);
-                        if (!incremental) {
-                            repaints.incrementAndGet();
-                            sendFrame(out, selectedDisplay);
-                        }
-                        break;
-                    case 4:
-                        int down = in.readUnsignedByte();
-                        assertEquals(0, in.readUnsignedShort());
-                        input.add("key " + in.readInt() + " " + down);
-                        break;
-                    case 5:
-                        int buttons = in.readUnsignedByte();
-                        input.add("pointer " + buttons + " " + in.readUnsignedShort() + " " + in.readUnsignedShort());
-                        break;
-                    case 0x09:
-                        assertTrue(appleServer);
-                        assertEquals(0, in.readUnsignedByte());
-                        assertEquals(1, in.readUnsignedShort());
-                        assertEquals(0, in.readInt());
-                        assertEquals(0, in.readInt());
-                        assertTrue(in.readUnsignedShort() > 0);
-                        assertEquals(4, in.readUnsignedShort());
-                        break;
-                    case 10:
-                        assertEquals(30, securityType);
-                        assertEquals(0, in.readUnsignedByte());
-                        assertEquals(0, in.readUnsignedByte());
-                        assertEquals(1, in.readUnsignedByte());
-                        break;
-                    case 0x0d:
-                        assertTrue(appleServer);
-                        boolean all = in.readBoolean();
-                        assertEquals(0, in.readUnsignedShort());
-                        selectedDisplay = in.readInt();
-                        assertTrue(all ? selectedDisplay == 0
-                                : selectedDisplay == FIRST_DISPLAY || selectedDisplay == SECOND_DISPLAY);
-                        displaySelections.add(selectedDisplay);
-                        break;
-                    default: fail("Unexpected client message " + type);
+            int encCount = in.readUnsignedShort();
+            int[] encs = new int[encCount];
+            for (int i = 0; i < encCount; i++) encs[i] = in.readInt();
+            advertisedEncodings.add(encs);
+            java.util.zip.Deflater zlibDeflater = new java.util.zip.Deflater(java.util.zip.Deflater.BEST_SPEED);
+            java.util.zip.Deflater zrleDeflater = new java.util.zip.Deflater(java.util.zip.Deflater.BEST_SPEED);
+            java.util.zip.Deflater ardDeflater = new java.util.zip.Deflater(java.util.zip.Deflater.BEST_SPEED);
+            try {
+                int selectedDisplay = 0;
+                for (int type; (type = in.read()) != -1;) {
+                    switch (type) {
+                        case 3:
+                            boolean incremental = in.readBoolean();
+                            in.readFully(new byte[8]);
+                            if (!incremental) {
+                                repaints.incrementAndGet();
+                                sendFrame(out, selectedDisplay, zlibDeflater, zrleDeflater, ardDeflater);
+                            }
+                            break;
+                        case 4:
+                            int down = in.readUnsignedByte();
+                            assertEquals(0, in.readUnsignedShort());
+                            input.add("key " + in.readInt() + " " + down);
+                            break;
+                        case 5:
+                            int buttons = in.readUnsignedByte();
+                            input.add("pointer " + buttons + " " + in.readUnsignedShort() + " " + in.readUnsignedShort());
+                            break;
+                        case 0x09:
+                            assertTrue(appleServer);
+                            assertEquals(0, in.readUnsignedByte());
+                            assertEquals(1, in.readUnsignedShort());
+                            assertEquals(0, in.readInt());
+                            assertEquals(0, in.readInt());
+                            assertTrue(in.readUnsignedShort() > 0);
+                            assertEquals(4, in.readUnsignedShort());
+                            break;
+                        case 10:
+                            assertEquals(30, securityType);
+                            assertEquals(0, in.readUnsignedByte());
+                            assertEquals(0, in.readUnsignedByte());
+                            assertEquals(1, in.readUnsignedByte());
+                            break;
+                        case 0x0d:
+                            assertTrue(appleServer);
+                            boolean all = in.readBoolean();
+                            assertEquals(0, in.readUnsignedShort());
+                            selectedDisplay = in.readInt();
+                            assertTrue(all ? selectedDisplay == 0
+                                    : selectedDisplay == FIRST_DISPLAY || selectedDisplay == SECOND_DISPLAY);
+                            displaySelections.add(selectedDisplay);
+                            break;
+                        default: fail("Unexpected client message " + type);
+                    }
                 }
+            } finally {
+                zlibDeflater.end();
+                zrleDeflater.end();
+                ardDeflater.end();
             }
         } catch (EOFException | SocketException problem) {
             if (!server.isClosed() && !socket.isClosed()) error.compareAndSet(null, problem);
@@ -193,7 +213,10 @@ public final class LoopbackDesktop implements AutoCloseable {
         }
     }
 
-    private void sendFrame(DataOutputStream out, int selectedDisplay) throws IOException {
+    private void sendFrame(DataOutputStream out, int selectedDisplay,
+                           java.util.zip.Deflater zlibDeflater,
+                           java.util.zip.Deflater zrleDeflater,
+                           java.util.zip.Deflater ardDeflater) throws IOException {
         Layout current = layout;
         int width = selectedDisplay == 0 ? 8 : 4;
         out.writeByte(0);
@@ -217,12 +240,52 @@ public final class LoopbackDesktop implements AutoCloseable {
             appleScreen(out, FIRST_DISPLAY, 4, false);
             appleScreen(out, SECOND_DISPLAY, 0, true);
         }
-        rectangle(out, width, 0);
         int offset = pixelOffset;
-        for (int pixel = 0; pixel < width * 4; pixel++) {
-            out.writeByte((pixel + offset) & 31);
-            out.writeByte(0xf8);
+        PixelCodec codec = pixelCodec;
+        if (codec == PixelCodec.RAW) {
+            rectangle(out, width, 0);
+            for (int pixel = 0; pixel < width * 4; pixel++) {
+                out.writeByte((pixel + offset) & 31);
+                out.writeByte(0xf8);
+            }
+        } else if (codec == PixelCodec.ZLIB) {
+            rectangle(out, width, 6);
+            byte[] raw = new byte[width * 4 * 2];
+            for (int pixel = 0; pixel < width * 4; pixel++) {
+                raw[pixel * 2] = (byte) ((pixel + offset) & 31);
+                raw[pixel * 2 + 1] = (byte) 0xf8;
+            }
+            writeCompressed(out, zlibDeflater, raw);
+        } else if (codec == PixelCodec.ZRLE) {
+            rectangle(out, width, 16);
+            // Single raw tile (sub=0) containing RGB565 CPIXELs matching RAW exactly.
+            byte[] tile = new byte[1 + width * 4 * 2];
+            tile[0] = 0;
+            for (int pixel = 0; pixel < width * 4; pixel++) {
+                tile[1 + pixel * 2] = (byte) ((pixel + offset) & 31);
+                tile[1 + pixel * 2 + 1] = (byte) 0xf8;
+            }
+            writeCompressed(out, zrleDeflater, tile);
+        } else {
+            rectangle(out, width, 1002);
+            // RGB555 big-endian: R=31 (0x7c00), G=0, B=(pixel+offset)&31 -> identical ARGB to RGB565 red+blue.
+            byte[] rgb555 = new byte[width * 4 * 2];
+            for (int pixel = 0; pixel < width * 4; pixel++) {
+                int word = 0x7c00 | ((pixel + offset) & 31);
+                rgb555[pixel * 2] = (byte) (word >>> 8);
+                rgb555[pixel * 2 + 1] = (byte) word;
+            }
+            writeCompressed(out, ardDeflater, rgb555);
         }
+    }
+
+    private static void writeCompressed(DataOutputStream out, java.util.zip.Deflater deflater, byte[] raw)
+            throws IOException {
+        deflater.setInput(raw);
+        byte[] buf = new byte[Math.max(128, raw.length * 2 + 64)];
+        int n = deflater.deflate(buf, 0, buf.length, java.util.zip.Deflater.SYNC_FLUSH);
+        out.writeInt(n);
+        out.write(buf, 0, n);
     }
 
     private static void rectangle(DataOutputStream out, int width, int encoding) throws IOException {

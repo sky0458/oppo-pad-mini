@@ -508,4 +508,42 @@ public class LocalOutputTest {
             assertTrue(fpsStatus.getText().toString().contains(activity.getString(R.string.encoding_pending)));
         }
     }
+
+    @Test public void zrleEncodingSurvivesHdmiSwitchAndActivityRotation() throws Exception {
+        // IT-15
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        app.profiles().saveSettings(app.profiles().settings()
+                .withEncodingMode(io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED));
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            server.usePixelCodec(LoopbackDesktop.PixelCodec.ZRLE);
+            try (ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+                ViewerActivity activity = window.get();
+                idleUntil(() -> image(activity).bitmap != null
+                        && app.sessions().transportStatus().encoding() != null
+                        && app.sessions().transportStatus().encoding().observed().contains(16));
+                assertEquals(0xffff0000, image(activity).bitmap.getPixel(0, 0));
+                assertEquals(0xffff00ff, image(activity).bitmap.getPixel(7, 3));
+
+                VirtualDisplay hdmi = plugIn(activity);
+                try {
+                    Spinner outputs = activity.findViewById(R.id.local_display);
+                    idleUntil(() -> outputs.getCount() == 2);
+                    openControls(activity);
+                    outputs.setSelection(1);
+                    tap(activity, R.string.apply_output);
+                    assertEquals(View.GONE, activity.findViewById(R.id.pad_desktop).getVisibility());
+
+                    rotate(window);
+                    ViewerActivity rotated = window.get();
+                    idleUntil(() -> image(rotated).bitmap != null);
+                    assertEquals(0xffff0000, image(rotated).bitmap.getPixel(0, 0));
+                    assertEquals(0xffff00ff, image(rotated).bitmap.getPixel(7, 3));
+                    assertEquals(1, server.authentications.get());
+                    assertTrue(app.sessions().transportStatus().encoding().observed().contains(16));
+                } finally {
+                    hdmi.release();
+                }
+            }
+        }
+    }
 }
