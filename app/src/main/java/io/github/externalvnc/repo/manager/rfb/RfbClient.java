@@ -6,6 +6,8 @@ import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.FrameRefreshState;
+import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
@@ -19,6 +21,7 @@ import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Work;
 import io.github.externalvnc.repo.manager.rfb.codec.CopyRectDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeEffect;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
@@ -76,6 +79,7 @@ public final class RfbClient implements RemoteConnection {
     private final DesktopEvents listener;
     private final TcpDialer dialer;
     private final SessionMetrics metrics;
+    private final FramePipelineProgress pipeline;
     private final SocketProgress progress;
     private final Object writeLock = new Object();
     private final AtomicBoolean active = new AtomicBoolean();
@@ -153,8 +157,10 @@ public final class RfbClient implements RemoteConnection {
         this.dialer = dialer;
         SessionMetrics provided = listener.metrics();
         metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
+        FramePipelineProgress providedPipeline = listener.pipelineProgress();
+        pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
         progress = new SocketProgress(metrics, System::nanoTime);
-        outbound = new OutboundScheduler(writer, this::sendWork, metrics, System::nanoTime);
+        outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
 
     public void runBlocking() {
@@ -188,6 +194,10 @@ public final class RfbClient implements RemoteConnection {
             if (!ready.get()) return;
             connection.setSoTimeout(0);
             lastProtocol = System.nanoTime();
+            pipeline.setServerPush(appleServer);
+            pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
+                    progress.readingSince, progress.writingSince);
+            pipeline.recordProtocolMessageCompleted(lastProtocol, false);
             requests.start(appleServer);
             synchronized (terminationLock) {
                 if (!closed.get())
@@ -197,6 +207,7 @@ public final class RfbClient implements RemoteConnection {
                 int kind = in.readUnsignedByte();
                 long decodeStart = System.nanoTime();
                 messageSince = decodeStart;
+                pipeline.recordMessageStarted(decodeStart);
                 long firstByteNs = requests.beginMessage(kind == 0, progress.lastRead);
                 switch (kind) {
                     case 0:
@@ -242,6 +253,9 @@ public final class RfbClient implements RemoteConnection {
                 }
                 lastProtocol = System.nanoTime();
                 messageSince = 0;
+                pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
+                        progress.readingSince, progress.writingSince);
+                pipeline.recordProtocolMessageCompleted(lastProtocol, kind == 0);
                 requests.endMessage(kind == 0);
             }
         } catch (BusinessException error) {
@@ -491,25 +505,36 @@ public final class RfbClient implements RemoteConnection {
                 writeAppleSubscription(frameSize);
                 output.flush();
             }
-            listener.onDiagnostic(LogLevel.DEBUG, "Apple framebuffer subscription renewed");
+            long flushedAt = System.nanoTime();
+            pipeline.recordAppleSubscribeSent(flushedAt);
+            listener.onDiagnostic(LogLevel.DEBUG, "APPLE_PUSH", "action=REARM_SENT");
+            requests.sent(request, flushedAt);
+            return;
         } else {
             boolean full = reason != RefreshReason.INCREMENTAL;
             long priorProgress = Math.max(progress.lastRead, lastProtocol);
             if (full && reason != RefreshReason.INITIAL_SYNC) setRefreshState(FrameRefreshState.REFRESHING);
             FrameSize size = requestUpdate(!full);
+            long flushedAt = System.nanoTime();
+            if (full) {
+                pipeline.recordRefreshSent(flushedAt);
+                if (appleServer) pipeline.recordAppleSubscribeSent(flushedAt);
+            }
             if (request.healthProbe() || request.manual() || (full && waitingForSeedSince != 0))
-                health.flushedProbe(System.nanoTime(), priorProgress);
+                health.flushedProbe(flushedAt, priorProgress);
             if (full) {
                 listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC", "Full frame request sent reason=" + reason
                         + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
             }
+            requests.sent(request, flushedAt);
         }
-        requests.sent(request, System.nanoTime());
     }
 
     private void checkHealth() {
         if (!ready.get() || closing) return;
         long now = System.nanoTime();
+        pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
+                progress.readingSince, progress.writingSince);
         var snapshot = new TransportHealthWatchdog.Progress(progress.lastRead, lastProtocol,
                 progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
         listener.onTransportProgress(new TransportProgress(age(now, snapshot.read()), age(now, snapshot.protocol()),
@@ -644,7 +669,9 @@ public final class RfbClient implements RemoteConnection {
         }
         width = w;
         height = h;
-        waitingForSeedSince = System.nanoTime();
+        long now = System.nanoTime();
+        waitingForSeedSince = now;
+        pipeline.recordGenerationChanged(nextGeneration, now);
         encodings.onResize(w, h);
         encodings.onLayoutChanged(++layoutGeneration);
         listener.onFrameGeneration(nextGeneration);
@@ -817,6 +844,7 @@ public final class RfbClient implements RemoteConnection {
             RectangleDecoder decoder = registered && allowed ? encodings.find(encoding) : null;
             if (decoder == null) {
                 framebuffer.markTainted();
+                pipeline.recordFramebufferTainted();
                 metrics.decodeError(encoding);
                 DecodeException.Reason reason = registered
                         ? DecodeException.Reason.UNADVERTISED_ENCODING
@@ -838,6 +866,7 @@ public final class RfbClient implements RemoteConnection {
                 result = decoder.decode(in, header, decodeContext);
             } catch (DecodeException error) {
                 framebuffer.markTainted();
+                pipeline.recordFramebufferTainted();
                 metrics.decodeError(encoding);
                 listener.onDiagnostic(LogLevel.WARN, "CODEC",
                         "Decode failed encoding=" + EncodingId.name(encoding)
@@ -851,10 +880,12 @@ public final class RfbClient implements RemoteConnection {
                 throw BusinessException.encodingFailure(encoding, error.reason().name(), error);
             } catch (IOException error) {
                 framebuffer.markTainted();
+                pipeline.recordFramebufferTainted();
                 throw error;
             }
             metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
                     result.rawReferenceBytes(), result.readNs(), result.decodeNs());
+            pipeline.recordObservedEncoding(EncodingId.name(encoding));
             if (encoding == EncodingId.RAW) rawRects++;
             else if (encoding == EncodingId.ZLIB) zlibRects++;
             else if (encoding == EncodingId.ZRLE) zrleRects++;
@@ -875,7 +906,10 @@ public final class RfbClient implements RemoteConnection {
                 }
             }
 
-            if (result.updatesPixels()) {
+            if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
+                pipeline.recordMvsStateUpdate(System.nanoTime());
+            } else if (result.updatesPixels()) {
+                pipeline.recordValidPixelDecoded(System.nanoTime(), true, encoding == EncodingId.ARD_MVS);
                 int[] currentPixels = framebuffer.pixels();
                 if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
                 lastPixelBuffer = currentPixels;
@@ -897,9 +931,10 @@ public final class RfbClient implements RemoteConnection {
         }
         int[] currentPixels = framebuffer.pixels();
         boolean hasPixels = lastPixelBuffer == currentPixels;
-        long elapsed = System.nanoTime() - decodeStart;
+        long now = System.nanoTime();
+        long elapsed = now - decodeStart;
         if (hasPixels) {
-            lastPixel = System.nanoTime();
+            lastPixel = now;
             metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / currentPixels.length));
         }
         listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
@@ -914,7 +949,9 @@ public final class RfbClient implements RemoteConnection {
             waitingForSeedSince = 0;
             setRefreshState(FrameRefreshState.CURRENT);
             if (initialBuffer != currentPixels) patches = null;
-            listener.onValidatedFrame(framebuffer.generation(), framebuffer.nextSequence(),
+            long seq = framebuffer.nextSequence();
+            pipeline.recordValidatedFramePublished(framebuffer.generation(), seq, true, now);
+            listener.onValidatedFrame(framebuffer.generation(), seq,
                     width, height, patches, currentPixels);
         }
         return resizeRects > 0;
@@ -974,9 +1011,13 @@ public final class RfbClient implements RemoteConnection {
         writingInput = work.input() || work.kind == Kind.CLEANUP;
         try {
             work.write.run(work.count);
-            if (work.input()) metrics.inputSent(System.nanoTime() - start);
-            if (work.meaningful && readBefore == Math.max(lastProtocol, progress.lastRead)
-                    && lastInteraction <= readBefore) lastInteraction = System.nanoTime();
+            long sentAt = System.nanoTime();
+            if (work.input()) metrics.inputSent(sentAt - start);
+            if (work.meaningful) {
+                pipeline.recordMeaningfulInputSent(work.inputKind, sentAt);
+                if (readBefore == Math.max(lastProtocol, progress.lastRead)
+                        && lastInteraction <= readBefore) lastInteraction = sentAt;
+            }
         } catch (IOException error) {
             finish(new BusinessException(Code.CONNECTION_FAILED, error));
         } catch (RuntimeException error) {
@@ -989,6 +1030,9 @@ public final class RfbClient implements RemoteConnection {
     private InputResult submit(Work work, boolean release) {
         if (!ready.get() || closing) return InputResult.CLOSED;
         InputResult result = outbound.offer(work, release);
+        if (result.accepted() && work.meaningful) {
+            pipeline.recordMeaningfulInputAccepted(work.inputKind, System.nanoTime());
+        }
         if (result == InputResult.REJECTED && work.kind != Kind.MOVE) signalBacklog();
         return result;
     }
@@ -1015,15 +1059,18 @@ public final class RfbClient implements RemoteConnection {
         wireHeld = wireButtons != 0 || !wireKeys.isEmpty();
     }
 
-    private Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful) {
-        return new Work(kind, x, y, buttons, 0, 1, meaningful, ignored -> writePointer(x, y, buttons));
+    private Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful, InputKind inputKind) {
+        return new Work(kind, x, y, buttons, 0, 1, meaningful, inputKind,
+                ignored -> writePointer(x, y, buttons));
     }
 
     synchronized InputResult sendPointer(int x, int y, int buttons) {
         if (!ready.get() || closing) return InputResult.CLOSED;
         updateCursor(x, y);
         int previous = buttonMask;
-        InputResult result = submit(pointer(Kind.INPUT, cursorX, cursorY, buttons, buttons != previous),
+        boolean buttonChanged = buttons != previous;
+        InputResult result = submit(pointer(Kind.INPUT, cursorX, cursorY, buttons,
+                        buttonChanged, buttonChanged ? InputKind.BUTTON : InputKind.NONE),
                 (previous & ~buttons) != 0);
         if (result.accepted()) buttonMask = buttons;
         return result;
@@ -1052,12 +1099,14 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized InputResult sendAbsoluteMove(int x, int y) {
         if (!ready.get() || closing) return InputResult.CLOSED;
         updateCursor(x, y);
-        return submit(pointer(Kind.MOVE, cursorX, cursorY, buttonMask, false), false);
+        boolean dragging = buttonMask != 0;
+        return submit(pointer(Kind.MOVE, cursorX, cursorY, buttonMask,
+                dragging, dragging ? InputKind.DRAG : InputKind.NONE), false);
     }
 
     @Override public synchronized InputResult click(int button) {
         int atX = cursorX, atY = cursorY, previous = buttonMask;
-        return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, ignored -> {
+        return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, InputKind.CLICK, ignored -> {
             pointerPacket(atX, atY, previous | button);
             pointerPacket(atX, atY, previous);
             output.flush();
@@ -1069,7 +1118,7 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized InputResult scrollSteps(boolean up, int count) {
         int steps = Math.max(1, Math.min(8, count));
         int atX = cursorX, atY = cursorY, previous = buttonMask, wheel = up ? 8 : 16;
-        return submit(new Work(Kind.WHEEL, atX, atY, previous, wheel, steps, true, merged -> {
+        return submit(new Work(Kind.WHEEL, atX, atY, previous, wheel, steps, true, InputKind.WHEEL, merged -> {
             for (int i = 0; i < merged; i++) {
                 pointerPacket(atX, atY, previous | wheel);
                 pointerPacket(atX, atY, previous);
@@ -1080,7 +1129,7 @@ public final class RfbClient implements RemoteConnection {
 
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
         if (keysym == 0 || (!pressed && !keysDown.contains(keysym))) return InputResult.IGNORED;
-        InputResult result = submit(new Work(Kind.INPUT, 0, 0, 0, 0, 1, true,
+        InputResult result = submit(new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
                 ignored -> writeKey(keysym, pressed)), !pressed);
         if (result.accepted()) {
             if (pressed) keysDown.add(keysym);

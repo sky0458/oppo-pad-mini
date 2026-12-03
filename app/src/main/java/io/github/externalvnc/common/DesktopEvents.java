@@ -4,6 +4,7 @@ import java.util.List;
 
 public interface DesktopEvents {
     default SessionMetrics metrics() { return null; }
+    default FramePipelineProgress pipelineProgress() { return null; }
     default void onTcpConnected(EndpointFamily family) { }
     void onConnected(String desktopName, int width, int height);
     /** Frame pixels are reused by the reader thread; copy before asynchronous processing. */

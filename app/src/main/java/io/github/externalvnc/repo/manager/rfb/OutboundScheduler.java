@@ -5,6 +5,8 @@ import java.util.ArrayDeque;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.SessionMetrics;
 
@@ -21,11 +23,18 @@ final class OutboundScheduler {
         final int x, y, buttons, direction;
         final Write write;
         final boolean meaningful;
+        final InputKind inputKind;
         int count;
         long queuedAt;
 
         Work(Kind kind, int x, int y, int buttons, int direction, int count,
              boolean meaningful, Write write) {
+            this(kind, x, y, buttons, direction, count, meaningful,
+                    meaningful ? InputKind.KEY : InputKind.NONE, write);
+        }
+
+        Work(Kind kind, int x, int y, int buttons, int direction, int count,
+             boolean meaningful, InputKind inputKind, Write write) {
             this.kind = kind;
             this.x = x;
             this.y = y;
@@ -33,6 +42,7 @@ final class OutboundScheduler {
             this.direction = direction;
             this.count = count;
             this.meaningful = meaningful;
+            this.inputKind = inputKind == null ? InputKind.NONE : inputKind;
             this.write = write;
         }
 
@@ -50,13 +60,20 @@ final class OutboundScheduler {
     private final Executor writer;
     private final Consumer<Work> send;
     private final SessionMetrics metrics;
+    private final FramePipelineProgress pipeline;
     private final LongSupplier clock;
     private boolean running, stopped;
 
     OutboundScheduler(Executor writer, Consumer<Work> send, SessionMetrics metrics, LongSupplier clock) {
+        this(writer, send, metrics, null, clock);
+    }
+
+    OutboundScheduler(Executor writer, Consumer<Work> send, SessionMetrics metrics,
+                      FramePipelineProgress pipeline, LongSupplier clock) {
         this.writer = writer;
         this.send = send;
         this.metrics = metrics;
+        this.pipeline = pipeline;
         this.clock = clock;
     }
 
@@ -107,6 +124,8 @@ final class OutboundScheduler {
 
     private void recordDepth() {
         Work first = queue.peekFirst();
-        metrics.inputQueue(queue.size(), first == null ? 0 : first.queuedAt);
+        long oldest = first == null ? 0 : first.queuedAt;
+        metrics.inputQueue(queue.size(), oldest);
+        if (pipeline != null) pipeline.recordInputQueueState(queue.size(), oldest);
     }
 }

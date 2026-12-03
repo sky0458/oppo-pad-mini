@@ -46,6 +46,7 @@ import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
+import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.ConnectionHealth;
@@ -86,7 +87,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
     private boolean directTouch, resumed, restoring, serverPush;
-    private long lastFrameDrawMs, lastDrawLogMs, activeEpoch;
+    private long lastFrameDrawMs, lastDrawLogMs, activeEpoch, outputGeneration;
+    private boolean outputSwitching;
     private boolean restoreRemoteSelection, selectedAppleDisplay;
     private Long remoteDisplayId;
     private boolean frameDrawPosted;
@@ -629,7 +631,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void updateInputFocus() {
         if (sessions != null && sessions.attachedTo(this)) {
-            sessions.expectDraws(resumed && !activeOutput().frame.showsPattern());
+            boolean visible = resumed && !activeOutput().frame.showsPattern();
+            FramePipelineProgress.OutputType type = presentation == null
+                    ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
+            sessions.setOutputState(type, outputGeneration, visible, outputSwitching);
             sessions.focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
                     && !activeOutput().frame.drawFailed());
         }
@@ -661,7 +666,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override protected void onPause() {
         resumed = false;
-        sessions.expectDraws(false);
+        if (sessions != null && sessions.attachedTo(this)) {
+            FramePipelineProgress.OutputType type = presentation == null
+                    ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
+            sessions.setOutputState(type, outputGeneration, false, false);
+        }
         cancelInput();
         updateInputFocus();
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
@@ -889,9 +898,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private boolean selectOutput(int id) {
         if (id == PAD) {
+            boolean wasExternal = presentation != null || inputTestPresentation != null;
+            if (wasExternal) {
+                outputGeneration++;
+                outputSwitching = true;
+            }
             closeInputTest();
             closePresentation();
             updateOutput();
+            if (wasExternal) finishOutputSwitch(outputGeneration);
             return true;
         }
         if (id == outputId()) return true;
@@ -903,11 +918,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             reportFailure("DISPLAY", new BusinessException(Code.DISPLAY_FAILED));
             return false;
         }
+        outputSwitching = true;
+        updateInputFocus();
         final ExternalPresentation next;
         try {
             next = new ExternalPresentation(this, display, image, this::showDrawingFailure, this::logDrawnFrame);
             next.show();
         } catch (RuntimeException error) {
+            outputSwitching = false;
+            updateInputFocus();
             reportFailure("DISPLAY", new BusinessException(Code.DISPLAY_FAILED, error));
             return false;
         }
@@ -915,13 +934,23 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         closeInputTest();
         closePresentation();
         presentation = next;
+        outputGeneration++;
         next.setOnDismissListener(dialog -> {
             if (presentation == next && !isDestroyed()) returnToPad();
         });
         updateOutput();
+        finishOutputSwitch(outputGeneration);
         refreshDisplays();
         diagnostics.log(LogLevel.INFO, "DISPLAY", "Selected external display #" + id);
         return true;
+    }
+
+    private void finishOutputSwitch(long expectedGeneration) {
+        ui.post(() -> {
+            if (isDestroyed() || outputGeneration != expectedGeneration) return;
+            outputSwitching = false;
+            updateInputFocus();
+        });
     }
 
     private void showDrawingFailure(BusinessException error) {
@@ -933,8 +962,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void returnToPad() {
+        outputGeneration++;
+        outputSwitching = true;
         closePresentation();
         updateOutput();
+        finishOutputSwitch(outputGeneration);
         refreshDisplays();
         status(getString(R.string.output_removed));
     }
