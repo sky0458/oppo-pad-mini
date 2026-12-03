@@ -210,10 +210,12 @@
     <string name="encoding_compatible">兼容模式</string>
     <string name="encoding_zrle">ZRLE 优先</string>
     <string name="encoding_ard_thousands">Apple Thousands 优先（实验性）</string>
+    <string name="encoding_ard_mvs">Apple 自适应画质（MVS，实验性）</string>
     <string name="encoding_auto_hint">自动模式默认使用已验证的兼容编码（Zlib / CopyRect / Raw）。</string>
     <string name="encoding_compatible_hint">兼容模式使用原有稳定编码（Zlib / CopyRect / Raw）。</string>
     <string name="encoding_zrle_hint">ZRLE 优先尝试标准无损分块压缩。</string>
     <string name="encoding_ard_thousands_hint">Apple Thousands 优先尝试 macOS 专用低色深编码（RGB555），仅适用于 Apple 服务端。</string>
+    <string name="encoding_ard_mvs_hint">优先尝试 macOS 自适应有损增量编码（MVS 1011）以降低复杂画面流量，仅适用于 Apple 服务端；兼容性以实机验证为准。</string>
     <string name="encoding_pending">编码策略将在下次连接或立即重连时生效。</string>
     <string name="encoding_reconnect_now">立即重连以应用编码策略</string>
     <string name="encoding_sidebar_policy">编码策略：%1$s</string>

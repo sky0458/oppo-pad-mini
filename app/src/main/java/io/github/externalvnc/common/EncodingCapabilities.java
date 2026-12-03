@@ -73,6 +73,10 @@ public final class EncodingCapabilities {
         return observed.contains(ENCODING_ARD_THOUSANDS);
     }
 
+    public boolean observedArdMvs() {
+        return observed.contains(ENCODING_ARD_MVS);
+    }
+
     /**
      * Per RFC 6143 §7.5.4, servers may always fall back to Raw (0), while all other pixel
      * encodings must have been advertised by this transport's SetEncodings message.

@@ -25,9 +25,9 @@ final class QualityControls extends LinearLayout {
     private static final int[] MODE_HINTS = {R.string.quality_auto_hint, R.string.quality_high_hint,
             R.string.quality_balanced_hint, R.string.quality_weak_hint};
     private static final int[] ENCODING_LABELS = {R.string.encoding_auto, R.string.encoding_compatible,
-            R.string.encoding_zrle, R.string.encoding_ard_thousands};
+            R.string.encoding_zrle, R.string.encoding_ard_thousands, R.string.encoding_ard_mvs};
     private static final int[] ENCODING_HINTS = {R.string.encoding_auto_hint, R.string.encoding_compatible_hint,
-            R.string.encoding_zrle_hint, R.string.encoding_ard_thousands_hint};
+            R.string.encoding_zrle_hint, R.string.encoding_ard_thousands_hint, R.string.encoding_ard_mvs_hint};
     private static final int[] COLORS = {R.string.quality_color_mode, R.string.quality_color_565,
             R.string.quality_color_888};
 

@@ -75,15 +75,22 @@ public final class EncodingFallbackState {
             return stepTo(EncodingMode.COMPATIBLE, FallbackReason.UNADVERTISED_ENCODING);
         }
 
-        if (failedId == io.github.externalvnc.common.EncodingCapabilities.ENCODING_ARD_THOUSANDS) {
-            if (currentResolved != EncodingMode.ARD_THOUSANDS_PREFERRED) return false;
+        if (failedId == io.github.externalvnc.common.EncodingCapabilities.ENCODING_ARD_MVS) {
+            if (currentResolved != EncodingMode.ARD_MVS_PREFERRED) return false;
             failedEncodings.add(failedId);
+            EncodingMode target = appleServer ? EncodingMode.ARD_THOUSANDS_PREFERRED : EncodingMode.COMPATIBLE;
+            return stepTo(target, FallbackReason.DECODE_ERROR);
+        }
+        if (failedId == io.github.externalvnc.common.EncodingCapabilities.ENCODING_ARD_THOUSANDS) {
+            if (currentResolved != EncodingMode.ARD_THOUSANDS_PREFERRED
+                    && currentResolved != EncodingMode.ARD_MVS_PREFERRED) return false;
+            failedEncodings.add(failedId);
+            // Jump-step past ARD_THOUSANDS_PREFERRED even when failure occurred under ARD_MVS_PREFERRED.
             EncodingMode target = appleServer ? EncodingMode.ZRLE_PREFERRED : EncodingMode.COMPATIBLE;
             return stepTo(target, FallbackReason.DECODE_ERROR);
         }
         if (failedId == io.github.externalvnc.common.EncodingCapabilities.ENCODING_ZRLE) {
-            // ZRLE failure must skip ZRLE_PREFERRED and step directly to COMPATIBLE even if
-            // the failure occurred while ARD_THOUSANDS_PREFERRED (which also advertises ZRLE) was active.
+            // ZRLE failure skips ZRLE_PREFERRED and jumps directly to COMPATIBLE from any higher tier.
             failedEncodings.add(failedId);
             return stepTo(EncodingMode.COMPATIBLE, FallbackReason.DECODE_ERROR);
         }

@@ -366,6 +366,7 @@ public final class RfbClient implements RemoteConnection {
         encodings.register(new ZrleDecoder());
         if (appleServer) {
             encodings.register(new ArdThousandsDecoder());
+            encodings.register(new io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder());
         }
     }
 

@@ -16,7 +16,8 @@ public final class EncodingPolicy {
 
     public static EncodingMode resolveEffectiveMode(EncodingMode requested, boolean appleServer) {
         EncodingMode resolved = requested == null ? EncodingMode.COMPATIBLE : requested.resolveDefault();
-        if (resolved == EncodingMode.ARD_THOUSANDS_PREFERRED && !appleServer) {
+        if ((resolved == EncodingMode.ARD_THOUSANDS_PREFERRED || resolved == EncodingMode.ARD_MVS_PREFERRED)
+                && !appleServer) {
             return EncodingMode.ZRLE_PREFERRED;
         }
         return resolved;
@@ -34,6 +35,10 @@ public final class EncodingPolicy {
             case ARD_THOUSANDS_PREFERRED -> new int[]{
                     EncodingId.ARD_THOUSANDS, EncodingId.ZRLE, EncodingId.ZLIB,
                     EncodingId.COPY_RECT, EncodingId.RAW
+            };
+            case ARD_MVS_PREFERRED -> new int[]{
+                    EncodingId.ARD_MVS, EncodingId.ARD_THOUSANDS, EncodingId.ZRLE,
+                    EncodingId.ZLIB, EncodingId.COPY_RECT, EncodingId.RAW
             };
         };
 

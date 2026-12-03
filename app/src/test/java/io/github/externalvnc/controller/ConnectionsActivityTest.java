@@ -244,18 +244,20 @@ public class ConnectionsActivityTest {
             AlertDialog picker = dialog();
             assertNotNull(picker);
             android.widget.ListView list = picker.getListView();
-            assertEquals(4, list.getCount());
-            assertTrue(list.performItemClick(null, io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED.ordinal(),
-                    list.getItemIdAtPosition(io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED.ordinal())));
+            assertEquals(5, list.getCount());
+            assertEquals(activity.getString(R.string.encoding_ard_mvs),
+                    list.getAdapter().getItem(io.github.externalvnc.common.EncodingMode.ARD_MVS_PREFERRED.ordinal()));
+            assertTrue(list.performItemClick(null, io.github.externalvnc.common.EncodingMode.ARD_MVS_PREFERRED.ordinal(),
+                    list.getItemIdAtPosition(io.github.externalvnc.common.EncodingMode.ARD_MVS_PREFERRED.ordinal())));
             shadowOf(Looper.getMainLooper()).idle();
-            assertEquals(io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED,
+            assertEquals(io.github.externalvnc.common.EncodingMode.ARD_MVS_PREFERRED,
                     app(activity).profiles().settings().encodingMode);
         }
         try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = window.get();
             openSettings(activity);
             String persistedLabel = activity.getString(R.string.encoding_value,
-                    activity.getString(R.string.encoding_zrle));
+                    activity.getString(R.string.encoding_ard_mvs));
             assertNotNull(findButton(activity.getWindow().getDecorView(), persistedLabel));
         }
     }

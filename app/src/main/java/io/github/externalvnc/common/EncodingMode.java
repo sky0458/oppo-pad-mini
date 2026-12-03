@@ -5,17 +5,18 @@ public enum EncodingMode {
     AUTO,
     COMPATIBLE,
     ZRLE_PREFERRED,
-    ARD_THOUSANDS_PREFERRED;
+    ARD_THOUSANDS_PREFERRED,
+    ARD_MVS_PREFERRED;
 
     /**
-     * In v0.13.0, AUTO maps to the verified compatible encoding strategy until new encodings
-     * pass real macOS compatibility and traffic validation.
+     * AUTO remains mapped to the verified compatible encoding strategy until experimental
+     * encodings pass real macOS compatibility and weak-network acceptance.
      */
     public EncodingMode resolveDefault() {
         return this == AUTO ? COMPATIBLE : this;
     }
 
     public boolean isExperimental() {
-        return this == ARD_THOUSANDS_PREFERRED;
+        return this == ARD_THOUSANDS_PREFERRED || this == ARD_MVS_PREFERRED;
     }
 }
