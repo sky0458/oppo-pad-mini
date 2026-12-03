@@ -210,9 +210,12 @@ public final class RfbClient implements RemoteConnection {
                 messageSince = decodeStart;
                 pipeline.recordMessageStarted(decodeStart);
                 long firstByteNs = requests.beginMessage(kind == 0, progress.lastRead);
+                boolean hadPixels = false;
                 switch (kind) {
                     case 0:
-                        if (readFramebufferUpdate(in, firstByteNs, decodeStart))
+                        UpdateOutcome outcome = readFramebufferUpdate(in, firstByteNs, decodeStart);
+                        hadPixels = outcome.hadPixels();
+                        if (outcome.needsResizeRefresh())
                             requests.offer(RefreshReason.DESKTOP_RESIZE, framebuffer.generation());
                         break;
                     case 1: // SetColorMapEntries
@@ -257,7 +260,7 @@ public final class RfbClient implements RemoteConnection {
                 pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
                         progress.readingSince, progress.writingSince);
                 pipeline.recordProtocolMessageCompleted(lastProtocol, kind == 0);
-                requests.endMessage(kind == 0);
+                requests.endMessage(kind == 0, hadPixels);
             }
         } catch (BusinessException error) {
             finish(error);
@@ -519,7 +522,11 @@ public final class RfbClient implements RemoteConnection {
             long flushedAt = System.nanoTime();
             if (full) {
                 pipeline.recordRefreshSent(flushedAt);
-                if (appleServer) pipeline.recordAppleSubscribeSent(flushedAt);
+                if (appleServer) {
+                    pipeline.recordAppleSubscribeSent(flushedAt);
+                    listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
+                            "action=RESUBSCRIBE_SENT reason=" + reason + " size=" + size.width + "x" + size.height);
+                }
             }
             if (request.healthProbe() || request.manual() || (full && waitingForSeedSince != 0))
                 health.flushedProbe(flushedAt, priorProgress);
@@ -528,6 +535,7 @@ public final class RfbClient implements RemoteConnection {
                         + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
             }
             requests.sent(request, flushedAt);
+            if (full) listener.onRecoveryRefreshSent(reason, flushedAt, appleServer);
         }
     }
 
@@ -541,6 +549,14 @@ public final class RfbClient implements RemoteConnection {
         listener.onTransportProgress(new TransportProgress(age(now, snapshot.read()), age(now, snapshot.protocol()),
                 age(now, lastPixel), age(now, snapshot.messageSince()), age(now, snapshot.readingSince()),
                 age(now, snapshot.writingSince())));
+        boolean activeLargeMessage = messageSince > 0L
+                && (progress.readingSince == 0L || now - Math.max(progress.lastRead, progress.readingSince) < 15_000_000_000L);
+        var intentBefore = requests.intentSnapshot();
+        if (requests.checkTimeout(now, activeLargeMessage)) {
+            listener.onDiagnostic(LogLevel.WARN, "FRAME_RECOVERY",
+                    "Remote refresh timed out reason=" + intentBefore.reason());
+            listener.onRecoveryRefreshTimedOut(intentBefore.reason(), intentBefore.flushedAtNs());
+        }
         TransportHealthWatchdog.Decision next = health.check(now, snapshot);
         if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, framebuffer.generation());
         else requests.clearHealthIntent();
@@ -659,6 +675,10 @@ public final class RfbClient implements RemoteConnection {
 
     @Override public boolean requestRefresh(RefreshReason reason) {
         return ready.get() && requests.offer(reason, framebuffer.generation());
+    }
+
+    @Override public void cancelPendingRefresh() {
+        requests.cancelRecoveryIntent();
     }
 
     /**
@@ -814,8 +834,10 @@ public final class RfbClient implements RemoteConnection {
         return PixelReader.decodeRgb565(value);
     }
 
-    /** Returns true when a changed display or size needs a full update. */
-    private boolean readFramebufferUpdate(DataInputStream in, long firstByteNs, long decodeStart)
+    private record UpdateOutcome(boolean needsResizeRefresh, boolean hadPixels) { }
+
+    /** Returns layout-change refresh flag and whether genuine pixel rectangles updated the framebuffer. */
+    private UpdateOutcome readFramebufferUpdate(DataInputStream in, long firstByteNs, long decodeStart)
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
@@ -1003,7 +1025,7 @@ public final class RfbClient implements RemoteConnection {
                 listener.onValidatedFrame(framebuffer.generation(), seq,
                         width, height, patches, currentPixels);
             }
-            return resizeRects > 0;
+            return new UpdateOutcome(resizeRects > 0, hasPixels);
         } finally {
             framebuffer.unlock();
         }

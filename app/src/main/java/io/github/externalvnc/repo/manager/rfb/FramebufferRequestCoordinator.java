@@ -11,14 +11,36 @@ import io.github.externalvnc.common.RefreshReason;
 
 import static io.github.externalvnc.common.RefreshReason.*;
 
-/** One pending writer task, one logical update batch, and a coalesced set of repair intents. */
+/**
+ * One pending writer task, one logical update batch, and a coalesced set of repair intents with
+ * explicit recovery intent lifecycle and bounded {@code waitFull} timeout handling (FR-07).
+ */
 final class FramebufferRequestCoordinator {
     static final long PROBE_INTERVAL_NS = TimeUnit.SECONDS.toNanos(30);
+    static final long FULL_RESPONSE_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(10);
     private static final long MANUAL_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1);
+
+    enum IntentState {
+        IDLE,
+        QUEUED,
+        SENT,
+        WAITING_RESPONSE,
+        RESPONSE_OBSERVED,
+        COMPLETED,
+        TIMED_OUT,
+        CANCELLED
+    }
+
+    record Request(RefreshReason reason, boolean healthProbe, boolean manual) { }
+
+    record IntentSnapshot(IntentState state, RefreshReason reason, long queuedAtNs,
+                          long flushedAtNs, boolean waitingFull) { }
+
     private final EnumSet<RefreshReason> pending = EnumSet.noneOf(RefreshReason.class);
     private final ScheduledExecutorService timer;
     private final BooleanSupplier postWriter;
     private final LongSupplier clock;
+    private final long fullResponseTimeoutNs;
     private ScheduledFuture<?> wake;
     private long wakeVersion;
     private boolean enabled, stopped, push, writerQueued, readingMessage, ordinary, waitFull;
@@ -26,13 +48,22 @@ final class FramebufferRequestCoordinator {
     private boolean sentOrdinary, sentUser, sentProbe, ambiguousNext;
     private int fps = FrameRate.DEFAULT;
 
-    record Request(RefreshReason reason, boolean healthProbe, boolean manual) { }
+    private IntentState intentState = IntentState.IDLE;
+    private RefreshReason activeFullReason;
+    private long fullQueuedAt, fullFlushedAt;
+    private boolean fullFlushed;
 
     FramebufferRequestCoordinator(ScheduledExecutorService timer, BooleanSupplier postWriter,
                                   LongSupplier clock) {
+        this(timer, postWriter, clock, FULL_RESPONSE_TIMEOUT_NS);
+    }
+
+    FramebufferRequestCoordinator(ScheduledExecutorService timer, BooleanSupplier postWriter,
+                                  LongSupplier clock, long fullResponseTimeoutNs) {
         this.timer = timer;
         this.postWriter = postWriter;
         this.clock = clock;
+        this.fullResponseTimeoutNs = Math.max(TimeUnit.MILLISECONDS.toNanos(500), fullResponseTimeoutNs);
     }
 
     synchronized void start(boolean applePush) {
@@ -49,6 +80,12 @@ final class FramebufferRequestCoordinator {
             layoutGeneration = generation;
         }
         pending.add(reason);
+        if (isFullReason(reason) && !waitFull
+                && intentState != IntentState.SENT && intentState != IntentState.WAITING_RESPONSE) {
+            intentState = IntentState.QUEUED;
+            activeFullReason = reason;
+            fullQueuedAt = clock.getAsLong();
+        }
         arm();
         return true;
     }
@@ -70,18 +107,83 @@ final class FramebufferRequestCoordinator {
     }
 
     synchronized void endMessage(boolean pixelMessage) {
+        endMessage(pixelMessage, pixelMessage);
+    }
+
+    /**
+     * Ends processing of one server RFB message.
+     *
+     * <p>Only genuine pixel-updating {@code FramebufferUpdate} messages confirm a waiting recovery
+     * intent ({@link IntentState#RESPONSE_OBSERVED}). Non-pixel server messages (Cursor, ServerAck,
+     * StateChange, Bell, DisplayInfo2, MVS QuantizationUpdate, or MVS Partial All-Skip) never
+     * confirm frame recovery and never clear Apple Push {@code waitFull}.
+     */
+    synchronized void endMessage(boolean isFramebufferUpdateMessage, boolean pixelUpdated) {
         readingMessage = false;
-        if (pixelMessage) {
+        if (isFramebufferUpdateMessage) {
             // The peer can fulfill an incremental and a full request with one update or two.
-            // Retire the batch at a boundary. A trailing update is safe to decode independently.
             ambiguousNext = ordinary && waitFull;
-            ordinary = false;
-            waitFull = false;
+            if (pixelUpdated) {
+                ordinary = false;
+                waitFull = false;
+                fullFlushed = false;
+                if (intentState == IntentState.WAITING_RESPONSE || intentState == IntentState.SENT) {
+                    intentState = IntentState.RESPONSE_OBSERVED;
+                }
+            } else if (!push) {
+                // Standard RFB servers may coalesce an empty FramebufferUpdate before the next
+                // incremental request; release wire pacing without confirming recovery.
+                ordinary = false;
+                waitFull = false;
+            }
         }
-        // A non-frame message proves liveness. The next rate-limited repaint is allowed,
-        // while an ordinary damage request may still be waiting on the server.
-        if (!pixelMessage && waitFull) waitFull = false;
         arm();
+    }
+
+    /**
+     * Checks whether a flushed full refresh / recovery request has exceeded its response window
+     * from {@code fullFlushedAt}. Never times out while Writer is still blocked (handled by
+     * TransportHealthWatchdog) or while a large message is actively streaming bytes.
+     *
+     * <p>On timeout, releases {@code waitFull} so subsequent escalated recovery or manual refresh
+     * is not permanently blocked, without auto-re-enqueuing infinite full refreshes.
+     */
+    synchronized boolean checkTimeout(long now, boolean activeLargeMessage) {
+        if (intentState != IntentState.WAITING_RESPONSE || !fullFlushed || activeLargeMessage) {
+            return false;
+        }
+        if (now - fullFlushedAt < fullResponseTimeoutNs) return false;
+        intentState = IntentState.TIMED_OUT;
+        waitFull = false;
+        fullFlushed = false;
+        arm();
+        return true;
+    }
+
+    synchronized void markCompleted() {
+        if (intentState == IntentState.RESPONSE_OBSERVED
+                || intentState == IntentState.WAITING_RESPONSE
+                || intentState == IntentState.SENT) {
+            intentState = IntentState.COMPLETED;
+        }
+    }
+
+    synchronized void cancelRecoveryIntent() {
+        pending.remove(USER_REFRESH);
+        pending.remove(HEALTH_PROBE);
+        pending.remove(RENDER_RECOVERY);
+        pending.remove(SUBSCRIPTION_REBIND);
+        if (intentState == IntentState.QUEUED || intentState == IntentState.SENT
+                || intentState == IntentState.WAITING_RESPONSE) {
+            intentState = IntentState.CANCELLED;
+        }
+        waitFull = false;
+        fullFlushed = false;
+        arm();
+    }
+
+    synchronized IntentSnapshot intentSnapshot() {
+        return new IntentSnapshot(intentState, activeFullReason, fullQueuedAt, fullFlushedAt, waitFull);
     }
 
     synchronized Request take() {
@@ -92,14 +194,18 @@ final class FramebufferRequestCoordinator {
             arm();
             return null;
         }
-        boolean full = reason != INCREMENTAL && reason != APPLE_REARM;
+        boolean full = isFullReason(reason);
         boolean manual = full && pending.contains(USER_REFRESH);
         boolean health = full && pending.contains(HEALTH_PROBE);
         if (reason == INCREMENTAL) {
             ordinary = true;
             sentOrdinary = false;
-        } else if (reason != APPLE_REARM) {
+        } else if (full) {
             waitFull = true;
+            fullFlushed = false;
+            fullQueuedAt = now;
+            activeFullReason = reason;
+            intentState = IntentState.SENT;
             if (manual) {
                 sentUser = true;
                 lastUser = now;
@@ -118,6 +224,12 @@ final class FramebufferRequestCoordinator {
         if (request.reason() == INCREMENTAL) {
             lastOrdinary = flushedAt;
             sentOrdinary = true;
+        } else if (isFullReason(request.reason())) {
+            fullFlushedAt = flushedAt;
+            fullFlushed = true;
+            if (intentState == IntentState.SENT) {
+                intentState = IntentState.WAITING_RESPONSE;
+            }
         }
         if (request.healthProbe()) lastProbe = flushedAt;
         if (request.manual()) lastUser = flushedAt;
@@ -128,8 +240,15 @@ final class FramebufferRequestCoordinator {
         stopped = true;
         wakeVersion++;
         pending.clear();
+        waitFull = false;
+        fullFlushed = false;
+        intentState = IntentState.CANCELLED;
         if (wake != null) wake.cancel(false);
         wake = null;
+    }
+
+    private static boolean isFullReason(RefreshReason reason) {
+        return reason != INCREMENTAL && reason != APPLE_REARM;
     }
 
     private RefreshReason next(long now) {

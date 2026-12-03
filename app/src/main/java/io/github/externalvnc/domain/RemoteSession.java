@@ -79,6 +79,7 @@ public final class RemoteSession {
         if (ready) transport.setPointerViewport(x, y, w, h);
     }
     public boolean redraw(RefreshReason reason) { return ready && transport.requestRefresh(reason); }
+    public void cancelPendingRefresh() { if (ready) transport.cancelPendingRefresh(); }
     public boolean requestLocalFrameSnapshot() { return ready && transport.requestLocalFrameSnapshot(); }
     public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
     public boolean canResize() { return ready && transport.supportsRemoteResize(); }

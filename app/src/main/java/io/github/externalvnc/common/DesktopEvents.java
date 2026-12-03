@@ -35,6 +35,8 @@ public interface DesktopEvents {
     default void onInputBacklog() { }
     default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
+    default void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) { }
+    default void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) { }
     void onError(BusinessException error);
     void onDisconnected();
     void onDiagnostic(LogLevel level, String message);
