@@ -9,27 +9,24 @@ import java.util.zip.Inflater;
 
 /**
  * Independent pure-Java RFB ZRLE decoder implementing RFC 6143 §7.7.6 (encoding 16).
- * Uses a dedicated persistent zlib Inflater and bounded streaming decompression with reusable
- * tile scratch buffers to avoid full-rectangle decompressed allocations.
+ * Uses a dedicated persistent zlib Inflater and bounded 32 KiB streaming compressed/inflated
+ * buffers from DecodeContext plus reusable tile scratch to avoid full-rectangle allocations.
  */
 public final class ZrleDecoder implements RectangleDecoder {
     private static final int TILE_SIZE = 64;
-    private static final int INFLATE_CHUNK_BYTES = 32 * 1024;
     private static final long MAX_COMPRESSED_OVERHEAD = 65536L;
     private static final long MAX_COMPRESSED_BYTES = 128L * 1024 * 1024;
 
     private Inflater inflater;
-    private byte[] compressedScratch = new byte[0];
-    private final byte[] inflateBuffer = new byte[INFLATE_CHUNK_BYTES];
     private final int[] tilePixels = new int[TILE_SIZE * TILE_SIZE];
     private final int[] palette = new int[128];
     private final byte[] packedRowScratch = new byte[TILE_SIZE];
-    private final byte[] flushScratch = new byte[32];
     private boolean closed;
 
+    private ZlibChunkedReader stream;
+    private byte[] inflateBuffer;
     private int bufPos;
     private int bufLimit;
-    private long inflatedBytes;
     private long maxInflatedBytes;
 
     @Override public int encodingId() { return EncodingId.ZRLE; }
@@ -53,32 +50,23 @@ public final class ZrleDecoder implements RectangleDecoder {
 
         long startNs = context.nowNanos();
         long compressedLenLong = Integer.toUnsignedLong(in.readInt());
+        long headerReadNs = Math.max(0L, context.nowNanos() - startNs);
         if (compressedLenLong < 1 || compressedLenLong > maxCompressed) {
             throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, EncodingId.ZRLE,
                     "Invalid ZRLE compressed length=" + compressedLenLong);
         }
-        int compressedLen = (int) compressedLenLong;
-        if (compressedScratch.length < compressedLen) {
-            compressedScratch = new byte[compressedLen];
-        }
-        in.readFully(compressedScratch, 0, compressedLen);
-        long readDoneNs = context.nowNanos();
-
         if (inflater == null) {
             inflater = new Inflater();
         }
-        if (!inflater.needsInput()) {
-            throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, EncodingId.ZRLE,
-                    "Previous ZRLE rectangle has trailing compressed input");
-        }
-        inflater.setInput(compressedScratch, 0, compressedLen);
+        stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZRLE, compressedLenLong);
+        inflateBuffer = context.inflateChunk();
         bufPos = 0;
         bufLimit = 0;
-        inflatedBytes = 0;
         maxInflatedBytes = derivedMaxInflated;
 
         int[] fbPixels = framebuffer.pixels();
         int fbWidth = framebuffer.width();
+        long streamReadNs;
         try {
             for (int ty = 0; ty < h; ty += TILE_SIZE) {
                 int th = Math.min(TILE_SIZE, h - ty);
@@ -91,20 +79,26 @@ public final class ZrleDecoder implements RectangleDecoder {
                 }
             }
             verifyStreamBoundary();
+            streamReadNs = stream.readNs();
         } catch (DataFormatException error) {
             throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, EncodingId.ZRLE,
                     "Invalid ZRLE zlib stream", error);
+        } finally {
+            stream = null;
+            inflateBuffer = null;
         }
 
         long doneNs = context.nowNanos();
+        long readNs = headerReadNs + streamReadNs;
+        long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
         framebuffer.markValid(x, y, w, h);
         long rawReferenceBytes = totalPixels * format.bytesPerPixel();
-        return new DecodeResult(EncodingId.ZRLE, x, y, w, h, 4L + compressedLen,
-                Math.max(0L, readDoneNs - startNs), Math.max(0L, doneNs - readDoneNs), rawReferenceBytes);
+        return new DecodeResult(EncodingId.ZRLE, x, y, w, h, 4L + compressedLenLong,
+                readNs, decodeNs, rawReferenceBytes);
     }
 
     private void decodeTile(int tw, int th, PixelFormat format, int cpixelBytes)
-            throws DecodeException, DataFormatException {
+            throws IOException, DataFormatException {
         int area = tw * th;
         int sub = readUnsignedByte();
         if (sub == 0) {
@@ -139,7 +133,7 @@ public final class ZrleDecoder implements RectangleDecoder {
 
     private void decodePackedPaletteTile(int paletteSize, int tw, int th,
                                          PixelFormat format, int cpixelBytes)
-            throws DecodeException, DataFormatException {
+            throws IOException, DataFormatException {
         for (int i = 0; i < paletteSize; i++) {
             palette[i] = readCpixel(format, cpixelBytes);
         }
@@ -188,7 +182,7 @@ public final class ZrleDecoder implements RectangleDecoder {
     }
 
     private void decodePlainRleTile(int area, PixelFormat format, int cpixelBytes)
-            throws DecodeException, DataFormatException {
+            throws IOException, DataFormatException {
         int pos = 0;
         while (pos < area) {
             int color = readCpixel(format, cpixelBytes);
@@ -199,7 +193,7 @@ public final class ZrleDecoder implements RectangleDecoder {
     }
 
     private void decodePaletteRleTile(int paletteSize, int area, PixelFormat format, int cpixelBytes)
-            throws DecodeException, DataFormatException {
+            throws IOException, DataFormatException {
         for (int i = 0; i < paletteSize; i++) {
             palette[i] = readCpixel(format, cpixelBytes);
         }
@@ -222,7 +216,7 @@ public final class ZrleDecoder implements RectangleDecoder {
         }
     }
 
-    private int readRleRunLength(int remainingPixels) throws DecodeException, DataFormatException {
+    private int readRleRunLength(int remainingPixels) throws IOException, DataFormatException {
         int run = 1;
         int b;
         do {
@@ -236,19 +230,19 @@ public final class ZrleDecoder implements RectangleDecoder {
         return run;
     }
 
-    private int readUnsignedByte() throws DecodeException, DataFormatException {
+    private int readUnsignedByte() throws IOException, DataFormatException {
         ensureAvailable(1);
         return inflateBuffer[bufPos++] & 0xff;
     }
 
-    private int readCpixel(PixelFormat format, int cpixelBytes) throws DecodeException, DataFormatException {
+    private int readCpixel(PixelFormat format, int cpixelBytes) throws IOException, DataFormatException {
         ensureAvailable(cpixelBytes);
         int argb = PixelReader.readCpixel(inflateBuffer, bufPos, format);
         bufPos += cpixelBytes;
         return argb;
     }
 
-    private void readBytes(byte[] dst, int length) throws DecodeException, DataFormatException {
+    private void readBytes(byte[] dst, int length) throws IOException, DataFormatException {
         int offset = 0;
         while (offset < length) {
             if (bufPos == bufLimit) ensureAvailable(1);
@@ -259,7 +253,7 @@ public final class ZrleDecoder implements RectangleDecoder {
         }
     }
 
-    private void ensureAvailable(int needed) throws DecodeException, DataFormatException {
+    private void ensureAvailable(int needed) throws IOException, DataFormatException {
         if (bufLimit - bufPos >= needed) return;
         int remaining = bufLimit - bufPos;
         if (remaining > 0) {
@@ -268,37 +262,16 @@ public final class ZrleDecoder implements RectangleDecoder {
         bufPos = 0;
         bufLimit = remaining;
         while (bufLimit < needed) {
-            int count = inflater.inflate(inflateBuffer, bufLimit, inflateBuffer.length - bufLimit);
-            if (count == 0) {
-                throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ZRLE,
-                        "Truncated ZRLE compressed payload");
-            }
-            inflatedBytes += count;
-            if (inflatedBytes > maxInflatedBytes) {
-                throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, EncodingId.ZRLE,
-                        "ZRLE decompressed size exceeded bound=" + maxInflatedBytes);
-            }
-            bufLimit += count;
+            bufLimit += stream.inflateSome(inflateBuffer, bufLimit, inflateBuffer.length - bufLimit, maxInflatedBytes);
         }
     }
 
-    private void verifyStreamBoundary() throws DecodeException, DataFormatException {
+    private void verifyStreamBoundary() throws IOException, DataFormatException {
         if (bufPos < bufLimit) {
             throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ZRLE,
                     "Extra decompressed ZRLE bytes=" + (bufLimit - bufPos));
         }
-        while (!inflater.needsInput()) {
-            int before = inflater.getRemaining();
-            int count = inflater.inflate(flushScratch);
-            if (count != 0) {
-                throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ZRLE,
-                        "Extra decompressed ZRLE data after final tile");
-            }
-            if (!inflater.needsInput() && before == inflater.getRemaining()) {
-                throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, EncodingId.ZRLE,
-                        "Invalid ZRLE zlib stream boundary");
-            }
-        }
+        stream.finishAndVerifyBoundary();
     }
 
     @Override public void close() {
@@ -308,6 +281,7 @@ public final class ZrleDecoder implements RectangleDecoder {
             inflater.end();
             inflater = null;
         }
-        compressedScratch = new byte[0];
+        stream = null;
+        inflateBuffer = null;
     }
 }

@@ -4,10 +4,8 @@ import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 import java.io.DataInputStream;
 import java.io.IOException;
 
-/** Decodes RFB Raw rectangles (encoding 0) row by row with reusable line scratch memory. */
+/** Decodes RFB Raw rectangles (encoding 0) row by row using DecodeContext's reusable row scratch. */
 public final class RawDecoder implements RectangleDecoder {
-    private byte[] lineBuffer = new byte[0];
-
     @Override public int encodingId() { return EncodingId.RAW; }
 
     @Override public DecodeResult decode(DataInputStream in, RectangleHeader header, DecodeContext context)
@@ -24,9 +22,7 @@ public final class RawDecoder implements RectangleDecoder {
                     "Raw rectangle size overflow " + w + "x" + h);
         }
         int rowBytes = (int) rowBytesLong;
-        if (lineBuffer.length < rowBytes) {
-            lineBuffer = new byte[rowBytes];
-        }
+        byte[] lineBuffer = context.stripBuffer(rowBytes);
         int[] pixels = framebuffer.pixels();
         int fbWidth = framebuffer.width();
         long startNs = context.nowNanos();
@@ -42,7 +38,5 @@ public final class RawDecoder implements RectangleDecoder {
         return new DecodeResult(EncodingId.RAW, x, y, w, h, totalBytes, readNs, decodeNs, totalBytes);
     }
 
-    @Override public void close() {
-        lineBuffer = new byte[0];
-    }
+    @Override public void close() { }
 }

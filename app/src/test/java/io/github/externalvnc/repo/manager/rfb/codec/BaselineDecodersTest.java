@@ -213,6 +213,99 @@ public class BaselineDecodersTest {
         }
     }
 
+    @Test public void mixedDecodersStreamLargeMultiChunkPayloadsSharingFixedScratchWithoutPollutingInflaters()
+            throws Exception {
+        // P2 Issue 4 regression: 192x192 RGB888 random payloads exceed 32 KiB both compressed and uncompressed,
+        // exercising multi-chunk ZlibChunkedReader streaming across Zlib, ZRLE, ARD Thousands, and Raw
+        // on one shared DecodeContext while keeping every decoder's Inflater isolated.
+        int w = 192, h = 192;
+        FramebufferState fb = new FramebufferState();
+        fb.resize(w, h);
+        DecodeContext ctx = new DecodeContext(PixelFormat.RGB888_LE, fb, System::nanoTime, true);
+        assertEquals(DecodeContext.STREAM_CHUNK_BYTES, ctx.compressedChunk().length);
+        assertEquals(DecodeContext.STREAM_CHUNK_BYTES, ctx.inflateChunk().length);
+
+        java.util.Random rng = new java.util.Random(20261304L);
+        byte[] raw888 = new byte[w * h * 4];
+        int[] expected888 = new int[w * h];
+        for (int i = 0; i < w * h; i++) {
+            int b = rng.nextInt(256), g = rng.nextInt(256), r = rng.nextInt(256);
+            raw888[i * 4] = (byte) b;
+            raw888[i * 4 + 1] = (byte) g;
+            raw888[i * 4 + 2] = (byte) r;
+            expected888[i] = 0xff000000 | (r << 16) | (g << 8) | b;
+        }
+        // Build multi-tile ZRLE raw payload (3x3 tiles of 64x64 CPIXEL 3-byte LE) -> ~110 KiB compressed.
+        ByteArrayOutputStream zrleRaw = new ByteArrayOutputStream(w * h * 3 + 16);
+        for (int ty = 0; ty < h; ty += 64) {
+            for (int tx = 0; tx < w; tx += 64) {
+                zrleRaw.write(0); // Raw tile
+                for (int ry = 0; ry < 64; ry++) {
+                    for (int rx = 0; rx < 64; rx++) {
+                        int p = expected888[(ty + ry) * w + (tx + rx)];
+                        zrleRaw.write(p & 0xff);
+                        zrleRaw.write((p >>> 8) & 0xff);
+                        zrleRaw.write((p >>> 16) & 0xff);
+                    }
+                }
+            }
+        }
+        // Build ARD Thousands big-endian RGB555 payload (73,728 bytes raw, > 64 KiB random compressed).
+        byte[] ardRaw = new byte[w * h * 2];
+        int[] expected555 = new int[w * h];
+        for (int i = 0; i < w * h; i++) {
+            int word = rng.nextInt(32768);
+            ardRaw[i * 2] = (byte) (word >>> 8);
+            ardRaw[i * 2 + 1] = (byte) word;
+            expected555[i] = PixelReader.decodeRgb555(word);
+        }
+
+        Deflater zDef = new Deflater(Deflater.BEST_SPEED);
+        Deflater zrleDef = new Deflater(Deflater.BEST_SPEED);
+        Deflater ardDef = new Deflater(Deflater.BEST_SPEED);
+        try (ZlibDecoder zlib = new ZlibDecoder();
+             ZrleDecoder zrle = new ZrleDecoder();
+             io.github.externalvnc.repo.manager.rfb.codec.ard.ArdThousandsDecoder ard =
+                     new io.github.externalvnc.repo.manager.rfb.codec.ard.ArdThousandsDecoder();
+             RawDecoder raw = new RawDecoder()) {
+            // 1. Zlib (> 32 KiB compressed & > 140 KiB decompressed)
+            byte[] zWire = deflateSync(zDef, raw888);
+            assertTrue("Test requires multi-chunk compressed stream", zWire.length > DecodeContext.STREAM_CHUNK_BYTES);
+            zlib.decode(new DataInputStream(new ByteArrayInputStream(zWire)),
+                    new RectangleHeader(0, 0, w, h, EncodingId.ZLIB), ctx);
+            assertArrayEquals(expected888, fb.pixels());
+
+            // 2. ARD Thousands (> 32 KiB compressed & > 70 KiB decompressed)
+            byte[] ardWire = deflateSync(ardDef, ardRaw);
+            assertTrue("Test requires multi-chunk compressed stream", ardWire.length > DecodeContext.STREAM_CHUNK_BYTES);
+            ard.decode(new DataInputStream(new ByteArrayInputStream(ardWire)),
+                    new RectangleHeader(0, 0, w, h, EncodingId.ARD_THOUSANDS), ctx);
+            assertArrayEquals(expected555, fb.pixels());
+
+            // 3. ZRLE (> 32 KiB compressed & > 110 KiB decompressed)
+            byte[] zrleWire = deflateSync(zrleDef, zrleRaw.toByteArray());
+            assertTrue("Test requires multi-chunk compressed stream", zrleWire.length > DecodeContext.STREAM_CHUNK_BYTES);
+            zrle.decode(new DataInputStream(new ByteArrayInputStream(zrleWire)),
+                    new RectangleHeader(0, 0, w, h, EncodingId.ZRLE), ctx);
+            assertArrayEquals(expected888, fb.pixels());
+
+            // 4. Second Zlib rectangle proves persistent Zlib Inflater survived interleaved ARD & ZRLE sharing DecodeContext.
+            byte[] zWire2 = deflateSync(zDef, raw888);
+            zlib.decode(new DataInputStream(new ByteArrayInputStream(zWire2)),
+                    new RectangleHeader(0, 0, w, h, EncodingId.ZLIB), ctx);
+            assertArrayEquals(expected888, fb.pixels());
+
+            // 5. Raw shares the same stripBuffer cleanly.
+            raw.decode(new DataInputStream(new ByteArrayInputStream(raw888)),
+                    new RectangleHeader(0, 0, w, h, EncodingId.RAW), ctx);
+            assertArrayEquals(expected888, fb.pixels());
+        } finally {
+            zDef.end();
+            zrleDef.end();
+            ardDef.end();
+        }
+    }
+
     private static byte[] deflateSync(Deflater deflater, byte[] raw) throws Exception {
         deflater.setInput(raw);
         byte[] buffer = new byte[Math.max(128, raw.length * 2 + 64)];

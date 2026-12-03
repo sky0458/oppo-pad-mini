@@ -119,6 +119,28 @@ public class PixelFormatAndReaderTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new PixelFormat(16, 16, false, true, 31, 63, 31, 12, 5, 0));
 
+        // P2 Issue 5: non-contiguous max values (not 2^k - 1).
+        assertThrows(IllegalArgumentException.class,
+                () -> new PixelFormat(16, 16, false, true, 10, 63, 31, 11, 5, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> new PixelFormat(32, 24, false, true, 255, 200, 255, 16, 8, 0));
+
+        // P2 Issue 5: overlapping RGB channel bit masks (red bits 10..14 overlap green bits 5..10).
+        assertThrows(IllegalArgumentException.class,
+                () -> new PixelFormat(16, 16, false, true, 31, 63, 31, 10, 5, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> new PixelFormat(32, 24, false, true, 255, 255, 255, 12, 8, 0));
+
+        // P2 Issue 5: total RGB effective bits exceed declared depth.
+        assertThrows(IllegalArgumentException.class,
+                () -> new PixelFormat(16, 15, false, true, 31, 63, 31, 11, 5, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> new PixelFormat(32, 16, false, true, 255, 255, 255, 16, 8, 0));
+
+        // Valid RGB555 (5+5+5 = 15 <= depth 15) must still be accepted cleanly.
+        PixelFormat rgb555 = new PixelFormat(16, 15, true, true, 31, 31, 31, 10, 5, 0);
+        assertEquals(2, rgb555.bytesPerPixel());
+
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         PixelFormat.RGB565_LE.writeSetPixelFormat(new DataOutputStream(out));
         byte[] wire = out.toByteArray();

@@ -47,6 +47,16 @@ public final class PixelFormat {
         validateChannel("red", redMax, redShift, bitsPerPixel);
         validateChannel("green", greenMax, greenShift, bitsPerPixel);
         validateChannel("blue", blueMax, blueShift, bitsPerPixel);
+        long redMask = channelMask(redMax, redShift);
+        long greenMask = channelMask(greenMax, greenShift);
+        long blueMask = channelMask(blueMax, blueShift);
+        if ((redMask & greenMask) != 0L || (redMask & blueMask) != 0L || (greenMask & blueMask) != 0L) {
+            throw new IllegalArgumentException("Overlapping RGB channel masks");
+        }
+        int effectiveBits = Long.bitCount(redMask) + Long.bitCount(greenMask) + Long.bitCount(blueMask);
+        if (effectiveBits > depth) {
+            throw new IllegalArgumentException("RGB effective bits " + effectiveBits + " exceed depth=" + depth);
+        }
 
         this.bitsPerPixel = bitsPerPixel;
         this.depth = depth;
@@ -65,9 +75,7 @@ public final class PixelFormat {
         CpixelLayout layout = CpixelLayout.FULL_PIXEL;
         int compressedBytes = bytesPerPixel;
         if (trueColor && bitsPerPixel == 32 && depth <= 24) {
-            long mask = channelMask(redMax, redShift)
-                    | channelMask(greenMax, greenShift)
-                    | channelMask(blueMax, blueShift);
+            long mask = redMask | greenMask | blueMask;
             if ((mask & 0xFF00_0000L) == 0L) {
                 layout = CpixelLayout.LOW_3_BYTES;
                 compressedBytes = 3;
@@ -93,6 +101,9 @@ public final class PixelFormat {
     private static void validateChannel(String name, int max, int shift, int bitsPerPixel) {
         if (max < 1 || max > 65535) {
             throw new IllegalArgumentException("Invalid " + name + "Max=" + max);
+        }
+        if ((max & (max + 1)) != 0) {
+            throw new IllegalArgumentException("Non-contiguous " + name + "Max=" + max);
         }
         if (shift < 0 || shift >= bitsPerPixel) {
             throw new IllegalArgumentException("Invalid " + name + "Shift=" + shift);

@@ -7,16 +7,14 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 
 /**
- * Decodes RFB Zlib rectangles (encoding 6) using a dedicated persistent Inflater for one transport.
- * Never shared with ZRLE, ARD Thousands, or other connections.
+ * Decodes RFB Zlib rectangles (encoding 6) using a dedicated persistent Inflater for one transport
+ * and bounded 32 KiB streaming buffers from DecodeContext (zero full-rectangle byte[] allocations).
+ * Inflater is never shared with ZRLE, ARD Thousands, or other connections.
  */
 public final class ZlibDecoder implements RectangleDecoder {
     private static final long MAX_COMPRESSED_OVERHEAD = 65536L;
 
     private Inflater inflater;
-    private byte[] compressedScratch = new byte[0];
-    private byte[] decodedScratch = new byte[0];
-    private final byte[] flushScratch = new byte[32];
     private boolean closed;
 
     @Override public int encodingId() { return EncodingId.ZLIB; }
@@ -39,66 +37,41 @@ public final class ZlibDecoder implements RectangleDecoder {
 
         long startNs = context.nowNanos();
         int compressedLength = in.readInt();
+        long headerReadNs = Math.max(0L, context.nowNanos() - startNs);
         if (compressedLength < 1 || compressedLength > maxCompressed) {
             throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, EncodingId.ZLIB,
                     "Invalid zlib rectangle size=" + compressedLength);
         }
-        if (compressedScratch.length < compressedLength) {
-            compressedScratch = new byte[compressedLength];
-        }
-        in.readFully(compressedScratch, 0, compressedLength);
-        long readDoneNs = context.nowNanos();
-
-        int expandedLength = (int) expandedLong;
-        if (decodedScratch.length < expandedLength) {
-            decodedScratch = new byte[expandedLength];
-        }
         if (inflater == null) {
             inflater = new Inflater();
         }
-        if (!inflater.needsInput()) {
-            throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, EncodingId.ZLIB,
-                    "Previous zlib rectangle has trailing compressed input");
-        }
-        inflater.setInput(compressedScratch, 0, compressedLength);
-        int length = 0;
+        ZlibChunkedReader stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZLIB, compressedLength);
+
+        int rowStride = w * stride;
+        int rowsPerStrip = Math.max(1, Math.min(h, DecodeContext.STREAM_CHUNK_BYTES / rowStride));
+        byte[] strip = context.stripBuffer(rowsPerStrip * rowStride);
+        int[] pixels = framebuffer.pixels();
+        int fbWidth = framebuffer.width();
         try {
-            while (length < expandedLength) {
-                int count = inflater.inflate(decodedScratch, length, expandedLength - length);
-                if (count == 0) {
-                    throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ZLIB,
-                            "Truncated or invalid VNC zlib rectangle");
-                }
-                length += count;
-            }
-            // Consume the SYNC_FLUSH marker of this persistent compression stream.
-            while (!inflater.needsInput()) {
-                int before = inflater.getRemaining();
-                int count = inflater.inflate(flushScratch);
-                if (count != 0) {
-                    throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ZLIB,
-                            "Extra decompressed zlib pixels");
-                }
-                if (!inflater.needsInput() && before == inflater.getRemaining()) {
-                    throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, EncodingId.ZLIB,
-                            "Invalid zlib stream boundary");
+            for (int row = 0; row < h; row += rowsPerStrip) {
+                int count = Math.min(rowsPerStrip, h - row);
+                stream.inflateFully(strip, count * rowStride);
+                for (int r = 0; r < count; r++) {
+                    PixelReader.decodeRow(strip, r * rowStride, pixels, (y + row + r) * fbWidth + x, w, format);
                 }
             }
+            stream.finishAndVerifyBoundary();
         } catch (DataFormatException error) {
             throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, EncodingId.ZLIB,
                     "Invalid VNC zlib compressed frame", error);
         }
 
-        int[] pixels = framebuffer.pixels();
-        int fbWidth = framebuffer.width();
-        int rowStride = w * stride;
-        for (int row = 0; row < h; row++) {
-            PixelReader.decodeRow(decodedScratch, row * rowStride, pixels, (y + row) * fbWidth + x, w, format);
-        }
         long doneNs = context.nowNanos();
+        long readNs = headerReadNs + stream.readNs();
+        long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
         framebuffer.markValid(x, y, w, h);
         return new DecodeResult(EncodingId.ZLIB, x, y, w, h, 4L + compressedLength,
-                Math.max(0L, readDoneNs - startNs), Math.max(0L, doneNs - readDoneNs), expandedLong);
+                readNs, decodeNs, expandedLong);
     }
 
     @Override public void close() {
@@ -108,7 +81,5 @@ public final class ZlibDecoder implements RectangleDecoder {
             inflater.end();
             inflater = null;
         }
-        compressedScratch = new byte[0];
-        decodedScratch = new byte[0];
     }
 }
