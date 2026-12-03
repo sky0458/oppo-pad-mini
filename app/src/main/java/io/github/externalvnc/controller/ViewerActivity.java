@@ -1256,10 +1256,12 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         text.append('\n').append(getString(R.string.encoding_sidebar_observed, observedText));
 
         SessionMetrics.Sample sample = info.sample();
+        io.github.externalvnc.common.TrafficEstimate traffic = info.traffic();
         text.append('\n').append(getString(R.string.quality_metrics_fps, number(sample == null ? -1 : sample.receiveFps()),
                 number(sample == null ? -1 : sample.applyFps()), number(sample == null ? -1 : sample.drawFps())));
         text.append('\n').append(getString(R.string.quality_metrics_mbps, number(sample == null ? -1 : sample.rxMbps()),
                 number(sample == null ? -1 : sample.txMbps())));
+        text.append('\n').append(getString(R.string.traffic_sidebar_estimate, formatTrafficPerMin(traffic)));
 
         String ratioText = encStats == null || Double.isNaN(encStats.overallCompressionRatio())
                 ? getString(R.string.quality_unknown)
@@ -1323,6 +1325,17 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 diag.append('\n').append(getString(R.string.quality_progress, latency(progress.readAgeMs()),
                         latency(progress.protocolAgeMs()), latency(progress.pixelAgeMs()),
                         latency(progress.messageAgeMs()), latency(progress.writeBlockedMs())));
+            }
+            if (traffic != null) {
+                diag.append("\n\n").append(getString(R.string.traffic_diag_header));
+                diag.append('\n').append(getString(R.string.traffic_diag_body,
+                        number(traffic.rxMbps() < 0 ? -1f : (float) traffic.rxMbps()),
+                        number(traffic.txMbps() < 0 ? -1f : (float) traffic.txMbps()),
+                        formatTrafficPerMin(traffic),
+                        formatTrafficPerHour(traffic),
+                        formatDecimalTrafficBytes(traffic.sessionRxBytes()),
+                        formatDecimalTrafficBytes(traffic.sessionTxBytes()),
+                        formatDecimalTrafficBytes(traffic.sessionTotalBytes())));
             }
             if (recovery != null || pipeline != null) {
                 FrameRecoveryStatus r = recovery == null ? FrameRecoveryStatus.initial() : recovery;
@@ -1449,6 +1462,43 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (ageMs < 0L) return getString(R.string.quality_unknown);
         if (ageMs < 1000L) return getString(R.string.frame_age_ms, ageMs);
         return getString(R.string.frame_age_seconds, ageMs / 1000L);
+    }
+
+    private String formatTrafficPerMin(io.github.externalvnc.common.TrafficEstimate traffic) {
+        if (traffic == null || traffic.state() == io.github.externalvnc.common.TrafficEstimate.State.PAUSED) {
+            return getString(R.string.traffic_paused);
+        }
+        if (traffic.state() == io.github.externalvnc.common.TrafficEstimate.State.COLLECTING
+                || traffic.estimatedMbPerMin() < 0.0) {
+            return getString(R.string.traffic_collecting);
+        }
+        if (traffic.isConfirmedZero()) return getString(R.string.traffic_zero_kb_min);
+        if (traffic.isSubKilobytePerMin()) return getString(R.string.traffic_sub_kb_min);
+        double mbPerMin = traffic.estimatedMbPerMin();
+        if (mbPerMin < 1.0) {
+            long kbPerMin = Math.max(1L, Math.round(mbPerMin * 1000.0));
+            return getString(R.string.traffic_kb_min, kbPerMin);
+        }
+        return getString(R.string.traffic_mb_min, mbPerMin);
+    }
+
+    private String formatTrafficPerHour(io.github.externalvnc.common.TrafficEstimate traffic) {
+        if (traffic == null || traffic.state() == io.github.externalvnc.common.TrafficEstimate.State.PAUSED) {
+            return getString(R.string.traffic_paused);
+        }
+        if (!traffic.isValidSample()) return getString(R.string.traffic_collecting);
+        double mbPerHour = traffic.estimatedMbPerHour();
+        if (mbPerHour >= 1000.0) {
+            return getString(R.string.traffic_gb_hour, mbPerHour / 1000.0);
+        }
+        return getString(R.string.traffic_mb_hour, mbPerHour);
+    }
+
+    private static String formatDecimalTrafficBytes(long bytes) {
+        if (bytes < 1_000L) return bytes + " B";
+        if (bytes < 1_000_000L) return String.format(Locale.ROOT, "%.1f KB", bytes / 1_000.0);
+        if (bytes < 1_000_000_000L) return String.format(Locale.ROOT, "%.2f MB", bytes / 1_000_000.0);
+        return String.format(Locale.ROOT, "%.2f GB", bytes / 1_000_000_000.0);
     }
 
     private int fallbackReasonLabel(EncodingCapabilities.FallbackReason reason) {

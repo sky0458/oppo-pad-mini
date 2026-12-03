@@ -35,6 +35,7 @@ import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.domain.AdaptiveQualityController;
 import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
@@ -43,6 +44,7 @@ import io.github.externalvnc.domain.EncodingFallbackState;
 import io.github.externalvnc.domain.FrameHealthMonitor;
 import io.github.externalvnc.domain.FrameRecoveryBudget;
 import io.github.externalvnc.domain.FrameRecoveryPolicy;
+import io.github.externalvnc.domain.TrafficEstimator;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.ReconnectBudget;
@@ -66,7 +68,8 @@ public final class SessionService {
                                   TransportProgress progress, EncodingCapabilities encoding,
                                   EncodingStatistics encodingStats,
                                   FramePipelineProgress.Snapshot pipeline,
-                                  FrameRecoveryStatus recovery) { }
+                                  FrameRecoveryStatus recovery,
+                                  TrafficEstimate traffic) { }
 
     public interface Observer {
         void onState(State state);
@@ -141,6 +144,7 @@ public final class SessionService {
     private final FrameHealthMonitor healthMonitor = new FrameHealthMonitor();
     private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
     private final FrameRecoveryBudget recoveryBudget = new FrameRecoveryBudget();
+    private final TrafficEstimator trafficEstimator = new TrafficEstimator();
     private final FrameSnapshotCoordinator snapshotCoordinator;
     private final FrameRecoveryController recoveryController;
     private final MainThreadHeartbeat mainThreadHeartbeat;
@@ -316,6 +320,7 @@ public final class SessionService {
         budget.reset();
         session.focus(false);
         renderRecoveries.clear();
+        trafficEstimator.resetForNewLogicalSession();
         recoveryController.resetForNewLogicalSession(clock.getAsLong());
         try {
             profileSnapshot = profiles.find(profileId);
@@ -400,6 +405,8 @@ public final class SessionService {
 
     private void transportEnded(Events events) {
         if (current != events) return;
+        trafficEstimator.commitTransportTotals(events.epoch,
+                events.metrics.totalRfbRxBytes(), events.metrics.totalRfbTxBytes());
         snapshotCoordinator.cancel();
         current = null;
         session.end(false);
@@ -536,6 +543,11 @@ public final class SessionService {
     }
 
     private void fail(BusinessException error) {
+        Events ending = current;
+        if (ending != null) {
+            trafficEstimator.commitTransportTotals(ending.epoch,
+                    ending.metrics.totalRfbRxBytes(), ending.metrics.totalRfbTxBytes());
+        }
         current = null;
         session.end(false);
         clearRecovery();
@@ -627,14 +639,22 @@ public final class SessionService {
         int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
         Events activeEvents = current;
         if (activeEvents != null) activeEvents.metrics.setEncodingFallbackCount(encodingFallback.fallbackCount());
+        SessionMetrics.Sample sample = activeEvents == null ? null : activeEvents.metrics.snapshot(false);
+        TrafficEstimate traffic = trafficEstimator.estimate(
+                state == State.CONNECTED && activeEvents != null,
+                activeEvents == null ? 0L : activeEvents.epoch,
+                sample,
+                activeEvents == null ? 0L : activeEvents.metrics.totalRfbRxBytes(),
+                activeEvents == null ? 0L : activeEvents.metrics.totalRfbTxBytes());
         return new TransportStatus(epoch, sync, health, serverPush, fastColor, targetFps,
                 frameRefreshState == FrameRefreshState.REFRESHING || (activeEvents != null && activeEvents.manualReconnect),
                 activeEvents != null && activeEvents.inputCongested,
-                budget.attempts(), seconds, activeEvents == null ? null : activeEvents.metrics.snapshot(false),
+                budget.attempts(), seconds, sample,
                 qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, activeEvents == null ? null : activeEvents.progress,
                 encodingCapabilities, activeEvents == null ? null : activeEvents.metrics.encodingSnapshot(false),
                 activeEvents == null ? null : activeEvents.pipeline.snapshot(),
-                recoveryStatus);
+                recoveryStatus,
+                traffic);
     }
 
     private void notifyTransport(boolean periodic) {
@@ -674,6 +694,14 @@ public final class SessionService {
                         + " rfbRxTotal=" + (enc == null ? 0 : enc.totalRfbRxBytes())
                         + " encFallback=" + encodingFallback.fallbackCount()
                         + " retries=" + budget.attempts() + " progress=" + info.progress());
+                TrafficEstimate traffic = info.traffic();
+                if (traffic != null && traffic.isValidSample()) {
+                    diagnostic(LogLevel.DEBUG, "TRAFFIC", String.format(java.util.Locale.ROOT,
+                            "rxMbps=%.3f txMbps=%.3f estMBMin=%.2f estMBHour=%.1f windowMs=%d sessionRx=%d sessionTx=%d",
+                            traffic.rxMbps(), traffic.txMbps(), traffic.estimatedMbPerMin(),
+                            traffic.estimatedMbPerHour(), traffic.windowMs(),
+                            traffic.sessionRxBytes(), traffic.sessionTxBytes()));
+                }
             }
         }
     }
@@ -755,6 +783,11 @@ public final class SessionService {
 
     public void disconnect() {
         if (!active() && !canRetry()) return;
+        Events ending = current;
+        if (ending != null) {
+            trafficEstimator.commitTransportTotals(ending.epoch,
+                    ending.metrics.totalRfbRxBytes(), ending.metrics.totalRfbTxBytes());
+        }
         current = null;
         session.focus(false);
         session.end(true);

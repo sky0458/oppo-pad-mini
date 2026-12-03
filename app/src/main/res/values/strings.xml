@@ -275,4 +275,16 @@
     <string name="frame_diag_pipeline_body">画面状态：%1$s（%2$s）\n最近有效像素：%3$s · 本地输出：%4$s #%5$d\n帧序列：发布 %6$d · 入队 %7$d · 应用 %8$d · 绘制 %9$d\n恢复阶段：%10$s（第 %11$d 次）· 最近结果：%12$s · 累计 %13$d 次</string>
     <string name="frame_age_seconds">%1$d 秒前</string>
     <string name="frame_age_ms">%1$d ms 前</string>
+
+    <string name="traffic_sidebar_estimate">预计消耗：%1$s</string>
+    <string name="traffic_collecting">统计中</string>
+    <string name="traffic_paused">暂停估算</string>
+    <string name="traffic_zero_kb_min">0 KB/分钟</string>
+    <string name="traffic_sub_kb_min">小于 1 KB/分钟</string>
+    <string name="traffic_kb_min">%1$d KB/分钟</string>
+    <string name="traffic_mb_min">%1$.1f MB/分钟</string>
+    <string name="traffic_mb_hour">%1$.1f MB/小时</string>
+    <string name="traffic_gb_hour">%1$.2f GB/小时</string>
+    <string name="traffic_diag_header">流量估算与累计（仅 VNC 连接）</string>
+    <string name="traffic_diag_body">实时速率：下载 %1$s Mbps · 上传 %2$s Mbps\n预计消耗：%3$s · %4$s\n逻辑会话累计：下载 %5$s · 上传 %6$s · 总计 %7$s\n根据近期 VNC 收发流量估算，实际运营商计量流量可能更高。</string>
 </resources>
