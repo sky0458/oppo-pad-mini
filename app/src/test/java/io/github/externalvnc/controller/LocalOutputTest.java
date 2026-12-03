@@ -645,4 +645,66 @@ public class LocalOutputTest {
             }
         }
     }
+
+    @Test public void it16_adaptiveTrafficControlUiAndPadHdmiSwitch() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null
+                    && app.sessions().frameSync() == io.github.externalvnc.common.FrameSyncState.SYNCED);
+
+            // Sidebar always displays traffic consumption estimate & truthful Apple Push default status
+            openControls(activity);
+            android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
+            String sidebar = fpsStatus.getText().toString();
+            assertTrue(sidebar, sidebar.contains("预计消耗："));
+            assertTrue(sidebar, sidebar.contains(activity.getString(R.string.traffic_sidebar_apple_push_default)));
+
+            // Expand diagnostics -> verify traffic cumulative section and adaptive traffic control section
+            tap(activity, R.string.quality_show_diagnostics);
+            android.widget.TextView advStats = ReflectionHelpers.getField(activity, "advancedStats");
+            String diag = advStats.getText().toString();
+            assertTrue(diag, diag.contains(activity.getString(R.string.traffic_diag_header)));
+            assertTrue(diag, diag.contains(activity.getString(R.string.traffic_diag_control_header)));
+
+            // Verify QualityControls default-collapsed Advanced Traffic Control section & live toggle
+            QualityControls controls = new QualityControls(activity,
+                    app.sessions().viewerSettings().quality,
+                    app.sessions().viewerSettings().encodingMode,
+                    app.sessions().viewerSettings().trafficControl,
+                    app.sessions()::changeQuality,
+                    app.sessions()::changeEncodingMode,
+                    app.sessions()::changeTrafficPreferences,
+                    null);
+            View panel = ReflectionHelpers.getField(controls, "advancedTrafficPanel");
+            assertEquals("Advanced traffic control must be collapsed by default", View.GONE, panel.getVisibility());
+            View toggle = ReflectionHelpers.getField(controls, "advancedTrafficToggle");
+            toggle.performClick();
+            assertEquals(View.VISIBLE, panel.getVisibility());
+
+            // Changing soft budget persists cleanly without disconnecting session
+            app.sessions().changeTrafficPreferences(
+                    io.github.externalvnc.common.TrafficControlPreferences.defaults().withSoftBudgetMbPerMin(10.0));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(10.0, app.sessions().viewerSettings().trafficControl.softBudgetMbPerMin(), 0.01);
+            assertEquals(SessionService.State.CONNECTED, app.sessions().state());
+            assertEquals(1, server.authentications.get());
+
+            // Pad -> HDMI switch preserves single VNC session and cumulative traffic accounting
+            long rxBeforeSwitch = app.sessions().transportStatus().traffic().sessionRxBytes();
+            VirtualDisplay hdmi = plugIn(activity);
+            try {
+                Spinner outputs = activity.findViewById(R.id.local_display);
+                idleUntil(() -> outputs.getCount() == 2);
+                outputs.setSelection(1);
+                tap(activity, R.string.apply_output);
+                assertEquals(View.GONE, activity.findViewById(R.id.pad_desktop).getVisibility());
+                assertEquals(1, server.authentications.get());
+                assertTrue(app.sessions().transportStatus().traffic().sessionRxBytes() >= rxBeforeSwitch);
+            } finally {
+                hdmi.release();
+            }
+        }
+    }
 }
