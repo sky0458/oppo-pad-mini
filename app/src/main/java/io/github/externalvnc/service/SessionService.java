@@ -143,14 +143,16 @@ public final class SessionService {
     private final FrameRecoveryBudget recoveryBudget = new FrameRecoveryBudget();
     private final FrameSnapshotCoordinator snapshotCoordinator;
     private final FrameRecoveryController recoveryController;
+    private final MainThreadHeartbeat mainThreadHeartbeat;
     private final ArrayDeque<Long> renderRecoveries = new ArrayDeque<>(2);
     private volatile Events current;
     private volatile Subscription output;
     private volatile boolean recoveryInProgress;
     private volatile boolean suppressUntrustedDeltas;
     private volatile boolean autoRecoveryExhausted;
+    private volatile boolean expectDraws;
     private volatile State state = State.IDLE;
-    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, expectDraws;
+    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush;
     private volatile boolean autoReconnect = true;
     private boolean fallbackRetryAvailable;
     private String profileId, desktop;
@@ -224,6 +226,7 @@ public final class SessionService {
         this.backgroundDelays = backgroundDelays;
         budget = new ReconnectBudget(jitter);
         snapshotCoordinator = new FrameSnapshotCoordinator(snapshotWorker, backgroundDelays);
+        mainThreadHeartbeat = new MainThreadHeartbeat(ui, log, clock);
         recoveryController = new FrameRecoveryController(healthMonitor, recoveryPolicy, recoveryBudget,
                 clock, new FrameRecoveryController.Actions() {
             @Override public void triggerLocalRedraw(long targetEpoch, long targetGen, boolean rebindOutput) {
@@ -550,6 +553,7 @@ public final class SessionService {
         if (cancelTick != null) cancelTick.run();
         cancelTick = null;
         cancelMonitorTask();
+        mainThreadHeartbeat.reset();
         snapshotCoordinator.cancel();
         recoveryController.cancel("SESSION_ENDED");
         synchronizedAt = 0;
@@ -580,6 +584,7 @@ public final class SessionService {
         Events activeEvents = current;
         if (state != State.CONNECTED || activeEvents == null || activeEvents.manualReconnect) return;
         long now = clock.getAsLong();
+        mainThreadHeartbeat.poll(now, expectDraws && output != null);
         boolean reconnectAvail = !budget.running() || budget.canAttempt(now);
         recoveryController.evaluate(
                 now,
@@ -780,6 +785,7 @@ public final class SessionService {
     public void detach(Observer observer) {
         if (attachedTo(observer)) {
             expectDraws = false;
+            mainThreadHeartbeat.reset();
             session.focus(false);
             waitingForFrame(FrameSyncState.WAITING_SEED);
             output = null;
@@ -887,6 +893,7 @@ public final class SessionService {
     public void focus(boolean value) { session.focus(value); }
     public void expectDraws(boolean value) {
         expectDraws = value;
+        if (!value) mainThreadHeartbeat.reset();
         Events events = current;
         if (events != null) events.pipeline.recordOutputVisible(value, clock.getAsLong());
     }
@@ -896,6 +903,7 @@ public final class SessionService {
         outputGeneration = Math.max(0L, generation);
         expectDraws = visible;
         outputSwitching = switching;
+        if (!visible) mainThreadHeartbeat.reset();
         Events events = current;
         if (events != null) {
             events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, clock.getAsLong());
