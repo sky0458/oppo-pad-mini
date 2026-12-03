@@ -128,6 +128,7 @@ public final class SessionService {
     private volatile boolean renderBlocked;
     private State state = State.IDLE;
     private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, expectDraws, autoReconnect = true;
+    private boolean fallbackRetryAvailable;
     private String profileId, desktop;
     private long id, epoch, connectedAt, synchronizedAt, retryAt, retryToken, tickToken;
     private long appliedGeneration = -1, appliedSequence, drawnSequence, lastDraw;
@@ -208,6 +209,7 @@ public final class SessionService {
             autoReconnect = sessionSettings.quality.autoReconnect();
             encodingFallback.reset(sessionSettings.encodingMode);
             encodingCapabilities = null;
+            fallbackRetryAvailable = false;
             startTransport(false);
             if (active()) scheduleTick();
         } catch (BusinessException error) {
@@ -229,6 +231,7 @@ public final class SessionService {
     private void startTransport(boolean retrying) {
         endpointFamily = null;
         encodingCapabilities = null;
+        fallbackRetryAvailable = false;
         health = ConnectionHealth.HEALTHY;
         frameRefreshState = FrameRefreshState.CURRENT;
         renderBlocked = false;
@@ -275,13 +278,25 @@ public final class SessionService {
         boolean encodingFallbackTriggered = authenticated && !events.manualReconnect
                 && encodingFallback.evaluateFailure(error, events.appleServer, events.validatedFrame);
         if (encodingFallbackTriggered) {
+            if (encodingCapabilities != null) {
+                encodingCapabilities = encodingCapabilities.withPendingFallback(
+                        encodingFallback.configuredMode(),
+                        encodingFallback.effectiveMode(),
+                        encodingFallback.fallbackCount(),
+                        encodingFallback.lastReason(),
+                        encodingFallback.failedEncodings());
+            }
             diagnostic(LogLevel.INFO, "CODEC", "Encoding fallback effective=" + encodingFallback.effectiveMode()
                     + " reason=" + encodingFallback.lastReason()
-                    + " count=" + encodingFallback.fallbackCount());
-        } else if (!authenticated || (error != null && !retryable(error.code()))) {
+                    + " count=" + encodingFallback.fallbackCount()
+                    + " autoReconnect=" + autoReconnect);
+        }
+        if (!authenticated || (!encodingFallbackTriggered && error != null && !retryable(error.code()))) {
             fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
             return;
-        } else if (!autoReconnect && !events.manualReconnect) {
+        }
+        if (!autoReconnect && !events.manualReconnect) {
+            fallbackRetryAvailable = encodingFallbackTriggered;
             fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
             return;
         }
@@ -332,7 +347,8 @@ public final class SessionService {
 
     public boolean canRetry() {
         return authenticated && (state == State.CONNECTED || state == State.RECONNECT_WAIT
-                || (state == State.FAILED && failure != null && retryable(failure.code())));
+                || (state == State.FAILED && failure != null
+                        && (retryable(failure.code()) || fallbackRetryAvailable)));
     }
 
     public boolean retryNow() {
@@ -346,6 +362,10 @@ public final class SessionService {
             notifyTransport(false);
         } else {
             try {
+                if (sessionSettings != null
+                        && sessionSettings.encodingMode != encodingFallback.configuredMode()) {
+                    encodingFallback.reset(sessionSettings.encodingMode);
+                }
                 credentials = credentialsFor(effectiveAuth, null);
                 failure = null;
                 budget.reset();
@@ -493,6 +513,7 @@ public final class SessionService {
         }
         if (!autoReconnect && (state == State.RECONNECT_WAIT || state == State.RECONNECTING)) {
             BusinessException reason = failure == null ? new BusinessException(Code.CONNECTION_FAILED) : failure;
+            fallbackRetryAvailable = encodingFallback.fallbackCount() > 0 && reason.encodingFailure() != null;
             fail(reason);
         } else notifyTransport(false);
     }
@@ -554,6 +575,7 @@ public final class SessionService {
         session.focus(false);
         session.end(true);
         clearRecovery();
+        fallbackRetryAvailable = false;
         profileSnapshot = null;
         health = ConnectionHealth.DISCONNECTED;
         resetOutput(FrameSyncState.WAITING_SEED);

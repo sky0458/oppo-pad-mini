@@ -39,8 +39,11 @@ public final class EncodingFallbackState {
     public Set<Integer> failedEncodings() { return Collections.unmodifiableSet(failedEncodings); }
 
     /**
-     * Evaluates a transport termination and advances to the next safer encoding strategy if
-     * the failure is attributable to an experimental encoding.
+     * Evaluates a transport termination and advances to the next safer encoding strategy ONLY when
+     * the failure is explicitly attributable to an experimental encoding (ARD Thousands 1002, ZRLE 16,
+     * or an unknown/unadvertised encoding received while an experimental strategy is active).
+     * Baseline encoding errors (Raw/CopyRect/Zlib), authentication failures, network drops,
+     * TRANSPORT_STALLED and generic PROTOCOL_ERROR do not trigger encoding fallback.
      */
     public boolean evaluateFailure(BusinessException error, boolean appleServer, boolean receivedFirstValidFrame) {
         if (error == null) return false;
@@ -56,42 +59,46 @@ public final class EncodingFallbackState {
         }
 
         BusinessException.EncodingFailure codecError = error.encodingFailure();
-        if (codecError != null) {
-            failedEncodings.add(codecError.encodingId);
-            FallbackReason reason = "UNKNOWN_ENCODING".equals(codecError.reason)
-                    ? FallbackReason.UNKNOWN_ENCODING : FallbackReason.DECODE_ERROR;
-            return stepDown(currentResolved, appleServer, reason);
+        if (codecError == null) {
+            // Network drops, weak-network TRANSPORT_STALLED, and generic protocol errors
+            // must preserve the active encoding strategy rather than misattributing to codecs.
+            return false;
         }
 
-        // First valid frame never established under an experimental encoding.
-        if (!receivedFirstValidFrame && (code == Code.TRANSPORT_STALLED || code == Code.PROTOCOL_ERROR)) {
-            FallbackReason reason = code == Code.TRANSPORT_STALLED
-                    ? FallbackReason.FIRST_FRAME_TIMEOUT : FallbackReason.SERVER_REJECTED;
-            return stepDown(currentResolved, appleServer, reason);
+        int failedId = codecError.encodingId;
+        if ("UNKNOWN_ENCODING".equals(codecError.reason)) {
+            failedEncodings.add(failedId);
+            return stepTo(EncodingMode.COMPATIBLE, FallbackReason.UNKNOWN_ENCODING);
+        }
+        if ("UNADVERTISED_ENCODING".equals(codecError.reason)) {
+            failedEncodings.add(failedId);
+            return stepTo(EncodingMode.COMPATIBLE, FallbackReason.UNADVERTISED_ENCODING);
         }
 
-        // Ordinary network errors after initial sync must not trigger encoding fallback.
+        if (failedId == io.github.externalvnc.common.EncodingCapabilities.ENCODING_ARD_THOUSANDS) {
+            if (currentResolved != EncodingMode.ARD_THOUSANDS_PREFERRED) return false;
+            failedEncodings.add(failedId);
+            EncodingMode target = appleServer ? EncodingMode.ZRLE_PREFERRED : EncodingMode.COMPATIBLE;
+            return stepTo(target, FallbackReason.DECODE_ERROR);
+        }
+        if (failedId == io.github.externalvnc.common.EncodingCapabilities.ENCODING_ZRLE) {
+            // ZRLE failure must skip ZRLE_PREFERRED and step directly to COMPATIBLE even if
+            // the failure occurred while ARD_THOUSANDS_PREFERRED (which also advertises ZRLE) was active.
+            failedEncodings.add(failedId);
+            return stepTo(EncodingMode.COMPATIBLE, FallbackReason.DECODE_ERROR);
+        }
+
+        // Baseline encodings (Raw 0, CopyRect 1, Zlib 6) remain present in every fallback tier,
+        // so blaming or stepping down experimental strategies would not isolate the faulty codec.
         return false;
     }
 
-    private boolean stepDown(EncodingMode currentResolved, boolean appleServer, FallbackReason reason) {
-        EncodingMode candidate = nextCandidate(currentResolved, appleServer);
-        while (candidate != null && triedModes.contains(candidate)) {
-            candidate = nextCandidate(candidate, appleServer);
-        }
-        if (candidate == null) return false;
-        effectiveMode = candidate;
-        triedModes.add(candidate);
+    private boolean stepTo(EncodingMode target, FallbackReason reason) {
+        if (target == null || triedModes.contains(target)) return false;
+        effectiveMode = target;
+        triedModes.add(target);
         fallbackCount++;
         lastReason = reason;
         return true;
-    }
-
-    private static EncodingMode nextCandidate(EncodingMode current, boolean appleServer) {
-        return switch (current) {
-            case ARD_THOUSANDS_PREFERRED -> appleServer ? EncodingMode.ZRLE_PREFERRED : EncodingMode.COMPATIBLE;
-            case ZRLE_PREFERRED -> EncodingMode.COMPATIBLE;
-            case AUTO, COMPATIBLE -> null;
-        };
     }
 }

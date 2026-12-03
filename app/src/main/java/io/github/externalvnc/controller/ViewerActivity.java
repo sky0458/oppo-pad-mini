@@ -1278,6 +1278,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private int fallbackReasonLabel(EncodingCapabilities.FallbackReason reason) {
         return switch (reason) {
             case UNKNOWN_ENCODING -> R.string.encoding_fallback_unknown;
+            case UNADVERTISED_ENCODING -> R.string.encoding_fallback_unadvertised;
             case FIRST_FRAME_TIMEOUT -> R.string.encoding_fallback_timeout;
             case SERVER_REJECTED -> R.string.encoding_fallback_rejected;
             case DECODE_ERROR, NONE -> R.string.encoding_fallback_decode;

@@ -767,17 +767,27 @@ public final class RfbClient implements RemoteConnection {
                 skip(in, length);
                 continue;
             }
-            RectangleDecoder decoder = encodings.find(encoding);
+            boolean registered = encodings.supports(encoding);
+            boolean allowed = encodingCapabilities != null
+                    ? encodingCapabilities.isAllowedEncoding(encoding)
+                    : encoding == EncodingId.RAW;
+            RectangleDecoder decoder = registered && allowed ? encodings.find(encoding) : null;
             if (decoder == null) {
                 framebuffer.markTainted();
                 metrics.decodeError(encoding);
-                DecodeException unknown = new DecodeException(DecodeException.Reason.UNKNOWN_ENCODING, encoding,
-                        "Unsupported framebuffer encoding " + encoding);
+                DecodeException.Reason reason = registered
+                        ? DecodeException.Reason.UNADVERTISED_ENCODING
+                        : DecodeException.Reason.UNKNOWN_ENCODING;
+                String message = registered
+                        ? "Unadvertised framebuffer encoding " + encoding + " for mode " + encodingMode
+                        : "Unsupported framebuffer encoding " + encoding;
+                DecodeException rejection = new DecodeException(reason, encoding, message);
                 listener.onDiagnostic(LogLevel.WARN, "CODEC",
-                        "Unknown encoding id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
-                                + " rect=" + w + "x" + h + " mode=" + encodingMode);
-                throw BusinessException.encodingFailure(encoding, DecodeException.Reason.UNKNOWN_ENCODING.name(),
-                        unknown);
+                        reason + " id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
+                                + " rect=" + w + "x" + h + " mode=" + encodingMode
+                                + " advertised=" + (encodingCapabilities == null
+                                ? "[]" : encodingCapabilities.advertisedPixelEncodings()));
+                throw BusinessException.encodingFailure(encoding, reason.name(), rejection);
             }
             RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
             DecodeResult result;

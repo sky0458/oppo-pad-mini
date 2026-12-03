@@ -682,4 +682,239 @@ public class EncodingProtocolIntegrationTest {
             threads.shutdownNow();
         }
     }
+
+    @Test public void compatibleModeRejectsUnadvertisedExperimentalEncodingsAndAllowsRaw() throws Exception {
+        // P1 Issue 3 regression: COMPATIBLE mode must reject unadvertised ZRLE (16) and ARD Thousands (1002)
+        // with UNADVERTISED_ENCODING without decoding or publishing frames, while permitting RFC 6143 Raw (0).
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            // Case 1: Standard server violates COMPATIBLE SetEncodings by sending ZRLE (16).
+            // Case 2: Apple server violates COMPATIBLE SetEncodings by sending ARD Thousands (1002).
+            int[] unauthorizedEncodings = {EncodingId.ZRLE, EncodingId.ARD_THOUSANDS};
+            boolean[] appleFlags = {false, true};
+            for (int c = 0; c < 2; c++) {
+                int badEnc = unauthorizedEncodings[c];
+                boolean apple = appleFlags[c];
+                Future<?> peer = threads.submit(() -> {
+                    Deflater def = new Deflater(Deflater.BEST_SPEED);
+                    try (Socket s = server.accept()) {
+                        s.setSoTimeout(5000);
+                        var in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+                        var out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
+                        int[] encs = handshake(in, out, apple, 2, 2);
+                        assertTrue(Arrays.stream(encs).noneMatch(id -> id == badEnc));
+                        assertFalse(readUpdateRequest(in, apple));
+                        out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                        rectHeader(out, 0, 0, 2, 2, badEnc);
+                        byte[] payload = badEnc == EncodingId.ZRLE
+                                ? compress(def, new byte[]{1, 0x00, (byte) 0xf8})
+                                : compress(def, new byte[]{0x7c, 0x00, 0x7c, 0x00, 0x7c, 0x00, 0x7c, 0x00});
+                        out.writeInt(payload.length); out.write(payload);
+                        out.flush();
+                        in.read();
+                        return null;
+                    } finally {
+                        def.end();
+                    }
+                });
+                AtomicInteger publishedFrames = new AtomicInteger();
+                AtomicReference<BusinessException> failure = new AtomicReference<>();
+                AtomicReference<EncodingCapabilities> capsRef = new AtomicReference<>();
+                try (RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "",
+                        AuthMode.AUTO, new DesktopEvents() {
+                    @Override public void onConnected(String n, int w, int h) { }
+                    @Override public void onEncodingCapabilities(EncodingCapabilities cap) { capsRef.set(cap); }
+                    @Override public void onFrame(int w, int h, int[] px) { publishedFrames.incrementAndGet(); }
+                    @Override public void onError(BusinessException e) { failure.set(e); }
+                    @Override public void onDisconnected() { }
+                    @Override public void onDiagnostic(LogLevel l, String m) { }
+                })) {
+                    client.setEncodingMode(EncodingMode.COMPATIBLE);
+                    client.runBlocking();
+                }
+                peer.get(5, TimeUnit.SECONDS);
+                assertEquals("Unadvertised encoding must not publish frame", 0, publishedFrames.get());
+                assertNotNull(failure.get());
+                assertEquals(BusinessException.Code.PROTOCOL_ERROR, failure.get().code());
+                assertNotNull(failure.get().encodingFailure());
+                assertEquals(badEnc, failure.get().encodingFailure().encodingId);
+                assertEquals("UNADVERTISED_ENCODING", failure.get().encodingFailure().reason);
+                assertTrue(capsRef.get().observed().isEmpty());
+            }
+
+            // Case 3: Standard server sends Raw (0) under COMPATIBLE -> always allowed per RFC 6143 §7.5.4.
+            Future<?> rawPeer = threads.submit(() -> {
+                try (Socket s = server.accept()) {
+                    s.setSoTimeout(5000);
+                    var in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+                    var out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
+                    handshake(in, out, false, 2, 1);
+                    assertFalse(readUpdateRequest(in, false));
+                    out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                    rectHeader(out, 0, 0, 2, 1, EncodingId.RAW);
+                    out.write(new byte[]{0x00, (byte) 0xf8, 0x1f, 0x00});
+                    out.flush();
+                    while (in.read() != -1) { }
+                    return null;
+                }
+            });
+            BlockingQueue<int[]> frames = new LinkedBlockingQueue<>();
+            try (RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "",
+                    AuthMode.AUTO, new DesktopEvents() {
+                @Override public void onConnected(String n, int w, int h) { }
+                @Override public void onFrame(int w, int h, int[] px) { frames.add(px.clone()); }
+                @Override public void onError(BusinessException e) { fail("Unexpected error: " + e); }
+                @Override public void onDisconnected() { }
+                @Override public void onDiagnostic(LogLevel l, String m) { }
+            })) {
+                client.setEncodingMode(EncodingMode.COMPATIBLE);
+                Future<?> run = threads.submit(client::runBlocking);
+                try {
+                    int[] img = frames.poll(5, TimeUnit.SECONDS);
+                    assertArrayEquals(new int[]{0xffff0000, 0xff0000ff}, img);
+                } finally {
+                    client.close();
+                    run.get(5, TimeUnit.SECONDS);
+                }
+            }
+            rawPeer.get(5, TimeUnit.SECONDS);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test public void disabledAutoReconnectDoesNotAutoFallbackButAllowsManualRetryWithSaferEncoding() throws Exception {
+        // P1 Issue 1 regression: when autoReconnect=false, experimental encoding failure must NOT auto-reconnect;
+        // it must fail cleanly, record the stepped-down tier without mutating saved preferences,
+        // and allow explicit manual retryNow() to connect using the stepped-down COMPATIBLE tier.
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        ExecutorService serverPool = Executors.newCachedThreadPool();
+        BlockingQueue<Runnable> ui = new LinkedBlockingQueue<>();
+        AtomicLong nanos = new AtomicLong(1);
+        try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
+            AtomicInteger connections = new AtomicInteger();
+            List<int[]> seenEncodings = new ArrayList<>();
+            Future<?> acceptLoop = serverPool.submit(() -> {
+                while (!server.isClosed()) {
+                    Socket s;
+                    try { s = server.accept(); } catch (IOException closed) { break; }
+                    int attempt = connections.incrementAndGet();
+                    serverPool.submit(() -> {
+                        Deflater def = new Deflater(Deflater.BEST_SPEED);
+                        try (Socket conn = s) {
+                            conn.setSoTimeout(5000);
+                            var in = new DataInputStream(new BufferedInputStream(conn.getInputStream()));
+                            var out = new DataOutputStream(new BufferedOutputStream(conn.getOutputStream()));
+                            int[] encs = handshake(in, out, false, 2, 2);
+                            synchronized (seenEncodings) { seenEncodings.add(encs); }
+                            assertFalse(readUpdateRequest(in, false));
+                            if (attempt == 1) {
+                                // Corrupt ZRLE stream triggers encoding fallback evaluation.
+                                out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                                rectHeader(out, 0, 0, 2, 2, EncodingId.ZRLE);
+                                out.writeInt(4);
+                                out.write(new byte[]{0x77, 0x66, 0x55, 0x44});
+                                out.flush();
+                                in.read();
+                            } else {
+                                out.writeByte(0); out.writeByte(0); out.writeShort(1);
+                                rectHeader(out, 0, 0, 2, 2, EncodingId.ZLIB);
+                                byte[] z = compress(def, new byte[]{0, (byte) 0xf8, 0, (byte) 0xf8, 0, (byte) 0xf8, 0, (byte) 0xf8});
+                                out.writeInt(z.length); out.write(z);
+                                out.flush();
+                                while (in.read() != -1) { }
+                            }
+                        } catch (IOException ignored) {
+                        } finally {
+                            def.end();
+                        }
+                    });
+                }
+            });
+
+            ConnectionProfile profile = new ConnectionProfile("p1", "Test", "127.0.0.1",
+                    server.getLocalPort(), "", AuthMode.AUTO, ConnectionMode.DIRECT, 0, 0);
+            io.github.externalvnc.common.QualitySettings noAutoReconnect =
+                    new io.github.externalvnc.common.QualitySettings(
+                            io.github.externalvnc.common.QualityMode.AUTO, 0, 0,
+                            io.github.externalvnc.common.QualitySettings.Color.MODE_DEFAULT, false);
+            AtomicReference<ViewerSettings> savedSettings = new AtomicReference<>(
+                    new ViewerSettings(true, true, noAutoReconnect,
+                            EncodingMode.ZRLE_PREFERRED, 1f, 2f, 2.5f, 4f, .5f));
+            SessionService service = new SessionService(
+                    new RemoteSession((p, u, pass, m, e) -> new RfbClient(p.host, p.port, u, pass, m, e)),
+                    new SavedProfiles(new ProfileStore() {
+                        @Override public List<ConnectionProfile> list() { return List.of(profile); }
+                        @Override public ConnectionProfile find(String id) { return profile; }
+                        @Override public String defaultId() { return "p1"; }
+                        @Override public void upsert(ConnectionProfile v) { }
+                        @Override public void makeDefault(String id) { }
+                        @Override public void remove(String id) { }
+                    }),
+                    new SavedPasswords(new PasswordStore() {
+                        @Override public boolean hasSavedPassword(String id) { return false; }
+                        @Override public String load(String id) { return null; }
+                        @Override public void save(String id, String pw) { }
+                        @Override public void remove(String id) { }
+                    }),
+                    new ViewerPreferences(new ViewerSettingsStore() {
+                        @Override public ViewerSettings read(ViewerSettings d) { return savedSettings.get(); }
+                        @Override public void save(ViewerSettings v) { savedSettings.set(v); }
+                    }),
+                    reader, ui::add, (lvl, cat, msg) -> { }, err -> { },
+                    nanos::get, () -> 0.5, (delayMs, task) -> {
+                        if (delayMs == 0) ui.add(task);
+                        return () -> { };
+                    });
+
+            AtomicReference<SessionService.Frame> frameRef = new AtomicReference<>();
+            service.attach(new SessionService.Observer() {
+                @Override public void onState(SessionService.State state) { }
+                @Override public void onFrame(SessionService.Frame frame) { frameRef.set(frame); }
+                @Override public void onCursor(int x, int y) { }
+                @Override public void onDisplaysChanged() { }
+            });
+            try {
+                service.start("p1", null);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (service.state() != SessionService.State.FAILED && System.nanoTime() < deadline) {
+                    Runnable r = ui.poll(50, TimeUnit.MILLISECONDS);
+                    if (r != null) r.run();
+                }
+                assertEquals("autoReconnect=false must enter FAILED without auto-reconnecting",
+                        SessionService.State.FAILED, service.state());
+                assertEquals("Must not open a second connection automatically", 1, connections.get());
+                assertTrue("Manual retry must remain available with stepped-down tier", service.canRetry());
+                assertEquals(EncodingMode.ZRLE_PREFERRED, savedSettings.get().encodingMode);
+                assertEquals(EncodingMode.COMPATIBLE, service.transportStatus().encoding().effectiveMode());
+                assertEquals(1, service.transportStatus().encoding().fallbackCount());
+
+                // User explicitly triggers manual retryNow() -> reconnects using stepped-down COMPATIBLE tier!
+                assertTrue(service.retryNow());
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while ((frameRef.get() == null || service.state() != SessionService.State.CONNECTED)
+                        && System.nanoTime() < deadline) {
+                    Runnable r = ui.poll(50, TimeUnit.MILLISECONDS);
+                    if (r != null) r.run();
+                }
+                assertEquals(SessionService.State.CONNECTED, service.state());
+                assertNotNull(frameRef.get());
+                assertEquals(0xffff0000, frameRef.get().pixels[0]);
+                assertEquals(EncodingMode.ZRLE_PREFERRED, savedSettings.get().encodingMode);
+                synchronized (seenEncodings) {
+                    assertEquals(2, seenEncodings.size());
+                    assertEquals(EncodingId.ZRLE, seenEncodings.get(0)[0]);
+                    assertEquals(EncodingId.ZLIB, seenEncodings.get(1)[0]);
+                    assertTrue(Arrays.stream(seenEncodings.get(1)).noneMatch(id -> id == EncodingId.ZRLE));
+                }
+            } finally {
+                service.disconnect();
+                server.close();
+                acceptLoop.cancel(true);
+            }
+        } finally {
+            reader.shutdownNow();
+            serverPool.shutdownNow();
+        }
+    }
 }

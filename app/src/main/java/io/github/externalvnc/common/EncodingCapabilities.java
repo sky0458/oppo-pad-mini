@@ -15,6 +15,7 @@ public final class EncodingCapabilities {
         NONE,
         DECODE_ERROR,
         UNKNOWN_ENCODING,
+        UNADVERTISED_ENCODING,
         FIRST_FRAME_TIMEOUT,
         SERVER_REJECTED
     }
@@ -72,6 +73,14 @@ public final class EncodingCapabilities {
         return observed.contains(ENCODING_ARD_THOUSANDS);
     }
 
+    /**
+     * Per RFC 6143 §7.5.4, servers may always fall back to Raw (0), while all other pixel
+     * encodings must have been advertised by this transport's SetEncodings message.
+     */
+    public boolean isAllowedEncoding(int encodingId) {
+        return encodingId == ENCODING_RAW || advertised.contains(encodingId);
+    }
+
     public List<Integer> advertisedPixelEncodings() {
         List<Integer> pixels = new ArrayList<>();
         for (int id : advertised) {
@@ -91,11 +100,19 @@ public final class EncodingCapabilities {
     public EncodingCapabilities withSessionFallback(EncodingMode userConfiguredMode,
                                                     int count, FallbackReason reason,
                                                     Set<Integer> failedEncodings) {
+        return withPendingFallback(userConfiguredMode, effectiveMode, count, reason, failedEncodings);
+    }
+
+    public EncodingCapabilities withPendingFallback(EncodingMode userConfiguredMode,
+                                                    EncodingMode nextEffectiveMode,
+                                                    int count, FallbackReason reason,
+                                                    Set<Integer> failedEncodings) {
         Set<Integer> mergedFailed = new LinkedHashSet<>(failed);
         if (failedEncodings != null) mergedFailed.addAll(failedEncodings);
         return new EncodingCapabilities(
                 userConfiguredMode == null ? configuredMode : userConfiguredMode,
-                effectiveMode, appleServer, basePixelFormat, clientSupported, advertised, observed,
+                nextEffectiveMode == null ? effectiveMode : nextEffectiveMode,
+                appleServer, basePixelFormat, clientSupported, advertised, observed,
                 verified, mergedFailed, count, reason);
     }
 

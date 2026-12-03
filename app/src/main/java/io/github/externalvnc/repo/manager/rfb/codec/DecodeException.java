@@ -6,6 +6,7 @@ import java.io.IOException;
 public final class DecodeException extends IOException {
     public enum Reason {
         UNKNOWN_ENCODING,
+        UNADVERTISED_ENCODING,
         INVALID_BOUNDS,
         INVALID_LENGTH,
         INVALID_DATA,

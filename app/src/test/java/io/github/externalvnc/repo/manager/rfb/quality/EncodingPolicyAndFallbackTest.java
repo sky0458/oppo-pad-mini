@@ -80,11 +80,25 @@ public class EncodingPolicyAndFallbackTest {
             EncodingCapabilities observed = caps.withObserved(EncodingId.ARD_THOUSANDS);
             assertTrue(observed.observedArdThousands());
             assertEquals(List.of("ARD Thousands"), observed.observedNames());
+            assertTrue(caps.isAllowedEncoding(EncodingId.RAW));
+            assertTrue(caps.isAllowedEncoding(EncodingId.ARD_THOUSANDS));
+
+            // Compatible mode must NOT allow unadvertised ZRLE (16) or ARD Thousands (1002), while allowing Raw (0).
+            ByteArrayOutputStream compatWire = new ByteArrayOutputStream();
+            EncodingCapabilities compatCaps = EncodingNegotiator.negotiate(
+                    new DataOutputStream(compatWire), EncodingMode.COMPATIBLE, true,
+                    PixelFormat.RGB565_LE, appleReg);
+            assertTrue(compatCaps.clientSupported().contains(EncodingId.ZRLE));
+            assertTrue(compatCaps.clientSupported().contains(EncodingId.ARD_THOUSANDS));
+            assertTrue(compatCaps.isAllowedEncoding(EncodingId.RAW));
+            assertTrue(compatCaps.isAllowedEncoding(EncodingId.ZLIB));
+            assertFalse(compatCaps.isAllowedEncoding(EncodingId.ZRLE));
+            assertFalse(compatCaps.isAllowedEncoding(EncodingId.ARD_THOUSANDS));
         }
     }
 
-    @Test public void fallbackStateStepsDownOncePerTierAndIgnoresAuthAndPostSeedNetworkErrors() {
-        // UT-34
+    @Test public void fallbackStateAttributesStrictlyToExperimentalEncodingsAndIgnoresStallsAndBaselineErrors() {
+        // UT-34 + P1 Issue 2 regression
         EncodingFallbackState state = new EncodingFallbackState();
         state.reset(EncodingMode.ARD_THOUSANDS_PREFERRED);
         assertEquals(EncodingMode.ARD_THOUSANDS_PREFERRED, state.configuredMode());
@@ -94,11 +108,25 @@ public class EncodingPolicyAndFallbackTest {
         assertFalse(state.evaluateFailure(BusinessException.authRejected(AuthMode.MAC_ACCOUNT), true, false));
         assertEquals(0, state.fallbackCount());
 
-        // Post-seed ordinary network drop never triggers encoding fallback.
+        // Network errors, pre-seed weak-network TRANSPORT_STALLED, and generic PROTOCOL_ERROR must NOT downgrade encoding.
+        assertFalse(state.evaluateFailure(new BusinessException(Code.CONNECTION_FAILED), true, false));
         assertFalse(state.evaluateFailure(new BusinessException(Code.CONNECTION_FAILED), true, true));
+        assertFalse(state.evaluateFailure(new BusinessException(Code.TRANSPORT_STALLED), true, false));
+        assertFalse(state.evaluateFailure(new BusinessException(Code.PROTOCOL_ERROR), true, false));
         assertEquals(0, state.fallbackCount());
+        assertEquals(EncodingMode.ARD_THOUSANDS_PREFERRED, state.effectiveMode());
 
-        // ARD Thousands decode error -> steps down to ZRLE_PREFERRED.
+        // Baseline encoding decode errors (Zlib/Raw/CopyRect) must NOT blame experimental encodings.
+        assertFalse(state.evaluateFailure(
+                BusinessException.encodingFailure(EncodingId.ZLIB, "CORRUPT_STREAM", null), true, false));
+        assertFalse(state.evaluateFailure(
+                BusinessException.encodingFailure(EncodingId.RAW, "INVALID_BOUNDS", null), true, false));
+        assertFalse(state.evaluateFailure(
+                BusinessException.encodingFailure(EncodingId.COPY_RECT, "INVALID_BOUNDS", null), true, false));
+        assertEquals(0, state.fallbackCount());
+        assertEquals(EncodingMode.ARD_THOUSANDS_PREFERRED, state.effectiveMode());
+
+        // ARD Thousands (1002) decode error on Apple -> steps down to ZRLE_PREFERRED.
         assertTrue(state.evaluateFailure(
                 BusinessException.encodingFailure(EncodingId.ARD_THOUSANDS, "CORRUPT_STREAM", null), true, true));
         assertEquals(EncodingMode.ARD_THOUSANDS_PREFERRED, state.configuredMode()); // Saved pref unchanged.
@@ -107,21 +135,38 @@ public class EncodingPolicyAndFallbackTest {
         assertEquals(FallbackReason.DECODE_ERROR, state.lastReason());
         assertTrue(state.failedEncodings().contains(EncodingId.ARD_THOUSANDS));
 
-        // ZRLE pre-seed stall -> steps down to COMPATIBLE.
-        assertTrue(state.evaluateFailure(new BusinessException(Code.TRANSPORT_STALLED), true, false));
+        // Subsequent ZRLE (16) decode error -> steps down to COMPATIBLE.
+        assertTrue(state.evaluateFailure(
+                BusinessException.encodingFailure(EncodingId.ZRLE, "INVALID_DATA", null), true, false));
         assertEquals(EncodingMode.COMPATIBLE, state.effectiveMode());
         assertEquals(2, state.fallbackCount());
-        assertEquals(FallbackReason.FIRST_FRAME_TIMEOUT, state.lastReason());
+        assertEquals(FallbackReason.DECODE_ERROR, state.lastReason());
+        assertTrue(state.failedEncodings().contains(EncodingId.ZRLE));
 
         // Already at COMPATIBLE -> no further fallback (prevents infinite loops).
         assertFalse(state.evaluateFailure(
                 BusinessException.encodingFailure(EncodingId.ZLIB, "CORRUPT_STREAM", null), true, false));
         assertEquals(2, state.fallbackCount());
 
-        // Non-Apple server with ARD_THOUSANDS_PREFERRED skips directly to COMPATIBLE.
+        // ZRLE (16) failure while on ARD_THOUSANDS_PREFERRED must skip ZRLE_PREFERRED and jump straight to COMPATIBLE!
         state.reset(EncodingMode.ARD_THOUSANDS_PREFERRED);
         assertTrue(state.evaluateFailure(
-                BusinessException.encodingFailure(EncodingId.ZRLE, "UNKNOWN_ENCODING", null), false, false));
+                BusinessException.encodingFailure(EncodingId.ZRLE, "CORRUPT_STREAM", null), true, false));
+        assertEquals(EncodingMode.COMPATIBLE, state.effectiveMode());
+        assertEquals(1, state.fallbackCount());
+        assertEquals(FallbackReason.DECODE_ERROR, state.lastReason());
+
+        // UNADVERTISED_ENCODING under experimental mode jumps straight to COMPATIBLE.
+        state.reset(EncodingMode.ZRLE_PREFERRED);
+        assertTrue(state.evaluateFailure(
+                BusinessException.encodingFailure(EncodingId.ARD_THOUSANDS, "UNADVERTISED_ENCODING", null), true, false));
+        assertEquals(EncodingMode.COMPATIBLE, state.effectiveMode());
+        assertEquals(FallbackReason.UNADVERTISED_ENCODING, state.lastReason());
+
+        // UNKNOWN_ENCODING under experimental mode jumps straight to COMPATIBLE.
+        state.reset(EncodingMode.ARD_THOUSANDS_PREFERRED);
+        assertTrue(state.evaluateFailure(
+                BusinessException.encodingFailure(999, "UNKNOWN_ENCODING", null), false, false));
         assertEquals(EncodingMode.COMPATIBLE, state.effectiveMode());
         assertEquals(FallbackReason.UNKNOWN_ENCODING, state.lastReason());
         assertFalse(state.evaluateFailure(

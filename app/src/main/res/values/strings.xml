@@ -226,6 +226,7 @@
     <string name="encoding_ratio_value">%1$.1f:1</string>
     <string name="encoding_fallback_decode">解码异常</string>
     <string name="encoding_fallback_unknown">未知编码</string>
+    <string name="encoding_fallback_unadvertised">未声明编码</string>
     <string name="encoding_fallback_timeout">首帧超时</string>
     <string name="encoding_fallback_rejected">服务端不兼容</string>
     <string name="encoding_diag_header">编码统计（RFB 应用层）</string>
