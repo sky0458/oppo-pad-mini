@@ -478,4 +478,34 @@ public class LocalOutputTest {
             assertNotNull(button(rotated.getWindow().getDecorView(), rotated.getString(R.string.relative_touch)));
         }
     }
+
+    @Test public void encodingSidebarDisplaysObservedEncodingAndDiagnosticsWithoutDisconnecting() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = new LoopbackDesktop();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null
+                    && app.sessions().transportStatus().encoding() != null
+                    && !app.sessions().transportStatus().encoding().observed().isEmpty());
+            openControls(activity);
+            android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
+            String summary = fpsStatus.getText().toString();
+            assertTrue(summary, summary.contains(activity.getString(R.string.encoding_auto)));
+            assertTrue(summary, summary.contains("Raw"));
+
+            // Expand diagnostics and confirm RFB application-layer per-encoding section renders.
+            tap(activity, R.string.quality_show_diagnostics);
+            android.widget.TextView advancedStats = ReflectionHelpers.getField(activity, "advancedStats");
+            String diag = advancedStats.getText().toString();
+            assertTrue(diag, diag.contains(activity.getString(R.string.encoding_diag_header)));
+            assertTrue(diag, diag.contains("Raw"));
+
+            // Changing encoding mode during an active session must NOT silently disconnect.
+            app.sessions().changeEncodingMode(io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(SessionService.State.CONNECTED, app.sessions().state());
+            assertEquals(1, server.authentications.get());
+            assertTrue(fpsStatus.getText().toString().contains(activity.getString(R.string.encoding_pending)));
+        }
+    }
 }

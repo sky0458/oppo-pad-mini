@@ -12,6 +12,7 @@ import com.google.android.material.slider.Slider;
 import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.QualitySettings;
 
@@ -22,6 +23,7 @@ final class SettingsPanel extends ScrollView {
     private final Slider mouseSpeed, mouseWheelSpeed, touchScrollSpeed, cursorScale, buttonOpacity;
     private final MaterialButton accessibilityButton;
     private QualitySettings quality;
+    private EncodingMode encodingMode;
 
     SettingsPanel(Context context, ViewerSettings initial, Consumer<ViewerSettings> changed,
                   Runnable accessibility, Runnable externalTest, Runnable feedback) {
@@ -33,11 +35,18 @@ final class SettingsPanel extends ScrollView {
         addView(settings, new LayoutParams(-1, -2));
 
         quality = initial.quality;
+        encodingMode = initial.encodingMode;
         section(R.string.quality_title);
-        settings.addView(new QualityControls(context, quality, value -> {
-            quality = value;
-            publish();
-        }));
+        settings.addView(new QualityControls(context, quality, encodingMode,
+                value -> {
+                    quality = value;
+                    publish();
+                },
+                enc -> {
+                    encodingMode = enc;
+                    publish();
+                },
+                null));
         section(R.string.settings_display);
         buttonOpacity = slider(R.string.settings_button_opacity, Math.round(initial.buttonOpacity * 100),
                 Math.round(ViewerSettings.MIN_BUTTON_OPACITY * 100), 100, this::percent);
@@ -122,7 +131,7 @@ final class SettingsPanel extends ScrollView {
 
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
-                quality, cursorScale.getValue(), mouseSpeed.getValue(),
+                quality, encodingMode, cursorScale.getValue(), mouseSpeed.getValue(),
                 mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f));
     }
 }

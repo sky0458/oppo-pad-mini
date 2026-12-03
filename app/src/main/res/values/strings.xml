@@ -203,4 +203,33 @@
     <string name="quality_reason_input">输入排队耗时较高</string>
     <string name="quality_progress">最近读取 %1$s ms · 协议 %2$s ms · 像素 %3$s ms\n消息处理 %4$s ms · Socket 写阻塞 %5$s ms</string>
     <string name="session_local_recovery_limit">本地画面恢复失败。可刷新画面或立即重连。</string>
+
+    <string name="encoding_title">编码策略（下次连接生效）</string>
+    <string name="encoding_value">编码策略 · %1$s</string>
+    <string name="encoding_auto">自动（推荐）</string>
+    <string name="encoding_compatible">兼容模式</string>
+    <string name="encoding_zrle">ZRLE 优先</string>
+    <string name="encoding_ard_thousands">Apple Thousands 优先（实验性）</string>
+    <string name="encoding_auto_hint">自动模式默认使用已验证的兼容编码（Zlib / CopyRect / Raw）。</string>
+    <string name="encoding_compatible_hint">兼容模式使用原有稳定编码（Zlib / CopyRect / Raw）。</string>
+    <string name="encoding_zrle_hint">ZRLE 优先尝试标准无损分块压缩。</string>
+    <string name="encoding_ard_thousands_hint">Apple Thousands 优先尝试 macOS 专用低色深编码（RGB555），仅适用于 Apple 服务端。</string>
+    <string name="encoding_pending">编码策略将在下次连接或立即重连时生效。</string>
+    <string name="encoding_reconnect_now">立即重连以应用编码策略</string>
+    <string name="encoding_sidebar_policy">编码策略：%1$s</string>
+    <string name="encoding_sidebar_policy_fallback">编码策略：%1$s → 已回退至 %2$s（%3$s）</string>
+    <string name="encoding_sidebar_observed">实际编码：%1$s</string>
+    <string name="encoding_unobserved">暂未观测</string>
+    <string name="encoding_sidebar_base_format">远端画面：%1$d × %2$d · 基础 %3$s</string>
+    <string name="encoding_sidebar_ard_rgb555">当前编码像素格式：RGB555（ARD Thousands）</string>
+    <string name="encoding_sidebar_compression">编码压缩比：%1$s · 解码 P95：%2$s ms</string>
+    <string name="encoding_ratio_value">%1$.1f:1</string>
+    <string name="encoding_fallback_decode">解码异常</string>
+    <string name="encoding_fallback_unknown">未知编码</string>
+    <string name="encoding_fallback_timeout">首帧超时</string>
+    <string name="encoding_fallback_rejected">服务端不兼容</string>
+    <string name="encoding_diag_header">编码统计（RFB 应用层）</string>
+    <string name="encoding_diag_totals">RFB 总流量：下载 %1$s · 上传 %2$s\nRFB 速率：均值 %3$s · 峰值 %4$s Mbps · 回退 %5$d 次</string>
+    <string name="encoding_diag_advertised">已声明编码：%1$s</string>
+    <string name="encoding_diag_row">%1$s · 流量 %2$d%% · 像素 %3$d%% · P95 %4$s ms · %5$d 矩形 · %6$s</string>
 </resources>

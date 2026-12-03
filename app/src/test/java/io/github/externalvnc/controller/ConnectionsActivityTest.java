@@ -231,6 +231,46 @@ public class ConnectionsActivityTest {
         }
     }
 
+    @Test public void encodingModeSettingsPersistWhenReopeningSettings() {
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = window.get();
+            openSettings(activity);
+            String initialLabel = activity.getString(R.string.encoding_value,
+                    activity.getString(R.string.encoding_auto));
+            android.widget.Button encodingButton = findButton(activity.getWindow().getDecorView(), initialLabel);
+            assertNotNull(encodingButton);
+            assertTrue(encodingButton.performClick());
+            shadowOf(Looper.getMainLooper()).idle();
+            AlertDialog picker = dialog();
+            assertNotNull(picker);
+            android.widget.ListView list = picker.getListView();
+            assertEquals(4, list.getCount());
+            assertTrue(list.performItemClick(null, io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED.ordinal(),
+                    list.getItemIdAtPosition(io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED.ordinal())));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(io.github.externalvnc.common.EncodingMode.ZRLE_PREFERRED,
+                    app(activity).profiles().settings().encodingMode);
+        }
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = window.get();
+            openSettings(activity);
+            String persistedLabel = activity.getString(R.string.encoding_value,
+                    activity.getString(R.string.encoding_zrle));
+            assertNotNull(findButton(activity.getWindow().getDecorView(), persistedLabel));
+        }
+    }
+
+    private static android.widget.Button findButton(View view, String label) {
+        if (view instanceof android.widget.Button btn && label.equals(btn.getText().toString())) return btn;
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                android.widget.Button match = findButton(group.getChildAt(i), label);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
+
     private static void openSettings(MainActivity activity) {
         NavigationView navigation = activity.findViewById(R.id.navigation_items);
         assertTrue(navigation.getMenu().performIdentifierAction(R.id.navigation_settings, 0));

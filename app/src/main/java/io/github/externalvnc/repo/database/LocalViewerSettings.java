@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.database;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.Map;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
@@ -34,8 +35,9 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                     value(values, "maxFps", 0), option(values, "colorPreference", defaults.quality.color()),
                     value(values, "autoReconnect", defaults.quality.autoReconnect()));
         }
+        EncodingMode encodingMode = option(values, "encodingMode", defaults.encodingMode);
         return new ViewerSettings(value(values, "directTouch", defaults.directTouch),
-                value(values, "immersiveMouse", defaults.immersiveMouse), quality,
+                value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode,
                 value(values, "cursorScale", defaults.cursorScale), value(values, "mouseSpeed", defaults.mouseSpeed),
                 value(values, "scrollSpeed", defaults.mouseWheelSpeed),
                 value(values, "touchScrollSpeed", defaults.touchScrollSpeed),
@@ -44,6 +46,7 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
 
     @Override public void save(ViewerSettings settings) {
         saveQuality(prefs.edit(), settings.quality)
+                .putString("encodingMode", settings.encodingMode.name())
                 .putBoolean("directTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
                 .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
                 .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)

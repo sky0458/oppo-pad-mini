@@ -26,6 +26,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
 import com.google.android.material.button.MaterialButton;
@@ -34,6 +35,7 @@ import com.google.android.material.floatingactionbutton.FloatingActionButton;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 import io.github.externalvnc.R;
@@ -41,6 +43,9 @@ import io.github.externalvnc.app.AppLog;
 import io.github.externalvnc.app.VncApplication;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
+import io.github.externalvnc.common.EncodingCapabilities;
+import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.EncodingStatistics;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.ConnectionHealth;
@@ -434,11 +439,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void showQualitySettings() {
         ScrollView scroll = new ScrollView(this);
-        QualityControls controls = new QualityControls(this, sessions.viewerSettings().quality, sessions::changeQuality);
+        ViewerSettings currentSettings = sessions.viewerSettings();
+        AlertDialog[] holder = new AlertDialog[1];
+        Runnable reconnectNow = sessions.canRetry() ? () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            sessions.retryNow();
+        } : null;
+        QualityControls controls = new QualityControls(this, currentSettings.quality, currentSettings.encodingMode,
+                sessions::changeQuality, sessions::changeEncodingMode, reconnectNow);
         int padding = dp(20);
         controls.setPadding(padding, dp(6), padding, dp(12));
         scroll.addView(controls);
-        new MaterialAlertDialogBuilder(this).setTitle(R.string.quality_title).setView(scroll)
+        holder[0] = new MaterialAlertDialogBuilder(this).setTitle(R.string.quality_title).setView(scroll)
                 .setPositiveButton(android.R.string.ok, null).show();
     }
 
@@ -1138,27 +1150,63 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (endpoint != null) endpoint.setText(sessions.endpointFamily() == null ? ""
                 : getString(R.string.session_endpoint, getString(Ui.connectionLabel(sessions.connectionMode())),
                         getString(Ui.endpointLabel(sessions.endpointFamily()))));
-        QualitySettings configured = sessions.viewerSettings().quality;
+        ViewerSettings currentSettings = sessions.viewerSettings();
+        QualitySettings configured = currentSettings.quality;
+        EncodingMode configuredEncoding = currentSettings.encodingMode;
+        EncodingCapabilities caps = info.encoding();
+        EncodingStatistics encStats = info.encodingStats();
         fpsButton.setText(QualityControls.modeLabel(configured.mode()));
         String policy = getString(configured.fixedFps() == 0 ? R.string.quality_cap_value
                 : R.string.quality_fixed_value, configured.fixedFps() == 0 ? configured.cap() : configured.fixedFps());
         StringBuilder text = new StringBuilder(getString(serverPush ? R.string.quality_push_target
                 : R.string.quality_request_target, targetFps, policy));
+
+        if (caps != null && caps.fallbackCount() > 0 && caps.fallbackReason() != EncodingCapabilities.FallbackReason.NONE) {
+            text.append('\n').append(getString(R.string.encoding_sidebar_policy_fallback,
+                    getString(QualityControls.encodingLabel(caps.configuredMode())),
+                    getString(QualityControls.encodingLabel(caps.effectiveMode())),
+                    getString(fallbackReasonLabel(caps.fallbackReason()))));
+        } else {
+            EncodingMode shownMode = caps != null ? caps.configuredMode() : configuredEncoding;
+            text.append('\n').append(getString(R.string.encoding_sidebar_policy,
+                    getString(QualityControls.encodingLabel(shownMode))));
+        }
+
+        String observedText = caps != null && !caps.observedNames().isEmpty()
+                ? String.join(" / ", caps.observedNames())
+                : getString(R.string.encoding_unobserved);
+        text.append('\n').append(getString(R.string.encoding_sidebar_observed, observedText));
+
         SessionMetrics.Sample sample = info.sample();
         text.append('\n').append(getString(R.string.quality_metrics_fps, number(sample == null ? -1 : sample.receiveFps()),
                 number(sample == null ? -1 : sample.applyFps()), number(sample == null ? -1 : sample.drawFps())));
         text.append('\n').append(getString(R.string.quality_metrics_mbps, number(sample == null ? -1 : sample.rxMbps()),
                 number(sample == null ? -1 : sample.txMbps())));
+
+        String ratioText = encStats == null || Double.isNaN(encStats.overallCompressionRatio())
+                ? getString(R.string.quality_unknown)
+                : getString(R.string.encoding_ratio_value, encStats.overallCompressionRatio());
+        long decodeP95 = encStats != null && encStats.overallDecodeP95Ms() >= 0
+                ? encStats.overallDecodeP95Ms()
+                : (sample == null ? -1 : sample.decodeP95Ms());
+        text.append('\n').append(getString(R.string.encoding_sidebar_compression, ratioText, latency(decodeP95)));
+
         if (image.bitmap != null || sessions.getFramebufferWidth() > 0) {
             int width = sessions.getFramebufferWidth(), height = sessions.getFramebufferHeight();
             if (image.bitmap != null && (width == 0 || height == 0)) {
                 width = image.bitmap.getWidth();
                 height = image.bitmap.getHeight();
             }
-            text.append('\n').append(getString(R.string.quality_actual_format, width, height,
+            text.append('\n').append(getString(R.string.encoding_sidebar_base_format, width, height,
                     getString(info.fastColor() ? R.string.quality_color_565 : R.string.quality_color_888)));
         }
+        if ((caps != null && caps.observedArdThousands())
+                || (encStats != null && encStats.observedArdThousands())) {
+            text.append('\n').append(getText(R.string.encoding_sidebar_ard_rgb555));
+        }
         if (configured.fastColor() != info.fastColor()) text.append('\n').append(getText(R.string.quality_color_pending));
+        if (caps != null && configuredEncoding != caps.configuredMode())
+            text.append('\n').append(getText(R.string.encoding_pending));
         if (info.health() == ConnectionHealth.IDLE && info.sync() == FrameSyncState.SYNCED)
             text.append('\n').append(getText(R.string.quality_idle));
         if (info.degraded())
@@ -1176,19 +1224,70 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 info.previousFps(), targetFps));
         fpsStatus.setText(text);
         if (expandedStats) {
-            String stats = sample == null ? getString(R.string.quality_unknown)
+            StringBuilder diag = new StringBuilder();
+            diag.append(sample == null ? getString(R.string.quality_unknown)
                     : getString(R.string.quality_diagnostics,
                     latency(sample.firstByteP90Ms()), latency(sample.decodeP90Ms()), latency(sample.applyP90Ms()),
                     sample.renderDepth(), sample.renderAgeMs(), sample.collapsedFrames(), sample.fullRequests(),
-                    sample.inputDepth(), sample.inputAgeMs(), latency(sample.inputWaitP95Ms()), latency(sample.sendP90Ms()));
+                    sample.inputDepth(), sample.inputAgeMs(), latency(sample.inputWaitP95Ms()), latency(sample.sendP90Ms())));
             if (info.progress() != null) {
                 var progress = info.progress();
-                stats += "\n" + getString(R.string.quality_progress, latency(progress.readAgeMs()),
+                diag.append('\n').append(getString(R.string.quality_progress, latency(progress.readAgeMs()),
                         latency(progress.protocolAgeMs()), latency(progress.pixelAgeMs()),
-                        latency(progress.messageAgeMs()), latency(progress.writeBlockedMs()));
+                        latency(progress.messageAgeMs()), latency(progress.writeBlockedMs())));
             }
-            advancedStats.setText(stats);
+            if (encStats != null || caps != null) {
+                diag.append("\n\n").append(getString(R.string.encoding_diag_header));
+                if (caps != null && !caps.advertisedPixelEncodings().isEmpty()) {
+                    List<String> advertisedNames = new ArrayList<>();
+                    for (int id : caps.advertisedPixelEncodings()) {
+                        advertisedNames.add(EncodingCapabilities.encodingName(id));
+                    }
+                    diag.append('\n').append(getString(R.string.encoding_diag_advertised,
+                            String.join(" > ", advertisedNames)));
+                }
+                if (encStats != null) {
+                    diag.append('\n').append(getString(R.string.encoding_diag_totals,
+                            formatBytes(encStats.totalRfbRxBytes()),
+                            formatBytes(encStats.totalRfbTxBytes()),
+                            number(encStats.averageRxMbps()),
+                            number(encStats.peakRxMbps()),
+                            encStats.fallbackCount()));
+                    if (encStats.entries().isEmpty()) {
+                        diag.append('\n').append(getString(R.string.encoding_unobserved));
+                    } else {
+                        for (EncodingStatistics.Entry entry : encStats.entries()) {
+                            String entryRatio = Double.isNaN(entry.compressionRatio())
+                                    ? getString(R.string.quality_unknown)
+                                    : getString(R.string.encoding_ratio_value, entry.compressionRatio());
+                            diag.append('\n').append(getString(R.string.encoding_diag_row,
+                                    entry.name(),
+                                    Math.round(entry.byteShare() * 100.0),
+                                    Math.round(entry.pixelShare() * 100.0),
+                                    latency(entry.decodeP95Ms()),
+                                    entry.rectangleCount(),
+                                    entryRatio));
+                        }
+                    }
+                }
+            }
+            advancedStats.setText(diag);
         }
+    }
+
+    private int fallbackReasonLabel(EncodingCapabilities.FallbackReason reason) {
+        return switch (reason) {
+            case UNKNOWN_ENCODING -> R.string.encoding_fallback_unknown;
+            case FIRST_FRAME_TIMEOUT -> R.string.encoding_fallback_timeout;
+            case SERVER_REJECTED -> R.string.encoding_fallback_rejected;
+            case DECODE_ERROR, NONE -> R.string.encoding_fallback_decode;
+        };
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.2f MiB", bytes / (1024.0 * 1024.0));
     }
 
     private String number(float value) {
