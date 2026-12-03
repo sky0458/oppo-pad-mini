@@ -112,7 +112,15 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 - **手动「刷新画面」**：解除本地耗尽状态、立刻尝试从本地完整帧缓冲重建画面，同时发送合并后的远端完整刷新（及 Apple 推送重订），全程保留当前画面不黑屏，便于区分本地渲染与远端推流问题。
 - 会话控制可随时点击「立即重连」或取消返回主页。首次连接失败和凭据失效会提示处理。
 
-会话侧栏常驻显示「画面状态」与恢复摘要，展开详细诊断可查看「画面链路与恢复诊断」（画面状态与原因、最近有效像素距今、本地输出 `PAD`/`HDMI` 代次、发布/入队/应用/绘制四段帧序列号及恢复记录）。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查画面冻结、卡帧或重连时可临时切到 DEBUG，查看 `FRAME_HEALTH`、`FRAME_RECOVERY`、`APPLE_PUSH`、`FRAME_SYNC`、`RENDER`（含前台主线程无响应心跳）、`MVS`、`CODEC`、`QUALITY`、`HEALTH` 与 `INPUT_QUEUE` 受控诊断日志。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
+会话侧栏常驻显示「画面状态」与恢复摘要，并常驻展示「预计消耗（每分钟 MB/KB，采用十进制 SI 单位 `1 MB = 1,000,000 B`）」，在 Apple 推送模式下如实标注「Apple Push：服务端默认（降低帧率不改变服务端推送频率）」。展开详细诊断可查看「流量估算与累计（仅 VNC 连接）」（含跨自动重连连续累计的逻辑会话总字节及运营商流量可能更高的提示）、「自适应流量控制与矩形进度」（多维压力归因、Apple Push 能力状态、服务端显示范围面积降幅及大矩形接收进度 ETA）以及「画面链路与恢复诊断」。
+
+在「设置 → 传输质量」和会话控制弹窗中，新增默认折叠的「高级流量控制」区域，全部 5 项均**默认关闭 / 不限制**以保证与既有版本行为完全一致：
+- **自动调整编码策略**：与运行时编码切换协同，在纯解码 CPU 瓶颈下可缓解重负载解码，网络压力下仅向更高压缩效率优化，绝不因普通网络拥塞降级高效编码。
+- **弱网时优先使用单显示器**：在多显示器合并视图遇到弱网时，自动选取包含最近交互坐标（或主屏）的远端显示器并发送服务端 `SetDisplay (0x0d)` 真实缩小传输面积；网络恢复后不自动切回全部显示器，侧栏会展示一键「恢复全部显示器」按钮。
+- **可选流量上限（软目标）**：支持「不限制 / 5 / 10 / 20 / 自定义 MB/分钟」，作为尽力优化目标；若远端服务端限制进一步降流，侧栏如实提示，绝不主动断开连接。
+- **实验性 Apple Push 控制**与**实验性运行时编码切换**：均默认关闭；开启后在当前会话验证真实流量下降或目标编码像素更新并应用成功，无效、超时或被服务端忽略时自动回滚，绝不重置 Zlib/ZRLE 解压流或 MVS 缓存，且在画面冻结恢复期间自动暂停让位。
+
+「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查流量、编码、冻结或重连时可临时切到 DEBUG，查看 `TRAFFIC`、`TRAFFIC_PRESSURE`、`TRAFFIC_CONTROL`、`DISPLAY_SCOPE`、`ENCODING_SWITCH`、`FRAME_HEALTH`、`FRAME_RECOVERY`、`APPLE_PUSH`、`FRAME_SYNC`、`RENDER`（含前台主线程无响应心跳）、`MVS`、`CODEC`、`QUALITY`、`HEALTH` 与 `INPUT_QUEUE` 受控诊断日志。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
 
 ## 构建与验证
 
@@ -122,8 +130,9 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖画面冻结检测与 L1–L5 分级恢复状态机、本地安全快照、显式刷新意图超时、主线程心跳、解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、像素格式与 CPIXEL、编码策略与跳级降级、坐标换算、触摸、日志导出脱敏、认证和 IPv6 优先拨号。回环 RFB 服务端验证 Apple 推送停滞重订、非像素/Cursor/MVS 量化/All-Skip 防误判、混合编码与 MVS 缓存跨 L1–L3 完整性、慢速大矩形超时顺延、30 分钟静止桌面零误触发、分包 TCP、resize 与 `DisplayInfo2` 同尺寸切屏、解码失败自动降级、250 帧 MVS 压测、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、画面链路与 MVS 诊断侧栏、Pad/HDMI 切屏恢复和 Activity 重建。
+开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖流量估算与跨重连累计、多维压力评估、Apple Push 协议控制与回滚、单显示器范围控制、自适应流量控制与恢复仲裁、编码能力分层与 9 态运行时切换、画面冻结检测与 L1–L5 分级恢复状态机、本地安全快照、显式刷新意图超时、主线程心跳、解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、像素格式与 CPIXEL、编码策略与跳级降级、坐标换算、触摸、日志导出脱敏、认证和 IPv6 优先拨号。回环 RFB 服务端验证标准 RFB 节流、Apple 推送实验控制与回滚、多屏 `SetDisplay` 面积缩减与一键恢复、会话中 `SetEncodings` 与有状态 Zlib/ZRLE 连续性、未通告编码拒绝、断线重连累计流量连续性、Apple 推送停滞重订、非像素/Cursor/MVS 量化/All-Skip 防误判、混合编码与 MVS 缓存跨 L1–L3 完整性、慢速大矩形超时顺延、30 分钟静止桌面零误触发、分包 TCP、resize 与 `DisplayInfo2` 同尺寸切屏、解码失败自动降级、250 帧 MVS 压测、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移与默认关闭高级流量项、连接管理、流量估算与高级流量控制 UI、画面链路与 MVS 诊断侧栏、Pad/HDMI 切屏恢复和 Activity 重建。
 
+- v0.15.0 自适应流量控制： [架构设计](docs/v0.15.0-traffic-control-design.md) · [Apple Push 协议调研](docs/v0.15.0-apple-push-research.md) · [运行时编码切换设计](docs/v0.15.0-encoding-switch-design.md) · [流量估算口径](docs/v0.15.0-traffic-estimation.md) · [性能基准报告](docs/v0.15.0-benchmark.md) · [自动化验证报告](docs/v0.15.0-validation.md) · [实机验收指南](docs/v0.15.0-device-acceptance.md)
 - v0.14.1 画面冻结检测与自动恢复： [故障模型与基线审计](docs/v0.14.1-freeze-failure-model.md) · [架构设计](docs/v0.14.1-frame-recovery-design.md) · [自动化验证报告](docs/v0.14.1-validation.md) · [实机验收指南](docs/v0.14.1-device-acceptance.md)
 - v0.14.0 MVS 架构、协议与基准： [MVS 架构设计](docs/v0.14.0-mvs-design.md) · [MVS 协议规范与握手差异分析](docs/v0.14.0-mvs-protocol.md) · [MVS 基准报告](docs/v0.14.0-benchmark.md) · [v0.14.0 验证报告](docs/v0.14.0-validation.md) · [v0.12.0–v0.14.0 实机验收指南](docs/v0.14.0-device-acceptance.md)
 - 历史版本文档： [v0.13.0 编码架构设计](docs/v0.13.0-encoding-design.md) · [v0.13.0 编码基准报告](docs/v0.13.0-benchmark.md) · [v0.13.0 验证报告](docs/v0.13.0-validation.md) · [v0.12.0 验证报告](docs/v0.12.0-validation.md)
