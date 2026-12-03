@@ -6,6 +6,7 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.repo.RemoteConnection;
@@ -22,11 +23,17 @@ public final class RemoteSession {
 
     public Runnable start(ConnectionProfile profile, String username, String password, AuthMode mode,
                           int fps, boolean fastColor, DesktopEvents events) {
+        return start(profile, username, password, mode, fps, fastColor, EncodingMode.AUTO, events);
+    }
+
+    public Runnable start(ConnectionProfile profile, String username, String password, AuthMode mode,
+                          int fps, boolean fastColor, EncodingMode encodingMode, DesktopEvents events) {
         if (transport != null) throw new IllegalStateException("Session already running");
         mode.requireCredentials(username, password, BusinessException.AuthPhase.PREFLIGHT);
         transport = connections.create(profile, username, password, mode, events);
         transport.setTargetFps(fps);
         transport.setFastColor(fastColor);
+        transport.setEncodingMode(encodingMode == null ? EncodingMode.AUTO : encodingMode);
         return transport::runBlocking;
     }
 

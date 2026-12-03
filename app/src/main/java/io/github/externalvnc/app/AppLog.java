@@ -136,6 +136,10 @@ public final class AppLog {
                     .append(" missingPassword=").append(missing.password);
         } else if (failure.authenticationMode() != null) {
             message.append(" phase=NEGOTIATION mode=").append(failure.authenticationMode());
+        } else if (failure.encodingFailure() != null) {
+            BusinessException.EncodingFailure codec = failure.encodingFailure();
+            message.append(" encodingId=").append(codec.encodingId)
+                    .append(" reason=").append(codec.reason);
         }
         Throwable cause = failure.getCause();
         if (cause != null) {

@@ -26,39 +26,58 @@ public final class BusinessException extends RuntimeException {
         }
     }
 
+    public static final class EncodingFailure {
+        public final int encodingId;
+        public final String reason;
+
+        private EncodingFailure(int encodingId, String reason) {
+            this.encodingId = encodingId;
+            this.reason = reason == null ? "UNKNOWN" : reason;
+        }
+    }
+
     private final Code code;
     private final MissingCredentials missingCredentials;
     private final AuthMode authenticationMode;
+    private final EncodingFailure encodingFailure;
 
     public BusinessException(Code code) {
         this(code, null);
     }
 
     public BusinessException(Code code, Throwable cause) {
-        this(code, cause, null, null);
+        this(code, cause, null, null, null);
     }
 
     private BusinessException(Code code, Throwable cause, MissingCredentials missingCredentials,
-                              AuthMode authenticationMode) {
+                              AuthMode authenticationMode, EncodingFailure encodingFailure) {
         super(code.name(), cause);
         this.code = code;
         this.missingCredentials = missingCredentials;
         this.authenticationMode = authenticationMode;
+        this.encodingFailure = encodingFailure;
     }
 
     public static BusinessException authRequired(AuthMode mode, AuthPhase phase,
                                                   boolean username, boolean password) {
         return new BusinessException(Code.AUTH_REQUIRED, null,
-                new MissingCredentials(mode, phase, username, password), mode);
+                new MissingCredentials(mode, phase, username, password), mode, null);
     }
 
     public static BusinessException authRejected(AuthMode mode) {
-        return new BusinessException(Code.AUTH_REJECTED, null, null, mode);
+        return new BusinessException(Code.AUTH_REJECTED, null, null, mode, null);
+    }
+
+    public static BusinessException encodingFailure(int encodingId, String reason, Throwable cause) {
+        return new BusinessException(Code.PROTOCOL_ERROR, cause, null, null,
+                new EncodingFailure(encodingId, reason));
     }
 
     public AuthMode authenticationMode() { return authenticationMode; }
 
     public MissingCredentials missingCredentials() { return missingCredentials; }
+
+    public EncodingFailure encodingFailure() { return encodingFailure; }
 
     public Code code() {
         return code;

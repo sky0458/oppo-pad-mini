@@ -7,6 +7,8 @@ import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EncodingCapabilities;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.InputResult;
@@ -26,6 +28,9 @@ import io.github.externalvnc.repo.manager.rfb.codec.RawDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.RectangleDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
 import io.github.externalvnc.repo.manager.rfb.codec.ZlibDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.ZrleDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.ard.ArdThousandsDecoder;
+import io.github.externalvnc.repo.manager.rfb.quality.EncodingNegotiator;
 
 import io.github.externalvnc.repo.RemoteConnection;
 import io.github.externalvnc.common.BusinessException;
@@ -107,6 +112,8 @@ public final class RfbClient implements RemoteConnection {
     private float motionRemainderX, motionRemainderY;
     private volatile int targetFps = 30;
     private volatile boolean fastColor = true;
+    private volatile EncodingMode encodingMode = EncodingMode.AUTO;
+    private volatile EncodingCapabilities encodingCapabilities;
     private volatile boolean extendedDesktopSize;
     private volatile boolean appleServer;
     private volatile boolean appleDisplayInfo2Seen;
@@ -327,7 +334,7 @@ public final class RfbClient implements RemoteConnection {
         byte[] name = new byte[nameLen];
         in.readFully(name);
         pixelFormat = PixelFormat.forFastColor(fastColor);
-        registerBaselineDecoders();
+        registerDecoders();
         decodeContext = new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer);
         resize(fbW, fbH);
         setPixelFormat();
@@ -345,15 +352,20 @@ public final class RfbClient implements RemoteConnection {
         ready.set(true);
         if (closed.get()) { ready.set(false); return; }
         listener.onNegotiated(selectedMode, fastColor, appleServer);
+        listener.onEncodingCapabilities(encodingCapabilities);
         listener.onDiagnostic(LogLevel.INFO, "ServerInit desktop=" + width + "x" + height + " (connected)");
         listener.onConnected(new String(name, StandardCharsets.UTF_8), width, height);
         listener.onPointerMoved(cursorX, cursorY, width, height);
     }
 
-    private void registerBaselineDecoders() {
+    private void registerDecoders() {
         encodings.register(new RawDecoder());
         encodings.register(new CopyRectDecoder());
         encodings.register(new ZlibDecoder());
+        encodings.register(new ZrleDecoder());
+        if (appleServer) {
+            encodings.register(new ArdThousandsDecoder());
+        }
     }
 
     private int selectSecurity(boolean allowNone, boolean allowVnc, boolean allowMac) {
@@ -384,21 +396,25 @@ public final class RfbClient implements RemoteConnection {
         fastColor = enabled;
     }
 
+    /** Set before runBlocking(); encoding strategy takes effect at connection setup. */
+    @Override public void setEncodingMode(EncodingMode mode) {
+        if (ready.get()) throw new IllegalStateException("Encoding mode can only change before connect");
+        encodingMode = mode == null ? EncodingMode.AUTO : mode;
+    }
+
+    public EncodingCapabilities getEncodingCapabilities() { return encodingCapabilities; }
+
     private void setEncodings() throws IOException {
         synchronized (writeLock) {
-            // macOS supports zlib (6). Prefer compressed rectangles to uncompressed Raw.
-            output.writeByte(2); output.writeByte(0); output.writeShort(appleServer ? 7 : 5);
-            output.writeInt(EncodingId.ZLIB);
-            output.writeInt(EncodingId.COPY_RECT);
-            output.writeInt(EncodingId.RAW);
-            output.writeInt(EncodingId.DESKTOP_SIZE);
-            output.writeInt(EncodingId.EXTENDED_DESKTOP_SIZE);
-            if (appleServer) {
-                output.writeInt(EncodingId.ARD_DISPLAY_INFO);
-                output.writeInt(EncodingId.ARD_DISPLAY_INFO_2);
-            }
-            output.flush();
+            encodingCapabilities = EncodingNegotiator.negotiate(
+                    output, encodingMode, appleServer, pixelFormat, encodings);
         }
+        listener.onDiagnostic(LogLevel.DEBUG, "CODEC",
+                "SetEncodings protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
+                        + " configured=" + encodingCapabilities.configuredMode()
+                        + " effective=" + encodingCapabilities.effectiveMode()
+                        + " advertised=" + encodingCapabilities.advertised()
+                        + " baseFormat=" + encodingCapabilities.basePixelFormat());
     }
 
     private FrameSize requestUpdate(boolean incremental) throws IOException {
@@ -688,7 +704,7 @@ public final class RfbClient implements RemoteConnection {
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
-        int rawRects = 0, zlibRects = 0, copyRects = 0, resizeRects = 0;
+        int rawRects = 0, zlibRects = 0, zrleRects = 0, ardThousandsRects = 0, copyRects = 0, resizeRects = 0;
         List<FrameRegion> patches = framebuffer.isComplete() && listener.usesFrameRegions()
                 ? new ArrayList<>() : null;
         int[] initialBuffer = framebuffer.pixels();
@@ -754,10 +770,13 @@ public final class RfbClient implements RemoteConnection {
             RectangleDecoder decoder = encodings.find(encoding);
             if (decoder == null) {
                 framebuffer.markTainted();
+                DecodeException unknown = new DecodeException(DecodeException.Reason.UNKNOWN_ENCODING, encoding,
+                        "Unsupported framebuffer encoding " + encoding);
                 listener.onDiagnostic(LogLevel.WARN, "CODEC",
-                        "Unknown encoding id=" + encoding + " apple=" + appleServer
-                                + " rect=" + w + "x" + h);
-                throw protocolError("Unsupported framebuffer encoding " + encoding);
+                        "Unknown encoding id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
+                                + " rect=" + w + "x" + h + " mode=" + encodingMode);
+                throw BusinessException.encodingFailure(encoding, DecodeException.Reason.UNKNOWN_ENCODING.name(),
+                        unknown);
             }
             RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
             DecodeResult result;
@@ -767,15 +786,27 @@ public final class RfbClient implements RemoteConnection {
                 framebuffer.markTainted();
                 listener.onDiagnostic(LogLevel.WARN, "CODEC",
                         "Decode failed encoding=" + EncodingId.name(encoding)
-                                + " reason=" + error.reason() + " rect=" + w + "x" + h);
-                throw protocolError(error.getMessage(), error);
+                                + " reason=" + error.reason() + " rect=" + w + "x" + h
+                                + " mode=" + encodingMode);
+                throw BusinessException.encodingFailure(encoding, error.reason().name(), error);
             } catch (IOException error) {
                 framebuffer.markTainted();
                 throw error;
             }
             if (encoding == EncodingId.RAW) rawRects++;
             else if (encoding == EncodingId.ZLIB) zlibRects++;
+            else if (encoding == EncodingId.ZRLE) zrleRects++;
+            else if (encoding == EncodingId.ARD_THOUSANDS) ardThousandsRects++;
             else if (encoding == EncodingId.COPY_RECT) copyRects++;
+
+            EncodingCapabilities before = encodingCapabilities;
+            if (before != null) {
+                EncodingCapabilities updated = before.withObserved(encoding);
+                if (updated != before) {
+                    encodingCapabilities = updated;
+                    listener.onEncodingCapabilities(updated);
+                }
+            }
 
             int[] currentPixels = framebuffer.pixels();
             if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
@@ -799,7 +830,8 @@ public final class RfbClient implements RemoteConnection {
         framebufferUpdates++;
         if (framebufferUpdates <= 8 || framebufferUpdates % 60 == 0 || resizeRects > 0)
             listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + framebufferUpdates + " rects=" + count
-                    + " raw=" + rawRects + " zlib=" + zlibRects + " copy=" + copyRects
+                    + " raw=" + rawRects + " zlib=" + zlibRects + " zrle=" + zrleRects
+                    + " ard1002=" + ardThousandsRects + " copy=" + copyRects
                     + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
         if (hasPixels && framebuffer.isComplete()) {
             waitingForSeedSince = 0;

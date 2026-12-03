@@ -19,6 +19,8 @@ import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EncodingCapabilities;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
@@ -32,6 +34,7 @@ import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.domain.AdaptiveQualityController;
 import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
+import io.github.externalvnc.domain.EncodingFallbackState;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.ReconnectBudget;
@@ -52,7 +55,7 @@ public final class SessionService {
                                   boolean serverPush, boolean fastColor, int targetFps, boolean awaitingRefresh, boolean inputCongested,
                                   int retryAttempt, int retrySeconds, SessionMetrics.Sample sample,
                                   boolean degraded, Reason lastAdjustment, int previousFps,
-                                  TransportProgress progress) { }
+                                  TransportProgress progress, EncodingCapabilities encoding) { }
 
     public interface Observer {
         void onState(State state);
@@ -116,6 +119,7 @@ public final class SessionService {
     private final DelayScheduler delays;
     private final LongSupplier clock;
     private final ReconnectBudget budget;
+    private final EncodingFallbackState encodingFallback = new EncodingFallbackState();
     private final ArrayDeque<Long> renderRecoveries = new ArrayDeque<>(2);
     private volatile Events current;
     private volatile Subscription output;
@@ -136,6 +140,7 @@ public final class SessionService {
     private ConnectionCredentials credentials;
     private AuthMode effectiveAuth;
     private ViewerSettings sessionSettings;
+    private EncodingCapabilities encodingCapabilities;
     private ConnectionMode connectionMode;
     private EndpointFamily endpointFamily;
     private ConnectionHealth health = ConnectionHealth.DISCONNECTED;
@@ -199,6 +204,8 @@ public final class SessionService {
             fastColor = sessionSettings.fastColor;
             targetFps = sessionSettings.targetFps;
             autoReconnect = sessionSettings.quality.autoReconnect();
+            encodingFallback.reset(sessionSettings.encodingMode);
+            encodingCapabilities = null;
             startTransport(false);
             if (active()) scheduleTick();
         } catch (BusinessException error) {
@@ -219,6 +226,7 @@ public final class SessionService {
 
     private void startTransport(boolean retrying) {
         endpointFamily = null;
+        encodingCapabilities = null;
         health = ConnectionHealth.HEALTHY;
         frameRefreshState = FrameRefreshState.CURRENT;
         renderBlocked = false;
@@ -227,11 +235,12 @@ public final class SessionService {
         current = events;
         if (retrying) targetFps = sessionSettings.quality.reconnectFps(targetFps);
         resetQuality();
+        EncodingMode effectiveEncoding = encodingFallback.effectiveMode();
         try {
             Runnable run = session.start(profileSnapshot, credentials.username, credentials.password,
-                    credentials.mode, targetFps, fastColor, events);
-            diagnostic(LogLevel.DEBUG, retrying ? "RECONNECT" : "RFB", "TCP dial mode=" + connectionMode + " epoch=" + epoch
-                    + " retry=" + budget.attempts());
+                    credentials.mode, targetFps, fastColor, effectiveEncoding, events);
+            diagnostic(LogLevel.DEBUG, retrying ? "RECONNECT" : "RFB", "TCP dial mode=" + connectionMode
+                    + " epoch=" + epoch + " retry=" + budget.attempts() + " encMode=" + effectiveEncoding);
             publish(retrying ? State.RECONNECTING : State.CONNECTING);
             reader.execute(() -> {
                 if (current != events) return;
@@ -257,11 +266,20 @@ public final class SessionService {
         resetOutput(FrameSyncState.WAITING_SEED);
         health = ConnectionHealth.DISCONNECTED;
         BusinessException error = events.error;
-        if (!authenticated || (error != null && !retryable(error.code()))) {
+        if (events.manualReconnect && sessionSettings != null
+                && sessionSettings.encodingMode != encodingFallback.configuredMode()) {
+            encodingFallback.reset(sessionSettings.encodingMode);
+        }
+        boolean encodingFallbackTriggered = authenticated && !events.manualReconnect
+                && encodingFallback.evaluateFailure(error, events.appleServer, events.validatedFrame);
+        if (encodingFallbackTriggered) {
+            diagnostic(LogLevel.INFO, "CODEC", "Encoding fallback effective=" + encodingFallback.effectiveMode()
+                    + " reason=" + encodingFallback.lastReason()
+                    + " count=" + encodingFallback.fallbackCount());
+        } else if (!authenticated || (error != null && !retryable(error.code()))) {
             fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
             return;
-        }
-        if (!autoReconnect && !events.manualReconnect) {
+        } else if (!autoReconnect && !events.manualReconnect) {
             fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
             return;
         }
@@ -270,7 +288,7 @@ public final class SessionService {
             failure = error;
         }
         budget.begin(clock.getAsLong());
-        queueRetry(events.manualReconnect);
+        queueRetry(events.manualReconnect || encodingFallbackTriggered);
     }
 
     private void queueRetry(boolean immediate) {
@@ -407,7 +425,8 @@ public final class SessionService {
                 frameRefreshState == FrameRefreshState.REFRESHING || (current != null && current.manualReconnect),
                 current != null && current.inputCongested,
                 budget.attempts(), seconds, current == null ? null : current.metrics.snapshot(false),
-                qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, current == null ? null : current.progress);
+                qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, current == null ? null : current.progress,
+                encodingCapabilities);
     }
 
     private void notifyTransport(boolean periodic) {
@@ -437,6 +456,8 @@ public final class SessionService {
                         + " decodeP50Ms=" + sample.decodeP50Ms() + " decodeP95Ms=" + sample.decodeP95Ms()
                         + " applyP50Ms=" + sample.applyP50Ms() + " applyP95Ms=" + sample.applyP95Ms()
                         + " inputP50Ms=" + sample.inputWaitP50Ms()
+                        + " encEffective=" + encodingFallback.effectiveMode()
+                        + " encFallback=" + encodingFallback.fallbackCount()
                         + " retries=" + budget.attempts() + " progress=" + info.progress());
             }
         }
@@ -463,6 +484,15 @@ public final class SessionService {
             BusinessException reason = failure == null ? new BusinessException(Code.CONNECTION_FAILED) : failure;
             fail(reason);
         } else notifyTransport(false);
+    }
+
+    /** Persists a new connection-time encoding mode without silently disconnecting the active desktop. */
+    public void changeEncodingMode(EncodingMode next) {
+        EncodingMode normalized = next == null ? EncodingMode.AUTO : next;
+        preferences.save(preferences.read().withEncodingMode(normalized));
+        if (!active() && !canRetry()) return;
+        sessionSettings = sessionSettings.withEncodingMode(normalized);
+        notifyTransport(false);
     }
 
     private void resetQuality() {
@@ -735,7 +765,7 @@ public final class SessionService {
         volatile TransportProgress progress;
         int cursorX, cursorY;
         boolean cursorPending, manualReconnect;
-        volatile boolean inputCongested, validatedFrame;
+        volatile boolean inputCongested, validatedFrame, appleServer;
         long fallbackSequence;
         BusinessException error;
 
@@ -750,6 +780,7 @@ public final class SessionService {
         }
 
         @Override public void onNegotiated(AuthMode mode, boolean fast, boolean push) {
+            appleServer = push;
             ui.execute(() -> {
                 if (current != this) return;
                 effectiveAuth = mode;
@@ -757,6 +788,18 @@ public final class SessionService {
                         credentials.password);
                 fastColor = fast;
                 serverPush = push;
+            });
+        }
+
+        @Override public void onEncodingCapabilities(EncodingCapabilities capabilities) {
+            ui.execute(() -> {
+                if (current != this || capabilities == null) return;
+                encodingCapabilities = capabilities.withSessionFallback(
+                        encodingFallback.configuredMode(),
+                        encodingFallback.fallbackCount(),
+                        encodingFallback.lastReason(),
+                        encodingFallback.failedEncodings());
+                notifyTransport(false);
             });
         }
 

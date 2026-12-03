@@ -4,6 +4,7 @@ import java.util.List;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.InputResult;
@@ -17,6 +18,7 @@ public interface RemoteConnection extends AutoCloseable {
 
     void runBlocking();
     void setFastColor(boolean enabled);
+    default void setEncodingMode(EncodingMode mode) { }
     void setTargetFps(int fps);
     int getFramebufferWidth();
     int getFramebufferHeight();
