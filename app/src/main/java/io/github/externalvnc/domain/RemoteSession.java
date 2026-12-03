@@ -1,0 +1,90 @@
+package io.github.externalvnc.domain;
+
+import java.util.Collections;
+import java.util.List;
+import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.repo.RemoteConnection;
+
+/** The foreground control area is the only owner of permission to forward interactive input.
+ * Commands and lifecycle transitions are serialized by the service's UI dispatcher. */
+public final class RemoteSession {
+    private final RemoteConnection.Factory connections;
+    private RemoteConnection transport;
+    private boolean ready;
+    private boolean controlFocused, synchronizedFrame;
+
+    public RemoteSession(RemoteConnection.Factory connections) { this.connections = connections; }
+
+    public Runnable start(ConnectionProfile profile, String username, String password, AuthMode mode,
+                          int fps, boolean fastColor, DesktopEvents events) {
+        return start(profile, username, password, mode, fps, fastColor, EncodingMode.AUTO, events);
+    }
+
+    public Runnable start(ConnectionProfile profile, String username, String password, AuthMode mode,
+                          int fps, boolean fastColor, EncodingMode encodingMode, DesktopEvents events) {
+        if (transport != null) throw new IllegalStateException("Session already running");
+        mode.requireCredentials(username, password, BusinessException.AuthPhase.PREFLIGHT);
+        transport = connections.create(profile, username, password, mode, events);
+        transport.setTargetFps(fps);
+        transport.setFastColor(fastColor);
+        transport.setEncodingMode(encodingMode == null ? EncodingMode.AUTO : encodingMode);
+        return transport::runBlocking;
+    }
+
+    public void connected() { ready = true; }
+    public void end(boolean graceful) {
+        if (transport != null) {
+            if (graceful) transport.closeAfterInput();
+            else transport.close();
+        }
+        transport = null;
+        ready = false;
+        synchronizedFrame = false;
+    }
+
+    public void synchronizedFrame(boolean valid) {
+        if (synchronizedFrame && !valid) releaseInput();
+        synchronizedFrame = valid;
+    }
+
+    public void focus(boolean focused) {
+        if (controlFocused && !focused) releaseInput();
+        controlFocused = focused;
+    }
+
+    public void releaseInput() { if (ready) transport.releaseInput(); }
+    public boolean acceptsInput() { return ready && synchronizedFrame && controlFocused; }
+
+    public boolean key(int sym, boolean down) {
+        if (!acceptsInput() || sym == 0) return false;
+        return transport.sendKey(sym, down).accepted();
+    }
+    public void move(int x, int y) { if (acceptsInput()) transport.sendAbsoluteMove(x, y); }
+    public void moveRelative(float dx, float dy) { if (acceptsInput()) transport.sendRelativeMove(dx, dy); }
+    public void buttons(int mask) { if (acceptsInput()) transport.setButtons(mask); }
+    public void click(int button) { if (acceptsInput()) transport.click(button); }
+    public void scroll(boolean up, int steps) { if (acceptsInput()) transport.scrollSteps(up, steps); }
+
+    public int frameWidth() { return ready ? transport.getFramebufferWidth() : 0; }
+    public int frameHeight() { return ready ? transport.getFramebufferHeight() : 0; }
+    public int interactionWidth() { return ready ? transport.getInteractionWidth() : 0; }
+    public int interactionHeight() { return ready ? transport.getInteractionHeight() : 0; }
+    public void viewport(int x, int y, int w, int h) {
+        if (ready) transport.setPointerViewport(x, y, w, h);
+    }
+    public boolean redraw(RefreshReason reason) { return ready && transport.requestRefresh(reason); }
+    public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
+    public boolean canResize() { return ready && transport.supportsRemoteResize(); }
+    public boolean canSwitch() { return ready && transport.supportsDisplaySwitch(); }
+    public boolean selectDisplay(Long id) { return ready && transport.selectAppleDisplay(id); }
+    public List<RemoteDisplay> displays() {
+        return ready ? transport.getRemoteDisplays() : Collections.emptyList();
+    }
+    public void setTargetFps(int fps) { if (transport != null) transport.setTargetFps(fps); }
+}

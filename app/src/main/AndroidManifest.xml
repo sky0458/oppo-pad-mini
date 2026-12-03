@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <queries>
+        <package android:name="com.tailscale.ipn"/>
+    </queries>
     <application
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:name="io.github.externalvnc.app.VncApplication"
+        android:theme="@style/Theme.ExternalVnc"
         android:label="@string/app_name"
         android:allowBackup="false"
         android:supportsRtl="true">
@@ -14,6 +19,7 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <activity android:name=".controller.ViewerActivity" android:exported="false"/>
         <service android:name="io.github.externalvnc.app.VncKeyboardAccessibilityService"
             android:exported="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">

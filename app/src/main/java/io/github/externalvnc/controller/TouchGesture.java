@@ -1,0 +1,123 @@
+package io.github.externalvnc.controller;
+
+import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.ViewerSettings;
+
+/** One touchscreen gesture. Local coordinates are converted against the image visible at touch-down. */
+public final class TouchGesture {
+    public interface Input {
+        void absolute(int x, int y);
+        void relative(float dx, float dy);
+        void buttons(int mask);
+        void click(int button);
+        void scroll(boolean up, int steps);
+    }
+
+    private enum Phase { IDLE, TAP, MOVE, DRAG, HELD, TWO_FINGERS, SCROLLING, FINISHING }
+    private final Input input;
+    private final float slop;
+    private Phase phase = Phase.IDLE;
+    private DesktopViewport viewport;
+    private boolean direct, twoFingerTap;
+    private float startX, startY, lastX, lastY, wheel;
+    private float scrollSpeed = ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED;
+
+    public TouchGesture(Input input, float slop) {
+        this.input = input;
+        this.slop = slop;
+    }
+
+    public void setScrollSpeed(float speed) { scrollSpeed = speed; }
+
+    public boolean down(float x, float y, boolean direct, DesktopViewport viewport) {
+        cancel();
+        if (direct && !viewport.contains(x, y)) return false;
+        this.direct = direct;
+        this.viewport = viewport;
+        startX = lastX = x;
+        startY = lastY = y;
+        phase = Phase.TAP;
+        return true;
+    }
+
+    private void point(float x, float y) {
+        input.absolute(viewport.remoteX(x), viewport.remoteY(y));
+    }
+
+    public void move(float x, float y) {
+        if (phase != Phase.TAP && phase != Phase.MOVE && phase != Phase.DRAG) return;
+        if (phase == Phase.TAP && Math.hypot(x - startX, y - startY) > slop) {
+            if (direct) {
+                point(startX, startY);
+                input.buttons(1);
+                phase = Phase.DRAG;
+            } else phase = Phase.MOVE;
+        }
+        if (direct) {
+            if (phase == Phase.DRAG) point(x, y);
+        } else if (x != lastX || y != lastY) input.relative(x - lastX, y - lastY);
+        lastX = x;
+        lastY = y;
+    }
+
+    public boolean longPress() {
+        if (phase != Phase.TAP) return false;
+        if (direct) {
+            point(startX, startY);
+            input.click(4);
+            phase = Phase.HELD;
+        } else {
+            input.buttons(1);
+            phase = Phase.DRAG;
+        }
+        return true;
+    }
+
+    public void secondFinger(float centerX, float centerY) {
+        if (phase == Phase.IDLE || phase == Phase.FINISHING) return;
+        if (phase == Phase.DRAG) input.buttons(0);
+        if (direct) point(lastX, lastY);
+        twoFingerTap = !direct && phase == Phase.TAP;
+        phase = Phase.TWO_FINGERS;
+        startX = centerX;
+        startY = lastY = centerY;
+        wheel = 0;
+    }
+
+    public void scrollTo(float centerX, float centerY) {
+        if (phase == Phase.TWO_FINGERS) {
+            if (Math.hypot(centerX - startX, centerY - startY) > slop) twoFingerTap = false;
+            if (Math.abs(centerY - startY) <= slop) return;
+            phase = Phase.SCROLLING;
+        }
+        if (phase != Phase.SCROLLING) return;
+        wheel += centerY - lastY;
+        lastY = centerY;
+        float threshold = 30f / scrollSpeed;
+        int steps = Math.min(8, (int) (Math.abs(wheel) / threshold));
+        if (steps > 0) {
+            input.scroll(wheel < 0, steps);
+            wheel -= Math.copySign(steps * threshold, wheel);
+        }
+    }
+
+    public void fingerLifted() {
+        if (phase == Phase.TWO_FINGERS || phase == Phase.SCROLLING) phase = Phase.FINISHING;
+    }
+
+    public void up(float x, float y, long durationMs) {
+        if (phase == Phase.TAP || phase == Phase.DRAG) move(x, y);
+        if (phase == Phase.TAP && (direct || durationMs < 300)) {
+            if (direct) point(x, y);
+            input.click(1);
+        } else if (phase == Phase.FINISHING && twoFingerTap && durationMs < 300) input.click(4);
+        cancel();
+    }
+
+    public void cancel() {
+        if (phase == Phase.DRAG) input.buttons(0);
+        phase = Phase.IDLE;
+        viewport = null;
+        twoFingerTap = false;
+    }
+}

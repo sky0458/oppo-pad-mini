@@ -1,0 +1,54 @@
+package io.github.externalvnc.repo.manager.rfb;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import io.github.externalvnc.common.SessionMetrics;
+import org.junit.Test;
+import static org.junit.Assert.*;
+import static io.github.externalvnc.common.InputResult.*;
+import static io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind.*;
+
+public class OutboundSchedulerTest {
+    @Test public void orderedBarriersConstrainMotionAndWheelMerging() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> wire = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> wire.add(
+                work.kind + "/" + work.x + "/" + work.buttons + "/" + work.direction + "/" + work.count),
+                new SessionMetrics(() -> 1), () -> 1);
+        assertEquals(ACCEPTED, queue.offer(work(MOVE, 1, 0, 0, 1), false));
+        assertEquals(COALESCED, queue.offer(work(MOVE, 2, 0, 0, 1), false));
+        queue.offer(work(INPUT, 0, 1, 0, 1), false);
+        queue.offer(work(MOVE, 3, 1, 0, 1), false);
+        queue.offer(work(WHEEL, 3, 1, 8, 6), false);
+        assertEquals(COALESCED, queue.offer(work(WHEEL, 3, 1, 8, 2), false));
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 1, 8, 1), false));
+        queue.offer(work(WHEEL, 3, 1, 16, 1), false);
+        queue.offer(work(MOVE, 4, 1, 0, 1), false);
+        assertEquals(1, writer.size());
+        writer.remove().run();
+        assertEquals(List.of("MOVE/2/0/0/1", "INPUT/0/1/0/1", "MOVE/3/1/0/1", "WHEEL/3/1/8/8",
+                "WHEEL/3/1/8/1", "WHEEL/3/1/16/1", "MOVE/4/1/0/1"), wire);
+    }
+
+    @Test public void blockedWriterCannotFillReservedReleaseOrCloseSlotsWithNormalEvents() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        SessionMetrics metrics = new SessionMetrics(() -> 1);
+        var queue = new OutboundScheduler(writer::add, work -> {}, metrics, () -> 1);
+        for (int i = 0; i < 112; i++) assertEquals(ACCEPTED, queue.offer(work(INPUT, i, 1, 0, 1), false));
+        assertEquals(REJECTED, queue.offer(work(INPUT, 0, 1, 0, 1), false));
+        for (int i = 0; i < 15; i++) assertEquals(ACCEPTED, queue.offer(work(INPUT, i, 0, 0, 1), true));
+        assertEquals(REJECTED, queue.offer(work(INPUT, 0, 0, 0, 1), true));
+        assertEquals(ACCEPTED, queue.offer(work(CLEANUP, 0, 0, 0, 1), true));
+        assertEquals(128, metrics.snapshot(false).inputDepth());
+        assertEquals(1, writer.size());
+        queue.stop();
+        writer.remove().run();
+        assertEquals(0, metrics.snapshot(false).inputDepth());
+    }
+
+    private static OutboundScheduler.Work work(OutboundScheduler.Kind kind, int x, int buttons,
+                                                 int direction, int count) {
+        return new OutboundScheduler.Work(kind, x, 0, buttons, direction, count, false, ignored -> {});
+    }
+}
