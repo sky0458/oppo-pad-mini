@@ -73,6 +73,17 @@ final class FramebufferRequestCoordinator {
         offer(INITIAL_SYNC, 0);
     }
 
+    /** Dynamically toggles server-push mode (used only when experimental REQUEST_PACED activates/rolls back). */
+    synchronized void setApplePushActive(boolean applePush) {
+        if (stopped || push == applePush) return;
+        push = applePush;
+        if (!applePush) {
+            ordinary = false;
+            sentOrdinary = false;
+        }
+        arm();
+    }
+
     synchronized boolean offer(RefreshReason reason, long generation) {
         if (!enabled || stopped) return false;
         if (reason == DESKTOP_RESIZE) {

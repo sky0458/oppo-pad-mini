@@ -89,4 +89,27 @@ public final class RemoteSession {
         return ready ? transport.getRemoteDisplays() : Collections.emptyList();
     }
     public void setTargetFps(int fps) { if (transport != null) transport.setTargetFps(fps); }
+    public boolean requestApplePushThrottle(int intervalMs, boolean authorized,
+                                            long baselineBps, double baselineFps) {
+        return ready && transport.requestApplePushThrottle(intervalMs, authorized, baselineBps, baselineFps);
+    }
+    public boolean requestAppleRequestPaced(boolean authorized, long baselineBps, double baselineFps) {
+        return ready && transport.requestAppleRequestPaced(authorized, baselineBps, baselineFps);
+    }
+    public boolean requestAppleRegionSubscription(int x, int y, int w, int h, boolean authorized,
+                                                  long baselineBps, double baselineFps) {
+        return ready && transport.requestAppleRegionSubscription(x, y, w, h, authorized, baselineBps, baselineFps);
+    }
+    public boolean rollbackApplePush(String reason) {
+        return ready && transport.rollbackApplePush(reason);
+    }
+    public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
+            long observedBps, double observedFps) {
+        return ready ? transport.evaluateApplePushVerification(observedBps, observedFps)
+                : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
+    }
+    public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
+        return ready ? transport.applePushStatus()
+                : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
+    }
 }
