@@ -1,5 +1,7 @@
 plugins { id 'com.android.application' }
 
+configurations { robolectricSdk }
+
 android {
     namespace 'io.github.externalvnc'
     compileSdk 35
@@ -8,8 +10,18 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 8
-        versionName '0.8.0'
+        versionCode 17
+        versionName '0.14.0'
+    }
+
+    testOptions.unitTests {
+        includeAndroidResources = true
+        all {
+            inputs.files(configurations.robolectricSdk)
+            doFirst {
+                systemProperty 'robolectric.dependency.dir', configurations.robolectricSdk.singleFile.parent
+            }
+        }
     }
 
     compileOptions {
@@ -19,5 +31,10 @@ android {
 }
 
 dependencies {
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    // Resolve the test Android runtime with Gradle, including on offline CI workers.
+    robolectricSdk 'org.robolectric:android-all-instrumented:15-robolectric-12650502-i7@jar'
 }

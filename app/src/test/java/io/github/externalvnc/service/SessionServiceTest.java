@@ -1,0 +1,411 @@
+package io.github.externalvnc.service;
+
+import java.util.Arrays;
+import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import org.junit.Test;
+import org.junit.After;
+import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.ConnectionCredentials;
+import io.github.externalvnc.common.ConnectionMode;
+import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.EndpointFamily;
+import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameRefreshState;
+import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.domain.RemoteSession;
+import io.github.externalvnc.domain.SavedPasswords;
+import io.github.externalvnc.domain.SavedProfiles;
+import io.github.externalvnc.domain.ViewerPreferences;
+import io.github.externalvnc.repo.ProfileStore;
+import io.github.externalvnc.repo.PasswordStore;
+import io.github.externalvnc.repo.ViewerSettingsStore;
+import io.github.externalvnc.fixture.LoopbackDesktop;
+import io.github.externalvnc.repo.manager.rfb.RfbClient;
+import static org.junit.Assert.*;
+
+public class SessionServiceTest {
+    private final BlockingQueue<Runnable> ui = new LinkedBlockingQueue<>();
+    private final ExecutorService reader = Executors.newSingleThreadExecutor();
+    private final Map<String, ConnectionProfile> profiles = new HashMap<>();
+    private final Map<String, String> passwords = new HashMap<>();
+    private final List<BusinessException> errors = new ArrayList<>();
+    private final SessionService service = createService(new RemoteSession((profile, user, pass, mode, events) ->
+            new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader);
+
+    private SessionService createService(RemoteSession session, Executor executor) {
+        return createService(session, executor, null);
+    }
+
+    private SessionService createService(RemoteSession session, Executor executor, ManualTime time) {
+        ProfileStore profileStore = new ProfileStore() {
+            @Override public List<ConnectionProfile> list() { return new ArrayList<>(profiles.values()); }
+            @Override public ConnectionProfile find(String id) { return profiles.get(id); }
+            @Override public String defaultId() { return ""; }
+            @Override public void upsert(ConnectionProfile value) { fail("Connection wrote profile"); }
+            @Override public void makeDefault(String id) { fail("Connection changed default"); }
+            @Override public void remove(String id) { fail("Connection removed profile"); }
+        };
+        PasswordStore passwordStore = new PasswordStore() {
+            @Override public boolean hasSavedPassword(String id) { return passwords.containsKey(id); }
+            @Override public String load(String id) { return passwords.get(id); }
+            @Override public void save(String id, String password) { fail("Connection wrote password"); }
+            @Override public void remove(String id) { fail("Connection removed password"); }
+        };
+        ViewerPreferences settings = new ViewerPreferences(new ViewerSettingsStore() {
+            @Override public ViewerSettings read(ViewerSettings defaults) { return defaults; }
+            @Override public void save(ViewerSettings value) { fail("Connection changed preferences"); }
+        });
+        if (time != null) {
+            return new SessionService(session, new SavedProfiles(profileStore), new SavedPasswords(passwordStore),
+                    settings, executor, ui::add, (level, category, message) -> {}, errors::add,
+                    time.nanos::get, () -> .5, time::schedule);
+        }
+        return new SessionService(session, new SavedProfiles(profileStore), new SavedPasswords(passwordStore),
+                settings, executor, ui::add, (level, message) -> {}, errors::add);
+    }
+
+    private void profile(String id, int port, String username, AuthMode mode) {
+        profiles.put(id, new ConnectionProfile(id, id, "127.0.0.1", port, username, mode,
+                ConnectionMode.DIRECT, 0, 0));
+    }
+
+    @After public void release() {
+        service.disconnect();
+        reader.shutdownNow();
+    }
+
+    private static final class Output implements SessionService.Observer {
+        SessionService.Frame frame;
+        int frames;
+        FrameRefreshState refreshState = FrameRefreshState.CURRENT;
+        @Override public void onState(SessionService.State state) { }
+        @Override public void onFrame(SessionService.Frame next) { frame = next; frames++; }
+        @Override public void onCursor(int x, int y) { }
+        @Override public void onDisplaysChanged() { }
+        @Override public void onPerformance(float fps, long wait, long decode) { }
+        @Override public void onFrameRefreshState(FrameRefreshState state) { refreshState = state; }
+    }
+
+    private void dispatchUntil(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Runnable update = ui.poll(100, TimeUnit.MILLISECONDS);
+            if (update != null) update.run();
+        }
+        assertTrue("Timed out waiting for session callback", condition.getAsBoolean());
+    }
+
+    @Test public void rebindStaticDesktopUsesOneLoginAndReleasesInputInWireOrder() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            Output old = new Output(), rotated = new Output();
+            service.attach(old);
+            profile("profile", server.port(), "", AuthMode.AUTO);
+            service.start("profile", null);
+            dispatchUntil(() -> old.frame != null);
+            assertEquals(ConnectionMode.DIRECT, service.connectionMode());
+            assertEquals(EndpointFamily.IPV4, service.endpointFamily());
+            assertEquals(32, old.frame.pixels.length);
+            assertEquals(0xffff0000, old.frame.pixels[0]);
+            assertEquals(0xffff00ff, old.frame.pixels[31]);
+            long id = service.id();
+            service.focus(true);
+            assertFalse(service.acceptsInput());
+            service.frameApplied(old.frame, 1);
+            assertTrue(service.acceptsInput());
+            service.move(1, 1);
+            service.setButtons(1);
+            service.sendRelativeMove(1, 0);
+            assertTrue(service.key(65505, true));
+            service.move(4, 2);
+            service.scrollSteps(true, 1);
+            service.move(6, 3);
+            service.detach(old);
+            assertFalse(service.key(122, true));
+            service.attach(rotated);
+            dispatchUntil(() -> rotated.frame != null);
+            assertArrayEquals(old.frame.pixels, rotated.frame.pixels);
+            assertEquals(1, old.frames);
+            assertEquals(id, service.id());
+            assertEquals(1, server.authentications.get());
+            assertEquals(2, server.repaints.get());
+            service.focus(true);
+            service.frameApplied(rotated.frame, 1);
+            service.move(2, 2);
+            service.setButtons(1);
+            assertTrue(service.key(97, true));
+            service.disconnect();
+            assertTrue(server.disconnected.await(5, TimeUnit.SECONDS));
+            assertEquals(Arrays.asList("pointer 0 1 1", "pointer 1 1 1", "pointer 1 2 1",
+                    "key 65505 1", "pointer 1 4 2", "pointer 9 4 2", "pointer 1 4 2",
+                    "pointer 1 6 3", "pointer 0 6 3", "key 65505 0", "pointer 0 2 2",
+                    "pointer 1 2 2", "key 97 1", "pointer 0 2 2", "key 97 0"), server.input);
+            assertEquals(SessionService.State.DISCONNECTED, service.state());
+        } finally {
+            service.disconnect();
+            reader.shutdownNow();
+        }
+    }
+
+    @Test public void overloadedDeltasCollapseToFullImageAndOldCallbacksCannotReachNextSession() {
+        AtomicReference<DesktopEvents> events = new AtomicReference<>();
+        RemoteSession domain = new RemoteSession((profile, user, pass, mode, listener) -> {
+            events.set(listener);
+            return new RfbClient(profile.host, profile.port, user, pass, mode, listener);
+        });
+        SessionService viewer = createService(domain, task -> {});
+        profile("first", 5900, "", AuthMode.AUTO);
+        profile("second", 5900, "", AuthMode.AUTO);
+        Output output = new Output();
+        viewer.attach(output);
+        viewer.start("first", null);
+        DesktopEvents first = events.get();
+        int[] buffer = new int[5];
+        for (int i = 0; i < 5; i++) {
+            buffer[i] = i + 1;
+            first.onFrameRegions(5, 1, Collections.singletonList(
+                    new FrameRegion(i, 0, 1, 1, new int[]{i + 1})), buffer);
+        }
+        Arrays.fill(buffer, 0);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertEquals(1, output.frames);
+        assertArrayEquals(new int[]{1, 2, 3, 4, 5}, output.frame.pixels);
+
+        first.onFrame(5, 1, buffer);
+        viewer.disconnect();
+        viewer.start("second", null);
+        first.onConnected("stale session", 5, 1);
+        first.onError(new BusinessException(BusinessException.Code.CONNECTION_FAILED));
+        first.onDisconnected();
+        first.onFrame(5, 1, buffer);
+        first.onTcpConnected(EndpointFamily.IPV6);
+        first.onFrameRefreshState(FrameRefreshState.STALLED);
+        events.get().onConnected("second", 5, 1);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertEquals(1, output.frames);
+        assertEquals("second", viewer.desktop());
+        assertEquals(FrameRefreshState.CURRENT, output.refreshState);
+        assertNull(viewer.endpointFamily());
+        assertTrue(errors.isEmpty());
+        assertEquals(SessionService.State.CONNECTED, viewer.state());
+        viewer.disconnect();
+    }
+
+    @Test public void eofReconnectKeepsLogicalSessionAndTemporaryCredentialsButRequiresNewSeed() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop(null, "temp")) {
+            ManualTime time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((profile, user, pass, mode, events) ->
+                    new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            passwords.put("one", "saved");
+            Output output = new Output();
+            viewer.attach(output);
+            long logical = viewer.start("one", new ConnectionCredentials(null, null, "temp"));
+            try {
+                dispatchUntil(() -> output.frame != null);
+                SessionService.Frame first = output.frame;
+                viewer.frameApplied(first, 1);
+                viewer.focus(true);
+                assertTrue(viewer.key(65505, true));
+                dispatchUntil(() -> server.input.contains("key 65505 1"));
+                server.dropClients();
+                dispatchUntil(() -> viewer.state() == SessionService.State.RECONNECT_WAIT);
+                assertEquals(logical, viewer.id());
+                assertFalse(viewer.acceptsInput());
+                assertFalse(viewer.acceptsFrame(first));
+                assertEquals(1, viewer.transportStatus().retrySeconds());
+                assertFalse(viewer.requestFullRefresh());
+                server.changePixels();
+                time.advance(1000);
+                dispatchUntil(() -> output.frame.epoch > first.epoch);
+                assertEquals(logical, viewer.id());
+                assertEquals(2, server.authentications.get());
+                assertEquals("saved", passwords.get("one"));
+                assertEquals(List.of("key 65505 1"), server.input);
+                viewer.frameApplied(first, 1);
+                assertFalse(viewer.acceptsInput());
+                viewer.frameApplied(output.frame, 1);
+                viewer.focus(true);
+                assertTrue(viewer.acceptsInput());
+                assertEquals(0xffff0008, output.frame.pixels[0]);
+                time.advance(61000);
+                assertEquals(0, viewer.transportStatus().retryAttempt());
+            } finally {
+                viewer.disconnect();
+            }
+        }
+    }
+
+    @Test public void cancelBeforeDelayExpiresFencesPreviouslyScheduledRetry() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            ManualTime time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((profile, user, pass, mode, events) ->
+                    new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            Output output = new Output();
+            viewer.attach(output);
+            viewer.start("one", null);
+            dispatchUntil(() -> output.frame != null);
+            server.dropClients();
+            dispatchUntil(() -> viewer.state() == SessionService.State.RECONNECT_WAIT);
+            viewer.disconnect();
+            time.advance(121000);
+            assertEquals(1, server.authentications.get());
+            assertEquals(SessionService.State.DISCONNECTED, viewer.state());
+            assertFalse(viewer.retryNow());
+        }
+    }
+
+    @Test public void cancelClosesSocketWaitingForAuthenticationAndPreventsFurtherRetries() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            ManualTime time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((profile, user, pass, mode, events) ->
+                    new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            Output output = new Output();
+            viewer.attach(output);
+            viewer.start("one", null);
+            dispatchUntil(() -> output.frame != null);
+            server.holdFutureGreetings();
+            server.dropClients();
+            dispatchUntil(() -> viewer.state() == SessionService.State.RECONNECT_WAIT);
+            assertTrue(viewer.retryNow());
+            assertTrue(server.greetingHeld.await(3, TimeUnit.SECONDS));
+            assertEquals(SessionService.State.RECONNECTING, viewer.state());
+            viewer.disconnect();
+            assertTrue(server.greetingCancelled.await(3, TimeUnit.SECONDS));
+            time.advance(121000);
+            assertEquals(SessionService.State.DISCONNECTED, viewer.state());
+            assertEquals(1, server.authentications.get());
+        }
+    }
+
+    @Test public void renderRecoveryAttemptsAreBoundedAndRemainOnTheSameTransport() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            ManualTime time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((profile, user, pass, mode, events) ->
+                    new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            Output output = new Output();
+            viewer.attach(output);
+            viewer.start("one", null);
+            try {
+                dispatchUntil(() -> output.frame != null);
+                long epoch = output.frame.epoch;
+                assertTrue(viewer.recoverFrame());
+                assertTrue(viewer.recoverFrame());
+                assertFalse(viewer.recoverFrame());
+                time.advance(31000);
+                assertTrue(viewer.recoverFrame());
+                assertEquals(epoch, viewer.transportStatus().epoch());
+                assertEquals(1, server.authentications.get());
+            } finally {
+                viewer.disconnect();
+            }
+        }
+    }
+
+    private static final class ManualTime {
+        private record Job(long deadline, Runnable task) { }
+        final AtomicLong nanos = new AtomicLong(1);
+        private final ArrayDeque<Job> jobs = new ArrayDeque<>();
+
+        Runnable schedule(long millis, Runnable task) {
+            Job job = new Job(nanos.get() + millis * 1_000_000L, task);
+            jobs.add(job);
+            return () -> jobs.remove(job);
+        }
+
+        void advance(long millis) {
+            nanos.addAndGet(millis * 1_000_000L);
+            List<Job> due = jobs.stream().filter(job -> job.deadline <= nanos.get()).toList();
+            for (Job job : due) if (jobs.remove(job)) job.task.run();
+        }
+    }
+
+    @Test public void missingExplicitCredentialsFailBeforeOpeningTransport() {
+        SessionService noTransport = createService(new RemoteSession((profile, user, pass, mode, events) -> {
+            throw new AssertionError("Opened transport without required credentials");
+        }), reader);
+        profile("mac", 5900, "", AuthMode.MAC_ACCOUNT);
+        long id = noTransport.start("mac", null);
+        assertEquals(id, noTransport.status().id());
+        assertEquals(SessionService.State.FAILED, noTransport.state());
+        BusinessException.MissingCredentials missing = noTransport.failure().missingCredentials();
+        assertEquals(BusinessException.AuthPhase.PREFLIGHT, missing.phase);
+        assertTrue(missing.username);
+        assertTrue(missing.password);
+        assertFalse(noTransport.key(97, true));
+        assertEquals(1, errors.size());
+    }
+
+    @Test public void savedPasswordIsReusedAndWrongOneTimePasswordNeverOverwritesIt() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop(null, "fixture")) {
+            profile("saved", server.port(), "", AuthMode.VNC_PASSWORD);
+            passwords.put("saved", "fixture");
+            service.start("saved", new ConnectionCredentials(null, null, "wrong"));
+            dispatchUntil(() -> service.state() == SessionService.State.FAILED);
+            assertEquals(BusinessException.Code.AUTH_REJECTED, service.failure().code());
+            assertEquals("fixture", passwords.get("saved"));
+            service.start("saved", null);
+            dispatchUntil(() -> service.state() == SessionService.State.CONNECTED);
+            assertEquals(1, server.authentications.get());
+            assertEquals("fixture", passwords.get("saved"));
+            service.disconnect();
+        }
+    }
+
+    @Test public void automaticVncAuthPromptsForPasswordWithoutSavingIt() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop(null, "fixture")) {
+            profile("auto", server.port(), "", AuthMode.AUTO);
+            long missingAttempt = service.start("auto", null);
+            dispatchUntil(() -> service.state() == SessionService.State.FAILED);
+            BusinessException.MissingCredentials missing = service.failure().missingCredentials();
+            assertEquals(BusinessException.AuthPhase.NEGOTIATION, missing.phase);
+            assertEquals(AuthMode.VNC_PASSWORD, missing.mode);
+            assertFalse(missing.username);
+            assertTrue(missing.password);
+            long retry = service.start("auto", new ConnectionCredentials(missing.mode, null, "fixture"));
+            assertTrue(retry > missingAttempt);
+            dispatchUntil(() -> service.state() == SessionService.State.CONNECTED);
+            assertEquals(1, server.authentications.get());
+            assertTrue(passwords.isEmpty());
+            service.disconnect();
+        }
+    }
+
+    @Test public void automaticMacAuthPromptsForBothFieldsAndAcceptsRetry() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop("test-mac", "fixture-mac-pass")) {
+            profile("auto", server.port(), "", AuthMode.AUTO);
+            service.start("auto", null);
+            dispatchUntil(() -> service.state() == SessionService.State.FAILED);
+            BusinessException.MissingCredentials missing = service.failure().missingCredentials();
+            assertEquals(AuthMode.MAC_ACCOUNT, missing.mode);
+            assertTrue(missing.username);
+            assertTrue(missing.password);
+            service.start("auto", new ConnectionCredentials(missing.mode, "test-mac", "fixture-mac-pass"));
+            dispatchUntil(() -> service.state() == SessionService.State.CONNECTED);
+            assertEquals(1, server.authentications.get());
+            assertEquals(AuthMode.AUTO, profiles.get("auto").authMode);
+            assertEquals("", profiles.get("auto").username);
+            assertTrue(passwords.isEmpty());
+            service.disconnect();
+        }
+    }
+}
