@@ -21,6 +21,7 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.EncodingStatistics;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
@@ -55,7 +56,8 @@ public final class SessionService {
                                   boolean serverPush, boolean fastColor, int targetFps, boolean awaitingRefresh, boolean inputCongested,
                                   int retryAttempt, int retrySeconds, SessionMetrics.Sample sample,
                                   boolean degraded, Reason lastAdjustment, int previousFps,
-                                  TransportProgress progress, EncodingCapabilities encoding) { }
+                                  TransportProgress progress, EncodingCapabilities encoding,
+                                  EncodingStatistics encodingStats) { }
 
     public interface Observer {
         void onState(State state);
@@ -421,12 +423,14 @@ public final class SessionService {
     public FrameSyncState frameSync() { return sync; }
     public TransportStatus transportStatus() {
         int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
+        Events activeEvents = current;
+        if (activeEvents != null) activeEvents.metrics.setEncodingFallbackCount(encodingFallback.fallbackCount());
         return new TransportStatus(epoch, sync, health, serverPush, fastColor, targetFps,
-                frameRefreshState == FrameRefreshState.REFRESHING || (current != null && current.manualReconnect),
-                current != null && current.inputCongested,
-                budget.attempts(), seconds, current == null ? null : current.metrics.snapshot(false),
-                qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, current == null ? null : current.progress,
-                encodingCapabilities);
+                frameRefreshState == FrameRefreshState.REFRESHING || (activeEvents != null && activeEvents.manualReconnect),
+                activeEvents != null && activeEvents.inputCongested,
+                budget.attempts(), seconds, activeEvents == null ? null : activeEvents.metrics.snapshot(false),
+                qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, activeEvents == null ? null : activeEvents.progress,
+                encodingCapabilities, activeEvents == null ? null : activeEvents.metrics.encodingSnapshot(false));
     }
 
     private void notifyTransport(boolean periodic) {
@@ -436,9 +440,12 @@ public final class SessionService {
         target.observer.onTransportStatus(info);
         if (periodic && info.sample() != null) {
             SessionMetrics.Sample sample = info.sample();
+            EncodingStatistics enc = info.encodingStats();
             target.observer.onPerformance(sample.receiveFps(), sample.firstByteP90Ms(), sample.decodeP90Ms());
             if (clock.getAsLong() - target.lastLog >= 2 * SECOND) {
                 target.lastLog = clock.getAsLong();
+                String ratio = enc == null || Double.isNaN(enc.overallCompressionRatio())
+                        ? "n/a" : String.format(java.util.Locale.ROOT, "%.2f", enc.overallCompressionRatio());
                 diagnostic(LogLevel.DEBUG, "QUALITY", "Sample mode=" + sessionSettings.quality.mode()
                         + " health=" + health + " sync=" + sync
                         + " target=" + targetFps + " rxFps=" + sample.receiveFps()
@@ -457,6 +464,10 @@ public final class SessionService {
                         + " applyP50Ms=" + sample.applyP50Ms() + " applyP95Ms=" + sample.applyP95Ms()
                         + " inputP50Ms=" + sample.inputWaitP50Ms()
                         + " encEffective=" + encodingFallback.effectiveMode()
+                        + " encActive=" + (enc == null || enc.activeEncodingName() == null ? "none" : enc.activeEncodingName())
+                        + " encRatio=" + ratio
+                        + " rectDecodeP95Ms=" + (enc == null ? -1 : enc.overallDecodeP95Ms())
+                        + " rfbRxTotal=" + (enc == null ? 0 : enc.totalRfbRxBytes())
                         + " encFallback=" + encodingFallback.fallbackCount()
                         + " retries=" + budget.attempts() + " progress=" + info.progress());
             }

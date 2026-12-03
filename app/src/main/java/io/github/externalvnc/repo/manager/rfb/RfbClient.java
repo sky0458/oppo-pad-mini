@@ -770,6 +770,7 @@ public final class RfbClient implements RemoteConnection {
             RectangleDecoder decoder = encodings.find(encoding);
             if (decoder == null) {
                 framebuffer.markTainted();
+                metrics.decodeError(encoding);
                 DecodeException unknown = new DecodeException(DecodeException.Reason.UNKNOWN_ENCODING, encoding,
                         "Unsupported framebuffer encoding " + encoding);
                 listener.onDiagnostic(LogLevel.WARN, "CODEC",
@@ -784,6 +785,7 @@ public final class RfbClient implements RemoteConnection {
                 result = decoder.decode(in, header, decodeContext);
             } catch (DecodeException error) {
                 framebuffer.markTainted();
+                metrics.decodeError(encoding);
                 listener.onDiagnostic(LogLevel.WARN, "CODEC",
                         "Decode failed encoding=" + EncodingId.name(encoding)
                                 + " reason=" + error.reason() + " rect=" + w + "x" + h
@@ -793,6 +795,8 @@ public final class RfbClient implements RemoteConnection {
                 framebuffer.markTainted();
                 throw error;
             }
+            metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
+                    result.rawReferenceBytes(), result.readNs(), result.decodeNs());
             if (encoding == EncodingId.RAW) rawRects++;
             else if (encoding == EncodingId.ZLIB) zlibRects++;
             else if (encoding == EncodingId.ZRLE) zrleRects++;
