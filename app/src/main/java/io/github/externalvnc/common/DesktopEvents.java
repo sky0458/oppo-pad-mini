@@ -21,6 +21,14 @@ public interface DesktopEvents {
         if (regions == null) onFrame(width, height, currentPixels);
         else onFrameRegions(width, height, regions, currentPixels);
     }
+    /**
+     * Delivers a validated frame where {@code pixelsOwned == true} indicates {@code currentPixels}
+     * is already an isolated immutable copy that may be adopted directly without cloning (FIX-08).
+     */
+    default void onValidatedFrame(long generation, long sequence, int width, int height,
+                                  List<FrameRegion> regions, int[] currentPixels, boolean pixelsOwned) {
+        onValidatedFrame(generation, sequence, width, height, regions, currentPixels);
+    }
     default void onNegotiated(AuthMode mode, boolean fastColor, boolean serverPush) { }
     default void onEncodingCapabilities(EncodingCapabilities capabilities) { }
     /** Called locally before sending the mouse packet, so the cursor remains responsive. */

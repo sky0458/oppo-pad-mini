@@ -357,7 +357,23 @@ public final class RfbClient implements RemoteConnection {
         in.readFully(name);
         pixelFormat = PixelFormat.forFastColor(fastColor);
         registerDecoders();
-        decodeContext = new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer);
+        decodeContext = new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer,
+                new io.github.externalvnc.repo.manager.rfb.codec.DecodeProgressObserver() {
+                    @Override public void onRectangleStart(int encodingId, int rw, int rh,
+                                                           long totalPayloadBytes, long nowNs) {
+                        pipeline.rectangleProgress().start(encodingId, rw, rh, totalPayloadBytes, nowNs);
+                    }
+                    @Override public void onPayloadConsumed(long totalConsumedBytes, long nowNs) {
+                        pipeline.rectangleProgress().payloadConsumed(totalConsumedBytes, nowNs);
+                    }
+                    @Override public void onDecodeProgress(long totalDecompressedBytes,
+                                                           long totalDecodedUnits, long nowNs) {
+                        pipeline.rectangleProgress().decodeProgress(totalDecompressedBytes, totalDecodedUnits, nowNs);
+                    }
+                    @Override public void onRectangleEnd() {
+                        pipeline.rectangleProgress().end();
+                    }
+                });
         resize(fbW, fbH);
         setPixelFormat();
         setEncodings();
@@ -706,7 +722,7 @@ public final class RfbClient implements RemoteConnection {
                         "Local frame snapshot published gen=" + snap.generation()
                                 + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
                 listener.onValidatedFrame(snap.generation(), snap.sequence(),
-                        snap.width(), snap.height(), null, snap.pixels());
+                        snap.width(), snap.height(), null, snap.pixels(), true);
                 return true;
             } finally {
                 framebuffer.unlock();
@@ -932,6 +948,8 @@ public final class RfbClient implements RemoteConnection {
                 }
                 RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
                 DecodeResult result;
+                pipeline.rectangleProgress().start(encoding, w, h,
+                        io.github.externalvnc.common.RectangleProgress.UNKNOWN_TOTAL, System.nanoTime());
                 try {
                     result = decoder.decode(in, header, decodeContext);
                 } catch (DecodeException error) {
@@ -952,6 +970,8 @@ public final class RfbClient implements RemoteConnection {
                     framebuffer.markTainted();
                     pipeline.recordFramebufferTainted();
                     throw error;
+                } finally {
+                    pipeline.rectangleProgress().end();
                 }
                 metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
                         result.rawReferenceBytes(), result.readNs(), result.decodeNs());

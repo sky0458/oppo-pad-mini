@@ -870,7 +870,7 @@ public final class SessionService {
         drawnSequence = sequence;
         lastDraw = now;
         events.pipeline.recordFrameDrawn(generation, sequence, now);
-        recoveryController.onFrameDrawn(epoch, generation, sequence, now);
+        recoveryController.onFrameDrawn(epoch, generation, outputGeneration, sequence, now);
     }
 
     public boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
@@ -906,15 +906,18 @@ public final class SessionService {
         FramePipelineProgress.OutputType nextType = type == null ? FramePipelineProgress.OutputType.PAD : type;
         long nextGen = Math.max(0L, generation);
         boolean outputChanged = nextType != outputType || nextGen != outputGeneration;
+        boolean genChanged = nextGen != outputGeneration;
         outputType = nextType;
         outputGeneration = nextGen;
         expectDraws = visible;
         outputSwitching = switching;
         if (!visible) mainThreadHeartbeat.reset();
+        long now = clock.getAsLong();
         Events events = current;
         if (events != null) {
-            events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, clock.getAsLong());
+            events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, now);
         }
+        if (genChanged) recoveryController.onOutputGenerationChanged(outputGeneration, now);
         if (outputChanged) notifyTransport(false);
     }
     public FramePipelineProgress.Snapshot pipelineSnapshot() {
@@ -979,13 +982,68 @@ public final class SessionService {
         session.setTargetFps(targetFps);
     }
 
-    private static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
+    /**
+     * FIX-03: Exact coverage check supporting both single-rect and multi-rect full-screen updates
+     * (e.g. macOS striped or dual-display tiles) so valid multi-rect full frames promote to a complete
+     * UI baseline even while untrusted partial deltas are suppressed.
+     */
+    static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
         if (regions == null) return true;
+        if (w <= 0 || h <= 0 || regions.isEmpty()) return false;
         if (regions.size() == 1) {
             FrameRegion r = regions.get(0);
             return r.x == 0 && r.y == 0 && r.width == w && r.height == h;
         }
-        return false;
+        long areaSum = 0L;
+        int n = regions.size();
+        int[] ys = new int[n * 2 + 2];
+        int yCount = 0;
+        ys[yCount++] = 0;
+        ys[yCount++] = h;
+        for (int i = 0; i < n; i++) {
+            FrameRegion r = regions.get(i);
+            if (r.width <= 0 || r.height <= 0) continue;
+            int x0 = Math.max(0, r.x), x1 = Math.min(w, r.x + r.width);
+            int y0 = Math.max(0, r.y), y1 = Math.min(h, r.y + r.height);
+            if (x1 <= x0 || y1 <= y0) continue;
+            areaSum += (long) (x1 - x0) * (y1 - y0);
+            ys[yCount++] = y0;
+            ys[yCount++] = y1;
+        }
+        if (areaSum < (long) w * h) return false;
+        java.util.Arrays.sort(ys, 0, yCount);
+        int[] xs = new int[n * 2];
+        for (int yi = 0; yi + 1 < yCount; yi++) {
+            int bandTop = ys[yi], bandBot = ys[yi + 1];
+            if (bandBot <= bandTop) continue;
+            int intervals = 0;
+            for (int i = 0; i < n; i++) {
+                FrameRegion r = regions.get(i);
+                if (r.width <= 0 || r.height <= 0) continue;
+                int y0 = Math.max(0, r.y), y1 = Math.min(h, r.y + r.height);
+                if (y0 <= bandTop && y1 >= bandBot) {
+                    int x0 = Math.max(0, r.x), x1 = Math.min(w, r.x + r.width);
+                    if (x1 > x0) {
+                        xs[intervals * 2] = x0;
+                        xs[intervals * 2 + 1] = x1;
+                        intervals++;
+                    }
+                }
+            }
+            if (intervals == 0) return false;
+            int covered = 0;
+            while (covered < w) {
+                int best = covered;
+                for (int k = 0; k < intervals; k++) {
+                    if (xs[k * 2] <= covered && xs[k * 2 + 1] > best) {
+                        best = xs[k * 2 + 1];
+                    }
+                }
+                if (best == covered) return false;
+                covered = best;
+            }
+        }
+        return true;
     }
 
     private final class Subscription {
@@ -998,7 +1056,7 @@ public final class SessionService {
         Subscription(Observer observer) { this.observer = observer; }
 
         synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
-                                  List<FrameRegion> regions, int[] framebuffer) {
+                                  List<FrameRegion> regions, int[] framebuffer, boolean pixelsOwned) {
             if (output != this || current != origin || gen != origin.generation) return;
             if (generation == gen && sequence <= lastEnqueuedSequence) return;
             boolean fullFrame = isFullScreenRegions(regions, w, h);
@@ -1012,7 +1070,7 @@ public final class SessionService {
                 frames.clear();
                 FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
                 int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
-                        ? only.argb : framebuffer.clone();
+                        ? only.argb : (pixelsOwned ? framebuffer : framebuffer.clone());
                 frames.add(new Frame(origin.epoch, gen, sequence, w, h, seed, null,
                         now, seed.length));
                 storedPixels = seed.length;
@@ -1145,10 +1203,17 @@ public final class SessionService {
 
         @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
                                                List<FrameRegion> regions, int[] pixels) {
+            onValidatedFrame(gen, sequence, w, h, regions, pixels, false);
+        }
+
+        @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
+                                               List<FrameRegion> regions, int[] pixels, boolean pixelsOwned) {
             validatedFrame = true;
             pipeline.recordValidatedFramePublished(gen, sequence, true, clock.getAsLong());
             Subscription target = output;
-            if (current == this && target != null) target.enqueue(this, gen, sequence, w, h, regions, pixels);
+            if (current == this && target != null) {
+                target.enqueue(this, gen, sequence, w, h, regions, pixels, pixelsOwned);
+            }
         }
 
         @Override public void onTransportProgress(TransportProgress snapshot) { progress = snapshot; }
