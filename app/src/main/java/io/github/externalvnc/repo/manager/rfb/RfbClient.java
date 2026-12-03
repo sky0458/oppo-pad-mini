@@ -127,6 +127,7 @@ public final class RfbClient implements RemoteConnection {
     private PixelFormat pixelFormat = PixelFormat.RGB565_LE;
     private DecodeContext decodeContext;
     private int framebufferUpdates;
+    private long layoutGeneration;
     private final FramebufferRequestCoordinator requests = new FramebufferRequestCoordinator(
             timers, () -> enqueueOutbound(this::sendNextRequest), System::nanoTime);
     private volatile FrameRefreshState refreshState = FrameRefreshState.CURRENT;
@@ -606,6 +607,7 @@ public final class RfbClient implements RemoteConnection {
         height = h;
         waitingForSeedSince = System.nanoTime();
         encodings.onResize(w, h);
+        encodings.onLayoutChanged(++layoutGeneration);
         listener.onFrameGeneration(nextGeneration);
         frameSize = new FrameSize(w, h);
         cursorX = clampPointerX(w / 2);
@@ -629,6 +631,7 @@ public final class RfbClient implements RemoteConnection {
         if (equalDisplays(remoteDisplays, displays) && appleDisplayList == apple) return false;
         remoteDisplays = java.util.Collections.unmodifiableList(new ArrayList<>(displays));
         appleDisplayList = apple;
+        encodings.onLayoutChanged(++layoutGeneration);
         listener.onDiagnostic(LogLevel.INFO, "Remote display layout: " + displays.size()
                 + " screen(s), Apple switching=" + apple);
         listener.onRemoteDisplaysChanged(remoteDisplays, apple);
@@ -704,7 +707,8 @@ public final class RfbClient implements RemoteConnection {
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
-        int rawRects = 0, zlibRects = 0, zrleRects = 0, ardThousandsRects = 0, copyRects = 0, resizeRects = 0;
+        int rawRects = 0, zlibRects = 0, zrleRects = 0, ardThousandsRects = 0, ardMvsRects = 0,
+                copyRects = 0, resizeRects = 0;
         List<FrameRegion> patches = framebuffer.isComplete() && listener.usesFrameRegions()
                 ? new ArrayList<>() : null;
         int[] initialBuffer = framebuffer.pixels();
@@ -811,6 +815,7 @@ public final class RfbClient implements RemoteConnection {
             else if (encoding == EncodingId.ZLIB) zlibRects++;
             else if (encoding == EncodingId.ZRLE) zrleRects++;
             else if (encoding == EncodingId.ARD_THOUSANDS) ardThousandsRects++;
+            else if (encoding == EncodingId.ARD_MVS) ardMvsRects++;
             else if (encoding == EncodingId.COPY_RECT) copyRects++;
 
             EncodingCapabilities before = encodingCapabilities;
@@ -822,14 +827,24 @@ public final class RfbClient implements RemoteConnection {
                 }
             }
 
-            int[] currentPixels = framebuffer.pixels();
-            if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
-            lastPixelBuffer = currentPixels;
-            dirtyPixels += result.pixelCount();
-            if (patches != null) {
-                if (initialBuffer != currentPixels || patches.size() >= 128
-                        || dirtyPixels > currentPixels.length) patches = null;
-                else patches.add(framebuffer.snapshotRegion(x, y, w, h));
+            if (result.updatesPixels()) {
+                int[] currentPixels = framebuffer.pixels();
+                if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
+                lastPixelBuffer = currentPixels;
+                dirtyPixels += result.pixelCount();
+                if (patches != null) {
+                    List<DecodeResult.DirtyRect> dirtyRects = result.dirtyRects();
+                    if (initialBuffer != currentPixels || dirtyRects.isEmpty()
+                            || patches.size() + dirtyRects.size() > 128
+                            || dirtyPixels > currentPixels.length) {
+                        patches = null;
+                    } else {
+                        for (DecodeResult.DirtyRect dirty : dirtyRects) {
+                            patches.add(framebuffer.snapshotRegion(
+                                    dirty.x(), dirty.y(), dirty.width(), dirty.height()));
+                        }
+                    }
+                }
             }
         }
         int[] currentPixels = framebuffer.pixels();
@@ -845,7 +860,7 @@ public final class RfbClient implements RemoteConnection {
         if (framebufferUpdates <= 8 || framebufferUpdates % 60 == 0 || resizeRects > 0)
             listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + framebufferUpdates + " rects=" + count
                     + " raw=" + rawRects + " zlib=" + zlibRects + " zrle=" + zrleRects
-                    + " ard1002=" + ardThousandsRects + " copy=" + copyRects
+                    + " ard1002=" + ardThousandsRects + " ard1011=" + ardMvsRects + " copy=" + copyRects
                     + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
         if (hasPixels && framebuffer.isComplete()) {
             waitingForSeedSince = 0;

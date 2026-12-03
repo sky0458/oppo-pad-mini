@@ -69,9 +69,61 @@ public class EncodingRegistryAndFramebufferTest {
         assertEquals(2L, state.resize(3, 3));
         assertFalse(state.isTainted());
         assertFalse(state.isComplete());
+        assertFalse(state.isValid(0, 0, 1, 1));
+        state.markValid(0, 0, 2, 2);
+        assertTrue(state.isValid(0, 0, 2, 2));
+        assertTrue(state.isValid(1, 1, 1, 1));
+        assertFalse(state.isValid(0, 0, 3, 2));
+        state.markValid(0, 0, 3, 3);
+        assertTrue(state.isComplete());
+        assertTrue(state.isValid(0, 0, 3, 3));
+        state.markTainted();
+        assertFalse(state.isValid(0, 0, 3, 3));
 
         // Oversized dimensions exceeding MAX_PIXELS are rejected.
         DecodeException oversized = assertThrows(DecodeException.class, () -> state.resize(5000, 5000));
         assertEquals(DecodeException.Reason.INVALID_BOUNDS, oversized.reason());
+    }
+
+    @Test public void decodeResultSeparatesPixelStateAndNoChangeEffectsAndNotifiesLayoutChanges() {
+        DecodeResult stateUpdate = DecodeResult.stateUpdate(EncodingId.ARD_MVS, 133L, 100L, 200L);
+        assertEquals(DecodeEffect.STATE_UPDATE, stateUpdate.effect());
+        assertFalse(stateUpdate.updatesPixels());
+        assertEquals(0L, stateUpdate.pixelCount());
+        assertEquals(0L, stateUpdate.rawReferenceBytes());
+        assertTrue(stateUpdate.dirtyRects().isEmpty());
+
+        DecodeResult noChange = DecodeResult.noPixelChange(EncodingId.ARD_MVS, 0, 0, 64, 64, 24L, 50L, 90L, 64);
+        assertEquals(DecodeEffect.NO_PIXEL_CHANGE, noChange.effect());
+        assertFalse(noChange.updatesPixels());
+        assertEquals(0L, noChange.pixelCount());
+        assertEquals(64, noChange.tilesDecoded());
+        assertEquals(0, noChange.tilesChanged());
+
+        var dirty = java.util.List.of(
+                new DecodeResult.DirtyRect(0, 0, 8, 8),
+                new DecodeResult.DirtyRect(56, 56, 8, 8));
+        DecodeResult partial = DecodeResult.partialPixelUpdate(
+                EncodingId.ARD_MVS, 0, 0, 64, 64, 120L, 10L, 20L, 512L, 128L, dirty, 64, 2);
+        assertEquals(DecodeEffect.PIXEL_UPDATE, partial.effect());
+        assertTrue(partial.updatesPixels());
+        assertEquals(128L, partial.pixelCount());
+        assertEquals(2, partial.dirtyRects().size());
+        assertEquals(2, partial.tilesChanged());
+
+        AtomicInteger layoutSeen = new AtomicInteger();
+        try (EncodingRegistry reg = new EncodingRegistry()) {
+            reg.register(new RectangleDecoder() {
+                @Override public int encodingId() { return EncodingId.ARD_MVS; }
+                @Override public DecodeResult decode(DataInputStream in, RectangleHeader h, DecodeContext c) {
+                    return stateUpdate;
+                }
+                @Override public void onLayoutChanged(long layoutGeneration) {
+                    layoutSeen.set((int) layoutGeneration);
+                }
+            });
+            reg.onLayoutChanged(7L);
+            assertEquals(7, layoutSeen.get());
+        }
     }
 }

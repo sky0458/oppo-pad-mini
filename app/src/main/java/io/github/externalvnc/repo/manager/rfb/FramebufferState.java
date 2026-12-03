@@ -50,6 +50,10 @@ public final class FramebufferState {
         if (coverage != null) coverage.mark(x, y, w, h);
     }
 
+    public boolean isValid(int x, int y, int w, int h) {
+        return !tainted && containsRect(x, y, w, h) && coverage != null && coverage.isValid(x, y, w, h);
+    }
+
     public void copyRect(int sourceX, int sourceY, int x, int y, int w, int h) throws DecodeException {
         if (!containsRect(x, y, w, h) || !containsRect(sourceX, sourceY, w, h)) {
             throw new DecodeException(DecodeException.Reason.INVALID_BOUNDS, EncodingId.COPY_RECT,

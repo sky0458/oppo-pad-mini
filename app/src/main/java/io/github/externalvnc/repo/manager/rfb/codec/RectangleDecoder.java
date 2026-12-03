@@ -20,5 +20,11 @@ public interface RectangleDecoder extends AutoCloseable {
     /** Notifies stateful decoders when framebuffer geometry changes without clearing server-shared caches. */
     default void onResize(int width, int height) { }
 
+    /**
+     * Notifies stateful decoders when the active display or multi-display layout changes,
+     * including same-size display switches where width and height remain identical.
+     */
+    default void onLayoutChanged(long layoutGeneration) { }
+
     @Override default void close() { }
 }

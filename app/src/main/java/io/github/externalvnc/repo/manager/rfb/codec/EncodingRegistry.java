@@ -40,6 +40,13 @@ public final class EncodingRegistry implements AutoCloseable {
         }
     }
 
+    public void onLayoutChanged(long layoutGeneration) {
+        if (closed) return;
+        for (RectangleDecoder decoder : decoders.values()) {
+            decoder.onLayoutChanged(layoutGeneration);
+        }
+    }
+
     public boolean isClosed() { return closed; }
 
     @Override public void close() {

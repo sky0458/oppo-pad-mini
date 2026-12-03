@@ -21,6 +21,15 @@ final class FrameCoverage {
         }
     }
 
+    boolean isValid(int x, int y, int w, int h) {
+        if (known == null) return true;
+        for (int row = y; row < y + h; row++) {
+            int start = row * width + x;
+            if (known.nextClearBit(start) < start + w) return false;
+        }
+        return true;
+    }
+
     void copy(int sourceX, int sourceY, int x, int y, int w, int h, int[] pixels) {
         int step = y > sourceY ? -1 : 1;
         for (int i = 0; i < h; i++) {
