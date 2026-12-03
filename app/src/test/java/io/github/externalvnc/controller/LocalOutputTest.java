@@ -546,4 +546,48 @@ public class LocalOutputTest {
             }
         }
     }
+
+    @Test public void mvsEncodingSurvivesHdmiSwitchRotationAndDisplaysDiagnostics() throws Exception {
+        // IT-18
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        app.profiles().saveSettings(app.profiles().settings()
+                .withEncodingMode(io.github.externalvnc.common.EncodingMode.ARD_MVS_PREFERRED));
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {
+            server.usePixelCodec(LoopbackDesktop.PixelCodec.ARD_MVS);
+            try (ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+                ViewerActivity activity = window.get();
+                idleUntil(() -> image(activity).bitmap != null
+                        && app.sessions().transportStatus().encoding() != null
+                        && app.sessions().transportStatus().encoding().observedArdMvs());
+                assertEquals(0xff949494, image(activity).bitmap.getPixel(0, 0));
+                assertEquals(0xff949494, image(activity).bitmap.getPixel(7, 3));
+
+                // Open sidebar and expanded diagnostics: verify truthful ARD MVS (1011) display
+                openControls(activity);
+                android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
+                assertTrue(fpsStatus.getText().toString().contains("ARD MVS (1011)"));
+                tap(activity, R.string.quality_show_diagnostics);
+                android.widget.TextView advStats = ReflectionHelpers.getField(activity, "advancedStats");
+                assertTrue(advStats.getText().toString().contains("MVS 状态（ARD 1011）"));
+
+                VirtualDisplay hdmi = plugIn(activity);
+                try {
+                    Spinner outputs = activity.findViewById(R.id.local_display);
+                    idleUntil(() -> outputs.getCount() == 2);
+                    outputs.setSelection(1);
+                    tap(activity, R.string.apply_output);
+                    assertEquals(View.GONE, activity.findViewById(R.id.pad_desktop).getVisibility());
+
+                    rotate(window);
+                    ViewerActivity rotated = window.get();
+                    idleUntil(() -> image(rotated).bitmap != null);
+                    assertEquals(0xff949494, image(rotated).bitmap.getPixel(0, 0));
+                    assertEquals(1, server.authentications.get());
+                    assertTrue(app.sessions().transportStatus().encoding().observedArdMvs());
+                } finally {
+                    hdmi.release();
+                }
+            }
+        }
+    }
 }

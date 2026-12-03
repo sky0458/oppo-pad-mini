@@ -38,7 +38,7 @@ public final class LoopbackDesktop implements AutoCloseable {
             "FFFFFFFFFFFFFFFF", 16);
 
     private enum Layout { NONE, EXTENDED, APPLE }
-    public enum PixelCodec { RAW, ZLIB, ZRLE, ARD_THOUSANDS }
+    public enum PixelCodec { RAW, ZLIB, ZRLE, ARD_THOUSANDS, ARD_MVS }
 
     public static final int FIRST_DISPLAY = 101;
     public static final int SECOND_DISPLAY = 202;
@@ -266,6 +266,22 @@ public final class LoopbackDesktop implements AutoCloseable {
                 tile[1 + pixel * 2 + 1] = (byte) 0xf8;
             }
             writeCompressed(out, zrleDeflater, tile);
+        } else if (codec == PixelCodec.ARD_MVS) {
+            rectangle(out, width, 1011);
+            // header: 0 | 101 | 0 | 'm'(01101101) => 0x53, 0x68
+            // body: 000 | 00 | 00 | 11100101 | 0010 | 'm'(01101101) => 0x01, 0xca, 0x4d, 0xa0
+            byte[] header = new byte[]{0x53, 0x68};
+            byte[] body = new byte[]{0x01, (byte) 0xca, 0x4d, (byte) 0xa0};
+            int bodyOffset = 6 + header.length;
+            byte[] mvs = new byte[bodyOffset + body.length];
+            mvs[0] = 0x00;
+            mvs[1] = 15;
+            mvs[2] = 25;
+            mvs[5] = (byte) bodyOffset;
+            System.arraycopy(header, 0, mvs, 6, header.length);
+            System.arraycopy(body, 0, mvs, bodyOffset, body.length);
+            out.writeInt(mvs.length);
+            out.write(mvs);
         } else {
             rectangle(out, width, 1002);
             // RGB555 big-endian: R=31 (0x7c00), G=0, B=(pixel+offset)&31 -> identical ARGB to RGB565 red+blue.
