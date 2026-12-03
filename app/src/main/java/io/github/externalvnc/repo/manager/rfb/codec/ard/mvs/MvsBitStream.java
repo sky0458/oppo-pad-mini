@@ -73,6 +73,21 @@ public final class MvsBitStream {
                     "Invalid MVS bit read width=" + count);
         }
         if (count == 0) return 0;
+        int avail = 8 - bitPos;
+        if (count <= avail) {
+            if (bytePos >= length) {
+                throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ARD_MVS,
+                        "MVS bitstream truncated while reading " + count + " bits");
+            }
+            int shift = avail - count;
+            int value = ((data[offset + bytePos] & 0xff) >>> shift) & ((1 << count) - 1);
+            bitPos += count;
+            if (bitPos == 8) {
+                bitPos = 0;
+                bytePos++;
+            }
+            return value;
+        }
         if (count > remainingBits()) {
             throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ARD_MVS,
                     "MVS bitstream truncated while reading " + count + " bits");
@@ -80,10 +95,10 @@ public final class MvsBitStream {
         int value = 0;
         int remaining = count;
         while (remaining > 0) {
-            int avail = 8 - bitPos;
-            int take = Math.min(remaining, avail);
+            int curAvail = 8 - bitPos;
+            int take = Math.min(remaining, curAvail);
             int cur = data[offset + bytePos] & 0xff;
-            int shift = avail - take;
+            int shift = curAvail - take;
             int mask = (1 << take) - 1;
             value = (value << take) | ((cur >>> shift) & mask);
             bitPos += take;

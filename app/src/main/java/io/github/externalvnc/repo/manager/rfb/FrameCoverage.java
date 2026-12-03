@@ -15,6 +15,10 @@ final class FrameCoverage {
 
     void mark(int x, int y, int w, int h) {
         if (known == null) return;
+        if (x == 0 && y == 0 && w == width && (long) w * h == size) {
+            known = null;
+            return;
+        }
         for (int row = y; row < y + h; row++) {
             int start = row * width + x;
             known.set(start, start + w);
@@ -25,7 +29,10 @@ final class FrameCoverage {
         if (known == null) return true;
         for (int row = y; row < y + h; row++) {
             int start = row * width + x;
-            if (known.nextClearBit(start) < start + w) return false;
+            int end = start + w;
+            for (int bit = start; bit < end; bit++) {
+                if (!known.get(bit)) return false;
+            }
         }
         return true;
     }
