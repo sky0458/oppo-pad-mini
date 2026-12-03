@@ -1,0 +1,213 @@
+package io.github.externalvnc.domain;
+
+import io.github.externalvnc.common.FrameHealthReason;
+import io.github.externalvnc.common.FrameHealthState;
+import io.github.externalvnc.common.FramePipelineProgress;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Pure-Java independent frame pipeline health evaluator (FR-02 & FR-03).
+ *
+ * <p>Decouples frame-progress liveness from {@code TransportHealthWatchdog}. Evaluates immutable
+ * {@link FramePipelineProgress.Snapshot} records using centralized monotonic thresholds, protecting
+ * static desktops, backgrounded/switching outputs, MVS non-pixel updates, and actively streaming
+ * large messages from false stall triggers.
+ */
+public final class FrameHealthMonitor {
+    public record Config(
+            long checkIntervalNs,
+            long localStallWindowNs,
+            long meaningfulInputWindowNs,
+            long remoteRecoveryWindowNs,
+            long networkStallTimeoutNs,
+            long largeMessageSlowThresholdNs,
+            long outputSwitchGraceNs,
+            long seedWaitSuspectedNs,
+            long currentFreshWindowNs) {
+        public static final Config DEFAULT = new Config(
+                TimeUnit.SECONDS.toNanos(1),
+                TimeUnit.SECONDS.toNanos(3),
+                TimeUnit.SECONDS.toNanos(5),
+                TimeUnit.SECONDS.toNanos(10),
+                TimeUnit.SECONDS.toNanos(15),
+                TimeUnit.SECONDS.toNanos(60),
+                TimeUnit.SECONDS.toNanos(2),
+                TimeUnit.SECONDS.toNanos(10),
+                TimeUnit.SECONDS.toNanos(5));
+    }
+
+    public record Observation(
+            FramePipelineProgress.Snapshot progress,
+            boolean connected,
+            boolean recoveryActive,
+            boolean recoveryExhausted,
+            boolean transportStalled,
+            boolean remoteProbeActive,
+            long remoteProbeSentNs,
+            long remoteProbePriorPixelNs,
+            long waitingSeedSinceNs,
+            long lastProbedInputSentNs) {
+    }
+
+    public record Assessment(
+            FrameHealthState state,
+            FrameHealthReason reason,
+            boolean suggestRemoteProbe,
+            long stalledDurationMs) {
+    }
+
+    private final Config config;
+
+    public FrameHealthMonitor() {
+        this(Config.DEFAULT);
+    }
+
+    public FrameHealthMonitor(Config config) {
+        this.config = config == null ? Config.DEFAULT : config;
+    }
+
+    public Config config() { return config; }
+
+    public Assessment evaluate(long nowNs, Observation obs) {
+        if (obs == null || !obs.connected() || obs.progress() == null) {
+            return new Assessment(FrameHealthState.WAITING_SEED, FrameHealthReason.WAITING_INITIAL_SEED, false, 0L);
+        }
+        FramePipelineProgress.Snapshot p = obs.progress();
+
+        if (obs.transportStalled()) {
+            return new Assessment(FrameHealthState.RECEIVE_STALLED, FrameHealthReason.TRANSPORT_STALLED, false, 0L);
+        }
+        if (obs.recoveryExhausted()) {
+            return new Assessment(FrameHealthState.RECOVERY_EXHAUSTED, FrameHealthReason.BUDGET_EXHAUSTED, false, 0L);
+        }
+        if (obs.recoveryActive()) {
+            return new Assessment(FrameHealthState.RECOVERING, FrameHealthReason.RECOVERY_ACTIVE, false, 0L);
+        }
+
+        boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, p);
+        if (largeMessageActive && expired(nowNs, p.currentMsgStartNs(), config.largeMessageSlowThresholdNs())) {
+            return new Assessment(FrameHealthState.DECODE_SLOW, FrameHealthReason.LARGE_MESSAGE_READING,
+                    false, durationMs(nowNs, p.currentMsgStartNs()));
+        }
+
+        // Background and output-switching suspension (FR-02 §5.8, UT-09, UT-10).
+        if (!p.outputVisible()) {
+            return new Assessment(FrameHealthState.SUSPENDED, FrameHealthReason.OUTPUT_BACKGROUNDED, false, 0L);
+        }
+        if (p.outputSwitching() || (p.outputChangedNs() > 0L
+                && nowNs >= p.outputChangedNs()
+                && nowNs - p.outputChangedNs() < config.outputSwitchGraceNs())) {
+            return new Assessment(FrameHealthState.SUSPENDED, FrameHealthReason.OUTPUT_SWITCHING, false, 0L);
+        }
+
+        // Waiting for complete valid seed frame (FR-02, UT-06).
+        if (!p.framebufferComplete()) {
+            if (obs.remoteProbeActive() && obs.remoteProbeSentNs() > 0L && !largeMessageActive
+                    && p.lastActualPixelChangeNs() <= obs.remoteProbePriorPixelNs()
+                    && expired(nowNs, obs.remoteProbeSentNs(), config.remoteRecoveryWindowNs())) {
+                FrameHealthReason reason = hasRecentNonPixelTraffic(p, obs.remoteProbeSentNs())
+                        ? FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC
+                        : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
+                return new Assessment(FrameHealthState.RECEIVE_STALLED, reason,
+                        false, durationMs(nowNs, obs.remoteProbeSentNs()));
+            }
+            if (!obs.remoteProbeActive() && !largeMessageActive
+                    && expired(nowNs, obs.waitingSeedSinceNs(), config.seedWaitSuspectedNs())) {
+                return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.PIXEL_PROGRESS_MISSING,
+                        true, durationMs(nowNs, obs.waitingSeedSinceNs()));
+            }
+            FrameHealthReason waitReason = largeMessageActive
+                    ? FrameHealthReason.LARGE_MESSAGE_READING
+                    : FrameHealthReason.WAITING_INITIAL_SEED;
+            return new Assessment(FrameHealthState.WAITING_SEED, waitReason, false, 0L);
+        }
+
+        // Local pipeline lag detection (FR-03 §5.9, UT-04, UT-05): single pending frame is sufficient.
+        if (p.publishedSequence() > p.enqueuedSequence()) {
+            long since = lagBaseline(p.publishLagSinceNs(), p.lastPublishedNs(), p.outputChangedNs());
+            if (expired(nowNs, since, config.localStallWindowNs())) {
+                return new Assessment(FrameHealthState.PUBLISH_STALLED, FrameHealthReason.PUBLISH_LAG,
+                        false, durationMs(nowNs, since));
+            }
+        }
+        if (p.enqueuedSequence() > p.appliedSequence()) {
+            long since = lagBaseline(p.applyLagSinceNs(), p.lastEnqueuedNs(), p.outputChangedNs());
+            if (expired(nowNs, since, config.localStallWindowNs())) {
+                return new Assessment(FrameHealthState.APPLY_STALLED, FrameHealthReason.APPLY_LAG,
+                        false, durationMs(nowNs, since));
+            }
+        }
+        if (p.appliedSequence() > p.drawnSequence()) {
+            long since = lagBaseline(p.drawLagSinceNs(), p.lastAppliedNs(), p.outputChangedNs());
+            if (expired(nowNs, since, config.localStallWindowNs())) {
+                return new Assessment(FrameHealthState.DRAW_STALLED, FrameHealthReason.DRAW_LAG,
+                        false, durationMs(nowNs, since));
+            }
+        }
+
+        // Active large message reading bytes: never falsely mark remote stall or re-probe (UT-08).
+        if (largeMessageActive) {
+            return new Assessment(FrameHealthState.CURRENT, FrameHealthReason.LARGE_MESSAGE_READING, false, 0L);
+        }
+
+        // Active remote probe evaluation (FR-03 §5.10, FR-06 §5.20): only real pixel progress confirms recovery.
+        if (obs.remoteProbeActive() && obs.remoteProbeSentNs() > 0L) {
+            if (p.lastActualPixelChangeNs() <= obs.remoteProbePriorPixelNs()) {
+                if (expired(nowNs, obs.remoteProbeSentNs(), config.remoteRecoveryWindowNs())) {
+                    FrameHealthReason reason = hasRecentNonPixelTraffic(p, obs.remoteProbeSentNs())
+                            ? FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC
+                            : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
+                    return new Assessment(FrameHealthState.RECEIVE_STALLED, reason,
+                            false, durationMs(nowNs, obs.remoteProbeSentNs()));
+                }
+                return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.PIXEL_PROGRESS_MISSING,
+                        false, durationMs(nowNs, obs.remoteProbeSentNs()));
+            }
+        }
+
+        // Meaningful input unanswered -> SUSPECTED with at most one bounded probe per input burst (UT-02, UT-03, UT-06, UT-07).
+        long inputSent = p.lastMeaningfulInputSentNs();
+        if (inputSent > 0L
+                && inputSent > p.lastActualPixelChangeNs()
+                && inputSent > obs.lastProbedInputSentNs()
+                && expired(nowNs, inputSent, config.meaningfulInputWindowNs())) {
+            return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.UNANSWERED_MEANINGFUL_INPUT,
+                    true, durationMs(nowNs, inputSent));
+        }
+
+        // Fresh pixel change vs normal static desktop (UT-01).
+        if (p.lastActualPixelChangeNs() > 0L
+                && nowNs >= p.lastActualPixelChangeNs()
+                && nowNs - p.lastActualPixelChangeNs() < config.currentFreshWindowNs()) {
+            return new Assessment(FrameHealthState.CURRENT, FrameHealthReason.NONE, false, 0L);
+        }
+        return new Assessment(FrameHealthState.IDLE, FrameHealthReason.STATIC_DESKTOP, false, 0L);
+    }
+
+    private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p) {
+        if (p.currentMsgStartNs() <= 0L) return false;
+        if (p.readBlockedSinceNs() <= 0L) return true; // Actively decoding buffered data.
+        long latestProgress = Math.max(p.lastNetReadNs(), p.readBlockedSinceNs());
+        return nowNs - latestProgress < config.networkStallTimeoutNs();
+    }
+
+    private static boolean hasRecentNonPixelTraffic(FramePipelineProgress.Snapshot p, long sinceNs) {
+        return p.lastProtocolMsgNs() > sinceNs
+                || p.lastNetReadNs() > sinceNs
+                || p.lastMvsStateUpdateNs() > sinceNs
+                || p.lastFramebufferUpdateNs() > sinceNs;
+    }
+
+    private static long lagBaseline(long lagSinceNs, long upstreamNs, long outputChangedNs) {
+        long base = lagSinceNs > 0L ? lagSinceNs : upstreamNs;
+        return Math.max(base, outputChangedNs);
+    }
+
+    private static boolean expired(long nowNs, long sinceNs, long thresholdNs) {
+        return sinceNs > 0L && nowNs >= sinceNs && nowNs - sinceNs >= thresholdNs;
+    }
+
+    private static long durationMs(long nowNs, long sinceNs) {
+        return sinceNs <= 0L || nowNs <= sinceNs ? 0L : TimeUnit.NANOSECONDS.toMillis(nowNs - sinceNs);
+    }
+}
