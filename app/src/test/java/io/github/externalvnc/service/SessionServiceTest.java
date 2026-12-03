@@ -321,6 +321,123 @@ public class SessionServiceTest {
         }
     }
 
+    @Test public void exhaustedRecoveryRejectsUntrustedDeltasButAcceptsFullValidFrameAndRestoresInputAfterApply() {
+        // UT-11, UT-12, UT-28: FR-04 recovery budget exhaustion must never permanently reject valid full frames.
+        AtomicReference<DesktopEvents> eventsRef = new AtomicReference<>();
+        RemoteSession domain = new RemoteSession((profile, user, pass, mode, listener) -> {
+            eventsRef.set(listener);
+            return new io.github.externalvnc.repo.RemoteConnection() {
+                @Override public void runBlocking() { }
+                @Override public void setFastColor(boolean enabled) { }
+                @Override public void setTargetFps(int fps) { }
+                @Override public int getFramebufferWidth() { return 4; }
+                @Override public int getFramebufferHeight() { return 2; }
+                @Override public int getInteractionWidth() { return 4; }
+                @Override public int getInteractionHeight() { return 2; }
+                @Override public List<io.github.externalvnc.common.RemoteDisplay> getRemoteDisplays() {
+                    return Collections.emptyList();
+                }
+                @Override public boolean supportsDisplaySwitch() { return false; }
+                @Override public boolean supportsRemoteResize() { return false; }
+                @Override public boolean selectAppleDisplay(Long id) { return false; }
+                @Override public boolean requestDesktopResize(int width, int height) { return false; }
+                @Override public boolean requestFullRefresh() { return true; }
+                @Override public boolean requestRefresh(io.github.externalvnc.common.RefreshReason reason) { return true; }
+                @Override public void setPointerViewport(int x, int y, int width, int height) { }
+                @Override public io.github.externalvnc.common.InputResult sendAbsoluteMove(int x, int y) {
+                    return io.github.externalvnc.common.InputResult.ACCEPTED;
+                }
+                @Override public io.github.externalvnc.common.InputResult sendRelativeMove(float dx, float dy) {
+                    return io.github.externalvnc.common.InputResult.ACCEPTED;
+                }
+                @Override public io.github.externalvnc.common.InputResult setButtons(int mask) {
+                    return io.github.externalvnc.common.InputResult.ACCEPTED;
+                }
+                @Override public io.github.externalvnc.common.InputResult click(int button) {
+                    return io.github.externalvnc.common.InputResult.ACCEPTED;
+                }
+                @Override public io.github.externalvnc.common.InputResult scrollSteps(boolean up, int count) {
+                    return io.github.externalvnc.common.InputResult.ACCEPTED;
+                }
+                @Override public io.github.externalvnc.common.InputResult sendKey(int keysym, boolean pressed) {
+                    return io.github.externalvnc.common.InputResult.ACCEPTED;
+                }
+                @Override public void releaseInput() { }
+                @Override public void closeAfterInput() { }
+                @Override public void close() { }
+            };
+        });
+        ManualTime time = new ManualTime();
+        SessionService viewer = createService(domain, task -> {}, time);
+        profile("p1", 5900, "", AuthMode.AUTO);
+        Output output = new Output();
+        viewer.attach(output);
+        viewer.start("p1", null);
+        DesktopEvents events = eventsRef.get();
+        events.onConnected("Mac", 4, 2);
+        while (!ui.isEmpty()) ui.remove().run();
+
+        int[] fb = new int[8];
+        Arrays.fill(fb, 0xff112233);
+        events.onFrameGeneration(1L);
+        events.onValidatedFrame(1L, 1L, 4, 2, null, fb);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertNotNull(output.frame);
+        viewer.frameApplied(output.frame, 1);
+        viewer.focus(true);
+        assertTrue(viewer.acceptsInput());
+
+        // Exhaust automatic recovery budget (2 attempts allowed in 30s, 3rd exhausts).
+        assertTrue(viewer.recoverFrame());
+        assertTrue(viewer.recoverFrame());
+        assertFalse(viewer.recoverFrame());
+        assertTrue(viewer.isAutoRecoveryExhausted());
+        assertTrue(viewer.isSuppressingUntrustedDeltas());
+        assertFalse(viewer.acceptsInput());
+        while (!ui.isEmpty()) ui.remove().run();
+        int framesBefore = output.frames;
+
+        // UT-12: Untrusted partial delta must be rejected while delta suppression is active.
+        fb[0] = 0xff445566;
+        events.onValidatedFrame(1L, 2L, 4, 2,
+                Collections.singletonList(new FrameRegion(0, 0, 1, 1, new int[]{0xff445566})), fb);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertEquals(framesBefore, output.frames);
+        assertFalse(viewer.acceptsInput());
+
+        // Stale generation full frame must still be rejected.
+        events.onValidatedFrame(0L, 3L, 4, 2, null, fb);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertEquals(framesBefore, output.frames);
+
+        // UT-11: Valid complete frame from current epoch & generation must be accepted even when exhausted.
+        Arrays.fill(fb, 0xff778899);
+        events.onValidatedFrame(1L, 4L, 4, 2, null, fb);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertEquals(framesBefore + 1, output.frames);
+        assertNotNull(output.frame.pixels);
+        assertEquals(0xff778899, output.frame.pixels[0]);
+        // FR-04 §5.12: Input must NOT be re-enabled merely upon receiving the frame, only after frameApplied.
+        assertFalse(viewer.acceptsInput());
+
+        // UT-28: Once UI applies the full frame, gating clears, input resumes, and subsequent deltas flow.
+        viewer.frameApplied(output.frame, 1);
+        assertFalse(viewer.isAutoRecoveryExhausted());
+        assertFalse(viewer.isSuppressingUntrustedDeltas());
+        assertFalse(viewer.isRecoveryInProgress());
+        assertEquals(io.github.externalvnc.common.FrameSyncState.SYNCED, viewer.frameSync());
+        assertTrue(viewer.acceptsInput());
+
+        fb[1] = 0xffaabbcc;
+        events.onValidatedFrame(1L, 5L, 4, 2,
+                Collections.singletonList(new FrameRegion(1, 0, 1, 1, new int[]{0xffaabbcc})), fb);
+        while (!ui.isEmpty()) ui.remove().run();
+        assertEquals(framesBefore + 2, output.frames);
+        assertNull(output.frame.pixels);
+        assertEquals(1, output.frame.regions.size());
+        viewer.disconnect();
+    }
+
     private static final class ManualTime {
         private record Job(long deadline, Runnable task) { }
         final AtomicLong nanos = new AtomicLong(1);

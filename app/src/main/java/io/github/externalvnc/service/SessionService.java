@@ -125,7 +125,9 @@ public final class SessionService {
     private final ArrayDeque<Long> renderRecoveries = new ArrayDeque<>(2);
     private volatile Events current;
     private volatile Subscription output;
-    private volatile boolean renderBlocked;
+    private volatile boolean recoveryInProgress;
+    private volatile boolean suppressUntrustedDeltas;
+    private volatile boolean autoRecoveryExhausted;
     private State state = State.IDLE;
     private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, expectDraws, autoReconnect = true;
     private boolean fallbackRetryAvailable;
@@ -234,7 +236,9 @@ public final class SessionService {
         fallbackRetryAvailable = false;
         health = ConnectionHealth.HEALTHY;
         frameRefreshState = FrameRefreshState.CURRENT;
-        renderBlocked = false;
+        recoveryInProgress = false;
+        suppressUntrustedDeltas = false;
+        autoRecoveryExhausted = false;
         resetOutput(FrameSyncState.WAITING_SEED);
         Events events = new Events(++epoch);
         current = events;
@@ -594,7 +598,9 @@ public final class SessionService {
 
     public void attach(Observer observer) {
         session.focus(false);
-        renderBlocked = false;
+        recoveryInProgress = false;
+        suppressUntrustedDeltas = false;
+        autoRecoveryExhausted = false;
         output = new Subscription(observer);
         waitingForFrame(FrameSyncState.WAITING_SEED);
         observer.onState(state);
@@ -649,10 +655,14 @@ public final class SessionService {
                 || frame.sequence <= appliedSequence) return;
         current.metrics.applied(durationNs);
         appliedSequence = frame.sequence;
-        if (frame.pixels != null && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation)) {
+        if (frame.pixels != null && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation
+                || suppressUntrustedDeltas || autoRecoveryExhausted || recoveryInProgress)) {
             appliedGeneration = frame.generation;
             synchronizedAt = lastDraw = clock.getAsLong();
             sync = FrameSyncState.SYNCED;
+            recoveryInProgress = false;
+            suppressUntrustedDeltas = false;
+            autoRecoveryExhausted = false;
             session.synchronizedFrame(true);
             diagnostic(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=" + frame.generation
                     + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
@@ -692,17 +702,26 @@ public final class SessionService {
     }
     public void focus(boolean value) { session.focus(value); }
     public void expectDraws(boolean value) { expectDraws = value; }
+    public boolean isRecoveryInProgress() { return recoveryInProgress; }
+    public boolean isSuppressingUntrustedDeltas() { return suppressUntrustedDeltas; }
+    public boolean isAutoRecoveryExhausted() { return autoRecoveryExhausted; }
+
     public boolean recoverFrame() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
         long now = clock.getAsLong();
         while (!renderRecoveries.isEmpty() && now - renderRecoveries.peekFirst() >= 30 * SECOND)
             renderRecoveries.removeFirst();
-        renderBlocked = renderRecoveries.size() >= 2;
+        boolean exhausted = renderRecoveries.size() >= 2;
+        autoRecoveryExhausted = exhausted;
+        suppressUntrustedDeltas = true;
+        recoveryInProgress = !exhausted;
         resetOutput(FrameSyncState.DESYNCED);
         notifyTransport(false);
-        if (renderBlocked) return false;
+        if (exhausted) return false;
         renderRecoveries.addLast(now);
-        return session.redraw(RefreshReason.RENDER_RECOVERY);
+        boolean sent = session.redraw(RefreshReason.RENDER_RECOVERY);
+        if (!sent) recoveryInProgress = false;
+        return sent;
     }
 
     public void releaseInput() { session.releaseInput(); }
@@ -720,10 +739,14 @@ public final class SessionService {
     public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
     public boolean refreshAndRebuild() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
-        renderBlocked = false;
+        autoRecoveryExhausted = false;
+        suppressUntrustedDeltas = true;
+        recoveryInProgress = true;
         resetOutput(FrameSyncState.DESYNCED);
         notifyTransport(false);
-        return requestFullRefresh();
+        boolean sent = requestFullRefresh();
+        if (!sent) recoveryInProgress = false;
+        return sent;
     }
     public boolean requestDesktopResize(int w, int h) { return session.resize(w, h); }
     public boolean supportsRemoteResize() { return session.canResize(); }
@@ -740,6 +763,15 @@ public final class SessionService {
         session.setTargetFps(targetFps);
     }
 
+    private static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
+        if (regions == null) return true;
+        if (regions.size() == 1) {
+            FrameRegion r = regions.get(0);
+            return r.x == 0 && r.y == 0 && r.width == w && r.height == h;
+        }
+        return false;
+    }
+
     private final class Subscription {
         final Observer observer;
         final ArrayDeque<Frame> frames = new ArrayDeque<>(4);
@@ -751,11 +783,13 @@ public final class SessionService {
 
         synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
                                   List<FrameRegion> regions, int[] framebuffer) {
-            if (output != this || current != origin || gen != origin.generation || renderBlocked) return;
+            if (output != this || current != origin || gen != origin.generation) return;
+            boolean fullFrame = isFullScreenRegions(regions, w, h);
+            if (suppressUntrustedDeltas && !fullFrame) return;
             int dirty = regions == null ? framebuffer.length
                     : regions.stream().mapToInt(region -> region.argb.length).sum();
             boolean overloaded = frames.size() >= 4 || storedPixels + dirty > framebuffer.length;
-            if (regions == null || generation != gen || overloaded) {
+            if (fullFrame || generation != gen || overloaded) {
                 if (generation == gen && overloaded && !frames.isEmpty()) origin.metrics.collapsed();
                 frames.clear();
                 FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
