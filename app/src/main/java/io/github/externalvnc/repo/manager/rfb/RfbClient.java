@@ -850,6 +850,8 @@ public final class RfbClient implements RemoteConnection {
             encodings.onResize(w, h);
             encodings.onLayoutChanged(++layoutGeneration);
             listener.onFrameGeneration(nextGeneration);
+            listener.onFramebufferGeometryChanged(w, h,
+                    appleDisplayInfo2Seen && appleActiveDisplayId >= 0 ? appleActiveDisplayId : null);
             listener.onPointerMoved(cursorX, cursorY, w, h);
         } finally {
             framebuffer.unlock();
@@ -933,6 +935,7 @@ public final class RfbClient implements RemoteConnection {
         appleActiveDisplayId = activeDisplay;
         appleDisplayInfo2Seen = true;
         boolean layoutChanged = publishDisplays(screens, true);
+        listener.onFramebufferGeometryChanged(width, height, activeDisplay);
         if (switched || resized)
             listener.onDiagnostic(LogLevel.DEBUG, "Apple framebuffer changed activeDisplay=" + activeDisplay
                     + " size=" + width + "x" + height);

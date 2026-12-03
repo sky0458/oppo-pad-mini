@@ -145,6 +145,8 @@ public final class SessionService {
     private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
     private final FrameRecoveryBudget recoveryBudget = new FrameRecoveryBudget();
     private final TrafficEstimator trafficEstimator = new TrafficEstimator();
+    private final io.github.externalvnc.domain.DisplayScopeController displayScope =
+            new io.github.externalvnc.domain.DisplayScopeController();
     private final FrameSnapshotCoordinator snapshotCoordinator;
     private final FrameRecoveryController recoveryController;
     private final MainThreadHeartbeat mainThreadHeartbeat;
@@ -369,6 +371,7 @@ public final class SessionService {
         autoRecoveryExhausted = false;
         resetOutput(FrameSyncState.WAITING_SEED);
         Events events = new Events(++epoch);
+        displayScope.reset();
         long now = clock.getAsLong();
         events.pipeline.recordOutputState(outputType, outputGeneration, expectDraws, outputSwitching, now);
         current = events;
@@ -982,16 +985,45 @@ public final class SessionService {
 
     public void releaseInput() { session.releaseInput(); }
     public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
-    public void move(int x, int y) { if (acceptsInput()) session.move(x, y); }
+    public void move(int x, int y) {
+        if (acceptsInput()) {
+            displayScope.recordInteractionCoordinate(x, y);
+            session.move(x, y);
+        }
+    }
     public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
-    public void setButtons(int mask) { if (acceptsInput()) session.buttons(mask); }
-    public void click(int button) { if (acceptsInput()) session.click(button); }
-    public void scrollSteps(boolean up, int steps) { if (acceptsInput()) session.scroll(up, steps); }
+    public void setButtons(int mask) {
+        if (acceptsInput()) {
+            recordCurrentCursorInteraction();
+            session.buttons(mask);
+        }
+    }
+    public void click(int button) {
+        if (acceptsInput()) {
+            recordCurrentCursorInteraction();
+            session.click(button);
+        }
+    }
+    public void scrollSteps(boolean up, int steps) {
+        if (acceptsInput()) {
+            recordCurrentCursorInteraction();
+            session.scroll(up, steps);
+        }
+    }
+    private void recordCurrentCursorInteraction() {
+        Events activeEvents = current;
+        if (activeEvents != null) {
+            displayScope.recordInteractionCoordinate(activeEvents.cursorX, activeEvents.cursorY);
+        }
+    }
     public int getFramebufferWidth() { return session.frameWidth(); }
     public int getFramebufferHeight() { return session.frameHeight(); }
     public int getInteractionWidth() { return session.interactionWidth(); }
     public int getInteractionHeight() { return session.interactionHeight(); }
-    public void setPointerViewport(int x, int y, int w, int h) { session.viewport(x, y, w, h); }
+    public void setPointerViewport(int x, int y, int w, int h) {
+        displayScope.setLocalCropActive(w > 0 && h > 0);
+        session.viewport(x, y, w, h);
+    }
     public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
     public boolean refreshAndRebuild() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
@@ -1004,10 +1036,26 @@ public final class SessionService {
     public boolean supportsRemoteResize() { return session.canResize(); }
     public boolean supportsDisplaySwitch() { return session.canSwitch(); }
     public boolean selectAppleDisplay(Long id) {
+        return selectAppleDisplay(id, false);
+    }
+    boolean selectAppleDisplay(Long id, boolean automatic) {
         if (!session.selectDisplay(id)) return false;
+        displayScope.onSwitchRequested(id, automatic, clock.getAsLong());
+        diagnostic(LogLevel.INFO, "DISPLAY_SCOPE",
+                "action=" + (id == null ? "ALL_DISPLAYS" : (automatic ? "AUTO_SINGLE_DISPLAY" : "USER_SINGLE_DISPLAY"))
+                        + " displayId=" + (id == null ? "all" : id));
         resetOutput(FrameSyncState.WAITING_SEED);
         notifyTransport(false);
         return true;
+    }
+    /** User-triggered one-tap restore to ALL_DISPLAYS after weak-net auto-narrowing (FR-07). */
+    public boolean restoreAllDisplays() {
+        if (state != State.CONNECTED || current == null) return false;
+        diagnostic(LogLevel.INFO, "DISPLAY_SCOPE", "action=USER_RESTORE_ALL");
+        return selectAppleDisplay(null, false);
+    }
+    public io.github.externalvnc.common.DisplayScopeStatus displayScopeStatus() {
+        return displayScope.status();
     }
     public List<RemoteDisplay> getRemoteDisplays() { return session.displays(); }
     private void setTargetFps(int fps) {
@@ -1312,7 +1360,25 @@ public final class SessionService {
 
         @Override public void onRemoteDisplaysChanged(List<RemoteDisplay> displays, boolean canSwitch) {
             ui.execute(() -> {
-                if (current == this && output != null) output.observer.onDisplaysChanged();
+                if (current != this) return;
+                displayScope.onRemoteDisplaysChanged(displays, canSwitch);
+                if (output != null) output.observer.onDisplaysChanged();
+                notifyTransport(false);
+            });
+        }
+
+        @Override public void onFramebufferGeometryChanged(int w, int h, Long activeDisplayId) {
+            ui.execute(() -> {
+                if (current != this) return;
+                boolean confirmed = displayScope.onServerGeometry(w, h, activeDisplayId);
+                if (confirmed) {
+                    io.github.externalvnc.common.DisplayScopeStatus ds = displayScope.status();
+                    diagnostic(LogLevel.INFO, "DISPLAY_SCOPE", String.format(java.util.Locale.ROOT,
+                            "action=CONFIRMED mode=%s displayId=%s area=%d baseline=%d reductionPct=%.1f",
+                            ds.mode(), ds.activeDisplayId(), ds.serverAreaPixels(),
+                            ds.baselineAllDisplaysAreaPixels(), ds.areaReductionPercent()));
+                    notifyTransport(false);
+                }
             });
         }
 

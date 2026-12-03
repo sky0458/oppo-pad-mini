@@ -37,6 +37,8 @@ public interface DesktopEvents {
     default void onResizeCapabilityChanged(boolean supported) { }
     /** Called whenever a server reports physical/virtual remote display geometry. */
     default void onRemoteDisplaysChanged(List<RemoteDisplay> screens, boolean canSwitch) { }
+    /** Called when server framebuffer dimensions or Apple active display ID change. */
+    default void onFramebufferGeometryChanged(int width, int height, Long activeDisplayId) { }
     /** Network wait and framebuffer read/decode time, in milliseconds. */
     default void onFrameTiming(long serverWaitMs, long readDecodeMs, int updateRects) { }
     default void onTransportProgress(TransportProgress progress) { }
