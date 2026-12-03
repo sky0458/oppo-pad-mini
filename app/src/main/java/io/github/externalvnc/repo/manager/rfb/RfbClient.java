@@ -14,6 +14,18 @@ import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Work;
+import io.github.externalvnc.repo.manager.rfb.codec.CopyRectDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import io.github.externalvnc.repo.manager.rfb.codec.EncodingRegistry;
+import io.github.externalvnc.repo.manager.rfb.codec.PixelFormat;
+import io.github.externalvnc.repo.manager.rfb.codec.PixelReader;
+import io.github.externalvnc.repo.manager.rfb.codec.RawDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.RectangleDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
+import io.github.externalvnc.repo.manager.rfb.codec.ZlibDecoder;
 
 import io.github.externalvnc.repo.RemoteConnection;
 import io.github.externalvnc.common.BusinessException;
@@ -39,19 +51,16 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.zip.Inflater;
-import java.util.zip.DataFormatException;
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Minimal pure-Java open-source RFB/VNC client (RFC 6143).
- * Security: VncAuth/None/Apple DH (type 30). Encodings: zlib, Raw, CopyRect, DesktopSize,
- * ExtendedDesktopSize (when the server offers it).
+ * Security: VncAuth/None/Apple DH (type 30). Encodings: delegated via EncodingRegistry.
  * No TLS or session-wide encryption; use a trusted encrypted tunnel.
  */
 public final class RfbClient implements RemoteConnection {
-    private static final int MAX_PIXELS = 16_777_216;
+    private static final int MAX_PIXELS = FramebufferState.MAX_PIXELS;
     private final String host;
     private volatile String username, password;
     private final AuthMode authMode;
@@ -106,16 +115,13 @@ public final class RfbClient implements RemoteConnection {
     private volatile List<RemoteDisplay> remoteDisplays = java.util.Collections.emptyList();
     private volatile int primaryScreenId;
     private volatile int buttonMask;
-    private int[] pixels;
-    private final Inflater zlibInflater = new Inflater();
-    private byte[] compressedScratch = new byte[0];
-    private byte[] decodedScratch = new byte[0];
+    private final FramebufferState framebuffer = new FramebufferState();
+    private final EncodingRegistry encodings = new EncodingRegistry();
+    private PixelFormat pixelFormat = PixelFormat.RGB565_LE;
+    private DecodeContext decodeContext;
     private int framebufferUpdates;
     private final FramebufferRequestCoordinator requests = new FramebufferRequestCoordinator(
             timers, () -> enqueueOutbound(this::sendNextRequest), System::nanoTime);
-    private volatile long generation;
-    private long pixelFrames;
-    private FrameCoverage coverage;
     private volatile FrameRefreshState refreshState = FrameRefreshState.CURRENT;
 
     private record FrameSize(int width, int height) { }
@@ -184,7 +190,7 @@ public final class RfbClient implements RemoteConnection {
                 switch (kind) {
                     case 0:
                         if (readFramebufferUpdate(in, firstByteNs, decodeStart))
-                            requests.offer(RefreshReason.DESKTOP_RESIZE, generation);
+                            requests.offer(RefreshReason.DESKTOP_RESIZE, framebuffer.generation());
                         break;
                     case 1: // SetColorMapEntries
                         in.readUnsignedByte();
@@ -205,7 +211,8 @@ public final class RfbClient implements RemoteConnection {
                         break;
                     case 0x51: // Apple DisplayInfo2 server message
                         if (!appleServer) throw protocolError("Unexpected Apple display message");
-                        if (readAppleDisplayInfo2(in, 0, 0)) requests.offer(RefreshReason.DESKTOP_RESIZE, generation);
+                        if (readAppleDisplayInfo2(in, 0, 0))
+                            requests.offer(RefreshReason.DESKTOP_RESIZE, framebuffer.generation());
                         break;
                     case 0x14: // Apple StateChange: [pad][payloadSize:u16][flags:u16][status:u16]...
                         if (!appleServer) throw protocolError("Unexpected Apple state message");
@@ -216,8 +223,8 @@ public final class RfbClient implements RemoteConnection {
                             int flags = in.readUnsignedShort(), state = in.readUnsignedShort();
                             skip(in, size - 4);
                             listener.onDiagnostic(LogLevel.DEBUG, "Apple session state=" + state + " flags=" + flags);
-                            if (state == 4) requests.offer(RefreshReason.APPLE_REARM, generation); // Tickle after the screen goes idle.
-                            if (state == 6) requests.offer(RefreshReason.SUBSCRIPTION_REBIND, generation);
+                            if (state == 4) requests.offer(RefreshReason.APPLE_REARM, framebuffer.generation()); // Tickle after the screen goes idle.
+                            if (state == 6) requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
                         } else skip(in, size);
                         break;
                     default: throw protocolError("Unsupported RFB message " + kind);
@@ -234,7 +241,7 @@ public final class RfbClient implements RemoteConnection {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
             close();
-            zlibInflater.end();
+            encodings.close();
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
             listener.onDisconnected();
@@ -319,6 +326,9 @@ public final class RfbClient implements RemoteConnection {
         if (nameLen < 0 || nameLen > 1048576) throw protocolError("Invalid desktop name length");
         byte[] name = new byte[nameLen];
         in.readFully(name);
+        pixelFormat = PixelFormat.forFastColor(fastColor);
+        registerBaselineDecoders();
+        decodeContext = new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer);
         resize(fbW, fbH);
         setPixelFormat();
         setEncodings();
@@ -340,6 +350,12 @@ public final class RfbClient implements RemoteConnection {
         listener.onPointerMoved(cursorX, cursorY, width, height);
     }
 
+    private void registerBaselineDecoders() {
+        encodings.register(new RawDecoder());
+        encodings.register(new CopyRectDecoder());
+        encodings.register(new ZlibDecoder());
+    }
+
     private int selectSecurity(boolean allowNone, boolean allowVnc, boolean allowMac) {
         if (authMode.requiresUsername() && allowMac) return 30;
         if (authMode == AuthMode.VNC_PASSWORD && allowVnc) return 2;
@@ -355,17 +371,7 @@ public final class RfbClient implements RemoteConnection {
 
     private void setPixelFormat() throws IOException {
         synchronized (writeLock) {
-            output.writeByte(0); output.write(new byte[3]);
-            output.writeByte(fastColor ? 16 : 32);
-            output.writeByte(fastColor ? 16 : 24); // bpp, depth
-            output.writeByte(0); output.writeByte(1); // LE, true colour
-            output.writeShort(fastColor ? 31 : 255);
-            output.writeShort(fastColor ? 63 : 255);
-            output.writeShort(fastColor ? 31 : 255);
-            output.writeByte(fastColor ? 11 : 16);
-            output.writeByte(fastColor ? 5 : 8);
-            output.writeByte(0); // R G B shift
-            output.write(new byte[3]);
+            pixelFormat.writeSetPixelFormat(output);
             output.flush();
         }
         listener.onDiagnostic(LogLevel.DEBUG, "Requested pixel format: "
@@ -382,11 +388,14 @@ public final class RfbClient implements RemoteConnection {
         synchronized (writeLock) {
             // macOS supports zlib (6). Prefer compressed rectangles to uncompressed Raw.
             output.writeByte(2); output.writeByte(0); output.writeShort(appleServer ? 7 : 5);
-            output.writeInt(6); output.writeInt(1); output.writeInt(0); output.writeInt(-223);
-            output.writeInt(-308); // ExtendedDesktopSize: server must advertise before client resizes.
+            output.writeInt(EncodingId.ZLIB);
+            output.writeInt(EncodingId.COPY_RECT);
+            output.writeInt(EncodingId.RAW);
+            output.writeInt(EncodingId.DESKTOP_SIZE);
+            output.writeInt(EncodingId.EXTENDED_DESKTOP_SIZE);
             if (appleServer) {
-                output.writeInt(1101); // Apple DisplayInfo: monitor IDs and sizes.
-                output.writeInt(1105); // Apple DisplayInfo2: layout and framebuffer positions.
+                output.writeInt(EncodingId.ARD_DISPLAY_INFO);
+                output.writeInt(EncodingId.ARD_DISPLAY_INFO_2);
             }
             output.flush();
         }
@@ -451,7 +460,7 @@ public final class RfbClient implements RemoteConnection {
                 age(now, lastPixel), age(now, snapshot.messageSince()), age(now, snapshot.readingSince()),
                 age(now, snapshot.writingSince())));
         TransportHealthWatchdog.Decision next = health.check(now, snapshot);
-        if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, generation);
+        if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, framebuffer.generation());
         else requests.clearHealthIntent();
         if (healthState != next.health()) {
             healthState = next.health();
@@ -533,7 +542,7 @@ public final class RfbClient implements RemoteConnection {
                 output.flush();
             }
             listener.onDiagnostic(LogLevel.DEBUG, "Apple SetDisplay " + (id == null ? "all" : Long.toString(id)));
-            requests.offer(RefreshReason.SUBSCRIPTION_REBIND, generation);
+            requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
         });
     }
 
@@ -567,17 +576,21 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public boolean requestRefresh(RefreshReason reason) {
-        return ready.get() && requests.offer(reason, generation);
+        return ready.get() && requests.offer(reason, framebuffer.generation());
     }
 
     private synchronized void resize(int w, int h) throws IOException {
-        if (w < 1 || h < 1 || (long) w * h > MAX_PIXELS)
-            throw protocolError("Invalid framebuffer " + w + "x" + h);
-        width = w; height = h;
-        pixels = new int[w * h];
-        coverage = new FrameCoverage(w, h);
+        long nextGeneration;
+        try {
+            nextGeneration = framebuffer.resize(w, h);
+        } catch (DecodeException error) {
+            throw protocolError(error.getMessage(), error);
+        }
+        width = w;
+        height = h;
         waitingForSeedSince = System.nanoTime();
-        listener.onFrameGeneration(++generation);
+        encodings.onResize(w, h);
+        listener.onFrameGeneration(nextGeneration);
         frameSize = new FrameSize(w, h);
         cursorX = clampPointerX(w / 2);
         cursorY = clampPointerY(h / 2);
@@ -666,68 +679,8 @@ public final class RfbClient implements RemoteConnection {
         return firstDisplayInfo2 || switched || resized || layoutChanged;
     }
 
-    private FrameRegion snapshotRegion(int x, int y, int w, int h) {
-        int[] copy = new int[w * h];
-        for (int row = 0; row < h; row++)
-            System.arraycopy(pixels, (y + row) * width + x, copy, row * w, w);
-        return new FrameRegion(x, y, w, h, copy);
-    }
-
-    private int bytesPerPixel() { return fastColor ? 2 : 4; }
-
-    private int decodePixel(byte[] bytes, int at) {
-        if (fastColor) {
-            int value = (bytes[at] & 255) | ((bytes[at + 1] & 255) << 8);
-            return decodeRgb565(value);
-        }
-        return 0xff000000 | ((bytes[at + 2] & 255) << 16)
-                | ((bytes[at + 1] & 255) << 8) | (bytes[at] & 255);
-    }
-
     static int decodeRgb565(int value) {
-        int r = (value >>> 11) & 31, g = (value >>> 5) & 63, b = value & 31;
-        return 0xff000000 | (((r << 3) | (r >>> 2)) << 16)
-                | (((g << 2) | (g >>> 4)) << 8) | ((b << 3) | (b >>> 2));
-    }
-
-    private void readZlibRegion(DataInputStream in, int x, int y, int w, int h) throws IOException {
-        int compressedLength = in.readInt();
-        int stride = bytesPerPixel();
-        long maximum = (long) w * h * stride + 65536;
-        if (compressedLength < 1 || compressedLength > maximum)
-            throw protocolError("Invalid zlib rectangle size=" + compressedLength);
-        if (compressedScratch.length < compressedLength) compressedScratch = new byte[compressedLength];
-        in.readFully(compressedScratch, 0, compressedLength);
-        int expandedLength = w * h * stride;
-        if (decodedScratch.length < expandedLength) decodedScratch = new byte[expandedLength];
-        if (!zlibInflater.needsInput())
-            throw protocolError("Previous zlib rectangle has trailing compressed input");
-        zlibInflater.setInput(compressedScratch, 0, compressedLength);
-        int length = 0;
-        try {
-            while (length < expandedLength) {
-                int count = zlibInflater.inflate(decodedScratch, length, expandedLength - length);
-                if (count == 0) throw protocolError("Truncated or invalid VNC zlib rectangle");
-                length += count;
-            }
-            // Consume the SYNC_FLUSH marker of this persistent compression stream.
-            byte[] flush = new byte[32];
-            while (!zlibInflater.needsInput()) {
-                int before = zlibInflater.getRemaining();
-                int count = zlibInflater.inflate(flush);
-                if (count != 0) throw protocolError("Extra decompressed zlib pixels");
-                if (!zlibInflater.needsInput() && before == zlibInflater.getRemaining())
-                    throw protocolError("Invalid zlib stream boundary");
-            }
-        } catch (DataFormatException error) {
-            throw protocolError("Invalid VNC zlib compressed frame", error);
-        }
-        for (int row = 0; row < h; row++) {
-            int at = (y + row) * width + x;
-            for (int col = 0, pos = row * w * stride; col < w; col++, pos += stride) {
-                pixels[at + col] = decodePixel(decodedScratch, pos);
-            }
-        }
+        return PixelReader.decodeRgb565(value);
     }
 
     /** Returns true when a changed display or size needs a full update. */
@@ -736,17 +689,16 @@ public final class RfbClient implements RemoteConnection {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
         int rawRects = 0, zlibRects = 0, copyRects = 0, resizeRects = 0;
-        List<FrameRegion> patches = coverage.complete() && listener.usesFrameRegions()
+        List<FrameRegion> patches = framebuffer.isComplete() && listener.usesFrameRegions()
                 ? new ArrayList<>() : null;
-        int[] initialBuffer = pixels;
+        int[] initialBuffer = framebuffer.pixels();
         int[] lastPixelBuffer = null;
         long dirtyPixels = 0;
-        byte[] rawLine = null;
         for (int i = 0; i < count; i++) {
             int x = in.readUnsignedShort(), y = in.readUnsignedShort();
             int w = in.readUnsignedShort(), h = in.readUnsignedShort();
             int encoding = in.readInt();
-            if (encoding == -223) { // DesktopSize: x/y must be zero
+            if (encoding == EncodingId.DESKTOP_SIZE) { // DesktopSize: x/y must be zero
                 if (x != 0 || y != 0) throw protocolError("Invalid DesktopSize");
                 if (w != width || h != height) {
                     resize(w, h);
@@ -754,7 +706,7 @@ public final class RfbClient implements RemoteConnection {
                 }
                 continue;
             }
-            if (encoding == -308) { // ExtendedDesktopSize; x=reason, y=status
+            if (encoding == EncodingId.EXTENDED_DESKTOP_SIZE) { // ExtendedDesktopSize; x=reason, y=status
                 int screens = in.readUnsignedByte();
                 skip(in, 3);
                 if (screens > 16 || (screens == 0 && y == 0))
@@ -783,60 +735,64 @@ public final class RfbClient implements RemoteConnection {
                 }
                 continue;
             }
-            if (appleServer && encoding == 1101) {
+            if (appleServer && encoding == EncodingId.ARD_DISPLAY_INFO) {
                 if (readAppleDisplayInfo(in)) resizeRects++;
                 continue;
             }
-            if (appleServer && encoding == 1105) {
+            if (appleServer && encoding == EncodingId.ARD_DISPLAY_INFO_2) {
                 if (readAppleDisplayInfo2(in, w, h)) resizeRects++;
                 continue;
             }
-            if (appleServer && encoding == 1100) continue; // Cursor position is in the rectangle header.
-            if (appleServer && encoding == 1104) {
+            if (appleServer && encoding == EncodingId.ARD_CURSOR_POS) continue; // Cursor position is in the rectangle header.
+            if (appleServer && encoding == EncodingId.ARD_CURSOR_ALPHA) {
                 in.readInt(); // Cursor ID. The client already draws its local cursor.
                 int length = in.readInt();
                 if (length < 0 || length > 4 * 1024 * 1024) throw protocolError("Invalid Apple cursor length");
                 skip(in, length);
                 continue;
             }
-            if (w == 0 || h == 0 || x + w > width || y + h > height)
-                throw protocolError("Rectangle outside framebuffer");
-            if (encoding == 0) {
-                rawRects++;
-                int stride = bytesPerPixel();
-                if (rawLine == null || rawLine.length < w * stride) rawLine = new byte[w * stride];
-                for (int row = 0; row < h; row++) {
-                    in.readFully(rawLine, 0, w * stride);
-                    int at = (y + row) * width + x;
-                    for (int col = 0, p = 0; col < w; col++, p += stride) {
-                        pixels[at + col] = decodePixel(rawLine, p);
-                    }
-                }
-                coverage.mark(x, y, w, h);
-            } else if (encoding == 6) {
-                zlibRects++;
-                readZlibRegion(in, x, y, w, h);
-                coverage.mark(x, y, w, h);
-            } else if (encoding == 1) {
-                copyRects++;
-                int sourceX = in.readUnsignedShort(), sourceY = in.readUnsignedShort();
-                if (sourceX + w > width || sourceY + h > height)
-                    throw protocolError("CopyRect source outside framebuffer");
-                coverage.copy(sourceX, sourceY, x, y, w, h, pixels);
-            } else throw protocolError("Unsupported framebuffer encoding " + encoding);
-            if (lastPixelBuffer != pixels) dirtyPixels = 0;
-            lastPixelBuffer = pixels;
-            dirtyPixels += (long) w * h;
+            RectangleDecoder decoder = encodings.find(encoding);
+            if (decoder == null) {
+                framebuffer.markTainted();
+                listener.onDiagnostic(LogLevel.WARN, "CODEC",
+                        "Unknown encoding id=" + encoding + " apple=" + appleServer
+                                + " rect=" + w + "x" + h);
+                throw protocolError("Unsupported framebuffer encoding " + encoding);
+            }
+            RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
+            DecodeResult result;
+            try {
+                result = decoder.decode(in, header, decodeContext);
+            } catch (DecodeException error) {
+                framebuffer.markTainted();
+                listener.onDiagnostic(LogLevel.WARN, "CODEC",
+                        "Decode failed encoding=" + EncodingId.name(encoding)
+                                + " reason=" + error.reason() + " rect=" + w + "x" + h);
+                throw protocolError(error.getMessage(), error);
+            } catch (IOException error) {
+                framebuffer.markTainted();
+                throw error;
+            }
+            if (encoding == EncodingId.RAW) rawRects++;
+            else if (encoding == EncodingId.ZLIB) zlibRects++;
+            else if (encoding == EncodingId.COPY_RECT) copyRects++;
+
+            int[] currentPixels = framebuffer.pixels();
+            if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
+            lastPixelBuffer = currentPixels;
+            dirtyPixels += result.pixelCount();
             if (patches != null) {
-                if (initialBuffer != pixels || patches.size() >= 128 || dirtyPixels > pixels.length) patches = null;
-                else patches.add(snapshotRegion(x, y, w, h));
+                if (initialBuffer != currentPixels || patches.size() >= 128
+                        || dirtyPixels > currentPixels.length) patches = null;
+                else patches.add(framebuffer.snapshotRegion(x, y, w, h));
             }
         }
-        boolean hasPixels = lastPixelBuffer == pixels;
+        int[] currentPixels = framebuffer.pixels();
+        boolean hasPixels = lastPixelBuffer == currentPixels;
         long elapsed = System.nanoTime() - decodeStart;
         if (hasPixels) {
             lastPixel = System.nanoTime();
-            metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / pixels.length));
+            metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / currentPixels.length));
         }
         listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
                 TimeUnit.NANOSECONDS.toMillis(elapsed), count);
@@ -845,11 +801,12 @@ public final class RfbClient implements RemoteConnection {
             listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + framebufferUpdates + " rects=" + count
                     + " raw=" + rawRects + " zlib=" + zlibRects + " copy=" + copyRects
                     + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
-        if (hasPixels && coverage.complete()) {
+        if (hasPixels && framebuffer.isComplete()) {
             waitingForSeedSince = 0;
             setRefreshState(FrameRefreshState.CURRENT);
-            if (initialBuffer != pixels) patches = null;
-            listener.onValidatedFrame(generation, ++pixelFrames, width, height, patches, pixels);
+            if (initialBuffer != currentPixels) patches = null;
+            listener.onValidatedFrame(framebuffer.generation(), framebuffer.nextSequence(),
+                    width, height, patches, currentPixels);
         }
         return resizeRects > 0;
     }

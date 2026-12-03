@@ -21,6 +21,12 @@ compile() {
         parts+=("$rfb/TcpDialer.java" "$rfb/FrameCoverage.java" "$rfb/SocketProgress.java"
                 "$rfb/FramebufferRequestCoordinator.java" "$rfb/OutboundScheduler.java" "$rfb/TransportHealthWatchdog.java")
     fi
+    if [[ -f "$rfb/FramebufferState.java" ]]; then
+        parts+=("$rfb/FramebufferState.java")
+    fi
+    while IFS= read -r extra; do
+        parts+=("$extra")
+    done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)
     javac -d "$classes" "$root"/common/*.java "$root/repo/RemoteConnection.java" "${parts[@]}" "$harness"
 }
 compile "$scratch/baseline/$sources" "$scratch/old"
