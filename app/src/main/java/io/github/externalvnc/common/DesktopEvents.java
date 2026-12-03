@@ -4,6 +4,7 @@ import java.util.List;
 
 public interface DesktopEvents {
     default SessionMetrics metrics() { return null; }
+    default FramePipelineProgress pipelineProgress() { return null; }
     default void onTcpConnected(EndpointFamily family) { }
     void onConnected(String desktopName, int width, int height);
     /** Frame pixels are reused by the reader thread; copy before asynchronous processing. */
@@ -34,6 +35,8 @@ public interface DesktopEvents {
     default void onInputBacklog() { }
     default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
+    default void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) { }
+    default void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) { }
     void onError(BusinessException error);
     void onDisconnected();
     void onDiagnostic(LogLevel level, String message);

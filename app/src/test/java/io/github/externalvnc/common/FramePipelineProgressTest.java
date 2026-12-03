@@ -1,0 +1,87 @@
+package io.github.externalvnc.common;
+
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+/** Verifies FR-01 end-to-end FramePipelineProgress monotonic tracking and epoch/generation isolation. */
+public class FramePipelineProgressTest {
+    private static final long MS = 1_000_000L;
+
+    @Test public void tracksAllPipelineStagesAndIsolatesSequencesByGeneration() {
+        AtomicLong clock = new AtomicLong(1000L * MS);
+        FramePipelineProgress progress = new FramePipelineProgress(7L, clock::get);
+        progress.setServerPush(true);
+
+        progress.recordSocketState(1000L * MS, 1005L * MS, 0L, 0L);
+        progress.recordMessageStarted(1010L * MS);
+        progress.recordGenerationChanged(1L, 1012L * MS);
+        progress.recordObservedEncoding("ARD MVS (1011)");
+        progress.recordMvsStateUpdate(1015L * MS);
+
+        // MVS quantization update must NOT mark valid pixels or actual pixel changes.
+        FramePipelineProgress.Snapshot afterQuant = progress.snapshot(1020L * MS);
+        assertEquals(7L, afterQuant.epoch());
+        assertEquals(1L, afterQuant.generation());
+        assertTrue(afterQuant.serverPush());
+        assertEquals(1015L * MS, afterQuant.lastMvsStateUpdateNs());
+        assertEquals(0L, afterQuant.lastValidPixelDecodeNs());
+        assertEquals(0L, afterQuant.lastActualPixelChangeNs());
+        assertEquals(0L, afterQuant.lastMvsPixelUpdateNs());
+        assertFalse(afterQuant.framebufferComplete());
+
+        // Real MVS pixel update + full publish -> enqueue -> apply -> draw.
+        progress.recordValidPixelDecoded(1030L * MS, true, true);
+        progress.recordValidatedFramePublished(1L, 5L, true, 1035L * MS);
+        assertEquals(1035L * MS, progress.snapshot(1036L * MS).publishLagSinceNs());
+        progress.recordProtocolMessageCompleted(1036L * MS, true);
+        progress.recordFrameEnqueued(1L, 5L, 1, 1037L * MS, 1037L * MS);
+        assertEquals(0L, progress.snapshot(1038L * MS).publishLagSinceNs());
+        assertEquals(1037L * MS, progress.snapshot(1038L * MS).applyLagSinceNs());
+        // Additional enqueued frames while apply is stalled keep the original lag-start timestamp.
+        progress.recordValidatedFramePublished(1L, 6L, true, 1040L * MS);
+        progress.recordFrameEnqueued(1L, 6L, 2, 1037L * MS, 1041L * MS);
+        assertEquals(1037L * MS, progress.snapshot(1042L * MS).applyLagSinceNs());
+        progress.recordFrameApplied(1L, 5L, 1045L * MS);
+        assertEquals(1045L * MS, progress.snapshot(1046L * MS).drawLagSinceNs());
+        progress.recordFrameApplied(1L, 6L, 1047L * MS);
+        assertEquals(0L, progress.snapshot(1048L * MS).applyLagSinceNs());
+        assertEquals(1045L * MS, progress.snapshot(1048L * MS).drawLagSinceNs());
+        progress.recordFrameDrawn(1L, 6L, 1050L * MS);
+        assertEquals(0L, progress.snapshot(1051L * MS).drawLagSinceNs());
+        progress.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2L, true, false, 1052L * MS);
+        progress.recordMeaningfulInputAccepted(FramePipelineProgress.InputKind.CLICK, 1060L * MS);
+        progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.CLICK, 1062L * MS);
+
+        FramePipelineProgress.Snapshot snap = progress.snapshot(1100L * MS);
+        assertTrue(snap.framebufferComplete());
+        assertEquals(1035L * MS, snap.lastCompleteSeedNs());
+        assertEquals(6L, snap.latestValidFrameSequence());
+        assertEquals(6L, snap.publishedSequence());
+        assertEquals(6L, snap.enqueuedSequence());
+        assertEquals(6L, snap.appliedSequence());
+        assertEquals(6L, snap.drawnSequence());
+        assertEquals(FramePipelineProgress.OutputType.HDMI, snap.outputType());
+        assertEquals(2L, snap.outputGeneration());
+        assertTrue(snap.outputVisible());
+        assertEquals(FramePipelineProgress.InputKind.CLICK, snap.lastMeaningfulInputKind());
+        assertEquals(1062L * MS, snap.lastMeaningfulInputSentNs());
+        assertEquals(0L, snap.currentMsgStartNs());
+        assertEquals(70L, snap.ageMs(snap.lastValidPixelDecodeNs()));
+
+        // Stale generation callbacks must be ignored after generation advances.
+        progress.recordGenerationChanged(2L, 1200L * MS);
+        progress.recordValidatedFramePublished(1L, 7L, true, 1210L * MS);
+        progress.recordFrameEnqueued(1L, 7L, 1, 1211L * MS, 1211L * MS);
+        progress.recordFrameApplied(1L, 7L, 1212L * MS);
+        progress.recordFrameDrawn(1L, 7L, 1213L * MS);
+
+        FramePipelineProgress.Snapshot afterGen2 = progress.snapshot(1220L * MS);
+        assertEquals(2L, afterGen2.generation());
+        assertFalse(afterGen2.framebufferComplete());
+        assertEquals(0L, afterGen2.publishedSequence());
+        assertEquals(0L, afterGen2.enqueuedSequence());
+        assertEquals(0L, afterGen2.appliedSequence());
+        assertEquals(0L, afterGen2.drawnSequence());
+    }
+}

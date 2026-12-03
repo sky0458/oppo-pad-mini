@@ -162,6 +162,27 @@ public class AppLogTest {
         assertFalse(snapshot.contains("fixture-password"));
     }
 
+    @Test public void exportsCategoriesWithUnderscoresAndDigitsAndPreservesRedaction() throws Exception {
+        // UT-29 & UT-30: categories with underscores/digits export intact while defaults and IP redaction stay intact.
+        assertEquals(LogLevel.WARN, LogLevel.fromPreference(null));
+        AppLog log = newLog(files.newFolder(), LogLevel.DEBUG);
+        log.log(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=1 sequence=7");
+        log.log(LogLevel.WARN, "INPUT_QUEUE", "Capacity reached peer=192.168.1.10");
+        log.log(LogLevel.INFO, "FRAME_HEALTH", "state=SUSPECTED reason=PIXEL_PROGRESS_MISSING");
+        log.log(LogLevel.INFO, "FRAME_RECOVERY", "level=L3 epoch=2 generation=1");
+        log.log(LogLevel.DEBUG, "APPLE_PUSH", "action=RESUBSCRIBE_SENT");
+        log.log(LogLevel.DEBUG, "MVS2", "quant=1");
+
+        String snapshot = snapshotAfterWrites(log);
+        assertTrue(snapshot.contains("[INFO] [FRAME_SYNC] Synchronized generation=1 sequence=7"));
+        assertTrue(snapshot.contains("[WARN] [INPUT_QUEUE] Capacity reached peer=[IP]"));
+        assertTrue(snapshot.contains("[INFO] [FRAME_HEALTH] state=SUSPECTED reason=PIXEL_PROGRESS_MISSING"));
+        assertTrue(snapshot.contains("[INFO] [FRAME_RECOVERY] level=L3 epoch=2 generation=1"));
+        assertTrue(snapshot.contains("[DEBUG] [APPLE_PUSH] action=RESUBSCRIBE_SENT"));
+        assertTrue(snapshot.contains("[DEBUG] [MVS2] quant=1"));
+        assertFalse(snapshot.contains("192.168.1.10"));
+    }
+
     private AppLog newLog(File directory, LogLevel level) {
         return new AppLog(directory, level, error -> { throw new AssertionError(error); });
     }

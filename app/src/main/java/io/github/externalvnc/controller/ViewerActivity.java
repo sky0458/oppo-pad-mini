@@ -46,6 +46,10 @@ import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
+import io.github.externalvnc.common.FrameHealthState;
+import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FrameRecoveryLevel;
+import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.ConnectionHealth;
@@ -86,7 +90,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
     private boolean directTouch, resumed, restoring, serverPush;
-    private long lastFrameDrawMs, lastDrawLogMs, activeEpoch;
+    private long lastFrameDrawMs, lastDrawLogMs, activeEpoch, outputGeneration;
+    private boolean outputSwitching;
     private boolean restoreRemoteSelection, selectedAppleDisplay;
     private Long remoteDisplayId;
     private boolean frameDrawPosted;
@@ -629,7 +634,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void updateInputFocus() {
         if (sessions != null && sessions.attachedTo(this)) {
-            sessions.expectDraws(resumed && !activeOutput().frame.showsPattern());
+            boolean visible = resumed && !activeOutput().frame.showsPattern();
+            FramePipelineProgress.OutputType type = presentation == null
+                    ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
+            sessions.setOutputState(type, outputGeneration, visible, outputSwitching);
             sessions.focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
                     && !activeOutput().frame.drawFailed());
         }
@@ -661,7 +669,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override protected void onPause() {
         resumed = false;
-        sessions.expectDraws(false);
+        if (sessions != null && sessions.attachedTo(this)) {
+            FramePipelineProgress.OutputType type = presentation == null
+                    ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
+            sessions.setOutputState(type, outputGeneration, false, false);
+        }
         cancelInput();
         updateInputFocus();
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
@@ -889,9 +901,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private boolean selectOutput(int id) {
         if (id == PAD) {
+            boolean wasExternal = presentation != null || inputTestPresentation != null;
+            if (wasExternal) {
+                outputGeneration++;
+                outputSwitching = true;
+            }
             closeInputTest();
             closePresentation();
             updateOutput();
+            if (wasExternal) finishOutputSwitch(outputGeneration);
             return true;
         }
         if (id == outputId()) return true;
@@ -903,11 +921,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             reportFailure("DISPLAY", new BusinessException(Code.DISPLAY_FAILED));
             return false;
         }
+        outputSwitching = true;
+        updateInputFocus();
         final ExternalPresentation next;
         try {
             next = new ExternalPresentation(this, display, image, this::showDrawingFailure, this::logDrawnFrame);
             next.show();
         } catch (RuntimeException error) {
+            outputSwitching = false;
+            updateInputFocus();
             reportFailure("DISPLAY", new BusinessException(Code.DISPLAY_FAILED, error));
             return false;
         }
@@ -915,13 +937,23 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         closeInputTest();
         closePresentation();
         presentation = next;
+        outputGeneration++;
         next.setOnDismissListener(dialog -> {
             if (presentation == next && !isDestroyed()) returnToPad();
         });
         updateOutput();
+        finishOutputSwitch(outputGeneration);
         refreshDisplays();
         diagnostics.log(LogLevel.INFO, "DISPLAY", "Selected external display #" + id);
         return true;
+    }
+
+    private void finishOutputSwitch(long expectedGeneration) {
+        ui.post(() -> {
+            if (isDestroyed() || outputGeneration != expectedGeneration) return;
+            outputSwitching = false;
+            updateInputFocus();
+        });
     }
 
     private void showDrawingFailure(BusinessException error) {
@@ -933,8 +965,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void returnToPad() {
+        outputGeneration++;
+        outputSwitching = true;
         closePresentation();
         updateOutput();
+        finishOutputSwitch(outputGeneration);
         refreshDisplays();
         status(getString(R.string.output_removed));
     }
@@ -1056,6 +1091,20 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         status(getString(R.string.session_local_recovery));
     }
 
+    @Override public void onLocalRedrawRequested(boolean rebindOutput) {
+        if (diagnosticMode || isDestroyed() || !sessions.attachedTo(this)) return;
+        activeOutput().frame.retryDrawing();
+        if (rebindOutput && presentation != null) {
+            int externalId = outputId();
+            if (externalId != PAD) {
+                refreshDisplays();
+                selectOutput(externalId);
+            }
+        }
+        activeOutput().redraw();
+        updateInputFocus();
+    }
+
     private void prepareImageRecovery() {
         image.rebuildOnNextSeed = true;
         lastDrawLogMs = 0;
@@ -1095,6 +1144,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void updateOverlay(SessionService.TransportStatus info) {
+        FrameRecoveryStatus recovery = info.recovery();
+        boolean silentProbe = recovery != null
+                && recovery.healthState() == FrameHealthState.SUSPECTED
+                && !recovery.manual();
         String message = switch (sessions.state()) {
             case RECONNECT_WAIT -> getString(R.string.session_retry_wait, info.retryAttempt() + 1,
                     SessionService.MAX_RETRIES, info.retrySeconds());
@@ -1102,11 +1155,22 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             case FAILED -> sessions.failure() == null ? null : getString(Ui.failureLabel(sessions.failure()));
             case CONNECTED -> {
                 if (info.inputCongested()) yield getString(R.string.error_input_backlog);
+                if (recovery != null && recovery.exhausted()) yield getString(R.string.frame_overlay_exhausted);
+                if (recovery != null && recovery.recovering() && !silentProbe) {
+                    yield switch (recovery.activeLevel()) {
+                        case L1_LOCAL_REDRAW, L2_LOCAL_SNAPSHOT -> getString(R.string.frame_overlay_local_recovery);
+                        case L3_REMOTE_REFRESH -> getString(info.serverPush() && !recovery.manual()
+                                ? R.string.frame_overlay_remote_resubscribe : R.string.session_waiting_refresh);
+                        case L4_RECONNECT_TRANSPORT, L5_ENCODING_FALLBACK ->
+                                getString(R.string.frame_overlay_reconnecting);
+                        case NONE -> getString(R.string.frame_overlay_waiting_frame);
+                    };
+                }
                 if (info.health() == ConnectionHealth.SLOW) yield getString(R.string.session_slow);
                 if (image.frameStalled) yield getString(R.string.session_frame_stalled);
                 if (info.sync() == FrameSyncState.DESYNCED) yield getString(R.string.session_local_recovery);
                 if (info.sync() == FrameSyncState.WAITING_SEED) yield getString(R.string.session_waiting);
-                if (info.awaitingRefresh()) yield getString(R.string.session_waiting_refresh);
+                if (info.awaitingRefresh() && !silentProbe) yield getString(R.string.session_waiting_refresh);
                 yield null;
             }
             default -> null;
@@ -1155,11 +1219,25 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         EncodingMode configuredEncoding = currentSettings.encodingMode;
         EncodingCapabilities caps = info.encoding();
         EncodingStatistics encStats = info.encodingStats();
+        FrameRecoveryStatus recovery = info.recovery();
+        FramePipelineProgress.Snapshot pipeline = info.pipeline();
         fpsButton.setText(QualityControls.modeLabel(configured.mode()));
         String policy = getString(configured.fixedFps() == 0 ? R.string.quality_cap_value
                 : R.string.quality_fixed_value, configured.fixedFps() == 0 ? configured.cap() : configured.fixedFps());
         StringBuilder text = new StringBuilder(getString(serverPush ? R.string.quality_push_target
                 : R.string.quality_request_target, targetFps, policy));
+
+        if (recovery != null) {
+            text.append('\n').append(getString(R.string.frame_sidebar_health,
+                    getString(frameHealthLabel(recovery.healthState()))));
+            if (recovery.recovering() || recovery.exhausted() || recovery.totalRecoveries() > 0) {
+                FrameRecoveryLevel shownLevel = recovery.activeLevel() != FrameRecoveryLevel.NONE
+                        ? recovery.activeLevel() : recovery.lastLevel();
+                text.append('\n').append(getString(R.string.frame_sidebar_recovery,
+                        getString(frameRecoveryLevelLabel(shownLevel)),
+                        getString(frameRecoveryResultLabel(recovery.lastResult()))));
+            }
+        }
 
         if (caps != null && caps.fallbackCount() > 0 && caps.fallbackReason() != EncodingCapabilities.FallbackReason.NONE) {
             text.append('\n').append(getString(R.string.encoding_sidebar_policy_fallback,
@@ -1246,6 +1324,33 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                         latency(progress.protocolAgeMs()), latency(progress.pixelAgeMs()),
                         latency(progress.messageAgeMs()), latency(progress.writeBlockedMs())));
             }
+            if (recovery != null || pipeline != null) {
+                FrameRecoveryStatus r = recovery == null ? FrameRecoveryStatus.initial() : recovery;
+                String pixelAge = formatAge(pipeline == null ? -1L : pipeline.ageMs(pipeline.lastActualPixelChangeNs()));
+                String outName = pipeline == null || pipeline.outputType() == null ? "PAD" : pipeline.outputType().name();
+                long outGen = pipeline == null ? 0L : pipeline.outputGeneration();
+                long pubSeq = pipeline == null ? 0L : pipeline.publishedSequence();
+                long enqSeq = pipeline == null ? 0L : pipeline.enqueuedSequence();
+                long appSeq = pipeline == null ? 0L : pipeline.appliedSequence();
+                long drwSeq = pipeline == null ? 0L : pipeline.drawnSequence();
+                FrameRecoveryLevel shownLevel = r.activeLevel() != FrameRecoveryLevel.NONE
+                        ? r.activeLevel() : r.lastLevel();
+                diag.append("\n\n").append(getString(R.string.frame_diag_pipeline_header));
+                diag.append('\n').append(getString(R.string.frame_diag_pipeline_body,
+                        getString(frameHealthLabel(r.healthState())),
+                        r.healthReason().name(),
+                        pixelAge,
+                        outName,
+                        outGen,
+                        pubSeq,
+                        enqSeq,
+                        appSeq,
+                        drwSeq,
+                        getString(frameRecoveryLevelLabel(shownLevel)),
+                        r.attemptInLevel(),
+                        getString(frameRecoveryResultLabel(r.lastResult())),
+                        r.totalRecoveries()));
+            }
             if (encStats != null || caps != null) {
                 diag.append("\n\n").append(getString(R.string.encoding_diag_header));
                 if (caps != null && !caps.advertisedPixelEncodings().isEmpty()) {
@@ -1299,6 +1404,51 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             }
             advancedStats.setText(diag);
         }
+    }
+
+    private int frameHealthLabel(FrameHealthState state) {
+        return switch (state) {
+            case WAITING_SEED -> R.string.frame_health_waiting_seed;
+            case CURRENT -> R.string.frame_health_current;
+            case IDLE -> R.string.frame_health_idle;
+            case SUSPECTED -> R.string.frame_health_suspected;
+            case RECEIVE_STALLED -> R.string.frame_health_receive_stalled;
+            case DECODE_SLOW -> R.string.frame_health_decode_slow;
+            case PUBLISH_STALLED -> R.string.frame_health_publish_stalled;
+            case APPLY_STALLED -> R.string.frame_health_apply_stalled;
+            case DRAW_STALLED -> R.string.frame_health_draw_stalled;
+            case RECOVERING -> R.string.frame_health_recovering;
+            case RECOVERY_EXHAUSTED -> R.string.frame_health_exhausted;
+            case SUSPENDED -> R.string.frame_health_suspended;
+        };
+    }
+
+    private int frameRecoveryLevelLabel(FrameRecoveryLevel level) {
+        return switch (level) {
+            case NONE -> R.string.frame_recovery_level_none;
+            case L1_LOCAL_REDRAW -> R.string.frame_recovery_level_l1;
+            case L2_LOCAL_SNAPSHOT -> R.string.frame_recovery_level_l2;
+            case L3_REMOTE_REFRESH -> R.string.frame_recovery_level_l3;
+            case L4_RECONNECT_TRANSPORT -> R.string.frame_recovery_level_l4;
+            case L5_ENCODING_FALLBACK -> R.string.frame_recovery_level_l5;
+        };
+    }
+
+    private int frameRecoveryResultLabel(FrameRecoveryStatus.Result result) {
+        return switch (result) {
+            case NONE -> R.string.frame_recovery_result_none;
+            case SUCCEEDED -> R.string.frame_recovery_result_succeeded;
+            case TIMED_OUT -> R.string.frame_recovery_result_timed_out;
+            case FAILED -> R.string.frame_recovery_result_failed;
+            case EXHAUSTED -> R.string.frame_recovery_result_exhausted;
+            case CANCELLED -> R.string.frame_recovery_result_cancelled;
+        };
+    }
+
+    private String formatAge(long ageMs) {
+        if (ageMs < 0L) return getString(R.string.quality_unknown);
+        if (ageMs < 1000L) return getString(R.string.frame_age_ms, ageMs);
+        return getString(R.string.frame_age_seconds, ageMs / 1000L);
     }
 
     private int fallbackReasonLabel(EncodingCapabilities.FallbackReason reason) {

@@ -26,7 +26,7 @@ public final class AppLog {
     private static final Pattern LEGACY_LINE = Pattern.compile(
             "^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z) \\[(APP|CONNECT|CRASH|DISPLAY|FPS|FRAME|INPUT|LOG|PERF|RENDER|RFB|UI)\\].*$");
     private static final Pattern CURRENT_LINE = Pattern.compile(
-            "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z \\[(DEBUG|INFO|WARN|ERROR)\\] \\[[A-Z]+\\] .*$");
+            "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z \\[(DEBUG|INFO|WARN|ERROR)\\] \\[[A-Z][A-Z0-9_]*\\] .*$");
     private static final Pattern IPV6 = Pattern.compile(
             "(?i)(?<![a-z0-9_:])(?:[0-9a-f]{0,4}:){2,}[0-9a-f]{0,4}(?:\\.\\d{1,3}){0,3}(?:%[a-z0-9_.-]+)?(?![a-z0-9_:])");
     private static final Pattern IPV4 = Pattern.compile(

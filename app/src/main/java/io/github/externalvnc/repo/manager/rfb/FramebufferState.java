@@ -3,14 +3,22 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Reader-owned framebuffer pixels, validity coverage, generation and frame sequence.
  * Initial zeroes are never publishable until every pixel of the current generation is valid.
+ *
+ * <p>Short-lived {@link #lock()} guards framebuffer mutations (resize and active update decoding)
+ * against on-demand L2 local snapshots without ever holding the lock while idle waiting on TCP.
  */
 public final class FramebufferState {
     public static final int MAX_PIXELS = 16_777_216;
 
+    public record FullSnapshot(long generation, long sequence, int width, int height, int[] pixels) { }
+
+    private final ReentrantLock lock = new ReentrantLock();
     private volatile int width;
     private volatile int height;
     private volatile long generation;
@@ -18,6 +26,13 @@ public final class FramebufferState {
     private int[] pixels;
     private FrameCoverage coverage;
     private boolean tainted;
+
+    public void lock() { lock.lock(); }
+    public void unlock() { lock.unlock(); }
+
+    public boolean tryLock(long timeoutMs) throws InterruptedException {
+        return lock.tryLock(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
+    }
 
     public int width() { return width; }
     public int height() { return height; }
@@ -67,6 +82,27 @@ public final class FramebufferState {
 
     public boolean isComplete() {
         return !tainted && coverage != null && coverage.complete();
+    }
+
+    /**
+     * Clones the complete validated framebuffer and allocates the next monotonic sequence number.
+     * Caller MUST hold {@link #lock()} so pixel copy and sequence ordering remain atomic with updates.
+     */
+    public FullSnapshot snapshotFullLocked() {
+        if (!isComplete() || pixels == null || width <= 0 || height <= 0) return null;
+        int[] copy = pixels.clone();
+        long seq = nextSequence();
+        return new FullSnapshot(generation, seq, width, height, copy);
+    }
+
+    /** Attempts a bounded thread-safe full snapshot without blocking indefinitely behind slow reads. */
+    public FullSnapshot trySnapshotFull(long timeoutMs) throws InterruptedException {
+        if (!tryLock(timeoutMs)) return null;
+        try {
+            return snapshotFullLocked();
+        } finally {
+            unlock();
+        }
     }
 
     public FrameRegion snapshotRegion(int x, int y, int w, int h) {

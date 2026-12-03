@@ -10,7 +10,7 @@ import io.github.externalvnc.common.SessionMetrics;
 final class SocketProgress {
     private final SessionMetrics metrics;
     private final LongSupplier clock;
-    volatile long lastRead, readingSince, writingSince;
+    volatile long lastRead, lastWrite, readingSince, writingSince;
 
     SocketProgress(SessionMetrics metrics, LongSupplier clock) {
         this.metrics = metrics;
@@ -50,8 +50,12 @@ final class SocketProgress {
 
             @Override public void flush() throws IOException {
                 writingSince = clock.getAsLong();
-                try { socket.flush(); }
-                finally { writingSince = 0; }
+                try {
+                    socket.flush();
+                    lastWrite = clock.getAsLong();
+                } finally {
+                    writingSince = 0;
+                }
             }
 
             @Override public void write(int value) throws IOException {
@@ -63,6 +67,7 @@ final class SocketProgress {
                 writingSince = clock.getAsLong();
                 try {
                     socket.write(bytes, offset, length);
+                    lastWrite = clock.getAsLong();
                     metrics.written(length);
                 } finally {
                     writingSince = 0;

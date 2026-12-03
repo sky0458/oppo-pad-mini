@@ -75,8 +75,8 @@ import org.junit.Test;
  */
 public class MvsProtocolIntegrationTest {
     private static final String EOB = "1010";
-    private static final int GRAY = MvsTables.packArgb(148, 148, 148);
-    private static final int REDDISH = MvsTables.packArgb(151, 147, 148);
+    static final int GRAY = MvsTables.packArgb(148, 148, 148);
+    static final int REDDISH = MvsTables.packArgb(151, 147, 148);
 
     private static byte[] bits(String... parts) {
         StringBuilder sb = new StringBuilder();
@@ -102,7 +102,7 @@ public class MvsProtocolIntegrationTest {
         return sb.toString();
     }
 
-    private static byte[] full16x8Gray() {
+    static byte[] full16x8Gray() {
         byte[] hdr = bits("0", "101 1 0000", markerBits("m"));
         byte[] body = bits("0 0 0", "00", "00", "1110 010 1", "0 01 0", "1", markerBits("m"));
         int bo = 6 + hdr.length;
@@ -134,7 +134,7 @@ public class MvsProtocolIntegrationTest {
         return out;
     }
 
-    private static byte[] partial16x8CrUp() {
+    static byte[] partial16x8CrUp() {
         byte[] body = bits("01", "000000", "1 0", EOB, "0", EOB, "00", markerBits("mvs"));
         byte[] out = new byte[3 + body.length];
         out[0] = MvsPacketReader.UPDATE_PARTIAL;
@@ -144,7 +144,7 @@ public class MvsProtocolIntegrationTest {
         return out;
     }
 
-    private static byte[] partial16x8Cache1OnTile1() {
+    static byte[] partial16x8Cache1OnTile1() {
         byte[] body = bits("00", "11 0 0000000000000001", markerBits("mvs"));
         byte[] out = new byte[3 + body.length];
         out[0] = MvsPacketReader.UPDATE_PARTIAL;
@@ -154,7 +154,7 @@ public class MvsProtocolIntegrationTest {
         return out;
     }
 
-    private static byte[] partial16x8AllSkip() {
+    static byte[] partial16x8AllSkip() {
         byte[] body = bits("00", "00", markerBits("mvs"));
         byte[] out = new byte[3 + body.length];
         out[0] = MvsPacketReader.UPDATE_PARTIAL;
@@ -164,7 +164,7 @@ public class MvsProtocolIntegrationTest {
         return out;
     }
 
-    private static byte[] quantUpdate(int value) {
+    static byte[] quantUpdate(int value) {
         byte[] out = new byte[129];
         Arrays.fill(out, (byte) value);
         out[0] = MvsPacketReader.UPDATE_QUANTIZATION;

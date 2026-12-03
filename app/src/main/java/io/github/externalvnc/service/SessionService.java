@@ -4,6 +4,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -23,6 +25,8 @@ import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
 import io.github.externalvnc.common.EndpointFamily;
+import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameRate;
@@ -36,6 +40,9 @@ import io.github.externalvnc.domain.AdaptiveQualityController;
 import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 import io.github.externalvnc.domain.EncodingFallbackState;
+import io.github.externalvnc.domain.FrameHealthMonitor;
+import io.github.externalvnc.domain.FrameRecoveryBudget;
+import io.github.externalvnc.domain.FrameRecoveryPolicy;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.ReconnectBudget;
@@ -57,7 +64,9 @@ public final class SessionService {
                                   int retryAttempt, int retrySeconds, SessionMetrics.Sample sample,
                                   boolean degraded, Reason lastAdjustment, int previousFps,
                                   TransportProgress progress, EncodingCapabilities encoding,
-                                  EncodingStatistics encodingStats) { }
+                                  EncodingStatistics encodingStats,
+                                  FramePipelineProgress.Snapshot pipeline,
+                                  FrameRecoveryStatus recovery) { }
 
     public interface Observer {
         void onState(State state);
@@ -68,6 +77,7 @@ public final class SessionService {
         default void onFrameRefreshState(FrameRefreshState state) { }
         default void onTransportStatus(TransportStatus status) { }
         default void onRenderRecovery() { }
+        default void onLocalRedrawRequested(boolean rebindOutput) { }
     }
 
     /** Complete seed or immutable dirty regions from a validated generation. */
@@ -108,6 +118,11 @@ public final class SessionService {
         thread.setDaemon(true);
         return thread;
     });
+    private static final ExecutorService SNAPSHOT_WORKER = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "vnc-frame-snapshot");
+        thread.setDaemon(true);
+        return thread;
+    });
     static { TIMERS.setRemoveOnCancelPolicy(true); }
 
     private final RemoteSession session;
@@ -119,25 +134,36 @@ public final class SessionService {
     private final DiagnosticLog log;
     private final Consumer<BusinessException> logFailure;
     private final DelayScheduler delays;
+    private final DelayScheduler backgroundDelays;
     private final LongSupplier clock;
     private final ReconnectBudget budget;
     private final EncodingFallbackState encodingFallback = new EncodingFallbackState();
+    private final FrameHealthMonitor healthMonitor = new FrameHealthMonitor();
+    private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
+    private final FrameRecoveryBudget recoveryBudget = new FrameRecoveryBudget();
+    private final FrameSnapshotCoordinator snapshotCoordinator;
+    private final FrameRecoveryController recoveryController;
+    private final MainThreadHeartbeat mainThreadHeartbeat;
     private final ArrayDeque<Long> renderRecoveries = new ArrayDeque<>(2);
     private volatile Events current;
     private volatile Subscription output;
-    private volatile boolean renderBlocked;
-    private State state = State.IDLE;
-    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush, expectDraws, autoReconnect = true;
+    private volatile boolean recoveryInProgress;
+    private volatile boolean suppressUntrustedDeltas;
+    private volatile boolean autoRecoveryExhausted;
+    private volatile boolean expectDraws;
+    private volatile State state = State.IDLE;
+    private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush;
+    private volatile boolean autoReconnect = true;
     private boolean fallbackRetryAvailable;
     private String profileId, desktop;
-    private long id, epoch, connectedAt, synchronizedAt, retryAt, retryToken, tickToken;
+    private long id, epoch, connectedAt, synchronizedAt, retryAt, retryToken, tickToken, monitorToken;
     private long appliedGeneration = -1, appliedSequence, drawnSequence, lastDraw;
     private int targetFps, previousFps;
     private long sampledWindow;
     private AdaptiveQualityController quality;
     private Stage qualityStage = Stage.UNKNOWN;
     private Reason lastAdjustment = Reason.NONE;
-    private Runnable cancelTick, cancelRetry;
+    private Runnable cancelTick, cancelRetry, cancelMonitor;
     private BusinessException failure;
     private ConnectionProfile profileSnapshot;
     private ConnectionCredentials credentials;
@@ -146,9 +172,13 @@ public final class SessionService {
     private EncodingCapabilities encodingCapabilities;
     private ConnectionMode connectionMode;
     private EndpointFamily endpointFamily;
-    private ConnectionHealth health = ConnectionHealth.DISCONNECTED;
-    private FrameSyncState sync = FrameSyncState.WAITING_SEED;
+    private volatile ConnectionHealth health = ConnectionHealth.DISCONNECTED;
+    private volatile FrameSyncState sync = FrameSyncState.WAITING_SEED;
     private FrameRefreshState frameRefreshState = FrameRefreshState.CURRENT;
+    private FramePipelineProgress.OutputType outputType = FramePipelineProgress.OutputType.PAD;
+    private long outputGeneration;
+    private boolean outputSwitching;
+    private volatile FrameRecoveryStatus recoveryStatus = FrameRecoveryStatus.initial();
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                           ViewerPreferences preferences, Executor reader, Executor ui,
@@ -164,13 +194,25 @@ public final class SessionService {
                 Math::random, (delay, task) -> {
                     var future = TIMERS.schedule(() -> ui.execute(task), delay, TimeUnit.MILLISECONDS);
                     return () -> future.cancel(false);
-                });
+                }, (delay, task) -> {
+                    var future = TIMERS.schedule(task, delay, TimeUnit.MILLISECONDS);
+                    return () -> future.cancel(false);
+                }, SNAPSHOT_WORKER);
     }
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                           ViewerPreferences preferences, Executor reader, Executor ui,
                           DiagnosticLog log, Consumer<BusinessException> logFailure,
                           LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays) {
+        this(session, profiles, passwords, preferences, reader, ui, log, logFailure, clock, jitter,
+                delays, delays, SNAPSHOT_WORKER);
+    }
+
+    private SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
+                           ViewerPreferences preferences, Executor reader, Executor ui,
+                           DiagnosticLog log, Consumer<BusinessException> logFailure,
+                           LongSupplier clock, DoubleSupplier jitter,
+                           DelayScheduler delays, DelayScheduler backgroundDelays, Executor snapshotWorker) {
         this.session = session;
         this.profiles = profiles;
         this.passwords = passwords;
@@ -181,7 +223,85 @@ public final class SessionService {
         this.logFailure = logFailure;
         this.clock = clock;
         this.delays = delays;
+        this.backgroundDelays = backgroundDelays;
         budget = new ReconnectBudget(jitter);
+        snapshotCoordinator = new FrameSnapshotCoordinator(snapshotWorker, backgroundDelays);
+        mainThreadHeartbeat = new MainThreadHeartbeat(ui, log, clock);
+        recoveryController = new FrameRecoveryController(healthMonitor, recoveryPolicy, recoveryBudget,
+                clock, new FrameRecoveryController.Actions() {
+            @Override public void triggerLocalRedraw(long targetEpoch, long targetGen, boolean rebindOutput) {
+                ui.execute(() -> {
+                    Events activeEvents = current;
+                    Subscription target = output;
+                    if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
+                            || target == null) return;
+                    target.observer.onLocalRedrawRequested(rebindOutput);
+                });
+            }
+
+            @Override public boolean triggerLocalSnapshot(long targetEpoch, long targetGen,
+                                                          FrameSnapshotCoordinator.Callback callback) {
+                Events activeEvents = current;
+                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch) {
+                    return false;
+                }
+                return snapshotCoordinator.request(targetEpoch, targetGen,
+                        session::requestLocalFrameSnapshot, callback);
+            }
+
+            @Override public boolean triggerRemoteRefresh(long targetEpoch, long targetGen, RefreshReason reason) {
+                Events activeEvents = current;
+                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch) {
+                    return false;
+                }
+                return session.redraw(reason);
+            }
+
+            @Override public void cancelRemoteRefresh() {
+                session.cancelPendingRefresh();
+            }
+
+            @Override public boolean triggerTransportReconnect(long targetEpoch, String reason) {
+                if (!autoReconnect) return false;
+                ui.execute(() -> {
+                    Events activeEvents = current;
+                    if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
+                            || !autoReconnect || activeEvents.manualReconnect) return;
+                    long now = clock.getAsLong();
+                    budget.begin(now);
+                    if (!budget.canAttempt(now)) {
+                        recoveryController.cancel("RECONNECT_BUDGET_EXHAUSTED");
+                        return;
+                    }
+                    diagnostic(LogLevel.WARN, "FRAME_RECOVERY",
+                            "Escalating to L4 transport reconnect reason=" + reason);
+                    activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
+                    resetOutput(FrameSyncState.WAITING_SEED);
+                    session.end(false);
+                    notifyTransport(false);
+                });
+                return true;
+            }
+
+            @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) {
+                suppressUntrustedDeltas = suppress;
+                autoRecoveryExhausted = exhausted;
+                recoveryInProgress = recoveryController != null && recoveryController.status().recovering();
+            }
+
+            @Override public void onStatusChanged(FrameRecoveryStatus status) {
+                recoveryStatus = status;
+                recoveryInProgress = status.recovering();
+                autoRecoveryExhausted = status.exhausted();
+                ui.execute(() -> {
+                    if (output != null) notifyTransport(false);
+                });
+            }
+
+            @Override public void log(LogLevel level, String category, String message) {
+                diagnostic(level, category, message);
+            }
+        });
     }
 
     public long start(String profileId, ConnectionCredentials overrides) {
@@ -196,6 +316,7 @@ public final class SessionService {
         budget.reset();
         session.focus(false);
         renderRecoveries.clear();
+        recoveryController.resetForNewLogicalSession(clock.getAsLong());
         try {
             profileSnapshot = profiles.find(profileId);
             if (profileSnapshot == null || profileSnapshot.host.trim().isEmpty())
@@ -211,7 +332,10 @@ public final class SessionService {
             encodingCapabilities = null;
             fallbackRetryAvailable = false;
             startTransport(false);
-            if (active()) scheduleTick();
+            if (active()) {
+                scheduleTick();
+                scheduleMonitor();
+            }
         } catch (BusinessException error) {
             fail(error);
         }
@@ -229,15 +353,21 @@ public final class SessionService {
     }
 
     private void startTransport(boolean retrying) {
+        snapshotCoordinator.cancel();
         endpointFamily = null;
         encodingCapabilities = null;
         fallbackRetryAvailable = false;
         health = ConnectionHealth.HEALTHY;
         frameRefreshState = FrameRefreshState.CURRENT;
-        renderBlocked = false;
+        recoveryInProgress = false;
+        suppressUntrustedDeltas = false;
+        autoRecoveryExhausted = false;
         resetOutput(FrameSyncState.WAITING_SEED);
         Events events = new Events(++epoch);
+        long now = clock.getAsLong();
+        events.pipeline.recordOutputState(outputType, outputGeneration, expectDraws, outputSwitching, now);
         current = events;
+        recoveryController.onTransportStarted(epoch, now);
         if (retrying) targetFps = sessionSettings.quality.reconnectFps(targetFps);
         resetQuality();
         if (sessionSettings != null
@@ -270,6 +400,7 @@ public final class SessionService {
 
     private void transportEnded(Events events) {
         if (current != events) return;
+        snapshotCoordinator.cancel();
         current = null;
         session.end(false);
         resetOutput(FrameSyncState.WAITING_SEED);
@@ -280,7 +411,8 @@ public final class SessionService {
             encodingFallback.reset(sessionSettings.encodingMode);
         }
         boolean encodingFallbackTriggered = authenticated && !events.manualReconnect
-                && encodingFallback.evaluateFailure(error, events.appleServer, events.validatedFrame);
+                && recoveryPolicy.shouldTriggerEncodingFallback(
+                        error, encodingFallback, events.appleServer, events.validatedFrame);
         if (encodingFallbackTriggered) {
             if (encodingCapabilities != null) {
                 encodingCapabilities = encodingCapabilities.withPendingFallback(
@@ -363,6 +495,8 @@ public final class SessionService {
 
     public boolean retryNow() {
         if (!canRetry()) return false;
+        snapshotCoordinator.cancel();
+        recoveryController.cancel("MANUAL_RECONNECT");
         if (state == State.RECONNECT_WAIT) {
             retryWhenReady(retryToken);
         } else if (state == State.CONNECTED) {
@@ -381,7 +515,10 @@ public final class SessionService {
                 budget.reset();
                 budget.begin(clock.getAsLong());
                 queueRetry(true);
-                if (active()) scheduleTick();
+                if (active()) {
+                    scheduleTick();
+                    scheduleMonitor();
+                }
             } catch (BusinessException error) {
                 fail(error);
             }
@@ -415,7 +552,48 @@ public final class SessionService {
         tickToken++;
         if (cancelTick != null) cancelTick.run();
         cancelTick = null;
+        cancelMonitorTask();
+        mainThreadHeartbeat.reset();
+        snapshotCoordinator.cancel();
+        recoveryController.cancel("SESSION_ENDED");
         synchronizedAt = 0;
+    }
+
+    private synchronized void scheduleMonitor() {
+        if (cancelMonitor != null) return;
+        long token = ++monitorToken;
+        long intervalMs = TimeUnit.NANOSECONDS.toMillis(healthMonitor.config().checkIntervalNs());
+        cancelMonitor = backgroundDelays.schedule(intervalMs, () -> {
+            synchronized (SessionService.this) {
+                if (monitorToken != token || !active()) return;
+                cancelMonitor = null;
+            }
+            evaluateFrameHealthBackground();
+            if (active()) scheduleMonitor();
+        });
+    }
+
+    private synchronized void cancelMonitorTask() {
+        monitorToken++;
+        if (cancelMonitor != null) cancelMonitor.run();
+        cancelMonitor = null;
+    }
+
+    /** Executes independent frame health & recovery timeout evaluation off the Android UI main thread. */
+    private void evaluateFrameHealthBackground() {
+        Events activeEvents = current;
+        if (state != State.CONNECTED || activeEvents == null || activeEvents.manualReconnect) return;
+        long now = clock.getAsLong();
+        mainThreadHeartbeat.poll(now, expectDraws && output != null);
+        boolean reconnectAvail = !budget.running() || budget.canAttempt(now);
+        recoveryController.evaluate(
+                now,
+                activeEvents.pipeline.snapshot(now),
+                true,
+                sync == FrameSyncState.SYNCED,
+                health == ConnectionHealth.STALLED,
+                autoReconnect,
+                reconnectAvail);
     }
 
     private void scheduleTick() {
@@ -440,12 +618,6 @@ public final class SessionService {
         if (budget.running() && sync == FrameSyncState.SYNCED && now - synchronizedAt >= 60 * SECOND)
             budget.reset();
         if (state == State.CONNECTED && current != null) updateQuality(now);
-        if (state == State.CONNECTED && output != null && current != null) {
-            SessionMetrics.Sample recent = current.metrics.snapshot(true);
-            if (expectDraws && sync == FrameSyncState.SYNCED && appliedSequence > drawnSequence
-                    && now - lastDraw >= 3 * SECOND && recent.received() >= 3
-                    && recoverFrame()) output.observer.onRenderRecovery();
-        }
         notifyTransport(true);
     }
 
@@ -460,7 +632,9 @@ public final class SessionService {
                 activeEvents != null && activeEvents.inputCongested,
                 budget.attempts(), seconds, activeEvents == null ? null : activeEvents.metrics.snapshot(false),
                 qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, activeEvents == null ? null : activeEvents.progress,
-                encodingCapabilities, activeEvents == null ? null : activeEvents.metrics.encodingSnapshot(false));
+                encodingCapabilities, activeEvents == null ? null : activeEvents.metrics.encodingSnapshot(false),
+                activeEvents == null ? null : activeEvents.pipeline.snapshot(),
+                recoveryStatus);
     }
 
     private void notifyTransport(boolean periodic) {
@@ -594,7 +768,9 @@ public final class SessionService {
 
     public void attach(Observer observer) {
         session.focus(false);
-        renderBlocked = false;
+        recoveryInProgress = false;
+        suppressUntrustedDeltas = false;
+        autoRecoveryExhausted = false;
         output = new Subscription(observer);
         waitingForFrame(FrameSyncState.WAITING_SEED);
         observer.onState(state);
@@ -609,25 +785,39 @@ public final class SessionService {
     public void detach(Observer observer) {
         if (attachedTo(observer)) {
             expectDraws = false;
+            mainThreadHeartbeat.reset();
             session.focus(false);
             waitingForFrame(FrameSyncState.WAITING_SEED);
             output = null;
-            if (current != null) current.metrics.renderQueue(0, 0);
+            if (current != null) {
+                current.metrics.renderQueue(0, 0);
+                current.pipeline.recordOutputVisible(false, clock.getAsLong());
+                current.pipeline.recordRenderQueueState(0, 0);
+            }
         }
     }
 
     private void waitingForFrame(FrameSyncState next) {
+        waitingForFrame(next, true);
+    }
+
+    private void waitingForFrame(FrameSyncState next, boolean resetPipelineOutput) {
         session.synchronizedFrame(false);
         sync = next;
         appliedGeneration = -1;
         appliedSequence = drawnSequence = 0;
-        lastDraw = clock.getAsLong();
+        long now = clock.getAsLong();
+        lastDraw = now;
         synchronizedAt = 0;
+        if (resetPipelineOutput && current != null) current.pipeline.resetOutputSequences(now);
     }
 
     private void resetOutput(FrameSyncState next) {
         if (output != null) output = new Subscription(output.observer);
-        if (current != null) current.metrics.renderQueue(0, 0);
+        if (current != null) {
+            current.metrics.renderQueue(0, 0);
+            current.pipeline.recordRenderQueueState(0, 0);
+        }
         waitingForFrame(next);
     }
 
@@ -647,26 +837,40 @@ public final class SessionService {
     public void frameApplied(Frame frame, long durationNs) {
         if (!acceptsFrame(frame) || state != State.CONNECTED || current.manualReconnect
                 || frame.sequence <= appliedSequence) return;
+        long now = clock.getAsLong();
         current.metrics.applied(durationNs);
         appliedSequence = frame.sequence;
-        if (frame.pixels != null && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation)) {
+        current.pipeline.recordFrameApplied(frame.generation, frame.sequence, now);
+        if (frame.pixels != null) {
+            snapshotCoordinator.markDelivered(frame.epoch, frame.generation);
+        }
+        if (frame.pixels != null && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation
+                || suppressUntrustedDeltas || autoRecoveryExhausted || recoveryInProgress)) {
             appliedGeneration = frame.generation;
-            synchronizedAt = lastDraw = clock.getAsLong();
+            synchronizedAt = lastDraw = now;
             sync = FrameSyncState.SYNCED;
+            recoveryInProgress = false;
+            suppressUntrustedDeltas = false;
+            autoRecoveryExhausted = false;
             session.synchronizedFrame(true);
             diagnostic(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=" + frame.generation
                     + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
             notifyTransport(false);
         }
+        recoveryController.onFrameApplied(frame.epoch, frame.generation, frame.sequence,
+                frame.pixels != null, current.pipeline.snapshot(now).lastActualPixelChangeNs(), now);
     }
 
     public void frameDrawn(long epoch, long generation, long sequence) {
         Events events = current;
         if (events == null || state != State.CONNECTED || events.epoch != epoch
                 || events.generation != generation || sequence <= drawnSequence) return;
+        long now = clock.getAsLong();
         events.metrics.drawn(generation, sequence);
         drawnSequence = sequence;
-        lastDraw = clock.getAsLong();
+        lastDraw = now;
+        events.pipeline.recordFrameDrawn(generation, sequence, now);
+        recoveryController.onFrameDrawn(epoch, generation, sequence, now);
     }
 
     public boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
@@ -691,18 +895,53 @@ public final class SessionService {
                 && appliedGeneration == current.generation && session.acceptsInput();
     }
     public void focus(boolean value) { session.focus(value); }
-    public void expectDraws(boolean value) { expectDraws = value; }
+    public void expectDraws(boolean value) {
+        expectDraws = value;
+        if (!value) mainThreadHeartbeat.reset();
+        Events events = current;
+        if (events != null) events.pipeline.recordOutputVisible(value, clock.getAsLong());
+    }
+    public void setOutputState(FramePipelineProgress.OutputType type, long generation,
+                               boolean visible, boolean switching) {
+        FramePipelineProgress.OutputType nextType = type == null ? FramePipelineProgress.OutputType.PAD : type;
+        long nextGen = Math.max(0L, generation);
+        boolean outputChanged = nextType != outputType || nextGen != outputGeneration;
+        outputType = nextType;
+        outputGeneration = nextGen;
+        expectDraws = visible;
+        outputSwitching = switching;
+        if (!visible) mainThreadHeartbeat.reset();
+        Events events = current;
+        if (events != null) {
+            events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, clock.getAsLong());
+        }
+        if (outputChanged) notifyTransport(false);
+    }
+    public FramePipelineProgress.Snapshot pipelineSnapshot() {
+        Events events = current;
+        return events == null ? null : events.pipeline.snapshot();
+    }
+    public FrameRecoveryStatus recoveryStatus() { return recoveryStatus; }
+    public boolean isRecoveryInProgress() { return recoveryInProgress; }
+    public boolean isSuppressingUntrustedDeltas() { return suppressUntrustedDeltas; }
+    public boolean isAutoRecoveryExhausted() { return autoRecoveryExhausted; }
+
     public boolean recoverFrame() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
         long now = clock.getAsLong();
         while (!renderRecoveries.isEmpty() && now - renderRecoveries.peekFirst() >= 30 * SECOND)
             renderRecoveries.removeFirst();
-        renderBlocked = renderRecoveries.size() >= 2;
+        boolean exhausted = renderRecoveries.size() >= 2;
+        autoRecoveryExhausted = exhausted;
+        suppressUntrustedDeltas = true;
+        recoveryInProgress = !exhausted;
         resetOutput(FrameSyncState.DESYNCED);
         notifyTransport(false);
-        if (renderBlocked) return false;
+        if (exhausted) return false;
         renderRecoveries.addLast(now);
-        return session.redraw(RefreshReason.RENDER_RECOVERY);
+        boolean sent = session.redraw(RefreshReason.RENDER_RECOVERY);
+        if (!sent) recoveryInProgress = false;
+        return sent;
     }
 
     public void releaseInput() { session.releaseInput(); }
@@ -720,10 +959,10 @@ public final class SessionService {
     public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
     public boolean refreshAndRebuild() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
-        renderBlocked = false;
-        resetOutput(FrameSyncState.DESYNCED);
-        notifyTransport(false);
-        return requestFullRefresh();
+        autoRecoveryExhausted = false;
+        suppressUntrustedDeltas = false;
+        long now = clock.getAsLong();
+        return recoveryController.startManualRefresh(now, current.pipeline.snapshot(now));
     }
     public boolean requestDesktopResize(int w, int h) { return session.resize(w, h); }
     public boolean supportsRemoteResize() { return session.canResize(); }
@@ -740,36 +979,53 @@ public final class SessionService {
         session.setTargetFps(targetFps);
     }
 
+    private static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
+        if (regions == null) return true;
+        if (regions.size() == 1) {
+            FrameRegion r = regions.get(0);
+            return r.x == 0 && r.y == 0 && r.width == w && r.height == h;
+        }
+        return false;
+    }
+
     private final class Subscription {
         final Observer observer;
         final ArrayDeque<Frame> frames = new ArrayDeque<>(4);
         boolean scheduled;
-        long lastLog, generation = -1;
+        long lastLog, generation = -1, lastEnqueuedSequence;
         int storedPixels;
 
         Subscription(Observer observer) { this.observer = observer; }
 
         synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
                                   List<FrameRegion> regions, int[] framebuffer) {
-            if (output != this || current != origin || gen != origin.generation || renderBlocked) return;
+            if (output != this || current != origin || gen != origin.generation) return;
+            if (generation == gen && sequence <= lastEnqueuedSequence) return;
+            boolean fullFrame = isFullScreenRegions(regions, w, h);
+            if (suppressUntrustedDeltas && !fullFrame) return;
             int dirty = regions == null ? framebuffer.length
                     : regions.stream().mapToInt(region -> region.argb.length).sum();
             boolean overloaded = frames.size() >= 4 || storedPixels + dirty > framebuffer.length;
-            if (regions == null || generation != gen || overloaded) {
+            long now = clock.getAsLong();
+            if (fullFrame || generation != gen || overloaded) {
                 if (generation == gen && overloaded && !frames.isEmpty()) origin.metrics.collapsed();
                 frames.clear();
                 FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
                 int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
                         ? only.argb : framebuffer.clone();
                 frames.add(new Frame(origin.epoch, gen, sequence, w, h, seed, null,
-                        clock.getAsLong(), seed.length));
+                        now, seed.length));
                 storedPixels = seed.length;
             } else {
                 frames.add(new Frame(origin.epoch, gen, sequence, w, h, null, regions,
-                        clock.getAsLong(), dirty));
+                        now, dirty));
                 storedPixels += dirty;
             }
             generation = gen;
+            lastEnqueuedSequence = sequence;
+            Frame first = frames.peekFirst();
+            origin.pipeline.recordFrameEnqueued(gen, sequence, frames.size(),
+                    first == null ? 0L : first.queuedAt, now);
             recordDepth(origin);
             if (!scheduled) {
                 scheduled = true;
@@ -779,7 +1035,9 @@ public final class SessionService {
 
         private void recordDepth(Events origin) {
             Frame first = frames.peekFirst();
-            origin.metrics.renderQueue(frames.size(), first == null ? 0 : first.queuedAt);
+            long oldest = first == null ? 0 : first.queuedAt;
+            origin.metrics.renderQueue(frames.size(), oldest);
+            origin.pipeline.recordRenderQueueState(frames.size(), oldest);
         }
 
         private void drain(Events origin) {
@@ -804,6 +1062,7 @@ public final class SessionService {
     private final class Events implements DesktopEvents {
         final long epoch, logicalId = id;
         final SessionMetrics metrics = new SessionMetrics(clock);
+        final FramePipelineProgress pipeline;
         volatile long generation;
         volatile TransportProgress progress;
         int cursorX, cursorY;
@@ -812,9 +1071,13 @@ public final class SessionService {
         long fallbackSequence;
         BusinessException error;
 
-        Events(long epoch) { this.epoch = epoch; }
+        Events(long epoch) {
+            this.epoch = epoch;
+            this.pipeline = new FramePipelineProgress(epoch, clock);
+        }
 
         @Override public SessionMetrics metrics() { return metrics; }
+        @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
 
         @Override public void onTcpConnected(EndpointFamily family) {
             ui.execute(() -> {
@@ -824,6 +1087,7 @@ public final class SessionService {
 
         @Override public void onNegotiated(AuthMode mode, boolean fast, boolean push) {
             appleServer = push;
+            pipeline.setServerPush(push);
             ui.execute(() -> {
                 if (current != this) return;
                 effectiveAuth = mode;
@@ -862,9 +1126,13 @@ public final class SessionService {
 
         @Override public void onFrameGeneration(long next) {
             generation = next;
+            long now = clock.getAsLong();
+            pipeline.recordGenerationChanged(next, now);
+            snapshotCoordinator.cancel();
+            recoveryController.onGenerationChanged(epoch, next, now);
             ui.execute(() -> {
                 if (current != this || generation != next || appliedGeneration == next) return;
-                waitingForFrame(FrameSyncState.WAITING_SEED);
+                waitingForFrame(FrameSyncState.WAITING_SEED, false);
                 notifyTransport(false);
             });
         }
@@ -878,6 +1146,7 @@ public final class SessionService {
         @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
                                                List<FrameRegion> regions, int[] pixels) {
             validatedFrame = true;
+            pipeline.recordValidatedFramePublished(gen, sequence, true, clock.getAsLong());
             Subscription target = output;
             if (current == this && target != null) target.enqueue(this, gen, sequence, w, h, regions, pixels);
         }
@@ -914,6 +1183,19 @@ public final class SessionService {
                 if (output != null) output.observer.onFrameRefreshState(next);
                 notifyTransport(false);
             });
+        }
+
+        @Override public void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) {
+            if (current != this) return;
+            recoveryController.onRefreshFlushed(epoch, reason, flushedAtNs, appleResubscribed);
+        }
+
+        @Override public void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) {
+            if (current != this) return;
+            long now = clock.getAsLong();
+            boolean reconnectAvail = !budget.running() || budget.canAttempt(now);
+            recoveryController.onRefreshTimedOut(epoch, reason, flushedAtNs,
+                    pipeline.snapshot(now), autoReconnect, reconnectAvail);
         }
 
         @Override public synchronized void onPointerMoved(int x, int y, int w, int h) {
