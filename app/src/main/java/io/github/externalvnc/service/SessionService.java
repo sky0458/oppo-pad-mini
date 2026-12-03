@@ -72,6 +72,7 @@ public final class SessionService {
         default void onFrameRefreshState(FrameRefreshState state) { }
         default void onTransportStatus(TransportStatus status) { }
         default void onRenderRecovery() { }
+        default void onLocalRedrawRequested(boolean rebindOutput) { }
     }
 
     /** Complete seed or immutable dirty regions from a validated generation. */
@@ -820,7 +821,7 @@ public final class SessionService {
         final Observer observer;
         final ArrayDeque<Frame> frames = new ArrayDeque<>(4);
         boolean scheduled;
-        long lastLog, generation = -1;
+        long lastLog, generation = -1, lastEnqueuedSequence;
         int storedPixels;
 
         Subscription(Observer observer) { this.observer = observer; }
@@ -828,6 +829,7 @@ public final class SessionService {
         synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
                                   List<FrameRegion> regions, int[] framebuffer) {
             if (output != this || current != origin || gen != origin.generation) return;
+            if (generation == gen && sequence <= lastEnqueuedSequence) return;
             boolean fullFrame = isFullScreenRegions(regions, w, h);
             if (suppressUntrustedDeltas && !fullFrame) return;
             int dirty = regions == null ? framebuffer.length
@@ -849,6 +851,7 @@ public final class SessionService {
                 storedPixels += dirty;
             }
             generation = gen;
+            lastEnqueuedSequence = sequence;
             Frame first = frames.peekFirst();
             origin.pipeline.recordFrameEnqueued(gen, sequence, frames.size(),
                     first == null ? 0L : first.queuedAt, now);

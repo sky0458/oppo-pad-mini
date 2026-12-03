@@ -1088,6 +1088,20 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         status(getString(R.string.session_local_recovery));
     }
 
+    @Override public void onLocalRedrawRequested(boolean rebindOutput) {
+        if (diagnosticMode || isDestroyed() || !sessions.attachedTo(this)) return;
+        activeOutput().frame.retryDrawing();
+        if (rebindOutput && presentation != null) {
+            int externalId = outputId();
+            if (externalId != PAD) {
+                refreshDisplays();
+                selectOutput(externalId);
+            }
+        }
+        activeOutput().redraw();
+        updateInputFocus();
+    }
+
     private void prepareImageRecovery() {
         image.rebuildOnNextSeed = true;
         lastDrawLogMs = 0;

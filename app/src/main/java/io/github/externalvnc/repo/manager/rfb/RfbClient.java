@@ -86,6 +86,7 @@ public final class RfbClient implements RemoteConnection {
     private final AtomicBoolean ready = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean backlogScheduled = new AtomicBoolean();
+    private final AtomicBoolean pendingLocalSnapshot = new AtomicBoolean();
     private static final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, task -> {
         Thread thread = new Thread(task, "rfb-timers");
         thread.setDaemon(true);
@@ -660,25 +661,70 @@ public final class RfbClient implements RemoteConnection {
         return ready.get() && requests.offer(reason, framebuffer.generation());
     }
 
-    private synchronized void resize(int w, int h) throws IOException {
-        long nextGeneration;
+    /**
+     * Publishes a thread-safe full-frame snapshot from the validated local framebuffer without
+     * sending a remote network request or blocking indefinitely behind slow reads (FR-05).
+     */
+    @Override public boolean requestLocalFrameSnapshot() {
+        if (!ready.get() || closing || closed.get()) return false;
+        boolean acquired;
         try {
-            nextGeneration = framebuffer.resize(w, h);
-        } catch (DecodeException error) {
-            throw protocolError(error.getMessage(), error);
+            acquired = framebuffer.tryLock(200);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         }
-        width = w;
-        height = h;
-        long now = System.nanoTime();
-        waitingForSeedSince = now;
-        pipeline.recordGenerationChanged(nextGeneration, now);
-        encodings.onResize(w, h);
-        encodings.onLayoutChanged(++layoutGeneration);
-        listener.onFrameGeneration(nextGeneration);
-        frameSize = new FrameSize(w, h);
-        cursorX = clampPointerX(w / 2);
-        cursorY = clampPointerY(h / 2);
-        listener.onPointerMoved(cursorX, cursorY, w, h);
+        if (acquired) {
+            try {
+                if (!ready.get() || closing || closed.get()) return false;
+                FramebufferState.FullSnapshot snap = framebuffer.snapshotFullLocked();
+                if (snap == null) return false;
+                pendingLocalSnapshot.set(false);
+                long now = System.nanoTime();
+                pipeline.recordValidatedFramePublished(snap.generation(), snap.sequence(), true, now);
+                listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC",
+                        "Local frame snapshot published gen=" + snap.generation()
+                                + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
+                listener.onValidatedFrame(snap.generation(), snap.sequence(),
+                        snap.width(), snap.height(), null, snap.pixels());
+                return true;
+            } finally {
+                framebuffer.unlock();
+            }
+        }
+        // Reader is actively decoding a message; coalesce into the next message boundary without blocking I/O.
+        if (!ready.get() || closing || closed.get()) return false;
+        pendingLocalSnapshot.set(true);
+        return true;
+    }
+
+    private void resize(int w, int h) throws IOException {
+        framebuffer.lock();
+        try {
+            long nextGeneration;
+            try {
+                nextGeneration = framebuffer.resize(w, h);
+            } catch (DecodeException error) {
+                throw protocolError(error.getMessage(), error);
+            }
+            pendingLocalSnapshot.set(false);
+            long now = System.nanoTime();
+            synchronized (this) {
+                width = w;
+                height = h;
+                frameSize = new FrameSize(w, h);
+                cursorX = clampPointerX(w / 2);
+                cursorY = clampPointerY(h / 2);
+            }
+            waitingForSeedSince = now;
+            pipeline.recordGenerationChanged(nextGeneration, now);
+            encodings.onResize(w, h);
+            encodings.onLayoutChanged(++layoutGeneration);
+            listener.onFrameGeneration(nextGeneration);
+            listener.onPointerMoved(cursorX, cursorY, w, h);
+        } finally {
+            framebuffer.unlock();
+        }
     }
 
     private static boolean equalDisplays(List<RemoteDisplay> old, List<RemoteDisplay> next) {
@@ -773,188 +819,194 @@ public final class RfbClient implements RemoteConnection {
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
-        int rawRects = 0, zlibRects = 0, zrleRects = 0, ardThousandsRects = 0, ardMvsRects = 0,
-                copyRects = 0, resizeRects = 0;
-        List<FrameRegion> patches = framebuffer.isComplete() && listener.usesFrameRegions()
-                ? new ArrayList<>() : null;
-        int[] initialBuffer = framebuffer.pixels();
-        int[] lastPixelBuffer = null;
-        long dirtyPixels = 0;
-        for (int i = 0; i < count; i++) {
-            int x = in.readUnsignedShort(), y = in.readUnsignedShort();
-            int w = in.readUnsignedShort(), h = in.readUnsignedShort();
-            int encoding = in.readInt();
-            if (encoding == EncodingId.DESKTOP_SIZE) { // DesktopSize: x/y must be zero
-                if (x != 0 || y != 0) throw protocolError("Invalid DesktopSize");
-                if (w != width || h != height) {
-                    resize(w, h);
-                    resizeRects++;
-                }
-                continue;
-            }
-            if (encoding == EncodingId.EXTENDED_DESKTOP_SIZE) { // ExtendedDesktopSize; x=reason, y=status
-                int screens = in.readUnsignedByte();
-                skip(in, 3);
-                if (screens > 16 || (screens == 0 && y == 0))
-                    throw protocolError("Invalid remote screen count");
-                List<RemoteDisplay> screenLayout = new ArrayList<>();
-                for (int screen = 0; screen < screens; screen++) {
-                    int id = in.readInt();
-                    int sx = in.readUnsignedShort(), sy = in.readUnsignedShort();
-                    int sw = in.readUnsignedShort(), sh = in.readUnsignedShort();
-                    int flags = in.readInt();
-                    if (screen == 0) primaryScreenId = id;
-                    if (sw > 0 && sh > 0)
-                        screenLayout.add(new RemoteDisplay(id & 0xffffffffL,
-                                sx, sy, sw, sh, screen == 0 || (flags & 1) != 0));
-                }
-                publishDisplays(screenLayout, false);
-                if (!extendedDesktopSize) {
-                    extendedDesktopSize = true;
-                    listener.onResizeCapabilityChanged(true);
-                }
-                listener.onDiagnostic(LogLevel.DEBUG, "ExtendedDesktopSize reply reason=" + x + " status=" + y
-                        + " size=" + w + "x" + h + " screens=" + screens);
-                if (y == 0 && (w != width || h != height)) {
-                    resize(w, h);
-                    resizeRects++;
-                }
-                continue;
-            }
-            if (appleServer && encoding == EncodingId.ARD_DISPLAY_INFO) {
-                if (readAppleDisplayInfo(in)) resizeRects++;
-                continue;
-            }
-            if (appleServer && encoding == EncodingId.ARD_DISPLAY_INFO_2) {
-                if (readAppleDisplayInfo2(in, w, h)) resizeRects++;
-                continue;
-            }
-            if (appleServer && encoding == EncodingId.ARD_CURSOR_POS) continue; // Cursor position is in the rectangle header.
-            if (appleServer && encoding == EncodingId.ARD_CURSOR_ALPHA) {
-                in.readInt(); // Cursor ID. The client already draws its local cursor.
-                int length = in.readInt();
-                if (length < 0 || length > 4 * 1024 * 1024) throw protocolError("Invalid Apple cursor length");
-                skip(in, length);
-                continue;
-            }
-            boolean registered = encodings.supports(encoding);
-            boolean allowed = encodingCapabilities != null
-                    ? encodingCapabilities.isAllowedEncoding(encoding)
-                    : encoding == EncodingId.RAW;
-            RectangleDecoder decoder = registered && allowed ? encodings.find(encoding) : null;
-            if (decoder == null) {
-                framebuffer.markTainted();
-                pipeline.recordFramebufferTainted();
-                metrics.decodeError(encoding);
-                DecodeException.Reason reason = registered
-                        ? DecodeException.Reason.UNADVERTISED_ENCODING
-                        : DecodeException.Reason.UNKNOWN_ENCODING;
-                String message = registered
-                        ? "Unadvertised framebuffer encoding " + encoding + " for mode " + encodingMode
-                        : "Unsupported framebuffer encoding " + encoding;
-                DecodeException rejection = new DecodeException(reason, encoding, message);
-                listener.onDiagnostic(LogLevel.WARN, "CODEC",
-                        reason + " id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
-                                + " rect=" + w + "x" + h + " mode=" + encodingMode
-                                + " advertised=" + (encodingCapabilities == null
-                                ? "[]" : encodingCapabilities.advertisedPixelEncodings()));
-                throw BusinessException.encodingFailure(encoding, reason.name(), rejection);
-            }
-            RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
-            DecodeResult result;
-            try {
-                result = decoder.decode(in, header, decodeContext);
-            } catch (DecodeException error) {
-                framebuffer.markTainted();
-                pipeline.recordFramebufferTainted();
-                metrics.decodeError(encoding);
-                listener.onDiagnostic(LogLevel.WARN, "CODEC",
-                        "Decode failed encoding=" + EncodingId.name(encoding)
-                                + " reason=" + error.reason() + " rect=" + w + "x" + h
-                                + " mode=" + encodingMode);
-                if (encoding == EncodingId.ARD_MVS) {
-                    listener.onDiagnostic(LogLevel.WARN, "MVS",
-                            "MVS decode failure reason=" + error.reason()
-                                    + " rect=" + w + "x" + h + " mode=" + encodingMode);
-                }
-                throw BusinessException.encodingFailure(encoding, error.reason().name(), error);
-            } catch (IOException error) {
-                framebuffer.markTainted();
-                pipeline.recordFramebufferTainted();
-                throw error;
-            }
-            metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
-                    result.rawReferenceBytes(), result.readNs(), result.decodeNs());
-            pipeline.recordObservedEncoding(EncodingId.name(encoding));
-            if (encoding == EncodingId.RAW) rawRects++;
-            else if (encoding == EncodingId.ZLIB) zlibRects++;
-            else if (encoding == EncodingId.ZRLE) zrleRects++;
-            else if (encoding == EncodingId.ARD_THOUSANDS) ardThousandsRects++;
-            else if (encoding == EncodingId.ARD_MVS) ardMvsRects++;
-            else if (encoding == EncodingId.COPY_RECT) copyRects++;
-
-            EncodingCapabilities before = encodingCapabilities;
-            if (before != null) {
-                EncodingCapabilities updated = before.withObserved(encoding);
-                if (updated != before) {
-                    encodingCapabilities = updated;
-                    if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
-                        listener.onDiagnostic(LogLevel.INFO, "MVS",
-                                "MVS first observed effect=" + result.effect());
+        framebuffer.lock();
+        try {
+            int rawRects = 0, zlibRects = 0, zrleRects = 0, ardThousandsRects = 0, ardMvsRects = 0,
+                    copyRects = 0, resizeRects = 0;
+            List<FrameRegion> patches = framebuffer.isComplete() && listener.usesFrameRegions()
+                    ? new ArrayList<>() : null;
+            int[] initialBuffer = framebuffer.pixels();
+            int[] lastPixelBuffer = null;
+            long dirtyPixels = 0;
+            for (int i = 0; i < count; i++) {
+                int x = in.readUnsignedShort(), y = in.readUnsignedShort();
+                int w = in.readUnsignedShort(), h = in.readUnsignedShort();
+                int encoding = in.readInt();
+                if (encoding == EncodingId.DESKTOP_SIZE) { // DesktopSize: x/y must be zero
+                    if (x != 0 || y != 0) throw protocolError("Invalid DesktopSize");
+                    if (w != width || h != height) {
+                        resize(w, h);
+                        resizeRects++;
                     }
-                    listener.onEncodingCapabilities(updated);
+                    continue;
                 }
-            }
+                if (encoding == EncodingId.EXTENDED_DESKTOP_SIZE) { // ExtendedDesktopSize; x=reason, y=status
+                    int screens = in.readUnsignedByte();
+                    skip(in, 3);
+                    if (screens > 16 || (screens == 0 && y == 0))
+                        throw protocolError("Invalid remote screen count");
+                    List<RemoteDisplay> screenLayout = new ArrayList<>();
+                    for (int screen = 0; screen < screens; screen++) {
+                        int id = in.readInt();
+                        int sx = in.readUnsignedShort(), sy = in.readUnsignedShort();
+                        int sw = in.readUnsignedShort(), sh = in.readUnsignedShort();
+                        int flags = in.readInt();
+                        if (screen == 0) primaryScreenId = id;
+                        if (sw > 0 && sh > 0)
+                            screenLayout.add(new RemoteDisplay(id & 0xffffffffL,
+                                    sx, sy, sw, sh, screen == 0 || (flags & 1) != 0));
+                    }
+                    publishDisplays(screenLayout, false);
+                    if (!extendedDesktopSize) {
+                        extendedDesktopSize = true;
+                        listener.onResizeCapabilityChanged(true);
+                    }
+                    listener.onDiagnostic(LogLevel.DEBUG, "ExtendedDesktopSize reply reason=" + x + " status=" + y
+                            + " size=" + w + "x" + h + " screens=" + screens);
+                    if (y == 0 && (w != width || h != height)) {
+                        resize(w, h);
+                        resizeRects++;
+                    }
+                    continue;
+                }
+                if (appleServer && encoding == EncodingId.ARD_DISPLAY_INFO) {
+                    if (readAppleDisplayInfo(in)) resizeRects++;
+                    continue;
+                }
+                if (appleServer && encoding == EncodingId.ARD_DISPLAY_INFO_2) {
+                    if (readAppleDisplayInfo2(in, w, h)) resizeRects++;
+                    continue;
+                }
+                if (appleServer && encoding == EncodingId.ARD_CURSOR_POS) continue; // Cursor position is in the rectangle header.
+                if (appleServer && encoding == EncodingId.ARD_CURSOR_ALPHA) {
+                    in.readInt(); // Cursor ID. The client already draws its local cursor.
+                    int length = in.readInt();
+                    if (length < 0 || length > 4 * 1024 * 1024) throw protocolError("Invalid Apple cursor length");
+                    skip(in, length);
+                    continue;
+                }
+                boolean registered = encodings.supports(encoding);
+                boolean allowed = encodingCapabilities != null
+                        ? encodingCapabilities.isAllowedEncoding(encoding)
+                        : encoding == EncodingId.RAW;
+                RectangleDecoder decoder = registered && allowed ? encodings.find(encoding) : null;
+                if (decoder == null) {
+                    framebuffer.markTainted();
+                    pipeline.recordFramebufferTainted();
+                    metrics.decodeError(encoding);
+                    DecodeException.Reason reason = registered
+                            ? DecodeException.Reason.UNADVERTISED_ENCODING
+                            : DecodeException.Reason.UNKNOWN_ENCODING;
+                    String message = registered
+                            ? "Unadvertised framebuffer encoding " + encoding + " for mode " + encodingMode
+                            : "Unsupported framebuffer encoding " + encoding;
+                    DecodeException rejection = new DecodeException(reason, encoding, message);
+                    listener.onDiagnostic(LogLevel.WARN, "CODEC",
+                            reason + " id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
+                                    + " rect=" + w + "x" + h + " mode=" + encodingMode
+                                    + " advertised=" + (encodingCapabilities == null
+                                    ? "[]" : encodingCapabilities.advertisedPixelEncodings()));
+                    throw BusinessException.encodingFailure(encoding, reason.name(), rejection);
+                }
+                RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
+                DecodeResult result;
+                try {
+                    result = decoder.decode(in, header, decodeContext);
+                } catch (DecodeException error) {
+                    framebuffer.markTainted();
+                    pipeline.recordFramebufferTainted();
+                    metrics.decodeError(encoding);
+                    listener.onDiagnostic(LogLevel.WARN, "CODEC",
+                            "Decode failed encoding=" + EncodingId.name(encoding)
+                                    + " reason=" + error.reason() + " rect=" + w + "x" + h
+                                    + " mode=" + encodingMode);
+                    if (encoding == EncodingId.ARD_MVS) {
+                        listener.onDiagnostic(LogLevel.WARN, "MVS",
+                                "MVS decode failure reason=" + error.reason()
+                                        + " rect=" + w + "x" + h + " mode=" + encodingMode);
+                    }
+                    throw BusinessException.encodingFailure(encoding, error.reason().name(), error);
+                } catch (IOException error) {
+                    framebuffer.markTainted();
+                    pipeline.recordFramebufferTainted();
+                    throw error;
+                }
+                metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
+                        result.rawReferenceBytes(), result.readNs(), result.decodeNs());
+                pipeline.recordObservedEncoding(EncodingId.name(encoding));
+                if (encoding == EncodingId.RAW) rawRects++;
+                else if (encoding == EncodingId.ZLIB) zlibRects++;
+                else if (encoding == EncodingId.ZRLE) zrleRects++;
+                else if (encoding == EncodingId.ARD_THOUSANDS) ardThousandsRects++;
+                else if (encoding == EncodingId.ARD_MVS) ardMvsRects++;
+                else if (encoding == EncodingId.COPY_RECT) copyRects++;
 
-            if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
-                pipeline.recordMvsStateUpdate(System.nanoTime());
-            } else if (result.updatesPixels()) {
-                pipeline.recordValidPixelDecoded(System.nanoTime(), true, encoding == EncodingId.ARD_MVS);
-                int[] currentPixels = framebuffer.pixels();
-                if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
-                lastPixelBuffer = currentPixels;
-                dirtyPixels += result.pixelCount();
-                if (patches != null) {
-                    List<DecodeResult.DirtyRect> dirtyRects = result.dirtyRects();
-                    if (initialBuffer != currentPixels || dirtyRects.isEmpty()
-                            || patches.size() + dirtyRects.size() > 128
-                            || dirtyPixels > currentPixels.length) {
-                        patches = null;
-                    } else {
-                        for (DecodeResult.DirtyRect dirty : dirtyRects) {
-                            patches.add(framebuffer.snapshotRegion(
-                                    dirty.x(), dirty.y(), dirty.width(), dirty.height()));
+                EncodingCapabilities before = encodingCapabilities;
+                if (before != null) {
+                    EncodingCapabilities updated = before.withObserved(encoding);
+                    if (updated != before) {
+                        encodingCapabilities = updated;
+                        if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
+                            listener.onDiagnostic(LogLevel.INFO, "MVS",
+                                    "MVS first observed effect=" + result.effect());
+                        }
+                        listener.onEncodingCapabilities(updated);
+                    }
+                }
+
+                if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
+                    pipeline.recordMvsStateUpdate(System.nanoTime());
+                } else if (result.updatesPixels()) {
+                    pipeline.recordValidPixelDecoded(System.nanoTime(), true, encoding == EncodingId.ARD_MVS);
+                    int[] currentPixels = framebuffer.pixels();
+                    if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
+                    lastPixelBuffer = currentPixels;
+                    dirtyPixels += result.pixelCount();
+                    if (patches != null) {
+                        List<DecodeResult.DirtyRect> dirtyRects = result.dirtyRects();
+                        if (initialBuffer != currentPixels || dirtyRects.isEmpty()
+                                || patches.size() + dirtyRects.size() > 128
+                                || dirtyPixels > currentPixels.length) {
+                            patches = null;
+                        } else {
+                            for (DecodeResult.DirtyRect dirty : dirtyRects) {
+                                patches.add(framebuffer.snapshotRegion(
+                                        dirty.x(), dirty.y(), dirty.width(), dirty.height()));
+                            }
                         }
                     }
                 }
             }
+            int[] currentPixels = framebuffer.pixels();
+            boolean hasPixels = lastPixelBuffer == currentPixels;
+            long now = System.nanoTime();
+            long elapsed = now - decodeStart;
+            if (hasPixels) {
+                lastPixel = now;
+                metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / currentPixels.length));
+            }
+            listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
+                    TimeUnit.NANOSECONDS.toMillis(elapsed), count);
+            framebufferUpdates++;
+            if (framebufferUpdates <= 8 || framebufferUpdates % 60 == 0 || resizeRects > 0)
+                listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + framebufferUpdates + " rects=" + count
+                        + " raw=" + rawRects + " zlib=" + zlibRects + " zrle=" + zrleRects
+                        + " ard1002=" + ardThousandsRects + " ard1011=" + ardMvsRects + " copy=" + copyRects
+                        + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
+            boolean snapshotRequested = pendingLocalSnapshot.getAndSet(false);
+            if ((hasPixels || snapshotRequested) && framebuffer.isComplete()) {
+                waitingForSeedSince = 0;
+                if (hasPixels) setRefreshState(FrameRefreshState.CURRENT);
+                if (initialBuffer != currentPixels || snapshotRequested) patches = null;
+                long seq = framebuffer.nextSequence();
+                pipeline.recordValidatedFramePublished(framebuffer.generation(), seq, true, now);
+                listener.onValidatedFrame(framebuffer.generation(), seq,
+                        width, height, patches, currentPixels);
+            }
+            return resizeRects > 0;
+        } finally {
+            framebuffer.unlock();
         }
-        int[] currentPixels = framebuffer.pixels();
-        boolean hasPixels = lastPixelBuffer == currentPixels;
-        long now = System.nanoTime();
-        long elapsed = now - decodeStart;
-        if (hasPixels) {
-            lastPixel = now;
-            metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / currentPixels.length));
-        }
-        listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
-                TimeUnit.NANOSECONDS.toMillis(elapsed), count);
-        framebufferUpdates++;
-        if (framebufferUpdates <= 8 || framebufferUpdates % 60 == 0 || resizeRects > 0)
-            listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + framebufferUpdates + " rects=" + count
-                    + " raw=" + rawRects + " zlib=" + zlibRects + " zrle=" + zrleRects
-                    + " ard1002=" + ardThousandsRects + " ard1011=" + ardMvsRects + " copy=" + copyRects
-                    + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
-        if (hasPixels && framebuffer.isComplete()) {
-            waitingForSeedSince = 0;
-            setRefreshState(FrameRefreshState.CURRENT);
-            if (initialBuffer != currentPixels) patches = null;
-            long seq = framebuffer.nextSequence();
-            pipeline.recordValidatedFramePublished(framebuffer.generation(), seq, true, now);
-            listener.onValidatedFrame(framebuffer.generation(), seq,
-                    width, height, patches, currentPixels);
-        }
-        return resizeRects > 0;
     }
 
     private static BusinessException protocolError(String message) {
