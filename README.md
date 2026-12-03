@@ -92,22 +92,23 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 | 编码策略 | 说明与默认行为 |
 | --- | --- |
-| 自动（推荐，默认） | 在真实 macOS 实机兼容性尚未完成前，默认等价于「兼容模式」（Zlib / CopyRect / Raw），确保与 v0.12.0 行为一致。 |
+| 自动（推荐，默认） | 在真实 macOS 实机兼容性与弱网验收完成前，默认等价于「兼容模式」（Zlib / CopyRect / Raw），确保与 v0.12.0 行为一致；不会默认启用 MVS。 |
 | 兼容模式 | 仅通告 Zlib、CopyRect、Raw（及必要伪编码），禁用新增像素编码，便于对比与排障。 |
 | ZRLE 优先 | 优先通告标准 RFC 6143 ZRLE（16），适用于代码、终端、文本及标准 VNC 服务端；服务端不支持时可回退到 Zlib/Raw。 |
 | Apple Thousands 优先（实验性） | 仅在识别为 Apple 屏幕共享（`RFB 003.889`）时优先通告 ARD Thousands（1002，RGB555 + Zlib）及 ZRLE，对标准 VNC 不发送 Apple 私有编码 ID。 |
+| Apple 自适应画质（MVS，实验性） | 仅在识别为 Apple 屏幕共享（`RFB 003.889`）时优先通告 ARD MVS（1011，有损 8×8 DCT 增量与缓存编码），依次附带 `1002 > 16 > 6 > 1 > 0`；对标准 VNC 自动回退为 ZRLE 优先且绝不通告 `1011/1002`。是否被真实 macOS 选用取决于实机协议协商结果。 |
 
-- 会话内切换编码策略会保存偏好并提示「下次连接生效」，可点击「立即重连以应用编码策略」显式重建连接，不自动中断当前会话。
-- 客户端声明某种编码不代表服务端实际选用。会话侧栏单独展示「实际观测编码」（尚未收到像素矩形时显示「暂未观测」）。
-- 收到 ARD Thousands（1002）时，侧栏在保留基础协商 `PixelFormat` 的同时明确标注「RGB555（ARD Thousands）」，与 16 bpp RGB565、32 bpp RGB888 区分展示。
-- 若启用 ZRLE 或 ARD Thousands 后发生归因于实验编码（1002/16）或未知/未声明编码的协议解码错误，客户端会在当前逻辑会话内按编码归因分级降级（`1002 → ZRLE/兼容`、`16 → 兼容`，每级最多 1 次，共享重连预算），不改写用户已保存的偏好。关闭「自动重连」时不会自动重连，而是记录降级档位供手动点击「立即重连」使用；认证失败、基础编码异常与弱网超时不触发编码降级。
-- 侧栏可展开「编码详情与诊断」，查看总压缩比（不含 CopyRect）、解码 P95、各编码矩形数/字节占比/压缩比/解码耗时，以及 RFB 应用层累计收发量与平均/峰值带宽（非整机系统流量）。
+- 会话内切换编码策略会保存偏好并提示「下次连接生效」，可点击「立即重连以应用编码策略」显式重建连接，不自动中断当前会话；若此后发生自动重连或手动重连，新的编码偏好会统一在下次建连生效。
+- 客户端声明某种编码不代表服务端实际选用。会话侧栏单独展示「实际观测编码」（尚未收到像素矩形时显示「暂未观测」）；仅当服务端实际发来 `1011` 矩形时才显示 `ARD MVS (1011)`。
+- 收到 ARD Thousands（1002）时，侧栏在保留基础协商 `PixelFormat` 的同时明确标注「RGB555（ARD Thousands）」。收到 ARD MVS（1011）时，侧栏展示 `ARD MVS (1011)` 解码 P95 与本地渲染缓存命中率，折叠诊断区进一步展示阶段状态、量化代次、Full/Partial/Quant 计数、解码/变更/DCT 块数、协议缓存引用与槽位、本地渲染缓存命中/未命中、无效缓存/基线缺失计数及估算内存。
+- 若启用 MVS / ARD Thousands / ZRLE 后发生归因于实验编码（`1011/1002/16`）或未知/未声明编码的协议解码错误，客户端会在当前逻辑会话内按编码归因分级/跳级降级（`1011 → ARD Thousands 优先`、`1002 → ZRLE 优先`、`16 → 兼容模式`，每级最多 1 次，共享重连预算），不改写用户已保存的偏好。关闭「自动重连」时不会自动重连，而是记录降级档位供手动点击「立即重连」使用；认证失败、基础编码异常与弱网超时不触发编码降级。
+- 侧栏可展开「编码详情与诊断」，查看无损编码总压缩比（排除 CopyRect 与有损有状态 MVS）、解码 P95、各编码矩形数/字节占比/解码耗时，以及 RFB 应用层累计收发量与平均/峰值带宽（非整机系统流量）。
 
 普通 VNC 使用增量请求，帧率目标控制请求频率。macOS 使用主动推送时，帧率目标控制本地绘制，推送频率由服务端决定。静止画面可以维持 0 FPS。会话控制分别显示接收、应用、绘制 FPS，以及实际传输量、远端尺寸和色深。远端分辨率调整需要服务端声明 `ExtendedDesktopSize`。使用 macOS 内置屏幕共享时，可在 Mac 系统设置调整分辨率。 [Apple 更新协议参考](https://github.com/peetinc/noVNC-ARD/blob/d699293635083c9e0c30c8f9480993865653772a/ard/ard-patch.js#L951)
 
 会话失去网络进展时，可点「刷新画面」发起完整刷新。静止桌面按需等待增量更新。有交互或同步异常时，客户端会检查协议和 Socket 进展，再决定是否探测或恢复。已登录的会话遇到可恢复故障时默认重连，最多 6 次、120 秒。重连期间保留已有窗口，旧画面会标记为过期，键鼠在完整新画面应用后恢复。会话控制可立即重连，也可取消并返回主页。首次连接失败和凭据失效会提示处理。
 
-会话侧栏可展开详细诊断。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查卡帧或重连时可临时切到 DEBUG，查看编码协商、实际观测编码、降级原因、帧同步、质量调档、健康检测和输入队列。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
+会话侧栏可展开详细诊断。「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查卡帧或重连时可临时切到 DEBUG，查看 MVS 协商/基线/量化/布局变更、编码观测、降级原因、帧同步、质量调档、健康检测和输入队列。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
 
 ## 构建与验证
 
@@ -117,11 +118,12 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands）、像素格式与 CPIXEL、编码策略与降级、坐标换算、触摸、日志、认证和 IPv6 优先拨号。回环 RFB 服务端验证多编码协商、混合矩形帧、分包 TCP、resize、解码失败自动降级、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、编码诊断侧栏、输出切换和 Activity 重建。
+开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 全部核心组件与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、像素格式与 CPIXEL、编码策略与跳级降级、坐标换算、触摸、日志、认证和 IPv6 优先拨号。回环 RFB 服务端验证 MVS 量化/Full/Partial/All-Skip、混合编码帧、分包 TCP、resize 与 `DisplayInfo2` 同尺寸切屏、解码失败自动降级、250 帧 MVS 稳定压测、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移、连接管理、MVS 诊断侧栏、输出切换和 Activity 重建。
 
-- 编码架构与协议设计： [v0.13.0 编码架构设计](docs/v0.13.0-encoding-design.md)
-- 回环回归与多分辨率编码基准： [v0.13.0 编码基准报告](docs/v0.13.0-benchmark.md)
-- 自动化覆盖与实机验收清单： [v0.13.0 验证报告](docs/v0.13.0-validation.md) · [v0.12.0 验证报告](docs/v0.12.0-validation.md)
+- MVS 架构与协议文档： [v0.14.0 MVS 架构设计](docs/v0.14.0-mvs-design.md) · [v0.14.0 MVS 协议规范与握手差异分析](docs/v0.14.0-mvs-protocol.md)
+- 性能基准与验证报告： [v0.14.0 基准报告](docs/v0.14.0-benchmark.md) · [v0.14.0 验证报告](docs/v0.14.0-validation.md)
+- 统一实机验收方案（v0.12.0–v0.14.0）： [v0.14.0 实机验收指南](docs/v0.14.0-device-acceptance.md)
+- 历史版本文档： [v0.13.0 编码架构设计](docs/v0.13.0-encoding-design.md) · [v0.13.0 编码基准报告](docs/v0.13.0-benchmark.md) · [v0.13.0 验证报告](docs/v0.13.0-validation.md) · [v0.12.0 验证报告](docs/v0.12.0-validation.md)
 
 ### 测试包与覆盖安装
 
@@ -149,16 +151,16 @@ base64 < "$EXTERNALVNC_TEST_KEYSTORE" | tr -d '\r\n' | \
 
 ## 代码与后续阶段
 
-连接管理使用 Material 3。`ConnectionsActivity` 管理配置和设置，`ViewerActivity` 承载会话与输入。`ProfileService` 管理配置，`SessionService` 在开始连接时读取参数并维护运行状态。`domain/` 负责输入权限、编码降级状态及配置规则。RFB Socket、认证、像素解码器（`codec/`）和编码策略（`quality/`）实现在 `repo/manager/rfb/`，配置及凭据实现在 `repo/database/`。覆盖安装沿用现有启动入口和无障碍组件标识。 [AGENTS.md](AGENTS.md)
+连接管理使用 Material 3。`ConnectionsActivity` 管理配置和设置，`ViewerActivity` 承载会话与输入。`ProfileService` 管理配置，`SessionService` 在开始连接时读取参数并维护运行状态。`domain/` 负责输入权限、编码降级状态及配置规则。RFB Socket、认证、像素解码器（`codec/`，含 `codec/ard/mvs/`）和编码策略（`quality/`）实现在 `repo/manager/rfb/`，配置及凭据实现在 `repo/database/`。覆盖安装沿用现有启动入口和无障碍组件标识。 [AGENTS.md](AGENTS.md)
 
-当前支持局域网和 Tailscale 跨网连接、Pad 显示及可选外屏。当前协议实现支持 RFB 3.3、3.7、3.8 和部分 Apple 扩展，像素编码支持 Raw（0）、CopyRect（1）、Zlib（6）、ZRLE（16）和实验性 Apple ARD Thousands（1002）。真实 macOS Screen Sharing 对 ZRLE 与 ARD Thousands 的实际选用情况需通过实机验收确认。后续阶段包括 ARD MVS（1011）、动态画质/编码切换、实机弱网流畅度优化及 ColorOS 外设快捷键覆盖。TLS、VeNCrypt、Apple 认证类型 33/35/36，以及 Tight、ARD Gray16/Halftone、H.264 编码仍待实现。
+当前支持局域网和 Tailscale 跨网连接、Pad 显示及可选外屏。当前协议实现支持 RFB 3.3、3.7、3.8 和部分 Apple 扩展，像素编码支持 Raw（0）、CopyRect（1）、Zlib（6）、ZRLE（16）、实验性 Apple ARD Thousands（1002）及实验性 Apple ARD MVS（1011）。真实 macOS Screen Sharing 对 ZRLE、ARD Thousands 与 ARD MVS 的实际选用情况及协议握手前置条件需通过实机验收确认（详见 [v0.14.0 MVS 协议规范](docs/v0.14.0-mvs-protocol.md)）。后续阶段包括实机弱网与 macOS 统一验收、会话内动态画质/编码评估及 ColorOS 外设快捷键覆盖。TLS、VeNCrypt、Apple 认证类型 33/35/36，以及 Tight、ARD Gray16/Halftone、H.264/HEVC 编码仍待实现。
 
 ## 开源依据与许可证
 
 - 标准 RFB 报文、ZRLE（§7.7.6）与 Apple DH 扩展。 [RFC 6143](https://www.rfc-editor.org/rfc/rfc6143) · [RFB 扩展规范](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst)
 - 会话、画面与输入职责划分。 [AVNC 架构说明](https://github.com/gujjwal00/avnc/blob/1e209d630d106d1901f6d8bec671da6c41c2f18a/app/src/main/java/com/gaurav/avnc/Architecture.kt)
 - Android Material 3 组件，采用 Apache-2.0 许可证。 [Material Components for Android](https://github.com/material-components/material-components-android)
-- Android 多屏窗口、移动端输入和 Apple 显示器/ARD Thousands（1002）扩展。 [Presentation](https://developer.android.com/reference/android/app/Presentation) · [DroidVM](https://github.com/Droid-VM/DroidVM) · [noVNC-ARD (`d699293`)](https://github.com/peetinc/noVNC-ARD/tree/d699293635083c9e0c30c8f9480993865653772a)
+- Android 多屏窗口、移动端输入和 Apple 显示器 / ARD Thousands（1002）/ ARD MVS（1011）扩展。 [Presentation](https://developer.android.com/reference/android/app/Presentation) · [DroidVM](https://github.com/Droid-VM/DroidVM) · [noVNC-ARD (`d699293`)](https://github.com/peetinc/noVNC-ARD/tree/d699293635083c9e0c30c8f9480993865653772a)
 - 跨网连接参考 CrossDesk 和 MiniRTC 对连接建立、直连优先与中继回退的处理。Pad 端通过 Android VPN 使用独立安装的 Tailscale。 [CrossDesk](https://github.com/kunkundi/crossdesk/tree/57208a4504188303925b49df5c755a87143f752b) · [MiniRTC](https://github.com/kunkundi/minirtc/tree/3eff9f0f73) · [Tailscale](https://github.com/tailscale/tailscale)
 
-本仓库整体采用 MIT 许可证（[LICENSE](LICENSE)）；其中依据 `noVNC-ARD`（`d699293635083c9e0c30c8f9480993865653772a`）实现的 `ArdThousandsDecoder.java` 作为 MPL 2.0 覆盖文件保留 MPL 2.0 声明与源码分发义务，其余独立代码（含按 RFC 6143 独立实现的 `ZrleDecoder.java`）沿用 MIT 许可证。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)。
+本仓库整体采用 MIT 许可证（[LICENSE](LICENSE)）；其中依据 `noVNC-ARD`（`d699293635083c9e0c30c8f9480993865653772a`）实现的 `ArdThousandsDecoder.java`、`codec/ard/mvs/` 下的 MVS 生产代码及对应测试向量文件作为 MPL 2.0 覆盖文件保留 MPL 2.0 Exhibit A 声明与源码分发义务，其余独立代码（含按 RFC 6143 独立实现的 `ZrleDecoder.java`）沿用 MIT 许可证。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)。
