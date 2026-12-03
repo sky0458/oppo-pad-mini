@@ -294,6 +294,12 @@ public final class SessionService {
                     + " reason=" + encodingFallback.lastReason()
                     + " count=" + encodingFallback.fallbackCount()
                     + " autoReconnect=" + autoReconnect);
+            if (encodingFallback.failedEncodings().contains(EncodingCapabilities.ENCODING_ARD_MVS)
+                    || encodingFallback.configuredMode() == EncodingMode.ARD_MVS_PREFERRED) {
+                diagnostic(LogLevel.INFO, "MVS", "MVS fallback effective=" + encodingFallback.effectiveMode()
+                        + " reason=" + encodingFallback.lastReason()
+                        + " count=" + encodingFallback.fallbackCount());
+            }
         }
         if (!authenticated || (!encodingFallbackTriggered && error != null && !retryable(error.code()))) {
             fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);

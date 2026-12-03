@@ -111,4 +111,39 @@ public class SessionMetricsTest {
         assertNull(expired.activeEncodingName());
         assertEquals(300_000L, expired.totalRfbRxBytes());
     }
+
+    @Test public void mvsMetricsTrackedSeparatelyAndExcludedFromLosslessRatio() {
+        AtomicLong clock = new AtomicLong();
+        SessionMetrics metrics = new SessionMetrics(clock::get);
+
+        // Record MVS rectangles (lossy stateful: rawReferenceBytes=0) alongside Zlib (lossless)
+        metrics.decodedRectangle(EncodingCapabilities.ENCODING_ARD_MVS, 0, 133, 0, 100_000L, 1_000_000L);
+        metrics.decodedRectangle(EncodingCapabilities.ENCODING_ARD_MVS, 64_000, 3_200, 0, 500_000L, 6_000_000L);
+        metrics.decodedRectangle(EncodingCapabilities.ENCODING_ZLIB, 1_000, 500, 2_000, 200_000L, 2_000_000L);
+        metrics.updateMvsStats(new MvsStats(
+                "READY", 3_333L, 1L, 1L, 3L, 400L, 120L, 40L,
+                80L, 60L, 20L, 0L, 0L, 40, 1, 2, 12_000_000L, -1L, -1L));
+
+        EncodingStatistics stats = metrics.encodingSnapshot(false);
+        assertTrue(stats.observedArdMvs());
+        assertFalse(stats.observedArdThousands());
+        // Overall lossless ratio must reflect ONLY Zlib (2000/500 = 4:1), excluding MVS!
+        assertEquals(4.0, stats.overallCompressionRatio(), 0.0001);
+
+        EncodingStatistics.Entry mvsEntry = stats.entries().stream()
+                .filter(e -> e.encodingId() == EncodingCapabilities.ENCODING_ARD_MVS)
+                .findFirst().orElseThrow();
+        assertEquals("ARD MVS", mvsEntry.name());
+        assertEquals(2L, mvsEntry.rectangleCount());
+        assertEquals(3_333L, mvsEntry.payloadBytes());
+        assertFalse(mvsEntry.comparableCompression());
+        assertTrue(Double.isNaN(mvsEntry.compressionRatio()));
+
+        MvsStats mvs = stats.mvs();
+        assertNotNull(mvs);
+        assertTrue(mvs.hasActivity());
+        assertEquals(0.75, mvs.renderCacheHitRate(), 0.0001);
+        assertTrue(mvs.decodeP50Ms() >= 1);
+        assertTrue(mvs.decodeP95Ms() >= mvs.decodeP50Ms());
+    }
 }

@@ -1204,6 +1204,16 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 || (encStats != null && encStats.observedArdThousands())) {
             text.append('\n').append(getText(R.string.encoding_sidebar_ard_rgb555));
         }
+        if ((caps != null && caps.observedArdMvs())
+                || (encStats != null && encStats.observedArdMvs())) {
+            io.github.externalvnc.common.MvsStats mvs = encStats == null ? null : encStats.mvs();
+            long mvsP95 = mvs != null ? mvs.decodeP95Ms() : -1;
+            String hitRate = mvs == null || Double.isNaN(mvs.renderCacheHitRate())
+                    ? getString(R.string.quality_unknown)
+                    : getString(R.string.encoding_percent_value, mvs.renderCacheHitRate() * 100.0);
+            text.append('\n').append(getString(R.string.encoding_sidebar_ard_mvs,
+                    latency(mvsP95), hitRate));
+        }
         if (configured.fastColor() != info.fastColor()) text.append('\n').append(getText(R.string.quality_color_pending));
         if (caps != null && configuredEncoding != caps.configuredMode())
             text.append('\n').append(getText(R.string.encoding_pending));
@@ -1268,6 +1278,22 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                                     entry.rectangleCount(),
                                     entryRatio));
                         }
+                    }
+                    io.github.externalvnc.common.MvsStats mvs = encStats.mvs();
+                    if (mvs != null && mvs.hasActivity()) {
+                        String hitRate = Double.isNaN(mvs.renderCacheHitRate())
+                                ? getString(R.string.quality_unknown)
+                                : getString(R.string.encoding_percent_value, mvs.renderCacheHitRate() * 100.0);
+                        diag.append("\n\n").append(getString(R.string.encoding_diag_mvs_header));
+                        diag.append('\n').append(getString(R.string.encoding_diag_mvs_body,
+                                mvs.phase(), mvs.quantGeneration(), mvs.baselineSlabCount(),
+                                mvs.fullUpdates(), mvs.partialUpdates(), mvs.quantUpdates(),
+                                mvs.decodedTiles(), mvs.changedTiles(), mvs.dctTiles(),
+                                mvs.cacheRefs(), mvs.populatedCacheSlots(), hitRate,
+                                mvs.renderCacheHits(), mvs.renderCacheMisses(),
+                                mvs.invalidCacheRefs(), mvs.baselineMissing(),
+                                formatBytes(mvs.estimatedMemoryBytes()),
+                                latency(mvs.decodeP50Ms()), latency(mvs.decodeP95Ms())));
                     }
                 }
             }

@@ -20,6 +20,7 @@ public final class SessionMetrics {
             EncodingCapabilities.ENCODING_ZLIB,
             EncodingCapabilities.ENCODING_ZRLE,
             EncodingCapabilities.ENCODING_ARD_THOUSANDS,
+            EncodingCapabilities.ENCODING_ARD_MVS,
             Integer.MIN_VALUE // OTHER
     };
     private static final int SLOT_OTHER = TRACKED_ENCODINGS.length - 1;
@@ -119,6 +120,7 @@ public final class SessionMetrics {
     private long totalRfbRxBytes, totalRfbTxBytes;
     private float peakRxMbps = -1f;
     private int encodingFallbackCount;
+    private MvsStats mvsStats;
 
     public SessionMetrics(LongSupplier clock) {
         this.clock = clock;
@@ -195,6 +197,10 @@ public final class SessionMetrics {
         encodingFallbackCount = Math.max(0, count);
     }
 
+    public synchronized void updateMvsStats(MvsStats stats) {
+        mvsStats = stats;
+    }
+
     public synchronized void applied(long durationNs) {
         Bucket bucket = current();
         bucket.applied++;
@@ -266,6 +272,7 @@ public final class SessionMetrics {
             sumPixels += slot.pixels;
             sumDecodeNs += slot.decodeNs;
             if (TRACKED_ENCODINGS[i] != EncodingCapabilities.ENCODING_COPY_RECT
+                    && TRACKED_ENCODINGS[i] != EncodingCapabilities.ENCODING_ARD_MVS
                     && slot.rawReferenceBytes > 0 && slot.payloadBytes > 0) {
                 comparableRaw += slot.rawReferenceBytes;
                 comparablePayload += slot.payloadBytes;
@@ -281,6 +288,8 @@ public final class SessionMetrics {
         long activePixels = -1;
         long activePayload = -1;
         boolean observedArdThousands = false;
+        boolean observedArdMvs = false;
+        long mvsP50 = -1, mvsP95 = -1;
 
         for (int i = 0; i < TRACKED_ENCODINGS.length; i++) {
             EncodingSlot slot = total.encodings[i];
@@ -290,14 +299,19 @@ public final class SessionMetrics {
             double byteShare = sumPayload > 0 ? (double) slot.payloadBytes / sumPayload : 0.0;
             double pixelShare = sumPixels > 0 ? (double) slot.pixels / sumPixels : 0.0;
             double decodeShare = sumDecodeNs > 0 ? (double) slot.decodeNs / sumDecodeNs : 0.0;
+            long slotP50 = percentile(slot.decodeHistogram, 50, 1);
+            long slotP95 = percentile(slot.decodeHistogram, 95, 1);
             entries.add(new EncodingStatistics.Entry(
                     id, name, slot.rects, slot.pixels, slot.payloadBytes, slot.rawReferenceBytes,
-                    slot.readNs, slot.decodeNs,
-                    percentile(slot.decodeHistogram, 50, 1),
-                    percentile(slot.decodeHistogram, 95, 1),
+                    slot.readNs, slot.decodeNs, slotP50, slotP95,
                     slot.errors, byteShare, pixelShare, decodeShare));
             if (id == EncodingCapabilities.ENCODING_ARD_THOUSANDS && slot.rects > 0) {
                 observedArdThousands = true;
+            }
+            if (id == EncodingCapabilities.ENCODING_ARD_MVS && slot.rects > 0) {
+                observedArdMvs = true;
+                mvsP50 = slotP50;
+                mvsP95 = slotP95;
             }
             if (slot.rects > 0 && (slot.pixels > activePixels
                     || (slot.pixels == activePixels && slot.payloadBytes > activePayload))) {
@@ -316,12 +330,14 @@ public final class SessionMetrics {
                 ? 1.0 - (double) comparablePayload / comparableRaw : Double.NaN;
         float averageRxMbps = elapsed >= WINDOW_NS ? totalRfbRxBytes * 8000f / elapsed : -1f;
         float effectivePeak = peakRxMbps >= 0 ? peakRxMbps : averageRxMbps;
+        MvsStats enrichedMvs = mvsStats == null ? null : mvsStats.withDecodeLatency(mvsP50, mvsP95);
 
-        return new EncodingStatistics(entries, activeId, activeName, observedArdThousands,
+        return new EncodingStatistics(entries, activeId, activeName, observedArdThousands, observedArdMvs,
                 overallRatio, overallSavings,
                 percentile(combinedDecodeHist, 50, 1),
                 percentile(combinedDecodeHist, 95, 1),
-                totalRfbRxBytes, totalRfbTxBytes, averageRxMbps, effectivePeak, encodingFallbackCount);
+                totalRfbRxBytes, totalRfbTxBytes, averageRxMbps, effectivePeak, encodingFallbackCount,
+                enrichedMvs);
     }
 
     private Bucket aggregate(boolean latestWindow, long interval) {
@@ -353,6 +369,7 @@ public final class SessionMetrics {
             case EncodingCapabilities.ENCODING_ZLIB -> 2;
             case EncodingCapabilities.ENCODING_ZRLE -> 3;
             case EncodingCapabilities.ENCODING_ARD_THOUSANDS -> 4;
+            case EncodingCapabilities.ENCODING_ARD_MVS -> 5;
             default -> SLOT_OTHER;
         };
     }

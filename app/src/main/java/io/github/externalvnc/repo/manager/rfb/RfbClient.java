@@ -10,6 +10,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EndpointFamily;
+import io.github.externalvnc.common.MvsStats;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.ConnectionHealth;
@@ -30,6 +31,8 @@ import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
 import io.github.externalvnc.repo.manager.rfb.codec.ZlibDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.ZrleDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.ard.ArdThousandsDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsDecoderState;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingNegotiator;
 
 import io.github.externalvnc.repo.RemoteConnection;
@@ -366,7 +369,37 @@ public final class RfbClient implements RemoteConnection {
         encodings.register(new ZrleDecoder());
         if (appleServer) {
             encodings.register(new ArdThousandsDecoder());
-            encodings.register(new io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder());
+            encodings.register(new ArdMvsDecoder(new ArdMvsDecoder.Listener() {
+                @Override public void onQuantizationUpdated(int generation) {
+                    listener.onDiagnostic(LogLevel.DEBUG, "MVS", "MVS quantization updated gen=" + generation);
+                }
+
+                @Override public void onBaselineEstablished(int x, int y, int w, int h, int slabs) {
+                    listener.onDiagnostic(LogLevel.INFO, "MVS",
+                            "MVS baseline established rect=" + x + "," + y + " " + w + "x" + h
+                                    + " slabs=" + slabs);
+                }
+
+                @Override public void onLayoutInvalidated(String trigger, int w, int h, int layoutGen) {
+                    listener.onDiagnostic(LogLevel.DEBUG, "MVS",
+                            "MVS layout changed trigger=" + trigger + " size=" + w + "x" + h
+                                    + " layoutGen=" + layoutGen);
+                }
+
+                @Override public void onStateUpdated(MvsDecoderState.Snapshot snap) {
+                    metrics.updateMvsStats(new MvsStats(
+                            snap.phase().name(), snap.rxBytes(), snap.quantUpdates(), snap.fullUpdates(),
+                            snap.partialUpdates(), snap.decodedTiles(), snap.changedTiles(),
+                            snap.dctTiles(), snap.cacheRefs(), snap.renderCacheHits(),
+                            snap.renderCacheMisses(), snap.invalidCacheRefs(), snap.baselineMissing(),
+                            snap.populatedCacheSlots(), snap.baselineSlabCount(), snap.quantGeneration(),
+                            snap.estimatedMemoryBytes(), -1L, -1L));
+                }
+
+                @Override public void onReleased() {
+                    listener.onDiagnostic(LogLevel.DEBUG, "MVS", "MVS state released");
+                }
+            }));
         }
     }
 
@@ -417,6 +450,11 @@ public final class RfbClient implements RemoteConnection {
                         + " effective=" + encodingCapabilities.effectiveMode()
                         + " advertised=" + encodingCapabilities.advertised()
                         + " baseFormat=" + encodingCapabilities.basePixelFormat());
+        if (encodingCapabilities.advertisedPixelEncodings().contains(EncodingId.ARD_MVS)) {
+            listener.onDiagnostic(LogLevel.INFO, "MVS",
+                    "MVS negotiated configured=" + encodingCapabilities.configuredMode()
+                            + " effective=" + encodingCapabilities.effectiveMode());
+        }
     }
 
     private FrameSize requestUpdate(boolean incremental) throws IOException {
@@ -805,6 +843,11 @@ public final class RfbClient implements RemoteConnection {
                         "Decode failed encoding=" + EncodingId.name(encoding)
                                 + " reason=" + error.reason() + " rect=" + w + "x" + h
                                 + " mode=" + encodingMode);
+                if (encoding == EncodingId.ARD_MVS) {
+                    listener.onDiagnostic(LogLevel.WARN, "MVS",
+                            "MVS decode failure reason=" + error.reason()
+                                    + " rect=" + w + "x" + h + " mode=" + encodingMode);
+                }
                 throw BusinessException.encodingFailure(encoding, error.reason().name(), error);
             } catch (IOException error) {
                 framebuffer.markTainted();
@@ -824,6 +867,10 @@ public final class RfbClient implements RemoteConnection {
                 EncodingCapabilities updated = before.withObserved(encoding);
                 if (updated != before) {
                     encodingCapabilities = updated;
+                    if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
+                        listener.onDiagnostic(LogLevel.INFO, "MVS",
+                                "MVS first observed effect=" + result.effect());
+                    }
                     listener.onEncodingCapabilities(updated);
                 }
             }

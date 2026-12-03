@@ -16,6 +16,7 @@ public final class EncodingStatistics {
                         double byteShare, double pixelShare, double decodeTimeShare) {
         public boolean comparableCompression() {
             return encodingId != EncodingCapabilities.ENCODING_COPY_RECT
+                    && encodingId != EncodingCapabilities.ENCODING_ARD_MVS
                     && rawReferenceBytes > 0 && payloadBytes > 0;
         }
 
@@ -36,6 +37,7 @@ public final class EncodingStatistics {
     private final int activeEncodingId;
     private final String activeEncodingName;
     private final boolean observedArdThousands;
+    private final boolean observedArdMvs;
     private final double overallCompressionRatio;
     private final double overallSavingsRatio;
     private final long overallDecodeP50Ms;
@@ -45,16 +47,30 @@ public final class EncodingStatistics {
     private final float averageRxMbps;
     private final float peakRxMbps;
     private final int fallbackCount;
+    private final MvsStats mvs;
 
     public EncodingStatistics(List<Entry> entries, int activeEncodingId, String activeEncodingName,
                               boolean observedArdThousands, double overallCompressionRatio,
                               double overallSavingsRatio, long overallDecodeP50Ms, long overallDecodeP95Ms,
                               long totalRfbRxBytes, long totalRfbTxBytes,
                               float averageRxMbps, float peakRxMbps, int fallbackCount) {
+        this(entries, activeEncodingId, activeEncodingName, observedArdThousands, false,
+                overallCompressionRatio, overallSavingsRatio, overallDecodeP50Ms, overallDecodeP95Ms,
+                totalRfbRxBytes, totalRfbTxBytes, averageRxMbps, peakRxMbps, fallbackCount, null);
+    }
+
+    public EncodingStatistics(List<Entry> entries, int activeEncodingId, String activeEncodingName,
+                              boolean observedArdThousands, boolean observedArdMvs,
+                              double overallCompressionRatio, double overallSavingsRatio,
+                              long overallDecodeP50Ms, long overallDecodeP95Ms,
+                              long totalRfbRxBytes, long totalRfbTxBytes,
+                              float averageRxMbps, float peakRxMbps, int fallbackCount,
+                              MvsStats mvs) {
         this.entries = Collections.unmodifiableList(entries);
         this.activeEncodingId = activeEncodingId;
         this.activeEncodingName = activeEncodingName;
         this.observedArdThousands = observedArdThousands;
+        this.observedArdMvs = observedArdMvs;
         this.overallCompressionRatio = overallCompressionRatio;
         this.overallSavingsRatio = overallSavingsRatio;
         this.overallDecodeP50Ms = overallDecodeP50Ms;
@@ -64,12 +80,14 @@ public final class EncodingStatistics {
         this.averageRxMbps = averageRxMbps;
         this.peakRxMbps = peakRxMbps;
         this.fallbackCount = fallbackCount;
+        this.mvs = mvs;
     }
 
     public List<Entry> entries() { return entries; }
     public int activeEncodingId() { return activeEncodingId; }
     public String activeEncodingName() { return activeEncodingName; }
     public boolean observedArdThousands() { return observedArdThousands; }
+    public boolean observedArdMvs() { return observedArdMvs; }
     public double overallCompressionRatio() { return overallCompressionRatio; }
     public double overallSavingsRatio() { return overallSavingsRatio; }
     public long overallDecodeP50Ms() { return overallDecodeP50Ms; }
@@ -79,5 +97,6 @@ public final class EncodingStatistics {
     public float averageRxMbps() { return averageRxMbps; }
     public float peakRxMbps() { return peakRxMbps; }
     public int fallbackCount() { return fallbackCount; }
+    public MvsStats mvs() { return mvs; }
     public boolean hasData() { return !entries.isEmpty(); }
 }

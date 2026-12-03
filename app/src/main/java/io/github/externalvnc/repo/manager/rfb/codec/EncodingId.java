@@ -38,7 +38,7 @@ public final class EncodingId {
 
     /** Reference raw bytes per pixel used to compute comparable compression efficiency. */
     public static int referenceBytesPerPixel(int id, PixelFormat format) {
-        if (id == COPY_RECT) return 0;
+        if (id == COPY_RECT || id == ARD_MVS) return 0;
         if (id == ARD_THOUSANDS) return 2;
         return format.bytesPerPixel();
     }

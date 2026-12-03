@@ -224,8 +224,10 @@
     <string name="encoding_unobserved">暂未观测</string>
     <string name="encoding_sidebar_base_format">远端画面：%1$d × %2$d · 基础 %3$s</string>
     <string name="encoding_sidebar_ard_rgb555">当前编码像素格式：RGB555（ARD Thousands）</string>
+    <string name="encoding_sidebar_ard_mvs">当前编码状态：ARD MVS (1011) · P95 %1$s ms · 渲染缓存命中 %2$s</string>
     <string name="encoding_sidebar_compression">编码压缩比：%1$s · 解码 P95：%2$s ms</string>
     <string name="encoding_ratio_value">%1$.1f:1</string>
+    <string name="encoding_percent_value">%1$.1f%%</string>
     <string name="encoding_fallback_decode">解码异常</string>
     <string name="encoding_fallback_unknown">未知编码</string>
     <string name="encoding_fallback_unadvertised">未声明编码</string>
@@ -235,4 +237,6 @@
     <string name="encoding_diag_totals">RFB 总流量：下载 %1$s · 上传 %2$s\nRFB 速率：均值 %3$s · 峰值 %4$s Mbps · 回退 %5$d 次</string>
     <string name="encoding_diag_advertised">已声明编码：%1$s</string>
     <string name="encoding_diag_row">%1$s · 流量 %2$d%% · 像素 %3$d%% · P95 %4$s ms · %5$d 矩形 · %6$s</string>
+    <string name="encoding_diag_mvs_header">MVS 状态（ARD 1011）</string>
+    <string name="encoding_diag_mvs_body">阶段 %1$s · 量化代次 %2$d · 视口基线表 %3$d\n更新：Full %4$d · Partial %5$d · Quant %6$d\n块统计：解码 %7$d · 变更 %8$d · DCT %9$d\n协议缓存引用 %10$d（槽位 %11$d/64999）· 渲染缓存命中率 %12$s（%13$d/%14$d）\n异常与资源：无效缓存 %15$d · 基线缺失 %16$d · 估算内存 %17$s · P50/P95 %18$s/%19$s ms</string>
 </resources>
