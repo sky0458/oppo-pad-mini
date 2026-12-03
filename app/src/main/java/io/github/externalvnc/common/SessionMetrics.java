@@ -163,6 +163,9 @@ public final class SessionMetrics {
         totalRfbTxBytes += bytes;
     }
 
+    public synchronized long totalRfbRxBytes() { return totalRfbRxBytes; }
+    public synchronized long totalRfbTxBytes() { return totalRfbTxBytes; }
+
     public synchronized void requested(boolean full) {
         Bucket bucket = current();
         if (full) bucket.full++;

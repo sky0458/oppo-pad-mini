@@ -7,8 +7,9 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Distinguishes client-supported, advertised, actually observed, verified and failed RFB encodings
- * for one physical transport, plus any active logical-session fallback metadata.
+ * Distinguishes client-supported, initial-advertised, currently-advertised, bounded transition-allowed,
+ * actually observed, verified, and failed RFB encodings for one physical transport, plus any active
+ * logical-session fallback metadata (FR-10, UT-32).
  */
 public final class EncodingCapabilities {
     public enum FallbackReason {
@@ -32,7 +33,9 @@ public final class EncodingCapabilities {
     private final boolean appleServer;
     private final String basePixelFormat;
     private final Set<Integer> clientSupported;
+    private final List<Integer> initialAdvertised;
     private final List<Integer> advertised;
+    private final Set<Integer> transitionAllowed;
     private final Set<Integer> observed;
     private final Set<Integer> verified;
     private final Set<Integer> failed;
@@ -44,12 +47,30 @@ public final class EncodingCapabilities {
                                 Set<Integer> clientSupported, List<Integer> advertised,
                                 Set<Integer> observed, Set<Integer> verified, Set<Integer> failed,
                                 int fallbackCount, FallbackReason fallbackReason) {
+        this(configuredMode, effectiveMode, appleServer, basePixelFormat, clientSupported,
+                advertised, advertised, Collections.emptySet(), observed, verified, failed,
+                fallbackCount, fallbackReason);
+    }
+
+    public EncodingCapabilities(EncodingMode configuredMode, EncodingMode effectiveMode,
+                                boolean appleServer, String basePixelFormat,
+                                Set<Integer> clientSupported,
+                                List<Integer> initialAdvertised,
+                                List<Integer> advertised,
+                                Set<Integer> transitionAllowed,
+                                Set<Integer> observed, Set<Integer> verified, Set<Integer> failed,
+                                int fallbackCount, FallbackReason fallbackReason) {
         this.configuredMode = configuredMode == null ? EncodingMode.AUTO : configuredMode;
         this.effectiveMode = effectiveMode == null ? EncodingMode.COMPATIBLE : effectiveMode;
         this.appleServer = appleServer;
         this.basePixelFormat = basePixelFormat == null ? "RGB565" : basePixelFormat;
         this.clientSupported = Collections.unmodifiableSet(new LinkedHashSet<>(clientSupported));
+        this.initialAdvertised = Collections.unmodifiableList(new ArrayList<>(
+                initialAdvertised == null ? advertised : initialAdvertised));
         this.advertised = Collections.unmodifiableList(new ArrayList<>(advertised));
+        this.transitionAllowed = transitionAllowed == null || transitionAllowed.isEmpty()
+                ? Collections.emptySet()
+                : Collections.unmodifiableSet(new LinkedHashSet<>(transitionAllowed));
         this.observed = Collections.unmodifiableSet(new LinkedHashSet<>(observed));
         this.verified = Collections.unmodifiableSet(new LinkedHashSet<>(verified));
         this.failed = Collections.unmodifiableSet(new LinkedHashSet<>(failed));
@@ -62,7 +83,10 @@ public final class EncodingCapabilities {
     public boolean appleServer() { return appleServer; }
     public String basePixelFormat() { return basePixelFormat; }
     public Set<Integer> clientSupported() { return clientSupported; }
+    public List<Integer> initialAdvertised() { return initialAdvertised; }
     public List<Integer> advertised() { return advertised; }
+    /** Bounded set of previously-advertised pixel encodings temporarily allowed during mid-session switch. */
+    public Set<Integer> transitionAllowed() { return transitionAllowed; }
     public Set<Integer> observed() { return observed; }
     public Set<Integer> verified() { return verified; }
     public Set<Integer> failed() { return failed; }
@@ -78,11 +102,15 @@ public final class EncodingCapabilities {
     }
 
     /**
-     * Per RFC 6143 §7.5.4, servers may always fall back to Raw (0), while all other pixel
-     * encodings must have been advertised by this transport's SetEncodings message.
+     * Per RFC 6143 §7.5.4, servers may always fall back to Raw (0). All other pixel encodings must
+     * be currently advertised or within the bounded {@link #transitionAllowed()} set from the prior
+     * advertisement during an in-flight mid-session SetEncodings transition. Unadvertised encodings
+     * are strictly rejected (UT-32).
      */
     public boolean isAllowedEncoding(int encodingId) {
-        return encodingId == ENCODING_RAW || advertised.contains(encodingId);
+        return encodingId == ENCODING_RAW
+                || advertised.contains(encodingId)
+                || transitionAllowed.contains(encodingId);
     }
 
     public List<Integer> advertisedPixelEncodings() {
@@ -93,12 +121,58 @@ public final class EncodingCapabilities {
         return Collections.unmodifiableList(pixels);
     }
 
+    /**
+     * Begins a mid-session SetEncodings transition: switches {@code advertised} to {@code nextAdvertised}
+     * while keeping ONLY the previously-advertised pixel encodings in {@code transitionAllowed} so
+     * in-flight packets already queued by the server decode cleanly without opening unadvertised IDs.
+     */
+    public EncodingCapabilities withRuntimeSwitchPending(EncodingMode targetEffective,
+                                                         List<Integer> nextAdvertised) {
+        Set<Integer> nextSet = new LinkedHashSet<>(nextAdvertised);
+        Set<Integer> transition = new LinkedHashSet<>();
+        for (int oldId : advertised) {
+            if (isPixelEncoding(oldId) && !nextSet.contains(oldId)) {
+                transition.add(oldId);
+            }
+        }
+        return new EncodingCapabilities(
+                configuredMode,
+                targetEffective == null ? effectiveMode : targetEffective,
+                appleServer, basePixelFormat, clientSupported,
+                initialAdvertised, nextAdvertised, transition,
+                observed, verified, failed, fallbackCount, fallbackReason);
+    }
+
+    /** Commits a verified mid-session encoding switch, closing the bounded transition allowance. */
+    public EncodingCapabilities withRuntimeSwitchCommitted(int verifiedEncodingId) {
+        Set<Integer> nextVerified = new LinkedHashSet<>(verified);
+        if (isPixelEncoding(verifiedEncodingId)) nextVerified.add(verifiedEncodingId);
+        return new EncodingCapabilities(
+                configuredMode, effectiveMode, appleServer, basePixelFormat, clientSupported,
+                initialAdvertised, advertised, Collections.emptySet(),
+                observed, nextVerified, failed, fallbackCount, fallbackReason);
+    }
+
+    /** Rolls back a failed or ignored mid-session switch to the prior mode and advertised list. */
+    public EncodingCapabilities withRuntimeSwitchRolledBack(EncodingMode priorEffective,
+                                                            List<Integer> priorAdvertised) {
+        return new EncodingCapabilities(
+                configuredMode,
+                priorEffective == null ? effectiveMode : priorEffective,
+                appleServer, basePixelFormat, clientSupported,
+                initialAdvertised,
+                priorAdvertised == null ? initialAdvertised : priorAdvertised,
+                Collections.emptySet(),
+                observed, verified, failed, fallbackCount, fallbackReason);
+    }
+
     public EncodingCapabilities withObserved(int encodingId) {
         if (observed.contains(encodingId)) return this;
         Set<Integer> next = new LinkedHashSet<>(observed);
         next.add(encodingId);
         return new EncodingCapabilities(configuredMode, effectiveMode, appleServer, basePixelFormat,
-                clientSupported, advertised, next, verified, failed, fallbackCount, fallbackReason);
+                clientSupported, initialAdvertised, advertised, transitionAllowed,
+                next, verified, failed, fallbackCount, fallbackReason);
     }
 
     public EncodingCapabilities withSessionFallback(EncodingMode userConfiguredMode,
@@ -116,8 +190,9 @@ public final class EncodingCapabilities {
         return new EncodingCapabilities(
                 userConfiguredMode == null ? configuredMode : userConfiguredMode,
                 nextEffectiveMode == null ? effectiveMode : nextEffectiveMode,
-                appleServer, basePixelFormat, clientSupported, advertised, observed,
-                verified, mergedFailed, count, reason);
+                appleServer, basePixelFormat, clientSupported,
+                initialAdvertised, advertised, transitionAllowed,
+                observed, verified, mergedFailed, count, reason);
     }
 
     public List<String> observedNames() {

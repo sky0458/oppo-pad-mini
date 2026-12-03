@@ -24,6 +24,9 @@ compile() {
     if [[ -f "$rfb/FramebufferState.java" ]]; then
         parts+=("$rfb/FramebufferState.java")
     fi
+    if [[ -f "$rfb/ApplePushController.java" ]]; then
+        parts+=("$rfb/ApplePushController.java")
+    fi
     while IFS= read -r extra; do
         parts+=("$extra")
     done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)

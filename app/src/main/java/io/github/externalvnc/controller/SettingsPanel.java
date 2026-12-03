@@ -13,6 +13,7 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.QualitySettings;
 
@@ -24,6 +25,7 @@ final class SettingsPanel extends ScrollView {
     private final MaterialButton accessibilityButton;
     private QualitySettings quality;
     private EncodingMode encodingMode;
+    private TrafficControlPreferences trafficControl;
 
     SettingsPanel(Context context, ViewerSettings initial, Consumer<ViewerSettings> changed,
                   Runnable accessibility, Runnable externalTest, Runnable feedback) {
@@ -36,14 +38,20 @@ final class SettingsPanel extends ScrollView {
 
         quality = initial.quality;
         encodingMode = initial.encodingMode;
+        trafficControl = initial.trafficControl == null
+                ? TrafficControlPreferences.defaults() : initial.trafficControl;
         section(R.string.quality_title);
-        settings.addView(new QualityControls(context, quality, encodingMode,
+        settings.addView(new QualityControls(context, quality, encodingMode, trafficControl,
                 value -> {
                     quality = value;
                     publish();
                 },
                 enc -> {
                     encodingMode = enc;
+                    publish();
+                },
+                tc -> {
+                    trafficControl = tc;
                     publish();
                 },
                 null));
@@ -131,7 +139,7 @@ final class SettingsPanel extends ScrollView {
 
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
-                quality, encodingMode, cursorScale.getValue(), mouseSpeed.getValue(),
+                quality, encodingMode, trafficControl, cursorScale.getValue(), mouseSpeed.getValue(),
                 mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f));
     }
 }

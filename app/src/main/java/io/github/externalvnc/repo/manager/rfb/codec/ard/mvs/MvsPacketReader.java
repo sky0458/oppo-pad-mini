@@ -11,7 +11,9 @@
  */
 package io.github.externalvnc.repo.manager.rfb.codec.ard.mvs;
 
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeProgressObserver;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
 import java.io.DataInputStream;
@@ -57,6 +59,10 @@ public final class MvsPacketReader {
     }
 
     public Packet readPacket(DataInputStream in, RectangleHeader header) throws IOException {
+        return readPacket(in, header, null);
+    }
+
+    public Packet readPacket(DataInputStream in, RectangleHeader header, DecodeContext context) throws IOException {
         long unsignedLength = in.readInt() & 0xffffffffL;
         int cap = maxPayloadBytes(header.width(), header.height());
         if (unsignedLength == 0L || unsignedLength > cap) {
@@ -69,7 +75,20 @@ public final class MvsPacketReader {
             int alloc = Math.max(length, 4096);
             buffer = new byte[alloc];
         }
-        in.readFully(buffer, 0, length);
+        DecodeProgressObserver progress = context == null ? DecodeProgressObserver.NONE : context.progress();
+        if (context != null) {
+            progress.onRectangleStart(EncodingId.ARD_MVS, header.width(), header.height(),
+                    length, context.nowNanos());
+        }
+        int offset = 0;
+        while (offset < length) {
+            int chunk = Math.min(DecodeContext.STREAM_CHUNK_BYTES, length - offset);
+            in.readFully(buffer, offset, chunk);
+            offset += chunk;
+            if (context != null) {
+                progress.onPayloadConsumed(offset, context.nowNanos());
+            }
+        }
 
         int updateType = buffer[0] & 0xff;
         switch (updateType) {

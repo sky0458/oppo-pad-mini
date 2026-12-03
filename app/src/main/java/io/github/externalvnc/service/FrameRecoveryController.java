@@ -26,7 +26,10 @@ final class FrameRecoveryController {
     static final long L1_TIMEOUT_MS = 3_000L;
     static final long L2_TIMEOUT_MS = 4_000L;
     static final long L3_TIMEOUT_MS = 10_000L;
+    static final long L3_VERIFYING_TIMEOUT_MS = 6_000L;
     static final long L3_UNFLUSHED_SAFETY_MS = 15_000L;
+    static final long MAX_LARGE_MESSAGE_EXTENSION_NS = TimeUnit.SECONDS.toNanos(60);
+    static final long MIN_ACTIVE_BYTES_PER_SEC = 512L;
 
     interface Actions {
         void triggerLocalRedraw(long epoch, long generation, boolean rebindOutput);
@@ -60,14 +63,19 @@ final class FrameRecoveryController {
     private FrameHealthState originState = FrameHealthState.WAITING_SEED;
     private long activeEpoch;
     private long activeGeneration;
+    private long activeOutputGeneration;
     private long activeToken;
     private long targetDrawSequence;
+    private long l2BaselineSequence;
+    private long lastRecoveredSequence;
     private long priorPixelChangeNs;
     private long latestObservedPixelChangeNs;
     private long actionStartedNs;
     private long l3FlushedAtNs;
+    private long l3VerifyingSinceNs;
     private boolean l3Flushed;
     private boolean l3ObservedPixels;
+    private boolean l3RequiresFullSeed;
     private boolean manualLocalRebuildPending;
     private long lastProbedInputSentNs;
     private long waitingSeedSinceNs;
@@ -100,12 +108,17 @@ final class FrameRecoveryController {
         exhausted = false;
         activeEpoch = 0L;
         activeGeneration = 0L;
+        activeOutputGeneration = 0L;
         targetDrawSequence = 0L;
+        l2BaselineSequence = 0L;
+        lastRecoveredSequence = 0L;
         priorPixelChangeNs = 0L;
         actionStartedNs = 0L;
         l3FlushedAtNs = 0L;
+        l3VerifyingSinceNs = 0L;
         l3Flushed = false;
         l3ObservedPixels = false;
+        l3RequiresFullSeed = false;
         manualLocalRebuildPending = false;
         lastProbedInputSentNs = 0L;
         waitingSeedSinceNs = nowNs;
@@ -124,7 +137,10 @@ final class FrameRecoveryController {
         exhausted = false;
         l3Flushed = false;
         l3FlushedAtNs = 0L;
+        l3VerifyingSinceNs = 0L;
         l3ObservedPixels = false;
+        l3RequiresFullSeed = false;
+        l2BaselineSequence = 0L;
         latestObservedPixelChangeNs = 0L;
         lastProbedInputSentNs = 0L;
         waitingSeedSinceNs = nowNs;
@@ -153,6 +169,17 @@ final class FrameRecoveryController {
         if ((phase == Phase.RECOVERING || phase == Phase.VERIFYING)
                 && activeLevel != FrameRecoveryLevel.L4_RECONNECT_TRANSPORT) {
             cancelActiveLocked("LAYOUT_CHANGED", nowNs, false);
+        }
+    }
+
+    /** Cancels in-flight local-output recovery (L1/L2) when Pad/HDMI output generation changes (FIX-04). */
+    synchronized void onOutputGenerationChanged(long nextOutputGeneration, long nowNs) {
+        if (nextOutputGeneration <= 0L || nextOutputGeneration == activeOutputGeneration) return;
+        activeOutputGeneration = nextOutputGeneration;
+        if ((phase == Phase.RECOVERING || phase == Phase.VERIFYING)
+                && (activeLevel == FrameRecoveryLevel.L1_LOCAL_REDRAW
+                || activeLevel == FrameRecoveryLevel.L2_LOCAL_SNAPSHOT)) {
+            cancelActiveLocked("OUTPUT_CHANGED", nowNs, false);
         }
     }
 
@@ -185,8 +212,18 @@ final class FrameRecoveryController {
 
             // 1. If recovery is active, evaluate active-level timeout / large-message extension first.
             if (phase == Phase.RECOVERING || phase == Phase.VERIFYING) {
+                if ((activeLevel == FrameRecoveryLevel.L1_LOCAL_REDRAW
+                        || activeLevel == FrameRecoveryLevel.L2_LOCAL_SNAPSHOT)
+                        && activeOutputGeneration > 0L
+                        && progress.outputGeneration() > 0L
+                        && progress.outputGeneration() != activeOutputGeneration) {
+                    activeOutputGeneration = progress.outputGeneration();
+                    cancelActiveLocked("OUTPUT_CHANGED", nowNs, false);
+                    return;
+                }
                 if (activeLevel == FrameRecoveryLevel.L1_LOCAL_REDRAW) {
                     if (progress.drawnSequence() >= targetDrawSequence && targetDrawSequence > 0L) {
+                        lastRecoveredSequence = progress.drawnSequence();
                         completeRecoveryLocked(nowNs, "DRAW_CONFIRMED");
                         return;
                     }
@@ -200,12 +237,21 @@ final class FrameRecoveryController {
                     }
                 } else if (activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
                     boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, progress);
-                    if (progress.lastActualPixelChangeNs() > priorPixelChangeNs) {
+                    if (!l3ObservedPixels && progress.lastActualPixelChangeNs() > priorPixelChangeNs) {
                         l3ObservedPixels = true;
+                        l3VerifyingSinceNs = nowNs;
                         phase = Phase.VERIFYING;
                     }
                     boolean timedOut = false;
-                    if (!largeMessageActive && !l3ObservedPixels) {
+                    String timeoutReason = "L3_TIMED_OUT";
+                    if (l3ObservedPixels) {
+                        // FIX-01: L3 VERIFYING has an independent bounded timeout if full-frame UI apply stalls.
+                        if (l3VerifyingSinceNs > 0L
+                                && nowNs - l3VerifyingSinceNs >= TimeUnit.MILLISECONDS.toNanos(L3_VERIFYING_TIMEOUT_MS)) {
+                            timedOut = true;
+                            timeoutReason = "L3_VERIFY_TIMED_OUT";
+                        }
+                    } else if (!largeMessageActive) {
                         if (l3Flushed && nowNs - l3FlushedAtNs >= TimeUnit.MILLISECONDS.toNanos(L3_TIMEOUT_MS)) {
                             timedOut = true;
                         } else if (!l3Flushed && nowNs - actionStartedNs >= TimeUnit.MILLISECONDS.toNanos(L3_UNFLUSHED_SAFETY_MS)) {
@@ -215,10 +261,11 @@ final class FrameRecoveryController {
                     if (timedOut) {
                         if (manualActive) {
                             actions.log(LogLevel.WARN, "FRAME_RECOVERY",
-                                    "Refresh timed out epoch=" + activeEpoch + " generation=" + activeGeneration);
+                                    "Refresh timed out epoch=" + activeEpoch + " generation=" + activeGeneration
+                                            + " reason=" + timeoutReason);
                         }
                         postLockAction = handleLevelFailureLocked(nowNs, progress, autoReconnect,
-                                reconnectBudgetAvailable, "L3_TIMED_OUT");
+                                reconnectBudgetAvailable, timeoutReason);
                     }
                 }
             } else {
@@ -311,6 +358,7 @@ final class FrameRecoveryController {
             manualActive = true;
             originState = healthState;
             activeGeneration = progress.generation();
+            if (progress.outputGeneration() > 0L) activeOutputGeneration = progress.outputGeneration();
             activeToken++;
             long token = activeToken;
             long epoch = activeEpoch;
@@ -326,7 +374,9 @@ final class FrameRecoveryController {
             priorPixelChangeNs = progress.lastActualPixelChangeNs();
             l3Flushed = false;
             l3FlushedAtNs = 0L;
+            l3VerifyingSinceNs = 0L;
             l3ObservedPixels = false;
+            l3RequiresFullSeed = false;
             manualLocalRebuildPending = progress.framebufferComplete();
             actions.setDeltaSuppression(false, false);
             actions.log(LogLevel.INFO, "FRAME_RECOVERY",
@@ -402,17 +452,18 @@ final class FrameRecoveryController {
         if (postLock != null) postLock.run();
     }
 
-    /** Called by SessionService when a frame is applied on the UI thread (FR-04, FR-09 §5.31, UT-17/20/21). */
+    /** Called by SessionService when a frame is applied on the UI thread (FR-04, FR-09 §5.31, FIX-07, UT-17/20/21). */
     synchronized void onFrameApplied(long epoch, long generation, long sequence, boolean fullFrame,
                                      long actualPixelChangeNs, long nowNs) {
         if (epoch != activeEpoch) return; // UT-20: Ignore stale epoch callbacks.
 
-        // Even if previously exhausted, a newly applied valid complete frame restores health (FR-04, UT-11).
+        // Even if previously exhausted, a newly applied valid complete frame restores health (FR-04, FIX-02, UT-11).
         if (fullFrame && exhausted && generation == activeGeneration) {
             exhausted = false;
             budget.resetCurrentFault();
             phase = Phase.SUCCEEDED;
             lastResult = Result.SUCCEEDED;
+            lastRecoveredSequence = sequence;
             healthState = FrameHealthState.CURRENT;
             healthReason = FrameHealthReason.NONE;
             stateSinceNs = nowNs;
@@ -428,6 +479,7 @@ final class FrameRecoveryController {
         if (activeLevel == FrameRecoveryLevel.L4_RECONNECT_TRANSPORT) {
             if (fullFrame) {
                 activeGeneration = generation;
+                lastRecoveredSequence = sequence;
                 completeRecoveryLocked(nowNs, "TRANSPORT_RESYNCED");
             }
             return;
@@ -435,8 +487,12 @@ final class FrameRecoveryController {
 
         if (generation != activeGeneration) return; // UT-21: Ignore stale generation callbacks.
 
-        if (activeLevel == FrameRecoveryLevel.L2_LOCAL_SNAPSHOT && fullFrame) {
-            completeRecoveryLocked(nowNs, "LOCAL_SNAPSHOT_APPLIED");
+        if (activeLevel == FrameRecoveryLevel.L2_LOCAL_SNAPSHOT) {
+            // FIX-07: Only confirm L2 once a full frame newer than the pre-recovery applied baseline is applied.
+            if (fullFrame && sequence > l2BaselineSequence) {
+                lastRecoveredSequence = sequence;
+                completeRecoveryLocked(nowNs, "LOCAL_SNAPSHOT_APPLIED");
+            }
             return;
         }
 
@@ -449,7 +505,16 @@ final class FrameRecoveryController {
                 return;
             }
             if (actualPixelChangeNs > priorPixelChangeNs) {
-                l3ObservedPixels = true;
+                if (!l3ObservedPixels) {
+                    l3ObservedPixels = true;
+                    l3VerifyingSinceNs = nowNs;
+                    phase = Phase.VERIFYING;
+                }
+                // FIX-07: If local UI baseline was desynced, require a full frame before confirming L3 recovery.
+                if (l3RequiresFullSeed && !fullFrame) {
+                    return;
+                }
+                lastRecoveredSequence = sequence;
                 if (manualActive) {
                     actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                             "Frame synchronized epoch=" + epoch + " generation=" + generation + " seq=" + sequence);
@@ -461,13 +526,24 @@ final class FrameRecoveryController {
 
     /** Called by SessionService when RemoteFrameView completes drawing (FR-09 §5.31, UT-17/20/21). */
     synchronized void onFrameDrawn(long epoch, long generation, long sequence, long nowNs) {
+        onFrameDrawn(epoch, generation, -1L, sequence, nowNs);
+    }
+
+    /** FIX-04: Output-generation-fenced draw confirmation so stale Pad/HDMI draw callbacks are ignored. */
+    synchronized void onFrameDrawn(long epoch, long generation, long outputGeneration, long sequence, long nowNs) {
         if (epoch != activeEpoch || generation != activeGeneration) return;
+        if (outputGeneration > 0L && activeOutputGeneration > 0L && outputGeneration != activeOutputGeneration) {
+            return;
+        }
         if ((phase == Phase.RECOVERING || phase == Phase.VERIFYING)
                 && activeLevel == FrameRecoveryLevel.L1_LOCAL_REDRAW
                 && sequence >= targetDrawSequence && targetDrawSequence > 0L) {
+            lastRecoveredSequence = sequence;
             completeRecoveryLocked(nowNs, "LOCAL_REDRAW_CONFIRMED");
         }
     }
+
+    synchronized long lastRecoveredSequence() { return lastRecoveredSequence; }
 
     synchronized void cancel(String reason) {
         cancelActiveLocked(reason, clock.getAsLong(), true);
@@ -501,6 +577,7 @@ final class FrameRecoveryController {
         long epoch = activeEpoch;
         long gen = progress.generation();
         activeGeneration = gen;
+        if (progress.outputGeneration() > 0L) activeOutputGeneration = progress.outputGeneration();
         phase = Phase.RECOVERING;
         activeLevel = level;
         attemptInLevel = attempt;
@@ -518,7 +595,7 @@ final class FrameRecoveryController {
         }
         actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                 "level=" + level + " attempt=" + attempt + " epoch=" + epoch + " generation=" + gen
-                        + " origin=" + originState);
+                        + " outGen=" + activeOutputGeneration + " origin=" + originState);
         publishStatusLocked();
 
         return switch (level) {
@@ -528,6 +605,7 @@ final class FrameRecoveryController {
                 yield () -> actions.triggerLocalRedraw(epoch, gen, rebind);
             }
             case L2_LOCAL_SNAPSHOT -> {
+                l2BaselineSequence = progress.appliedSequence();
                 actions.setDeltaSuppression(true, false);
                 yield () -> {
                     boolean started = actions.triggerLocalSnapshot(epoch, gen, new FrameSnapshotCoordinator.Callback() {
@@ -547,7 +625,11 @@ final class FrameRecoveryController {
                 priorPixelChangeNs = progress.lastActualPixelChangeNs();
                 l3Flushed = false;
                 l3FlushedAtNs = 0L;
+                l3VerifyingSinceNs = 0L;
                 l3ObservedPixels = false;
+                l3RequiresFullSeed = originState == FrameHealthState.PUBLISH_STALLED
+                        || originState == FrameHealthState.APPLY_STALLED
+                        || originState == FrameHealthState.WAITING_SEED;
                 RefreshReason reason = originState == FrameHealthState.SUSPECTED
                         ? RefreshReason.HEALTH_PROBE : RefreshReason.RENDER_RECOVERY;
                 yield () -> {
@@ -622,7 +704,9 @@ final class FrameRecoveryController {
         priorPixelChangeNs = priorPixels;
         l3Flushed = false;
         l3FlushedAtNs = 0L;
+        l3VerifyingSinceNs = 0L;
         l3ObservedPixels = false;
+        l3RequiresFullSeed = true;
         actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                 "level=" + level + " attempt=" + attempt + " epoch=" + epoch + " generation=" + gen
                         + " escalatedFrom=L2_LOCAL_SNAPSHOT");
@@ -685,7 +769,10 @@ final class FrameRecoveryController {
         manualLocalRebuildPending = false;
         exhausted = false;
         l3Flushed = false;
+        l3FlushedAtNs = 0L;
+        l3VerifyingSinceNs = 0L;
         l3ObservedPixels = false;
+        l3RequiresFullSeed = false;
         healthState = FrameHealthState.CURRENT;
         healthReason = FrameHealthReason.NONE;
         stateSinceNs = nowNs;
@@ -693,7 +780,8 @@ final class FrameRecoveryController {
         actions.setDeltaSuppression(false, false);
         actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                 "result=SUCCESS level=" + completed + " detail=" + detail
-                        + " epoch=" + activeEpoch + " generation=" + activeGeneration);
+                        + " epoch=" + activeEpoch + " generation=" + activeGeneration
+                        + " seq=" + lastRecoveredSequence);
         publishStatusLocked();
     }
 
@@ -740,7 +828,9 @@ final class FrameRecoveryController {
         manualLocalRebuildPending = false;
         l3Flushed = false;
         l3FlushedAtNs = 0L;
+        l3VerifyingSinceNs = 0L;
         l3ObservedPixels = false;
+        l3RequiresFullSeed = false;
         stateSinceNs = nowNs;
         if (wasActive) {
             actions.setDeltaSuppression(false, exhausted);
@@ -748,8 +838,18 @@ final class FrameRecoveryController {
         }
     }
 
+    /**
+     * FIX-05/06: Distinguishes genuine slow large-rectangle reception from pathological stalled
+     * micro-progress using RectangleProgress and a hard 60-second extension ceiling.
+     */
     private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p) {
         if (p == null || p.currentMsgStartNs() <= 0L) return false;
+        if (nowNs - p.currentMsgStartNs() >= MAX_LARGE_MESSAGE_EXTENSION_NS) return false;
+        io.github.externalvnc.common.RectangleProgress.Snapshot rect = p.rectangle();
+        if (rect != null && rect.active()) {
+            return !rect.isBoundedStalled(monitor.config().networkStallTimeoutNs(),
+                    MAX_LARGE_MESSAGE_EXTENSION_NS, MIN_ACTIVE_BYTES_PER_SEC);
+        }
         if (p.readBlockedSinceNs() <= 0L) return true;
         return nowNs - Math.max(p.lastNetReadNs(), p.readBlockedSinceNs()) < monitor.config().networkStallTimeoutNs();
     }

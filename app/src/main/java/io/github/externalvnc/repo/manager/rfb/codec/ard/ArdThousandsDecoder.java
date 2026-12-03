@@ -65,7 +65,8 @@ public final class ArdThousandsDecoder implements RectangleDecoder {
             inflater = new Inflater();
         }
         ZlibChunkedReader stream = new ZlibChunkedReader(
-                in, inflater, context, EncodingId.ARD_THOUSANDS, compressedLenLong);
+                in, inflater, context, EncodingId.ARD_THOUSANDS, compressedLenLong,
+                header.width(), header.height());
 
         int rowStride = w * 2;
         int rowsPerStrip = Math.max(1, Math.min(h, DecodeContext.STREAM_CHUNK_BYTES / rowStride));

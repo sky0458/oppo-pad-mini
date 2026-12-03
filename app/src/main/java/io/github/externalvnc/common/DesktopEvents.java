@@ -21,13 +21,26 @@ public interface DesktopEvents {
         if (regions == null) onFrame(width, height, currentPixels);
         else onFrameRegions(width, height, regions, currentPixels);
     }
+    /**
+     * Delivers a validated frame where {@code pixelsOwned == true} indicates {@code currentPixels}
+     * is already an isolated immutable copy that may be adopted directly without cloning (FIX-08).
+     */
+    default void onValidatedFrame(long generation, long sequence, int width, int height,
+                                  List<FrameRegion> regions, int[] currentPixels, boolean pixelsOwned) {
+        onValidatedFrame(generation, sequence, width, height, regions, currentPixels);
+    }
     default void onNegotiated(AuthMode mode, boolean fastColor, boolean serverPush) { }
     default void onEncodingCapabilities(EncodingCapabilities capabilities) { }
+    default void onEncodingSwitchState(long switchToken, long switchGeneration, String state,
+                                       boolean effective, boolean serverIgnored, String reason) { }
+    default void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) { }
     /** Called locally before sending the mouse packet, so the cursor remains responsive. */
     default void onPointerMoved(int x, int y, int width, int height) { }
     default void onResizeCapabilityChanged(boolean supported) { }
     /** Called whenever a server reports physical/virtual remote display geometry. */
     default void onRemoteDisplaysChanged(List<RemoteDisplay> screens, boolean canSwitch) { }
+    /** Called when server framebuffer dimensions or Apple active display ID change. */
+    default void onFramebufferGeometryChanged(int width, int height, Long activeDisplayId) { }
     /** Network wait and framebuffer read/decode time, in milliseconds. */
     default void onFrameTiming(long serverWaitMs, long readDecodeMs, int updateRects) { }
     default void onTransportProgress(TransportProgress progress) { }

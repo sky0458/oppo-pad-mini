@@ -17,12 +17,21 @@ public final class ZlibChunkedReader {
     private final int encodingId;
     private final byte[] compressedChunk;
     private final byte[] flushScratch;
+    private final long totalCompressed;
     private long remainingCompressed;
+    private long consumedCompressed;
     private long readNs;
     private long totalInflated;
+    private long nextInflateReport = DecodeContext.STREAM_CHUNK_BYTES;
 
     public ZlibChunkedReader(DataInputStream in, Inflater inflater, DecodeContext context,
                              int encodingId, long compressedLength) throws DecodeException {
+        this(in, inflater, context, encodingId, compressedLength, 0, 0);
+    }
+
+    public ZlibChunkedReader(DataInputStream in, Inflater inflater, DecodeContext context,
+                             int encodingId, long compressedLength, int rectWidth, int rectHeight)
+            throws DecodeException {
         if (!inflater.needsInput()) {
             throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
                     "Previous rectangle has trailing compressed input");
@@ -33,7 +42,10 @@ public final class ZlibChunkedReader {
         this.encodingId = encodingId;
         this.compressedChunk = context.compressedChunk();
         this.flushScratch = context.flushScratch();
+        this.totalCompressed = compressedLength;
         this.remainingCompressed = compressedLength;
+        context.progress().onRectangleStart(encodingId, rectWidth, rectHeight,
+                compressedLength, context.nowNanos());
     }
 
     /**
@@ -51,6 +63,10 @@ public final class ZlibChunkedReader {
                 if (maxInflatedBytes > 0 && totalInflated > maxInflatedBytes) {
                     throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, encodingId,
                             "Decompressed stream exceeded bound=" + maxInflatedBytes);
+                }
+                if (totalInflated >= nextInflateReport) {
+                    context.progress().onDecodeProgress(totalInflated, totalInflated, context.nowNanos());
+                    nextInflateReport = totalInflated + DecodeContext.STREAM_CHUNK_BYTES;
                 }
                 return count;
             }
@@ -113,6 +129,7 @@ public final class ZlibChunkedReader {
                     throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
                             "Trailing compressed bytes after finished zlib stream");
                 }
+                context.progress().onDecodeProgress(totalInflated, totalInflated, context.nowNanos());
                 return;
             }
             if (inflater.needsInput()) {
@@ -122,6 +139,7 @@ public final class ZlibChunkedReader {
                     continue;
                 }
                 // All compressed input for this rectangle is consumed and Inflater produced 0 bytes.
+                context.progress().onDecodeProgress(totalInflated, totalInflated, context.nowNanos());
                 return;
             }
             if (beforeRemaining == inflater.getRemaining()) {
@@ -139,11 +157,15 @@ public final class ZlibChunkedReader {
         int chunk = (int) Math.min(remainingCompressed, compressedChunk.length);
         long r0 = context.nowNanos();
         in.readFully(compressedChunk, 0, chunk);
-        readNs += Math.max(0L, context.nowNanos() - r0);
+        long r1 = context.nowNanos();
+        readNs += Math.max(0L, r1 - r0);
         remainingCompressed -= chunk;
+        consumedCompressed += chunk;
+        context.progress().onPayloadConsumed(consumedCompressed, r1);
         inflater.setInput(compressedChunk, 0, chunk);
     }
 
+    public long totalCompressed() { return totalCompressed; }
     public long readNs() { return readNs; }
     public long totalInflated() { return totalInflated; }
 }

@@ -58,7 +58,8 @@ public final class ZrleDecoder implements RectangleDecoder {
         if (inflater == null) {
             inflater = new Inflater();
         }
-        stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZRLE, compressedLenLong);
+        stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZRLE, compressedLenLong,
+                header.width(), header.height());
         inflateBuffer = context.inflateChunk();
         bufPos = 0;
         bufLimit = 0;

@@ -67,6 +67,8 @@ public final class FramePipelineProgress {
             InputKind lastMeaningfulInputKind,
             int inputQueueDepth,
             long oldestInputQueuedNs,
+            // 5.5 Active rectangle receive & decode progress (FR-03 / FIX-05)
+            RectangleProgress.Snapshot rectangle,
             // Snapshot clock
             long capturedAtNs) {
 
@@ -86,6 +88,7 @@ public final class FramePipelineProgress {
 
     private final long epoch;
     private final LongSupplier clock;
+    private final RectangleProgress rectangleProgress = new RectangleProgress();
 
     private long generation;
     private boolean serverPush;
@@ -433,6 +436,11 @@ public final class FramePipelineProgress {
                 lastMeaningfulInputKind,
                 inputQueueDepth,
                 oldestInputQueuedNs,
+                rectangleProgress.snapshot(nowNs),
                 nowNs);
+    }
+
+    public RectangleProgress rectangleProgress() {
+        return rectangleProgress;
     }
 }

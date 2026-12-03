@@ -16,6 +16,7 @@ public final class DecodeContext {
     private final FramebufferState framebuffer;
     private final LongSupplier clock;
     private final boolean appleServer;
+    private final DecodeProgressObserver progress;
     private final byte[] compressedChunk = new byte[STREAM_CHUNK_BYTES];
     private final byte[] inflateChunk = new byte[STREAM_CHUNK_BYTES];
     private final byte[] flushScratch = new byte[32];
@@ -23,16 +24,23 @@ public final class DecodeContext {
 
     public DecodeContext(PixelFormat pixelFormat, FramebufferState framebuffer,
                          LongSupplier clock, boolean appleServer) {
+        this(pixelFormat, framebuffer, clock, appleServer, DecodeProgressObserver.NONE);
+    }
+
+    public DecodeContext(PixelFormat pixelFormat, FramebufferState framebuffer,
+                         LongSupplier clock, boolean appleServer, DecodeProgressObserver progress) {
         this.pixelFormat = Objects.requireNonNull(pixelFormat, "pixelFormat");
         this.framebuffer = Objects.requireNonNull(framebuffer, "framebuffer");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.appleServer = appleServer;
+        this.progress = progress == null ? DecodeProgressObserver.NONE : progress;
     }
 
     public PixelFormat pixelFormat() { return pixelFormat; }
     public FramebufferState framebuffer() { return framebuffer; }
     public long nowNanos() { return clock.getAsLong(); }
     public boolean appleServer() { return appleServer; }
+    public DecodeProgressObserver progress() { return progress; }
 
     /** Fixed 32 KiB chunk buffer for streaming compressed input from the RFB socket. */
     public byte[] compressedChunk() { return compressedChunk; }

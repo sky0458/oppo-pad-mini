@@ -40,6 +40,25 @@ public interface RemoteConnection extends AutoCloseable {
     InputResult click(int button);
     InputResult scrollSteps(boolean up, int count);
     InputResult sendKey(int keysym, boolean pressed);
+    default boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,
+                                             long baselineBps, double baselineFps) { return false; }
+    default boolean requestAppleRequestPaced(boolean experimentalAuthorized,
+                                             long baselineBps, double baselineFps) { return false; }
+    default boolean requestAppleRegionSubscription(int x, int y, int w, int h,
+                                                   boolean experimentalAuthorized,
+                                                   long baselineBps, double baselineFps) { return false; }
+    default boolean rollbackApplePush(String reason) { return false; }
+    default io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
+            long observedBps, double observedFps) {
+        return io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
+    }
+    default io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
+        return io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
+    }
+    default boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean experimentalAuthorized,
+                                                 long switchToken) { return false; }
+    default void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) { }
+    default void cancelRuntimeEncodingSwitch(String reason) { }
     void releaseInput();
     void closeAfterInput();
     @Override void close();

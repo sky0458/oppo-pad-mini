@@ -45,7 +45,8 @@ public final class ZlibDecoder implements RectangleDecoder {
         if (inflater == null) {
             inflater = new Inflater();
         }
-        ZlibChunkedReader stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZLIB, compressedLength);
+        ZlibChunkedReader stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZLIB,
+                compressedLength, w, h);
 
         int rowStride = w * stride;
         int rowsPerStrip = Math.max(1, Math.min(h, DecodeContext.STREAM_CHUNK_BYTES / rowStride));

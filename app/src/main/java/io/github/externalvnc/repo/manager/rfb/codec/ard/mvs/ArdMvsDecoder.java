@@ -74,7 +74,7 @@ public final class ArdMvsDecoder implements RectangleDecoder {
         long readStart = context.nowNanos();
         MvsPacketReader.Packet packet;
         try {
-            packet = packetReader.readPacket(in, header);
+            packet = packetReader.readPacket(in, header, context);
         } catch (DecodeException error) {
             state.setPhase(MvsDecoderState.Phase.DESYNCED);
             listener.onStateUpdated(snapshot());
@@ -105,7 +105,9 @@ public final class ArdMvsDecoder implements RectangleDecoder {
                             header.x(), header.y(), header.width(), header.height(),
                             fb, quant, baseline, cache);
                     state.recordFullUpdate(outcome.totalTiles(), outcome.dctTiles());
-                    long decodeNs = Math.max(0L, context.nowNanos() - decodeStart);
+                    long now = context.nowNanos();
+                    long decodeNs = Math.max(0L, now - decodeStart);
+                    context.progress().onDecodeProgress(packet.length(), outcome.totalTiles(), now);
                     if (established) {
                         listener.onBaselineEstablished(header.x(), header.y(), header.width(),
                                 header.height(), baseline.activeSlabCount());
@@ -129,7 +131,9 @@ public final class ArdMvsDecoder implements RectangleDecoder {
                             header.x(), header.y(), header.width(), header.height(),
                             fb, quant, baseline, cache, state);
                     state.recordPartialUpdate(outcome.totalTiles(), outcome.changedTiles(), outcome.dctTiles());
-                    long decodeNs = Math.max(0L, context.nowNanos() - decodeStart);
+                    long now = context.nowNanos();
+                    long decodeNs = Math.max(0L, now - decodeStart);
+                    context.progress().onDecodeProgress(packet.length(), outcome.totalTiles(), now);
                     listener.onStateUpdated(snapshot());
                     if (outcome.changedTiles() == 0) {
                         return DecodeResult.noPixelChange(

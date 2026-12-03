@@ -275,4 +275,59 @@
     <string name="frame_diag_pipeline_body">画面状态：%1$s（%2$s）\n最近有效像素：%3$s · 本地输出：%4$s #%5$d\n帧序列：发布 %6$d · 入队 %7$d · 应用 %8$d · 绘制 %9$d\n恢复阶段：%10$s（第 %11$d 次）· 最近结果：%12$s · 累计 %13$d 次</string>
     <string name="frame_age_seconds">%1$d 秒前</string>
     <string name="frame_age_ms">%1$d ms 前</string>
+
+    <string name="traffic_sidebar_estimate">预计消耗：%1$s</string>
+    <string name="traffic_collecting">统计中</string>
+    <string name="traffic_paused">暂停估算</string>
+    <string name="traffic_zero_kb_min">0 KB/分钟</string>
+    <string name="traffic_sub_kb_min">小于 1 KB/分钟</string>
+    <string name="traffic_kb_min">%1$d KB/分钟</string>
+    <string name="traffic_mb_min">%1$.1f MB/分钟</string>
+    <string name="traffic_mb_hour">%1$.1f MB/小时</string>
+    <string name="traffic_gb_hour">%1$.2f GB/小时</string>
+    <string name="traffic_diag_header">流量估算与累计（仅 VNC 连接）</string>
+    <string name="traffic_diag_body">实时速率：下载 %1$s Mbps · 上传 %2$s Mbps\n预计消耗：%3$s · %4$s\n逻辑会话累计：下载 %5$s · 上传 %6$s · 总计 %7$s\n根据近期 VNC 收发流量估算，实际运营商计量流量可能更高。</string>
+
+    <string name="traffic_advanced_toggle_collapsed">高级流量控制 ▸</string>
+    <string name="traffic_advanced_toggle_expanded">高级流量控制 ▾</string>
+    <string name="traffic_pref_auto_encoding">自动调整编码策略</string>
+    <string name="traffic_pref_weak_single_display">弱网时优先使用单显示器</string>
+    <string name="traffic_pref_soft_budget_label">可选流量上限：%1$s</string>
+    <string name="traffic_pref_soft_budget_title">可选流量上限（软目标）</string>
+    <string name="traffic_pref_soft_budget_unlimited">不限制</string>
+    <string name="traffic_pref_soft_budget_mb_min">%1$.0f MB/分钟</string>
+    <string name="traffic_pref_soft_budget_custom">自定义…</string>
+    <string name="traffic_pref_soft_budget_custom_hint">输入每分钟软上限（1–500 MB/分钟）</string>
+    <string name="traffic_pref_experimental_push">实验性 Apple Push 控制</string>
+    <string name="traffic_pref_experimental_encoding_switch">实验性运行时编码切换</string>
+    <string name="traffic_pref_experimental_hint">实验选项默认关闭：系统会验证真实接收流量是否下降，无效或超时将自动回滚，绝不主动断开连接。</string>
+
+    <string name="traffic_sidebar_apple_push_default">Apple Push：服务端默认（降低帧率不改变服务端推送频率）</string>
+    <string name="traffic_sidebar_apple_push_throttled">Apple Push：实验节流（%1$d ms）</string>
+    <string name="traffic_sidebar_apple_push_request_paced">Apple Push：实验请求驱动</string>
+    <string name="traffic_sidebar_apple_push_verifying">Apple Push：正在验证调整效果…</string>
+    <string name="traffic_sidebar_pressure">压力诊断：%1$s · %2$s</string>
+    <string name="traffic_pressure_none">正常</string>
+    <string name="traffic_pressure_network">网络接收压力</string>
+    <string name="traffic_pressure_decoder">本地解码压力</string>
+    <string name="traffic_pressure_render">本地渲染积压</string>
+    <string name="traffic_pressure_input">输入队列积压</string>
+    <string name="traffic_pressure_mixed">多维复合压力</string>
+    <string name="traffic_pressure_unknown">观测中</string>
+    <string name="traffic_level_normal">正常</string>
+    <string name="traffic_level_light">轻度</string>
+    <string name="traffic_level_moderate">中度</string>
+    <string name="traffic_level_severe">重度</string>
+    <string name="traffic_level_critical">临界</string>
+    <string name="traffic_sidebar_action_verifying">流量控制：正在验证调整效果</string>
+    <string name="traffic_sidebar_action_effective">流量控制：最近调整已生效（%1$s）</string>
+    <string name="traffic_sidebar_action_rolled_back">流量控制：最近调整已回滚（%1$s）</string>
+    <string name="traffic_sidebar_budget_unreachable">当前实际流量高于目标（%1$.0f MB/分钟），远端服务端限制了进一步优化能力</string>
+    <string name="traffic_sidebar_paused_recovery">自动流量控制：画面恢复中已暂停</string>
+    <string name="display_restore_all">恢复全部显示器</string>
+
+    <string name="traffic_diag_control_header">自适应流量控制与矩形进度</string>
+    <string name="traffic_diag_control_body">控制器状态：%1$s · 压力：%2$s（%3$s / %4$s）\nApple Push：%5$s · 显示范围：%6$s（面积降幅 %7$s）\n最近动作：%8$s（%9$s）\n当前大矩形：%10$s</string>
+    <string name="traffic_diag_rect_idle">空闲</string>
+    <string name="traffic_diag_rect_active">%1$s %2$dx%3$d · 已接收 %4$s / %5$s · 预计剩余 %6$s</string>
 </resources>

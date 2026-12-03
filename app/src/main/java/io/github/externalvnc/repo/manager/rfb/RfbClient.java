@@ -139,6 +139,11 @@ public final class RfbClient implements RemoteConnection {
     private final FramebufferRequestCoordinator requests = new FramebufferRequestCoordinator(
             timers, () -> enqueueOutbound(this::sendNextRequest), System::nanoTime);
     private volatile FrameRefreshState refreshState = FrameRefreshState.CURRENT;
+    private volatile ApplePushController applePush = new ApplePushController(false);
+    private final AtomicBoolean pixelsSincePushSwitch = new AtomicBoolean();
+    private final AtomicBoolean rectOutsideRegionSincePushSwitch = new AtomicBoolean();
+    private final io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator encodingSwitch =
+            new io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator();
 
     private record FrameSize(int width, int height) { }
 
@@ -261,6 +266,7 @@ public final class RfbClient implements RemoteConnection {
                         progress.readingSince, progress.writingSince);
                 pipeline.recordProtocolMessageCompleted(lastProtocol, kind == 0);
                 requests.endMessage(kind == 0, hadPixels);
+                flushPendingEncodingSwitchIfReady();
             }
         } catch (BusinessException error) {
             finish(error);
@@ -357,7 +363,23 @@ public final class RfbClient implements RemoteConnection {
         in.readFully(name);
         pixelFormat = PixelFormat.forFastColor(fastColor);
         registerDecoders();
-        decodeContext = new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer);
+        decodeContext = new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer,
+                new io.github.externalvnc.repo.manager.rfb.codec.DecodeProgressObserver() {
+                    @Override public void onRectangleStart(int encodingId, int rw, int rh,
+                                                           long totalPayloadBytes, long nowNs) {
+                        pipeline.rectangleProgress().start(encodingId, rw, rh, totalPayloadBytes, nowNs);
+                    }
+                    @Override public void onPayloadConsumed(long totalConsumedBytes, long nowNs) {
+                        pipeline.rectangleProgress().payloadConsumed(totalConsumedBytes, nowNs);
+                    }
+                    @Override public void onDecodeProgress(long totalDecompressedBytes,
+                                                           long totalDecodedUnits, long nowNs) {
+                        pipeline.rectangleProgress().decodeProgress(totalDecompressedBytes, totalDecodedUnits, nowNs);
+                    }
+                    @Override public void onRectangleEnd() {
+                        pipeline.rectangleProgress().end();
+                    }
+                });
         resize(fbW, fbH);
         setPixelFormat();
         setEncodings();
@@ -373,7 +395,9 @@ public final class RfbClient implements RemoteConnection {
         if (closed.get()) return;
         ready.set(true);
         if (closed.get()) { ready.set(false); return; }
+        applePush = new ApplePushController(appleServer);
         listener.onNegotiated(selectedMode, fastColor, appleServer);
+        listener.onApplePushStatusChanged(applePush.status(width, height));
         listener.onEncodingCapabilities(encodingCapabilities);
         listener.onDiagnostic(LogLevel.INFO, "ServerInit desktop=" + width + "x" + height + " (connected)");
         listener.onConnected(new String(name, StandardCharsets.UTF_8), width, height);
@@ -488,16 +512,243 @@ public final class RfbClient implements RemoteConnection {
         }
     }
 
-    /** Apple AutoFBUpdate, using the server's default push interval. */
+    /** Apple AutoFBUpdate (0x09), delegated to ApplePushController (default: enabled=1, interval=0, full rect). */
     private void writeAppleSubscription(FrameSize size) throws IOException {
-        output.writeByte(0x09);
-        output.writeByte(0);
-        output.writeShort(1);
-        output.writeInt(0);
-        output.writeShort(0);
-        output.writeShort(0);
-        output.writeShort(size.width);
-        output.writeShort(size.height);
+        applePush.writeSubscription(output, size.width, size.height);
+    }
+
+    private boolean flushApplePushChange(String logAction) {
+        requests.setApplePushActive(applePush.shouldUseServerPush());
+        io.github.externalvnc.common.TrafficControlMode.ApplePushStatus status = applePush.status(width, height);
+        listener.onApplePushStatusChanged(status);
+        listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
+                "action=" + logAction + " mode=" + status.mode()
+                        + " intervalMs=" + status.intervalMs()
+                        + " regionRestricted=" + status.regionRestricted()
+                        + " detail=" + status.detail());
+        return enqueueOutbound(() -> {
+            synchronized (writeLock) {
+                writeAppleSubscription(frameSize);
+                output.flush();
+            }
+            pipeline.recordAppleSubscribeSent(System.nanoTime());
+        });
+    }
+
+    @Override public boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,
+                                                      long baselineBps, double baselineFps) {
+        if (!ready.get() || closing || !appleServer) return false;
+        if (!applePush.requestThrottledPush(intervalMs, experimentalAuthorized,
+                baselineBps, baselineFps, System.nanoTime())) {
+            return false;
+        }
+        pixelsSincePushSwitch.set(false);
+        rectOutsideRegionSincePushSwitch.set(false);
+        return flushApplePushChange("THROTTLE_REQUESTED");
+    }
+
+    @Override public boolean requestAppleRequestPaced(boolean experimentalAuthorized,
+                                                      long baselineBps, double baselineFps) {
+        if (!ready.get() || closing || !appleServer) return false;
+        if (!applePush.requestRequestPaced(experimentalAuthorized,
+                baselineBps, baselineFps, System.nanoTime())) {
+            return false;
+        }
+        pixelsSincePushSwitch.set(false);
+        rectOutsideRegionSincePushSwitch.set(false);
+        return flushApplePushChange("REQUEST_PACED_REQUESTED");
+    }
+
+    @Override public boolean requestAppleRegionSubscription(int x, int y, int w, int h,
+                                                            boolean experimentalAuthorized,
+                                                            long baselineBps, double baselineFps) {
+        if (!ready.get() || closing || !appleServer) return false;
+        if (!applePush.requestRegionRestriction(x, y, w, h, width, height,
+                experimentalAuthorized, baselineBps, baselineFps, System.nanoTime())) {
+            return false;
+        }
+        pixelsSincePushSwitch.set(false);
+        rectOutsideRegionSincePushSwitch.set(false);
+        return flushApplePushChange("REGION_REQUESTED");
+    }
+
+    @Override public boolean rollbackApplePush(String reason) {
+        if (!appleServer) return false;
+        boolean changed = applePush.rollbackToDefault(reason);
+        if (!changed) return false;
+        if (ready.get() && !closing) {
+            return flushApplePushChange("ROLLBACK_TO_DEFAULT");
+        }
+        listener.onApplePushStatusChanged(applePush.status(width, height));
+        return true;
+    }
+
+    @Override public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
+            long observedBps, double observedFps) {
+        ApplePushController.VerifyOutcome outcome = applePush.evaluateVerification(
+                observedBps, observedFps,
+                pixelsSincePushSwitch.get(),
+                rectOutsideRegionSincePushSwitch.get(),
+                System.nanoTime());
+        io.github.externalvnc.common.TrafficControlMode.ApplePushStatus status = applePush.status(width, height);
+        if (outcome == ApplePushController.VerifyOutcome.EFFECTIVE) {
+            listener.onApplePushStatusChanged(status);
+            listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
+                    "action=VERIFY_EFFECTIVE mode=" + status.mode() + " caps=" + status.capabilities());
+        } else if (outcome == ApplePushController.VerifyOutcome.ROLLED_BACK) {
+            if (ready.get() && !closing) {
+                flushApplePushChange("VERIFY_ROLLED_BACK");
+            } else {
+                listener.onApplePushStatusChanged(status);
+            }
+        }
+        return status;
+    }
+
+    @Override public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
+        return applePush.status(width, height);
+    }
+
+    @Override public boolean requestRuntimeEncodingSwitch(EncodingMode target,
+                                                          boolean experimentalAuthorized,
+                                                          long switchToken) {
+        if (!ready.get() || closing || encodingCapabilities == null || target == null) return false;
+        int[] nextArr = io.github.externalvnc.repo.manager.rfb.quality.EncodingPolicy.buildEncodings(
+                target, appleServer, encodings);
+        List<Integer> nextList = new ArrayList<>(nextArr.length);
+        for (int id : nextArr) nextList.add(id);
+        var plan = encodingSwitch.requestSwitch(
+                encodingCapabilities.effectiveMode(),
+                target,
+                encodingCapabilities.advertised(),
+                nextList,
+                appleServer,
+                experimentalAuthorized,
+                switchToken);
+        if (plan == null) return false;
+        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                "action=REQUESTED gen=" + plan.switchGeneration() + " token=" + switchToken
+                        + " from=" + plan.priorMode() + " to=" + plan.targetMode()
+                        + " primary=" + EncodingId.name(plan.targetPrimaryEncodingId()));
+        if (messageSince == 0L) {
+            flushPendingEncodingSwitchIfReady();
+        }
+        return true;
+    }
+
+    private void flushPendingEncodingSwitchIfReady() {
+        var plan = encodingSwitch.takeReadyForBoundaryFlush();
+        if (plan == null) return;
+        EncodingCapabilities currentCaps = encodingCapabilities;
+        if (currentCaps == null) {
+            encodingSwitch.cancel("no_capabilities");
+            return;
+        }
+        // Enable bounded transition allowance ONLY for previously-advertised pixel encodings BEFORE flush.
+        // Never resets Zlib/ZRLE Inflater or MVS cache/baseline (UT-33).
+        encodingCapabilities = currentCaps.withRuntimeSwitchPending(plan.targetMode(), plan.targetAdvertised());
+        listener.onEncodingCapabilities(encodingCapabilities);
+        int[] wireIds = toIntArray(plan.targetAdvertised());
+        boolean queued = enqueueOutbound(() -> {
+            synchronized (writeLock) {
+                EncodingNegotiator.writeSetEncodings(output, wireIds);
+            }
+            long now = System.nanoTime();
+            if (encodingSwitch.markFlushed(plan.switchGeneration(), now)) {
+                requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
+                listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                        "action=FLUSHED gen=" + plan.switchGeneration()
+                                + " target=" + plan.targetMode() + " advertised=" + plan.targetAdvertised());
+                listener.onEncodingSwitchState(plan.switchToken(), plan.switchGeneration(),
+                        "VERIFYING", false, false, "flushed");
+            }
+        });
+        if (!queued) {
+            encodingSwitch.cancel("outbound_rejected");
+            encodingCapabilities = encodingCapabilities.withRuntimeSwitchRolledBack(
+                    plan.priorMode(), plan.priorAdvertised());
+            listener.onEncodingCapabilities(encodingCapabilities);
+        }
+    }
+
+    @Override public void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) {
+        if (!ready.get() || closing) return;
+        if (encodingSwitch.onFrameApplied()) {
+            var snap = encodingSwitch.snapshot();
+            encodingMode = snap.targetMode();
+            EncodingCapabilities caps = encodingCapabilities;
+            if (caps != null) {
+                encodingCapabilities = caps.withRuntimeSwitchCommitted(snap.targetPrimaryEncodingId());
+                listener.onEncodingCapabilities(encodingCapabilities);
+            }
+            listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                    "action=EFFECTIVE gen=" + snap.switchGeneration() + " target=" + snap.targetMode()
+                            + " verified=" + EncodingId.name(snap.targetPrimaryEncodingId()));
+            listener.onEncodingSwitchState(snap.switchToken(), snap.switchGeneration(),
+                    "EFFECTIVE", true, false, "verified_effective");
+        }
+    }
+
+    @Override public void cancelRuntimeEncodingSwitch(String reason) {
+        var plan = encodingSwitch.cancel(reason);
+        if (plan == null) return;
+        EncodingCapabilities caps = encodingCapabilities;
+        if (caps != null) {
+            encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
+            listener.onEncodingCapabilities(encodingCapabilities);
+        }
+        if (ready.get() && !closing) {
+            int[] priorIds = toIntArray(plan.priorAdvertised());
+            enqueueOutbound(() -> {
+                synchronized (writeLock) {
+                    EncodingNegotiator.writeSetEncodings(output, priorIds);
+                }
+            });
+        }
+        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
+                "action=CANCELLED gen=" + plan.switchGeneration() + " reason=" + reason);
+        listener.onEncodingSwitchState(plan.switchToken(), plan.switchGeneration(),
+                "CANCELLED", false, false, reason);
+    }
+
+    private static int[] toIntArray(List<Integer> list) {
+        int[] out = new int[list.size()];
+        for (int i = 0; i < list.size(); i++) out[i] = list.get(i);
+        return out;
+    }
+
+    private void checkEncodingSwitchTimeout(long now) {
+        var outcome = encodingSwitch.checkTimeout(now);
+        if (outcome == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.NONE) {
+            return;
+        }
+        var plan = encodingSwitch.rollbackPlan();
+        if (plan == null) return;
+        boolean serverIgnored = outcome
+                == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_SERVER_IGNORED;
+        EncodingCapabilities caps = encodingCapabilities;
+        if (caps != null) {
+            encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
+            listener.onEncodingCapabilities(encodingCapabilities);
+        }
+        if (ready.get() && !closing) {
+            int[] priorIds = toIntArray(plan.priorAdvertised());
+            enqueueOutbound(() -> {
+                synchronized (writeLock) {
+                    EncodingNegotiator.writeSetEncodings(output, priorIds);
+                }
+                if (!serverIgnored) {
+                    requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
+                }
+            });
+        }
+        String failReason = serverIgnored ? "server_ignored_set_encodings" : "verify_timeout";
+        encodingSwitch.completeRollback(failReason);
+        listener.onDiagnostic(LogLevel.WARN, "ENCODING_SWITCH",
+                "action=ROLLED_BACK gen=" + plan.switchGeneration() + " serverIgnored=" + serverIgnored
+                        + " reason=" + failReason);
+        listener.onEncodingSwitchState(plan.switchToken(), plan.switchGeneration(),
+                "FAILED", false, serverIgnored, failReason);
     }
 
     private void sendNextRequest() throws IOException {
@@ -557,6 +808,7 @@ public final class RfbClient implements RemoteConnection {
                     "Remote refresh timed out reason=" + intentBefore.reason());
             listener.onRecoveryRefreshTimedOut(intentBefore.reason(), intentBefore.flushedAtNs());
         }
+        checkEncodingSwitchTimeout(now);
         TransportHealthWatchdog.Decision next = health.check(now, snapshot);
         if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, framebuffer.generation());
         else requests.clearHealthIntent();
@@ -706,7 +958,7 @@ public final class RfbClient implements RemoteConnection {
                         "Local frame snapshot published gen=" + snap.generation()
                                 + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
                 listener.onValidatedFrame(snap.generation(), snap.sequence(),
-                        snap.width(), snap.height(), null, snap.pixels());
+                        snap.width(), snap.height(), null, snap.pixels(), true);
                 return true;
             } finally {
                 framebuffer.unlock();
@@ -737,10 +989,15 @@ public final class RfbClient implements RemoteConnection {
                 cursorY = clampPointerY(h / 2);
             }
             waitingForSeedSince = now;
+            if (applePush.onFramebufferResized(w, h)) {
+                listener.onApplePushStatusChanged(applePush.status(w, h));
+            }
             pipeline.recordGenerationChanged(nextGeneration, now);
             encodings.onResize(w, h);
             encodings.onLayoutChanged(++layoutGeneration);
             listener.onFrameGeneration(nextGeneration);
+            listener.onFramebufferGeometryChanged(w, h,
+                    appleDisplayInfo2Seen && appleActiveDisplayId >= 0 ? appleActiveDisplayId : null);
             listener.onPointerMoved(cursorX, cursorY, w, h);
         } finally {
             framebuffer.unlock();
@@ -824,6 +1081,7 @@ public final class RfbClient implements RemoteConnection {
         appleActiveDisplayId = activeDisplay;
         appleDisplayInfo2Seen = true;
         boolean layoutChanged = publishDisplays(screens, true);
+        listener.onFramebufferGeometryChanged(width, height, activeDisplay);
         if (switched || resized)
             listener.onDiagnostic(LogLevel.DEBUG, "Apple framebuffer changed activeDisplay=" + activeDisplay
                     + " size=" + width + "x" + height);
@@ -932,6 +1190,8 @@ public final class RfbClient implements RemoteConnection {
                 }
                 RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
                 DecodeResult result;
+                pipeline.rectangleProgress().start(encoding, w, h,
+                        io.github.externalvnc.common.RectangleProgress.UNKNOWN_TOTAL, System.nanoTime());
                 try {
                     result = decoder.decode(in, header, decodeContext);
                 } catch (DecodeException error) {
@@ -952,10 +1212,13 @@ public final class RfbClient implements RemoteConnection {
                     framebuffer.markTainted();
                     pipeline.recordFramebufferTainted();
                     throw error;
+                } finally {
+                    pipeline.rectangleProgress().end();
                 }
                 metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
                         result.rawReferenceBytes(), result.readNs(), result.decodeNs());
                 pipeline.recordObservedEncoding(EncodingId.name(encoding));
+                encodingSwitch.onDecodedRectangle(encoding, result.updatesPixels());
                 if (encoding == EncodingId.RAW) rawRects++;
                 else if (encoding == EncodingId.ZLIB) zlibRects++;
                 else if (encoding == EncodingId.ZRLE) zrleRects++;
@@ -979,6 +1242,10 @@ public final class RfbClient implements RemoteConnection {
                 if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
                     pipeline.recordMvsStateUpdate(System.nanoTime());
                 } else if (result.updatesPixels()) {
+                    pixelsSincePushSwitch.set(true);
+                    if (applePush.isOutsideRestrictedRegion(x, y, w, h)) {
+                        rectOutsideRegionSincePushSwitch.set(true);
+                    }
                     pipeline.recordValidPixelDecoded(System.nanoTime(), true, encoding == EncodingId.ARD_MVS);
                     int[] currentPixels = framebuffer.pixels();
                     if (lastPixelBuffer != currentPixels) dirtyPixels = 0;

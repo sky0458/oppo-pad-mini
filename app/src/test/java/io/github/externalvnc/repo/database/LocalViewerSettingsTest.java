@@ -68,4 +68,46 @@ public class LocalViewerSettingsTest {
         assertEquals(QualityMode.WEAK_NETWORK, upgraded.quality.mode());
         assertEquals(EncodingMode.AUTO, upgraded.encodingMode);
     }
+
+    @Test public void ut35_trafficControlMigrationDefaultsOffAndPreservesExistingSettingsAndLogLevel() {
+        Context app = RuntimeEnvironment.getApplication();
+        // Simulate v0.14.1 saved preferences + user log level in AppLog prefs
+        saved.edit()
+                .putString("qualityMode", "BALANCED")
+                .putString("encodingMode", "ARD_MVS_PREFERRED")
+                .putBoolean("directTouch", false)
+                .commit();
+        SharedPreferences logPrefs = app.getSharedPreferences("app_diagnostics", Context.MODE_PRIVATE);
+        logPrefs.edit().putString("log_level", "DEBUG").commit();
+
+        var upgraded = settings.read();
+        assertEquals(QualityMode.BALANCED, upgraded.quality.mode());
+        assertEquals(EncodingMode.ARD_MVS_PREFERRED, upgraded.encodingMode);
+        assertFalse(upgraded.directTouch);
+        assertEquals(io.github.externalvnc.common.TrafficControlPreferences.defaults(), upgraded.trafficControl);
+        assertFalse(upgraded.trafficControl.autoEncoding());
+        assertFalse(upgraded.trafficControl.weakNetSingleDisplay());
+        assertFalse(upgraded.trafficControl.hasSoftBudget());
+        assertFalse(upgraded.trafficControl.experimentalApplePushControl());
+        assertFalse(upgraded.trafficControl.experimentalRuntimeEncodingSwitch());
+        assertEquals("DEBUG", logPrefs.getString("log_level", ""));
+
+        // Round-trip explicit choices
+        var custom = new io.github.externalvnc.common.TrafficControlPreferences(true, true, 12.0, true, true);
+        settings.save(upgraded.withTrafficControl(custom));
+        var reloaded = new ViewerPreferences(new LocalViewerSettings(app)).read();
+        assertEquals(custom, reloaded.trafficControl);
+        assertEquals("DEBUG", logPrefs.getString("log_level", ""));
+
+        // Corrupt traffic preference types fall back cleanly to safe defaults
+        saved.edit()
+                .putString("trafficAutoEncoding", "corrupt")
+                .putString("trafficSoftBudgetMbPerMin", "NaN")
+                .putInt("trafficExperimentalApplePush", 1)
+                .commit();
+        var recovered = new ViewerPreferences(new LocalViewerSettings(app)).read();
+        assertFalse(recovered.trafficControl.autoEncoding());
+        assertFalse(recovered.trafficControl.hasSoftBudget());
+        assertFalse(recovered.trafficControl.experimentalApplePushControl());
+    }
 }

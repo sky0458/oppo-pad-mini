@@ -25,13 +25,25 @@ public final class RawDecoder implements RectangleDecoder {
         byte[] lineBuffer = context.stripBuffer(rowBytes);
         int[] pixels = framebuffer.pixels();
         int fbWidth = framebuffer.width();
+        DecodeProgressObserver progress = context.progress();
         long startNs = context.nowNanos();
+        progress.onRectangleStart(EncodingId.RAW, w, h, totalBytes, startNs);
         long readNs = 0;
+        long consumed = 0;
+        long nextReport = DecodeContext.STREAM_CHUNK_BYTES;
         for (int row = 0; row < h; row++) {
             long r0 = context.nowNanos();
             in.readFully(lineBuffer, 0, rowBytes);
-            readNs += context.nowNanos() - r0;
+            long r1 = context.nowNanos();
+            readNs += Math.max(0L, r1 - r0);
+            consumed += rowBytes;
             PixelReader.decodeRow(lineBuffer, 0, pixels, (y + row) * fbWidth + x, w, format);
+            if (consumed >= nextReport || row == h - 1) {
+                long now = context.nowNanos();
+                progress.onPayloadConsumed(consumed, now);
+                progress.onDecodeProgress(consumed, (long) (row + 1) * w, now);
+                nextReport = consumed + DecodeContext.STREAM_CHUNK_BYTES;
+            }
         }
         long decodeNs = Math.max(0L, context.nowNanos() - startNs - readNs);
         framebuffer.markValid(x, y, w, h);

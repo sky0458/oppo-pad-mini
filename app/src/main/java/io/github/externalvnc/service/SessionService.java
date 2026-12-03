@@ -34,15 +34,23 @@ import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.DisplayScopeStatus;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.TrafficAction;
+import io.github.externalvnc.common.TrafficControlMode;
+import io.github.externalvnc.common.TrafficControlPreferences;
+import io.github.externalvnc.common.TrafficControlStatus;
+import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.TransportProgress;
-import io.github.externalvnc.domain.AdaptiveQualityController;
 import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
+import io.github.externalvnc.domain.AdaptiveTrafficController;
+import io.github.externalvnc.domain.DisplayScopeController;
 import io.github.externalvnc.domain.EncodingFallbackState;
 import io.github.externalvnc.domain.FrameHealthMonitor;
 import io.github.externalvnc.domain.FrameRecoveryBudget;
 import io.github.externalvnc.domain.FrameRecoveryPolicy;
+import io.github.externalvnc.domain.TrafficEstimator;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.ReconnectBudget;
@@ -66,7 +74,9 @@ public final class SessionService {
                                   TransportProgress progress, EncodingCapabilities encoding,
                                   EncodingStatistics encodingStats,
                                   FramePipelineProgress.Snapshot pipeline,
-                                  FrameRecoveryStatus recovery) { }
+                                  FrameRecoveryStatus recovery,
+                                  TrafficEstimate traffic,
+                                  TrafficControlStatus trafficControl) { }
 
     public interface Observer {
         void onState(State state);
@@ -141,6 +151,9 @@ public final class SessionService {
     private final FrameHealthMonitor healthMonitor = new FrameHealthMonitor();
     private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
     private final FrameRecoveryBudget recoveryBudget = new FrameRecoveryBudget();
+    private final TrafficEstimator trafficEstimator = new TrafficEstimator();
+    private final DisplayScopeController displayScope = new DisplayScopeController();
+    private final TrafficActionCoordinator trafficCoordinator = new TrafficActionCoordinator();
     private final FrameSnapshotCoordinator snapshotCoordinator;
     private final FrameRecoveryController recoveryController;
     private final MainThreadHeartbeat mainThreadHeartbeat;
@@ -160,7 +173,11 @@ public final class SessionService {
     private long appliedGeneration = -1, appliedSequence, drawnSequence, lastDraw;
     private int targetFps, previousFps;
     private long sampledWindow;
-    private AdaptiveQualityController quality;
+    private AdaptiveTrafficController trafficController;
+    private TrafficActionCoordinator.TaskToken activeTrafficToken;
+    private boolean appleIntervalRejected, appleRequestPacedRejected;
+    private volatile TrafficControlMode.ApplePushStatus applePushStatus = TrafficControlMode.ApplePushStatus.standardRfb();
+    private volatile TrafficControlStatus trafficControlStatus = TrafficControlStatus.initial();
     private Stage qualityStage = Stage.UNKNOWN;
     private Reason lastAdjustment = Reason.NONE;
     private Runnable cancelTick, cancelRetry, cancelMonitor;
@@ -294,6 +311,9 @@ public final class SessionService {
                 recoveryInProgress = status.recovering();
                 autoRecoveryExhausted = status.exhausted();
                 ui.execute(() -> {
+                    if (status.recovering()) {
+                        preemptAutoTraffic("FRAME_RECOVERY_" + status.healthState());
+                    }
                     if (output != null) notifyTransport(false);
                 });
             }
@@ -316,6 +336,7 @@ public final class SessionService {
         budget.reset();
         session.focus(false);
         renderRecoveries.clear();
+        trafficEstimator.resetForNewLogicalSession();
         recoveryController.resetForNewLogicalSession(clock.getAsLong());
         try {
             profileSnapshot = profiles.find(profileId);
@@ -364,6 +385,7 @@ public final class SessionService {
         autoRecoveryExhausted = false;
         resetOutput(FrameSyncState.WAITING_SEED);
         Events events = new Events(++epoch);
+        displayScope.reset();
         long now = clock.getAsLong();
         events.pipeline.recordOutputState(outputType, outputGeneration, expectDraws, outputSwitching, now);
         current = events;
@@ -400,6 +422,8 @@ public final class SessionService {
 
     private void transportEnded(Events events) {
         if (current != events) return;
+        trafficEstimator.commitTransportTotals(events.epoch,
+                events.metrics.totalRfbRxBytes(), events.metrics.totalRfbTxBytes());
         snapshotCoordinator.cancel();
         current = null;
         session.end(false);
@@ -536,6 +560,11 @@ public final class SessionService {
     }
 
     private void fail(BusinessException error) {
+        Events ending = current;
+        if (ending != null) {
+            trafficEstimator.commitTransportTotals(ending.epoch,
+                    ending.metrics.totalRfbRxBytes(), ending.metrics.totalRfbTxBytes());
+        }
         current = null;
         session.end(false);
         clearRecovery();
@@ -627,14 +656,36 @@ public final class SessionService {
         int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
         Events activeEvents = current;
         if (activeEvents != null) activeEvents.metrics.setEncodingFallbackCount(encodingFallback.fallbackCount());
+        SessionMetrics.Sample sample = activeEvents == null ? null : activeEvents.metrics.snapshot(false);
+        TrafficEstimate traffic = trafficEstimator.estimate(
+                state == State.CONNECTED && activeEvents != null,
+                activeEvents == null ? 0L : activeEvents.epoch,
+                sample,
+                activeEvents == null ? 0L : activeEvents.metrics.totalRfbRxBytes(),
+                activeEvents == null ? 0L : activeEvents.metrics.totalRfbTxBytes());
+        TrafficControlStatus tc = trafficControlStatus();
         return new TransportStatus(epoch, sync, health, serverPush, fastColor, targetFps,
                 frameRefreshState == FrameRefreshState.REFRESHING || (activeEvents != null && activeEvents.manualReconnect),
                 activeEvents != null && activeEvents.inputCongested,
-                budget.attempts(), seconds, activeEvents == null ? null : activeEvents.metrics.snapshot(false),
+                budget.attempts(), seconds, sample,
                 qualityStage == Stage.DEGRADED, lastAdjustment, previousFps, activeEvents == null ? null : activeEvents.progress,
                 encodingCapabilities, activeEvents == null ? null : activeEvents.metrics.encodingSnapshot(false),
                 activeEvents == null ? null : activeEvents.pipeline.snapshot(),
-                recoveryStatus);
+                recoveryStatus,
+                traffic,
+                tc);
+    }
+
+    public TrafficControlStatus trafficControlStatus() {
+        Events activeEvents = current;
+        boolean paused = TrafficActionCoordinator.shouldPauseAutoTraffic(
+                state == State.CONNECTED && activeEvents != null,
+                activeEvents != null && activeEvents.manualReconnect,
+                outputSwitching, sync, recoveryStatus);
+        if (trafficController != null) {
+            return trafficController.status(paused);
+        }
+        return trafficControlStatus.withPausedByRecovery(paused);
     }
 
     private void notifyTransport(boolean periodic) {
@@ -674,6 +725,25 @@ public final class SessionService {
                         + " rfbRxTotal=" + (enc == null ? 0 : enc.totalRfbRxBytes())
                         + " encFallback=" + encodingFallback.fallbackCount()
                         + " retries=" + budget.attempts() + " progress=" + info.progress());
+                TrafficEstimate traffic = info.traffic();
+                if (traffic != null && traffic.isValidSample()) {
+                    diagnostic(LogLevel.DEBUG, "TRAFFIC", String.format(java.util.Locale.ROOT,
+                            "rxMbps=%.3f txMbps=%.3f estMBMin=%.2f estMBHour=%.1f windowMs=%d sessionRx=%d sessionTx=%d",
+                            traffic.rxMbps(), traffic.txMbps(), traffic.estimatedMbPerMin(),
+                            traffic.estimatedMbPerHour(), traffic.windowMs(),
+                            traffic.sessionRxBytes(), traffic.sessionTxBytes()));
+                }
+                TrafficControlStatus tcStatus = info.trafficControl();
+                if (tcStatus != null) {
+                    var pr = tcStatus.pressure();
+                    diagnostic(LogLevel.DEBUG, "TRAFFIC_PRESSURE",
+                            "state=" + tcStatus.state() + " type=" + pr.type() + " level=" + pr.level()
+                                    + " reason=" + pr.primaryReason()
+                                    + " net=" + pr.networkStressed() + " dec=" + pr.decoderStressed()
+                                    + " ren=" + pr.renderStressed() + " inp=" + pr.inputStressed()
+                                    + " pushMode=" + tcStatus.applePush().mode()
+                                    + " displayScope=" + tcStatus.displayScope().mode());
+                }
             }
         }
     }
@@ -690,6 +760,7 @@ public final class SessionService {
         autoReconnect = next.autoReconnect();
         if (previous.mode() != next.mode() || previous.fixedFps() != next.fixedFps()
                 || previous.maximumFps() != next.maximumFps()) {
+            preemptAutoTraffic("USER_QUALITY_CHANGED");
             int old = targetFps;
             setTargetFps(next.initialFps());
             resetQualityForPolicyChange();
@@ -711,8 +782,42 @@ public final class SessionService {
         notifyTransport(false);
     }
 
+    /** Persists advanced adaptive traffic control preferences and applies live policy updates immediately. */
+    public void changeTrafficPreferences(TrafficControlPreferences next) {
+        TrafficControlPreferences normalized = next == null ? TrafficControlPreferences.defaults() : next;
+        preferences.save(preferences.read().withTrafficControl(normalized));
+        if (!active() && !canRetry()) return;
+        TrafficControlPreferences previous = sessionSettings.trafficControl;
+        sessionSettings = sessionSettings.withTrafficControl(normalized);
+        if (trafficController != null) {
+            trafficController.updatePreferences(normalized);
+        }
+        if (previous != null && previous.experimentalApplePushControl()
+                && !normalized.experimentalApplePushControl()
+                && state == State.CONNECTED) {
+            session.rollbackApplePush("user_disabled_experimental_push");
+        }
+        diagnostic(LogLevel.INFO, "TRAFFIC_CONTROL",
+                "prefs autoEnc=" + normalized.autoEncoding()
+                        + " weakSingleDisplay=" + normalized.weakNetSingleDisplay()
+                        + " softBudgetMBMin=" + normalized.softBudgetMbPerMin()
+                        + " expPush=" + normalized.experimentalApplePushControl()
+                        + " expEncSwitch=" + normalized.experimentalRuntimeEncodingSwitch());
+        notifyTransport(false);
+    }
+
     private void resetQuality() {
-        quality = new AdaptiveQualityController(sessionSettings.quality, targetFps);
+        TrafficControlPreferences tcPrefs = sessionSettings == null
+                ? TrafficControlPreferences.defaults() : sessionSettings.trafficControl;
+        trafficController = new AdaptiveTrafficController(sessionSettings.quality, targetFps, tcPrefs);
+        trafficCoordinator.resetForNewTransport();
+        activeTrafficToken = null;
+        appleIntervalRejected = false;
+        appleRequestPacedRejected = false;
+        applePushStatus = serverPush ? TrafficControlMode.ApplePushStatus.defaultPush(
+                session.frameWidth(), session.frameHeight())
+                : TrafficControlMode.ApplePushStatus.standardRfb();
+        trafficControlStatus = trafficController.status(false);
         qualityStage = sessionSettings.quality.fixedFps() == 0 ? Stage.WARMING_UP : Stage.FIXED;
         lastAdjustment = Reason.NONE;
         previousFps = targetFps;
@@ -729,17 +834,191 @@ public final class SessionService {
         if (state == State.CONNECTED) resetQualityForPolicyChange();
     }
 
+    private void preemptAutoTraffic(String reason) {
+        long now = clock.getAsLong();
+        TrafficActionCoordinator.TaskToken cleared = trafficCoordinator.clearActive();
+        activeTrafficToken = null;
+        if (trafficController != null) {
+            trafficController.cancelPendingForPreemption(reason, now);
+            trafficControlStatus = trafficController.status(true);
+        }
+        if (cleared != null) {
+            diagnostic(LogLevel.INFO, "TRAFFIC_CONTROL",
+                    "action=PREEMPTED reason=" + reason + " token=" + cleared.trafficActionToken());
+            if (state == State.CONNECTED) session.cancelRuntimeEncodingSwitch(reason);
+        }
+        if (state == State.CONNECTED && serverPush
+                && applePushStatus != null
+                && applePushStatus.mode() != TrafficControlMode.PushMode.DEFAULT_PUSH
+                && (reason.startsWith("FRAME_RECOVERY") || "MANUAL_REFRESH".equals(reason))) {
+            session.rollbackApplePush(reason);
+        }
+    }
+
     private void updateQuality(long now) {
-        long window = current.metrics.completedWindows();
+        Events activeEvents = current;
+        if (activeEvents == null || trafficController == null) return;
+        long window = activeEvents.metrics.completedWindows();
         if (window <= sampledWindow) return;
         sampledWindow = window;
-        var decision = quality.evaluate(current.metrics.snapshot(true), current.progress, now);
+
+        SessionMetrics.Sample sample = activeEvents.metrics.snapshot(true);
+        EncodingStatistics encStats = activeEvents.metrics.encodingSnapshot(false);
+        FramePipelineProgress.Snapshot pipeSnap = activeEvents.pipeline.snapshot(now);
+        TrafficEstimate traffic = trafficEstimator.estimate(true, activeEvents.epoch, sample,
+                activeEvents.metrics.totalRfbRxBytes(), activeEvents.metrics.totalRfbTxBytes());
+        boolean pausedByRecovery = TrafficActionCoordinator.shouldPauseAutoTraffic(
+                state == State.CONNECTED, activeEvents.manualReconnect, outputSwitching, sync, recoveryStatus);
+
+        // Verify any in-flight experimental Apple Push or Display Scope transition before deciding next action.
+        if (!pausedByRecovery) {
+            long observedBps = sample.elapsedNs() > 0L
+                    ? (long) (sample.rxBytes() * 1_000_000_000.0 / sample.elapsedNs()) : 0L;
+            if (applePushStatus != null && applePushStatus.verifying()) {
+                TrafficControlMode.ApplePushStatus nextPush =
+                        session.evaluateApplePushVerification(observedBps, sample.receiveFps());
+                applePushStatus = nextPush;
+                if (!nextPush.verifying()) {
+                    if (nextPush.rolledBack()) {
+                        if (nextPush.detail().contains("no_real_traffic_reduction")
+                                || nextPush.detail().contains("no_pixels_timeout")) {
+                            if (activeTrafficToken != null) {
+                                // Mark interval/request-paced rejection based on active action detail
+                                String d = trafficController.status(false).lastAction().detail();
+                                if (d.startsWith("THROTTLED_PUSH")) appleIntervalRejected = true;
+                                if (d.startsWith("REQUEST_PACED")) appleRequestPacedRejected = true;
+                            }
+                        }
+                        if (activeTrafficToken != null) {
+                            trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                                    TrafficAction.Result.ROLLED_BACK, nextPush.detail(), now);
+                            activeTrafficToken = null;
+                            trafficCoordinator.clearActive();
+                        }
+                    } else if (nextPush.isEffectiveAppleControl() && activeTrafficToken != null) {
+                        trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                                TrafficAction.Result.EFFECTIVE, nextPush.mode().name(), now);
+                        activeTrafficToken = null;
+                        trafficCoordinator.clearActive();
+                    }
+                }
+            }
+            DisplayScopeController.VerifyResult dsResult = displayScope.evaluateVerification(now);
+            if (dsResult == DisplayScopeController.VerifyResult.IGNORED_BY_SERVER && activeTrafficToken != null) {
+                trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                        TrafficAction.Result.UNSUPPORTED, "server_ignored_set_display", now);
+                activeTrafficToken = null;
+                trafficCoordinator.clearActive();
+            }
+        }
+
+        RemoteDisplay candidateDisplay = displayScope.pickAutoTargetDisplay();
+        AdaptiveTrafficController.Evaluation eval = trafficController.evaluate(
+                sample,
+                encStats,
+                activeEvents.progress,
+                pipeSnap,
+                traffic,
+                applePushStatus,
+                appleIntervalRejected,
+                appleRequestPacedRejected,
+                displayScope.status(),
+                candidateDisplay == null ? null : candidateDisplay.id,
+                encodingCapabilities,
+                encodingFallback.effectiveMode(),
+                targetFps,
+                pausedByRecovery,
+                now);
+
+        trafficControlStatus = eval.status();
+        var decision = eval.fpsDecision();
         qualityStage = decision.stage();
         if (targetFps != decision.fps()) {
             int old = targetFps;
             setTargetFps(decision.fps());
             recordAdjustment(old, decision.reason());
         }
+        if (eval.additionalAction().isActionable() && !pausedByRecovery) {
+            executeTrafficAction(eval.additionalAction(), sample, now);
+        }
+    }
+
+    private void executeTrafficAction(TrafficAction action, SessionMetrics.Sample sample, long now) {
+        Events activeEvents = current;
+        if (activeEvents == null) return;
+        diagnostic(LogLevel.INFO, "TRAFFIC_CONTROL",
+                "action=" + action.kind() + " token=" + action.token() + " detail=" + action.detail());
+        long baselineBps = sample.elapsedNs() > 0L
+                ? (long) (sample.rxBytes() * 1_000_000_000.0 / sample.elapsedNs()) : 0L;
+        switch (action.kind()) {
+            case ADJUST_FPS -> {
+                if (action.toFps() > 0 && action.toFps() != targetFps) {
+                    int old = targetFps;
+                    setTargetFps(action.toFps());
+                    recordAdjustment(old, Reason.RECEIVE_DECODE_PRESSURE);
+                }
+                trafficController.recordActionOutcome(action.token(), TrafficAction.Result.EFFECTIVE,
+                        action.detail(), now);
+            }
+            case ADJUST_APPLE_PUSH -> {
+                boolean authorized = sessionSettings != null
+                        && sessionSettings.trafficControl.experimentalApplePushControl();
+                boolean started;
+                if (action.detail().startsWith("THROTTLED_PUSH:")) {
+                    int intervalMs = Integer.parseInt(action.detail().substring("THROTTLED_PUSH:".length()));
+                    started = session.requestApplePushThrottle(intervalMs, authorized,
+                            baselineBps, sample.receiveFps());
+                } else {
+                    started = session.requestAppleRequestPaced(authorized,
+                            baselineBps, sample.receiveFps());
+                }
+                if (started) {
+                    applePushStatus = session.applePushStatus();
+                    activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
+                            activeEvents.generation, outputGeneration, action.token(), false);
+                    trafficController.recordActionOutcome(action.token(), TrafficAction.Result.VERIFYING,
+                            action.detail(), now);
+                } else {
+                    trafficController.recordActionOutcome(action.token(), TrafficAction.Result.UNSUPPORTED,
+                            "push_request_rejected", now);
+                }
+            }
+            case SWITCH_DISPLAY_SCOPE -> {
+                if (action.displayId() != null && selectAppleDisplay(action.displayId(), true)) {
+                    activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
+                            activeEvents.generation, outputGeneration, action.token(), false);
+                    trafficController.beginControlTransient(now);
+                    trafficController.recordActionOutcome(action.token(), TrafficAction.Result.VERIFYING,
+                            action.detail(), now);
+                } else {
+                    trafficController.recordActionOutcome(action.token(), TrafficAction.Result.UNSUPPORTED,
+                            "display_switch_failed", now);
+                }
+            }
+            case SWITCH_ENCODING -> {
+                // Wired to EncodingSwitchCoordinator in T06; fails closed to UNSUPPORTED until active.
+                if (!startRuntimeEncodingSwitch(action.targetEncoding(), action.token(), now)) {
+                    trafficController.recordActionOutcome(action.token(), TrafficAction.Result.UNSUPPORTED,
+                            "runtime_encoding_switch_unavailable", now);
+                }
+            }
+            case SOFT_BUDGET_UNREACHABLE, SUGGEST_LOWER_RESOLUTION, REVERT_LAST, NONE -> { }
+        }
+        trafficControlStatus = trafficController.status(false);
+    }
+
+    private boolean startRuntimeEncodingSwitch(EncodingMode target, long actionToken, long now) {
+        Events activeEvents = current;
+        boolean authorized = sessionSettings != null
+                && sessionSettings.trafficControl.experimentalRuntimeEncodingSwitch();
+        if (activeEvents == null || !authorized || target == null) return false;
+        if (!session.requestRuntimeEncodingSwitch(target, true, actionToken)) return false;
+        activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
+                activeEvents.generation, outputGeneration, actionToken, true);
+        trafficController.beginControlTransient(now);
+        trafficController.recordActionOutcome(actionToken, TrafficAction.Result.VERIFYING,
+                "encoding_switch:" + target.name(), now);
+        return true;
     }
 
     private void recordAdjustment(int previous, Reason reason) {
@@ -755,6 +1034,11 @@ public final class SessionService {
 
     public void disconnect() {
         if (!active() && !canRetry()) return;
+        Events ending = current;
+        if (ending != null) {
+            trafficEstimator.commitTransportTotals(ending.epoch,
+                    ending.metrics.totalRfbRxBytes(), ending.metrics.totalRfbTxBytes());
+        }
         current = null;
         session.focus(false);
         session.end(true);
@@ -859,6 +1143,7 @@ public final class SessionService {
         }
         recoveryController.onFrameApplied(frame.epoch, frame.generation, frame.sequence,
                 frame.pixels != null, current.pipeline.snapshot(now).lastActualPixelChangeNs(), now);
+        session.notifyFrameAppliedForEncodingSwitch(frame.generation, frame.sequence);
     }
 
     public void frameDrawn(long epoch, long generation, long sequence) {
@@ -870,7 +1155,7 @@ public final class SessionService {
         drawnSequence = sequence;
         lastDraw = now;
         events.pipeline.recordFrameDrawn(generation, sequence, now);
-        recoveryController.onFrameDrawn(epoch, generation, sequence, now);
+        recoveryController.onFrameDrawn(epoch, generation, outputGeneration, sequence, now);
     }
 
     public boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
@@ -906,15 +1191,18 @@ public final class SessionService {
         FramePipelineProgress.OutputType nextType = type == null ? FramePipelineProgress.OutputType.PAD : type;
         long nextGen = Math.max(0L, generation);
         boolean outputChanged = nextType != outputType || nextGen != outputGeneration;
+        boolean genChanged = nextGen != outputGeneration;
         outputType = nextType;
         outputGeneration = nextGen;
         expectDraws = visible;
         outputSwitching = switching;
         if (!visible) mainThreadHeartbeat.reset();
+        long now = clock.getAsLong();
         Events events = current;
         if (events != null) {
-            events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, clock.getAsLong());
+            events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, now);
         }
+        if (genChanged) recoveryController.onOutputGenerationChanged(outputGeneration, now);
         if (outputChanged) notifyTransport(false);
     }
     public FramePipelineProgress.Snapshot pipelineSnapshot() {
@@ -946,19 +1234,50 @@ public final class SessionService {
 
     public void releaseInput() { session.releaseInput(); }
     public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
-    public void move(int x, int y) { if (acceptsInput()) session.move(x, y); }
+    public void move(int x, int y) {
+        if (acceptsInput()) {
+            displayScope.recordInteractionCoordinate(x, y);
+            session.move(x, y);
+        }
+    }
     public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
-    public void setButtons(int mask) { if (acceptsInput()) session.buttons(mask); }
-    public void click(int button) { if (acceptsInput()) session.click(button); }
-    public void scrollSteps(boolean up, int steps) { if (acceptsInput()) session.scroll(up, steps); }
+    public void setButtons(int mask) {
+        if (acceptsInput()) {
+            recordCurrentCursorInteraction();
+            session.buttons(mask);
+        }
+    }
+    public void click(int button) {
+        if (acceptsInput()) {
+            recordCurrentCursorInteraction();
+            session.click(button);
+        }
+    }
+    public void scrollSteps(boolean up, int steps) {
+        if (acceptsInput()) {
+            recordCurrentCursorInteraction();
+            session.scroll(up, steps);
+        }
+    }
+    private void recordCurrentCursorInteraction() {
+        Events activeEvents = current;
+        if (activeEvents != null) {
+            displayScope.recordInteractionCoordinate(activeEvents.cursorX, activeEvents.cursorY);
+        }
+    }
     public int getFramebufferWidth() { return session.frameWidth(); }
     public int getFramebufferHeight() { return session.frameHeight(); }
     public int getInteractionWidth() { return session.interactionWidth(); }
     public int getInteractionHeight() { return session.interactionHeight(); }
-    public void setPointerViewport(int x, int y, int w, int h) { session.viewport(x, y, w, h); }
+    public void setPointerViewport(int x, int y, int w, int h) {
+        displayScope.setLocalCropActive(w > 0 && h > 0);
+        session.viewport(x, y, w, h);
+    }
     public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
     public boolean refreshAndRebuild() {
         if (state != State.CONNECTED || current == null || current.manualReconnect) return false;
+        preemptAutoTraffic("MANUAL_REFRESH");
+        if (trafficController != null) trafficController.beginControlTransient(clock.getAsLong());
         autoRecoveryExhausted = false;
         suppressUntrustedDeltas = false;
         long now = clock.getAsLong();
@@ -968,10 +1287,28 @@ public final class SessionService {
     public boolean supportsRemoteResize() { return session.canResize(); }
     public boolean supportsDisplaySwitch() { return session.canSwitch(); }
     public boolean selectAppleDisplay(Long id) {
+        preemptAutoTraffic("USER_DISPLAY_SWITCH");
+        if (trafficController != null) trafficController.beginControlTransient(clock.getAsLong());
+        return selectAppleDisplay(id, false);
+    }
+    boolean selectAppleDisplay(Long id, boolean automatic) {
         if (!session.selectDisplay(id)) return false;
+        displayScope.onSwitchRequested(id, automatic, clock.getAsLong());
+        diagnostic(LogLevel.INFO, "DISPLAY_SCOPE",
+                "action=" + (id == null ? "ALL_DISPLAYS" : (automatic ? "AUTO_SINGLE_DISPLAY" : "USER_SINGLE_DISPLAY"))
+                        + " displayId=" + (id == null ? "all" : id));
         resetOutput(FrameSyncState.WAITING_SEED);
         notifyTransport(false);
         return true;
+    }
+    /** User-triggered one-tap restore to ALL_DISPLAYS after weak-net auto-narrowing (FR-07). */
+    public boolean restoreAllDisplays() {
+        if (state != State.CONNECTED || current == null) return false;
+        diagnostic(LogLevel.INFO, "DISPLAY_SCOPE", "action=USER_RESTORE_ALL");
+        return selectAppleDisplay(null, false);
+    }
+    public io.github.externalvnc.common.DisplayScopeStatus displayScopeStatus() {
+        return displayScope.status();
     }
     public List<RemoteDisplay> getRemoteDisplays() { return session.displays(); }
     private void setTargetFps(int fps) {
@@ -979,13 +1316,68 @@ public final class SessionService {
         session.setTargetFps(targetFps);
     }
 
-    private static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
+    /**
+     * FIX-03: Exact coverage check supporting both single-rect and multi-rect full-screen updates
+     * (e.g. macOS striped or dual-display tiles) so valid multi-rect full frames promote to a complete
+     * UI baseline even while untrusted partial deltas are suppressed.
+     */
+    static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
         if (regions == null) return true;
+        if (w <= 0 || h <= 0 || regions.isEmpty()) return false;
         if (regions.size() == 1) {
             FrameRegion r = regions.get(0);
             return r.x == 0 && r.y == 0 && r.width == w && r.height == h;
         }
-        return false;
+        long areaSum = 0L;
+        int n = regions.size();
+        int[] ys = new int[n * 2 + 2];
+        int yCount = 0;
+        ys[yCount++] = 0;
+        ys[yCount++] = h;
+        for (int i = 0; i < n; i++) {
+            FrameRegion r = regions.get(i);
+            if (r.width <= 0 || r.height <= 0) continue;
+            int x0 = Math.max(0, r.x), x1 = Math.min(w, r.x + r.width);
+            int y0 = Math.max(0, r.y), y1 = Math.min(h, r.y + r.height);
+            if (x1 <= x0 || y1 <= y0) continue;
+            areaSum += (long) (x1 - x0) * (y1 - y0);
+            ys[yCount++] = y0;
+            ys[yCount++] = y1;
+        }
+        if (areaSum < (long) w * h) return false;
+        java.util.Arrays.sort(ys, 0, yCount);
+        int[] xs = new int[n * 2];
+        for (int yi = 0; yi + 1 < yCount; yi++) {
+            int bandTop = ys[yi], bandBot = ys[yi + 1];
+            if (bandBot <= bandTop) continue;
+            int intervals = 0;
+            for (int i = 0; i < n; i++) {
+                FrameRegion r = regions.get(i);
+                if (r.width <= 0 || r.height <= 0) continue;
+                int y0 = Math.max(0, r.y), y1 = Math.min(h, r.y + r.height);
+                if (y0 <= bandTop && y1 >= bandBot) {
+                    int x0 = Math.max(0, r.x), x1 = Math.min(w, r.x + r.width);
+                    if (x1 > x0) {
+                        xs[intervals * 2] = x0;
+                        xs[intervals * 2 + 1] = x1;
+                        intervals++;
+                    }
+                }
+            }
+            if (intervals == 0) return false;
+            int covered = 0;
+            while (covered < w) {
+                int best = covered;
+                for (int k = 0; k < intervals; k++) {
+                    if (xs[k * 2] <= covered && xs[k * 2 + 1] > best) {
+                        best = xs[k * 2 + 1];
+                    }
+                }
+                if (best == covered) return false;
+                covered = best;
+            }
+        }
+        return true;
     }
 
     private final class Subscription {
@@ -998,7 +1390,7 @@ public final class SessionService {
         Subscription(Observer observer) { this.observer = observer; }
 
         synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
-                                  List<FrameRegion> regions, int[] framebuffer) {
+                                  List<FrameRegion> regions, int[] framebuffer, boolean pixelsOwned) {
             if (output != this || current != origin || gen != origin.generation) return;
             if (generation == gen && sequence <= lastEnqueuedSequence) return;
             boolean fullFrame = isFullScreenRegions(regions, w, h);
@@ -1012,7 +1404,7 @@ public final class SessionService {
                 frames.clear();
                 FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
                 int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
-                        ? only.argb : framebuffer.clone();
+                        ? only.argb : (pixelsOwned ? framebuffer : framebuffer.clone());
                 frames.add(new Frame(origin.epoch, gen, sequence, w, h, seed, null,
                         now, seed.length));
                 storedPixels = seed.length;
@@ -1145,10 +1537,17 @@ public final class SessionService {
 
         @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
                                                List<FrameRegion> regions, int[] pixels) {
+            onValidatedFrame(gen, sequence, w, h, regions, pixels, false);
+        }
+
+        @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
+                                               List<FrameRegion> regions, int[] pixels, boolean pixelsOwned) {
             validatedFrame = true;
             pipeline.recordValidatedFramePublished(gen, sequence, true, clock.getAsLong());
             Subscription target = output;
-            if (current == this && target != null) target.enqueue(this, gen, sequence, w, h, regions, pixels);
+            if (current == this && target != null) {
+                target.enqueue(this, gen, sequence, w, h, regions, pixels, pixelsOwned);
+            }
         }
 
         @Override public void onTransportProgress(TransportProgress snapshot) { progress = snapshot; }
@@ -1214,7 +1613,72 @@ public final class SessionService {
 
         @Override public void onRemoteDisplaysChanged(List<RemoteDisplay> displays, boolean canSwitch) {
             ui.execute(() -> {
-                if (current == this && output != null) output.observer.onDisplaysChanged();
+                if (current != this) return;
+                displayScope.onRemoteDisplaysChanged(displays, canSwitch);
+                if (output != null) output.observer.onDisplaysChanged();
+                notifyTransport(false);
+            });
+        }
+
+        @Override public void onEncodingSwitchState(long switchToken, long switchGeneration, String switchState,
+                                                    boolean effective, boolean serverIgnored, String reason) {
+            ui.execute(() -> {
+                if (current != this || trafficController == null) return;
+                long now = clock.getAsLong();
+                if (activeTrafficToken == null
+                        || activeTrafficToken.trafficActionToken() != switchToken
+                        || !trafficCoordinator.matchesCurrent(activeTrafficToken,
+                                logicalId, epoch, generation, outputGeneration)) {
+                    return; // Stale callback fenced by 6-tuple task identity token.
+                }
+                if ("EFFECTIVE".equals(switchState) && effective) {
+                    trafficController.recordActionOutcome(switchToken, TrafficAction.Result.EFFECTIVE, reason, now);
+                    activeTrafficToken = null;
+                    trafficCoordinator.clearActive();
+                } else if ("FAILED".equals(switchState)) {
+                    TrafficAction.Result outcome = serverIgnored
+                            ? TrafficAction.Result.UNSUPPORTED : TrafficAction.Result.ROLLED_BACK;
+                    trafficController.recordActionOutcome(switchToken, outcome, reason, now);
+                    activeTrafficToken = null;
+                    trafficCoordinator.clearActive();
+                } else if ("CANCELLED".equals(switchState)) {
+                    trafficController.recordActionOutcome(switchToken, TrafficAction.Result.CANCELLED, reason, now);
+                    activeTrafficToken = null;
+                    trafficCoordinator.clearActive();
+                }
+                trafficControlStatus = trafficController.status(false);
+                notifyTransport(false);
+            });
+        }
+
+        @Override public void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) {
+            ui.execute(() -> {
+                if (current != this || status == null) return;
+                applePushStatus = status;
+                notifyTransport(false);
+            });
+        }
+
+        @Override public void onFramebufferGeometryChanged(int w, int h, Long activeDisplayId) {
+            ui.execute(() -> {
+                if (current != this) return;
+                boolean confirmed = displayScope.onServerGeometry(w, h, activeDisplayId);
+                if (confirmed) {
+                    DisplayScopeStatus ds = displayScope.status();
+                    if (trafficController != null && activeTrafficToken != null) {
+                        trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                                TrafficAction.Result.EFFECTIVE,
+                                String.format(java.util.Locale.ROOT, "areaReducedPct=%.1f", ds.areaReductionPercent()),
+                                clock.getAsLong());
+                        activeTrafficToken = null;
+                        trafficCoordinator.clearActive();
+                    }
+                    diagnostic(LogLevel.INFO, "DISPLAY_SCOPE", String.format(java.util.Locale.ROOT,
+                            "action=CONFIRMED mode=%s displayId=%s area=%d baseline=%d reductionPct=%.1f",
+                            ds.mode(), ds.activeDisplayId(), ds.serverAreaPixels(),
+                            ds.baselineAllDisplaysAreaPixels(), ds.areaReductionPercent()));
+                    notifyTransport(false);
+                }
             });
         }
 
