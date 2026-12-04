@@ -276,6 +276,8 @@ public class EncodingProtocolConsistencyTest {
             assertTrue(wire.capabilities.get().observed().contains(EncodingId.ZRLE));
             assertEquals(EncodingCapabilities.VerificationLevel.SESSION_OBSERVED,
                     wire.capabilities.get().verificationLevel(EncodingId.ZRLE));
+            sendZrleSolidFrame(wire.out, wire.zrle, 16, 16, 0x07e0);
+            assertEquals(Integer.valueOf(0xff00ff00), wire.pixels.poll(4, TimeUnit.SECONDS));
             sendZlibFrame(wire.out, wire.zlib, 16, 16, 0xffff);
             assertEquals(Integer.valueOf(0xffffffff), wire.pixels.poll(4, TimeUnit.SECONDS));
             assertNull(wire.failure.get());
