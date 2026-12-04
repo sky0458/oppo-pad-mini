@@ -31,10 +31,10 @@ final class FramebufferRequestCoordinator {
         CANCELLED
     }
 
-    record Request(RefreshReason reason, boolean healthProbe, boolean manual) { }
+    record Request(RefreshReason reason, boolean healthProbe, boolean manual, long generation) { }
 
-    record IntentSnapshot(IntentState state, RefreshReason reason, long queuedAtNs,
-                          long flushedAtNs, boolean waitingFull) { }
+    record IntentSnapshot(IntentState state, RefreshReason reason, long generation,
+                          long queuedAtNs, long flushedAtNs, boolean waitingFull) { }
 
     private final EnumSet<RefreshReason> pending = EnumSet.noneOf(RefreshReason.class);
     private final ScheduledExecutorService timer;
@@ -50,6 +50,8 @@ final class FramebufferRequestCoordinator {
 
     private IntentState intentState = IntentState.IDLE;
     private RefreshReason activeFullReason;
+    private long activeFullGeneration;
+    private long latestOfferedGeneration;
     private long fullQueuedAt, fullFlushedAt;
     private boolean fullFlushed;
 
@@ -86,6 +88,7 @@ final class FramebufferRequestCoordinator {
 
     synchronized boolean offer(RefreshReason reason, long generation) {
         if (!enabled || stopped) return false;
+        if (generation > 0L) latestOfferedGeneration = generation;
         if (reason == DESKTOP_RESIZE) {
             if (layoutGeneration == generation) return true;
             layoutGeneration = generation;
@@ -95,6 +98,7 @@ final class FramebufferRequestCoordinator {
                 && intentState != IntentState.SENT && intentState != IntentState.WAITING_RESPONSE) {
             intentState = IntentState.QUEUED;
             activeFullReason = reason;
+            activeFullGeneration = generation;
             fullQueuedAt = clock.getAsLong();
         }
         arm();
@@ -194,7 +198,8 @@ final class FramebufferRequestCoordinator {
     }
 
     synchronized IntentSnapshot intentSnapshot() {
-        return new IntentSnapshot(intentState, activeFullReason, fullQueuedAt, fullFlushedAt, waitFull);
+        return new IntentSnapshot(intentState, activeFullReason, activeFullGeneration,
+                fullQueuedAt, fullFlushedAt, waitFull);
     }
 
     synchronized Request take() {
@@ -208,6 +213,7 @@ final class FramebufferRequestCoordinator {
         boolean full = isFullReason(reason);
         boolean manual = full && pending.contains(USER_REFRESH);
         boolean health = full && pending.contains(HEALTH_PROBE);
+        long gen = latestOfferedGeneration;
         if (reason == INCREMENTAL) {
             ordinary = true;
             sentOrdinary = false;
@@ -216,6 +222,7 @@ final class FramebufferRequestCoordinator {
             fullFlushed = false;
             fullQueuedAt = now;
             activeFullReason = reason;
+            activeFullGeneration = gen;
             intentState = IntentState.SENT;
             if (manual) {
                 sentUser = true;
@@ -228,7 +235,7 @@ final class FramebufferRequestCoordinator {
             pending.clear();
         }
         pending.remove(reason);
-        return new Request(reason, health, manual);
+        return new Request(reason, health, manual, gen);
     }
 
     synchronized void sent(Request request, long flushedAt) {

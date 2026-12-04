@@ -259,10 +259,17 @@ public final class SessionService {
         recoveryController = new FrameRecoveryController(healthMonitor, recoveryPolicy, recoveryBudget,
                 clock, new FrameRecoveryController.Actions() {
             @Override public void triggerLocalRedraw(long targetEpoch, long targetGen, boolean rebindOutput) {
+                triggerLocalRedraw(targetEpoch, targetGen, 0L, rebindOutput);
+            }
+
+            @Override public void triggerLocalRedraw(long targetEpoch, long targetGen,
+                                                     long targetOutputGen, boolean rebindOutput) {
                 ui.execute(() -> {
                     Events activeEvents = current;
                     Subscription target = output;
                     if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
+                            || (targetGen > 0L && activeEvents.generation != targetGen)
+                            || (targetOutputGen > 0L && outputGeneration != targetOutputGen)
                             || target == null) return;
                     target.observer.onLocalRedrawRequested(rebindOutput);
                 });
@@ -270,17 +277,33 @@ public final class SessionService {
 
             @Override public boolean triggerLocalSnapshot(long targetEpoch, long targetGen,
                                                           FrameSnapshotCoordinator.Callback callback) {
+                return triggerLocalSnapshot(targetEpoch, targetGen, 0L, callback);
+            }
+
+            @Override public boolean triggerLocalSnapshot(long targetEpoch, long targetGen,
+                                                          long targetOutputGen,
+                                                          FrameSnapshotCoordinator.Callback callback) {
                 Events activeEvents = current;
-                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch) {
+                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
+                        || (targetGen > 0L && activeEvents.generation != targetGen)
+                        || (targetOutputGen > 0L && outputGeneration != targetOutputGen)) {
                     return false;
                 }
-                return snapshotCoordinator.request(targetEpoch, targetGen,
-                        session::requestLocalFrameSnapshot, callback);
+                return snapshotCoordinator.request(targetEpoch, targetGen, () -> {
+                    Events ev = current;
+                    if (state != State.CONNECTED || ev == null || ev.epoch != targetEpoch
+                            || (targetGen > 0L && ev.generation != targetGen)
+                            || (targetOutputGen > 0L && outputGeneration != targetOutputGen)) {
+                        return false;
+                    }
+                    return session.requestLocalFrameSnapshot(targetGen);
+                }, callback);
             }
 
             @Override public boolean triggerRemoteRefresh(long targetEpoch, long targetGen, RefreshReason reason) {
                 Events activeEvents = current;
-                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch) {
+                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
+                        || (targetGen > 0L && activeEvents.generation != targetGen)) {
                     return false;
                 }
                 return session.redraw(reason);
@@ -989,7 +1012,8 @@ public final class SessionService {
                 if (started) {
                     applePushStatus = session.applePushStatus();
                     activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
-                            activeEvents.generation, outputGeneration, action.token(), false);
+                            activeEvents.generation, outputGeneration, action.token(),
+                            io.github.externalvnc.common.OperationIdentity.OperationType.APPLE_PUSH_CHANGE);
                     trafficController.recordActionOutcome(action.token(), TrafficAction.Result.VERIFYING,
                             action.detail(), now);
                 } else {
@@ -1000,7 +1024,8 @@ public final class SessionService {
             case SWITCH_DISPLAY_SCOPE -> {
                 if (action.displayId() != null && selectAppleDisplay(action.displayId(), true)) {
                     activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
-                            activeEvents.generation, outputGeneration, action.token(), false);
+                            activeEvents.generation, outputGeneration, action.token(),
+                            io.github.externalvnc.common.OperationIdentity.OperationType.DISPLAY_SCOPE_SWITCH);
                     trafficController.beginControlTransient(now);
                     trafficController.recordActionOutcome(action.token(), TrafficAction.Result.VERIFYING,
                             action.detail(), now);
@@ -1010,7 +1035,7 @@ public final class SessionService {
                 }
             }
             case SWITCH_ENCODING -> {
-                // Wired to EncodingSwitchCoordinator in T06; fails closed to UNSUPPORTED until active.
+                // Wired to EncodingSwitchCoordinator; fails closed to UNSUPPORTED until active.
                 if (!startRuntimeEncodingSwitch(action.targetEncoding(), action.token(), now)) {
                     trafficController.recordActionOutcome(action.token(), TrafficAction.Result.UNSUPPORTED,
                             "runtime_encoding_switch_unavailable", now);
@@ -1028,7 +1053,8 @@ public final class SessionService {
         if (activeEvents == null || !authorized || target == null) return false;
         if (!session.requestRuntimeEncodingSwitch(target, true, actionToken)) return false;
         activeTrafficToken = trafficCoordinator.beginAction(id, activeEvents.epoch,
-                activeEvents.generation, outputGeneration, actionToken, true);
+                activeEvents.generation, outputGeneration, actionToken,
+                io.github.externalvnc.common.OperationIdentity.OperationType.ENCODING_SWITCH);
         trafficController.beginControlTransient(now);
         trafficController.recordActionOutcome(actionToken, TrafficAction.Result.VERIFYING,
                 "encoding_switch:" + target.name(), now);
@@ -1555,7 +1581,13 @@ public final class SessionService {
             snapshotCoordinator.cancel();
             recoveryController.onGenerationChanged(epoch, next, now);
             ui.execute(() -> {
-                if (current != this || generation != next || appliedGeneration == next) return;
+                if (current != this || generation != next) return;
+                if (activeTrafficToken != null
+                        && activeTrafficToken.operationType()
+                        == io.github.externalvnc.common.OperationIdentity.OperationType.ENCODING_SWITCH) {
+                    preemptAutoTraffic("FRAME_GENERATION_CHANGED");
+                }
+                if (appliedGeneration == next) return;
                 waitingForFrame(FrameSyncState.WAITING_SEED, false);
                 notifyTransport(false);
             });
@@ -1631,15 +1663,24 @@ public final class SessionService {
         }
 
         @Override public void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) {
+            onRecoveryRefreshSent(generation, reason, flushedAtNs, appleResubscribed);
+        }
+
+        @Override public void onRecoveryRefreshSent(long frameGeneration, RefreshReason reason,
+                                                    long flushedAtNs, boolean appleResubscribed) {
             if (current != this) return;
-            recoveryController.onRefreshFlushed(epoch, reason, flushedAtNs, appleResubscribed);
+            recoveryController.onRefreshFlushed(epoch, frameGeneration, reason, flushedAtNs, appleResubscribed);
         }
 
         @Override public void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) {
+            onRecoveryRefreshTimedOut(generation, reason, flushedAtNs);
+        }
+
+        @Override public void onRecoveryRefreshTimedOut(long frameGeneration, RefreshReason reason, long flushedAtNs) {
             if (current != this) return;
             long now = clock.getAsLong();
             boolean reconnectAvail = !budget.running() || budget.canAttempt(now);
-            recoveryController.onRefreshTimedOut(epoch, reason, flushedAtNs,
+            recoveryController.onRefreshTimedOut(epoch, frameGeneration, reason, flushedAtNs,
                     pipeline.snapshot(now), autoReconnect, reconnectAvail);
         }
 
@@ -1732,7 +1773,11 @@ public final class SessionService {
                 boolean confirmed = displayScope.onServerGeometry(w, h, activeDisplayId);
                 if (confirmed) {
                     DisplayScopeStatus ds = displayScope.status();
-                    if (trafficController != null && activeTrafficToken != null) {
+                    if (trafficController != null && activeTrafficToken != null
+                            && activeTrafficToken.operationType()
+                            == io.github.externalvnc.common.OperationIdentity.OperationType.DISPLAY_SCOPE_SWITCH
+                            && trafficCoordinator.matchesCurrent(activeTrafficToken,
+                                    logicalId, epoch, generation, outputGeneration)) {
                         trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
                                 TrafficAction.Result.EFFECTIVE,
                                 String.format(java.util.Locale.ROOT, "areaReducedPct=%.1f", ds.areaReductionPercent()),

@@ -61,7 +61,14 @@ public interface DesktopEvents {
     default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
     default void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) { }
+    default void onRecoveryRefreshSent(long frameGeneration, RefreshReason reason, long flushedAtNs,
+                                       boolean appleResubscribed) {
+        onRecoveryRefreshSent(reason, flushedAtNs, appleResubscribed);
+    }
     default void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) { }
+    default void onRecoveryRefreshTimedOut(long frameGeneration, RefreshReason reason, long flushedAtNs) {
+        onRecoveryRefreshTimedOut(reason, flushedAtNs);
+    }
     void onError(BusinessException error);
     void onDisconnected();
     void onDiagnostic(LogLevel level, String message);

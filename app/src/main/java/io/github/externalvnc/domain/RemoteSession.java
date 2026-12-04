@@ -81,6 +81,9 @@ public final class RemoteSession {
     public boolean redraw(RefreshReason reason) { return ready && transport.requestRefresh(reason); }
     public void cancelPendingRefresh() { if (ready) transport.cancelPendingRefresh(); }
     public boolean requestLocalFrameSnapshot() { return ready && transport.requestLocalFrameSnapshot(); }
+    public boolean requestLocalFrameSnapshot(long expectedGeneration) {
+        return ready && transport.requestLocalFrameSnapshot(expectedGeneration);
+    }
     public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
     public boolean canResize() { return ready && transport.supportsRemoteResize(); }
     public boolean canSwitch() { return ready && transport.supportsDisplaySwitch(); }

@@ -850,7 +850,7 @@ public final class RfbClient implements RemoteConnection {
                         + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
             }
             requests.sent(request, flushedAt);
-            if (full) listener.onRecoveryRefreshSent(reason, flushedAt, appleServer);
+            if (full) listener.onRecoveryRefreshSent(request.generation(), reason, flushedAt, appleServer);
         }
     }
 
@@ -870,7 +870,8 @@ public final class RfbClient implements RemoteConnection {
         if (requests.checkTimeout(now, activeLargeMessage)) {
             listener.onDiagnostic(LogLevel.WARN, "FRAME_RECOVERY",
                     "Remote refresh timed out reason=" + intentBefore.reason());
-            listener.onRecoveryRefreshTimedOut(intentBefore.reason(), intentBefore.flushedAtNs());
+            listener.onRecoveryRefreshTimedOut(intentBefore.generation(), intentBefore.reason(),
+                    intentBefore.flushedAtNs());
         }
         checkEncodingSwitchTimeout(now);
         TransportHealthWatchdog.Decision next = health.check(now, snapshot);
@@ -1002,7 +1003,12 @@ public final class RfbClient implements RemoteConnection {
      * sending a remote network request or blocking indefinitely behind slow reads (FR-05).
      */
     @Override public boolean requestLocalFrameSnapshot() {
+        return requestLocalFrameSnapshot(0L);
+    }
+
+    @Override public boolean requestLocalFrameSnapshot(long expectedGeneration) {
         if (!ready.get() || closing || closed.get()) return false;
+        if (expectedGeneration > 0L && framebuffer.generation() != expectedGeneration) return false;
         boolean acquired;
         try {
             acquired = framebuffer.tryLock(200);
@@ -1013,6 +1019,7 @@ public final class RfbClient implements RemoteConnection {
         if (acquired) {
             try {
                 if (!ready.get() || closing || closed.get()) return false;
+                if (expectedGeneration > 0L && framebuffer.generation() != expectedGeneration) return false;
                 FramebufferState.FullSnapshot snap = framebuffer.snapshotFullLocked();
                 if (snap == null) return false;
                 pendingLocalSnapshot.set(false);
@@ -1032,6 +1039,7 @@ public final class RfbClient implements RemoteConnection {
         }
         // Reader is actively decoding a message; coalesce into the next message boundary without blocking I/O.
         if (!ready.get() || closing || closed.get()) return false;
+        if (expectedGeneration > 0L && framebuffer.generation() != expectedGeneration) return false;
         pendingLocalSnapshot.set(true);
         return true;
     }

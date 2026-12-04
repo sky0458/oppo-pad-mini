@@ -2,19 +2,21 @@ package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameSyncState;
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.OperationIdentity.OperationType;
 
 /**
  * Service-layer arbitration and fencing coordinator between frame recovery, user controls, and
- * automatic adaptive traffic control (FR-12).
+ * automatic adaptive traffic control (FR-05, FR-12, RT-29).
  *
  * <p>Enforces the strict priority order:
  * {@code Termination / Critical Input > User Recovery (Manual Refresh / Reconnect) >
  * Frame Recovery (L1..L4) > User Quality / Display / Encoding Change > Automatic Traffic Adjustment}.
  *
- * <p>Every asynchronous traffic or encoding action carries a full 6-tuple {@link TaskToken}
- * {@code (sessionId, transportEpoch, frameGeneration, outputGeneration, trafficActionToken,
- * encodingSwitchGeneration)} so callbacks from superseded sessions, reconnects, output switches, or
- * preempted actions are cleanly discarded.
+ * <p>Every asynchronous traffic or encoding action carries an {@link OperationIdentity}-backed
+ * {@link TaskToken}. Only {@link OperationType#DISPLAY_SCOPE_SWITCH} tolerates its expected server
+ * {@code frameGeneration} advance while strictly preserving session, epoch, output, and token
+ * fencing.
  */
 final class TrafficActionCoordinator {
     record TaskToken(
@@ -23,7 +25,20 @@ final class TrafficActionCoordinator {
             long frameGeneration,
             long outputGeneration,
             long trafficActionToken,
-            long encodingSwitchGeneration) { }
+            long encodingSwitchGeneration,
+            OperationType operationType) {
+
+        TaskToken(long sessionId, long transportEpoch, long frameGeneration,
+                  long outputGeneration, long trafficActionToken, long encodingSwitchGeneration) {
+            this(sessionId, transportEpoch, frameGeneration, outputGeneration,
+                    trafficActionToken, encodingSwitchGeneration, OperationType.TRAFFIC_ACTION);
+        }
+
+        OperationIdentity toOperationIdentity() {
+            return OperationIdentity.of(sessionId, transportEpoch, frameGeneration, 0L,
+                    outputGeneration, trafficActionToken, operationType);
+        }
+    }
 
     private TaskToken activeToken;
     private long encodingSwitchGeneration;
@@ -59,25 +74,48 @@ final class TrafficActionCoordinator {
                                        long outputGeneration,
                                        long trafficActionToken,
                                        boolean isEncodingSwitch) {
-        if (isEncodingSwitch) encodingSwitchGeneration++;
+        return beginAction(sessionId, transportEpoch, frameGeneration, outputGeneration,
+                trafficActionToken,
+                isEncodingSwitch ? OperationType.ENCODING_SWITCH : OperationType.TRAFFIC_ACTION);
+    }
+
+    synchronized TaskToken beginAction(long sessionId,
+                                       long transportEpoch,
+                                       long frameGeneration,
+                                       long outputGeneration,
+                                       long trafficActionToken,
+                                       OperationType operationType) {
+        OperationType type = operationType == null ? OperationType.TRAFFIC_ACTION : operationType;
+        if (type == OperationType.ENCODING_SWITCH) encodingSwitchGeneration++;
         activeToken = new TaskToken(sessionId, transportEpoch, frameGeneration, outputGeneration,
-                trafficActionToken, encodingSwitchGeneration);
+                trafficActionToken, encodingSwitchGeneration, type);
         return activeToken;
     }
 
-    /** Returns true ONLY if all 6 identity dimensions still match the current active context. */
+    /**
+     * Validates identity match across all dimensions. {@link OperationType#DISPLAY_SCOPE_SWITCH}
+     * allows {@code frameGeneration >= token.frameGeneration()} because {@code SetDisplay}
+     * intentionally triggers a server resize/generation advance; all other operation types require
+     * exact {@code frameGeneration} equality (FR-05, RT-29).
+     */
     synchronized boolean matchesCurrent(TaskToken token,
                                         long sessionId,
                                         long transportEpoch,
                                         long frameGeneration,
                                         long outputGeneration) {
         if (token == null || activeToken == null) return false;
-        return token.equals(activeToken)
-                && token.sessionId() == sessionId
-                && token.transportEpoch() == transportEpoch
-                && token.frameGeneration() == frameGeneration
-                && token.outputGeneration() == outputGeneration
-                && token.encodingSwitchGeneration() == encodingSwitchGeneration;
+        if (!token.equals(activeToken) || token.encodingSwitchGeneration() != encodingSwitchGeneration) {
+            return false;
+        }
+        OperationIdentity id = token.toOperationIdentity();
+        if (token.operationType() == OperationType.DISPLAY_SCOPE_SWITCH) {
+            return id.matchesAllowingGenerationAdvance(sessionId, transportEpoch, frameGeneration, outputGeneration);
+        }
+        return id.matchesFull(sessionId, transportEpoch, frameGeneration, outputGeneration);
+    }
+
+    synchronized TaskToken activeToken() {
+        return activeToken;
     }
 
     synchronized long currentEncodingSwitchGeneration() {

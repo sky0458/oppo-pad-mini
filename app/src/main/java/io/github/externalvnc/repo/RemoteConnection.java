@@ -33,6 +33,7 @@ public interface RemoteConnection extends AutoCloseable {
     default boolean requestRefresh(RefreshReason reason) { return requestFullRefresh(); }
     default void cancelPendingRefresh() { }
     default boolean requestLocalFrameSnapshot() { return false; }
+    default boolean requestLocalFrameSnapshot(long expectedGeneration) { return requestLocalFrameSnapshot(); }
     void setPointerViewport(int x, int y, int width, int height);
     InputResult sendAbsoluteMove(int x, int y);
     InputResult sendRelativeMove(float dx, float dy);
