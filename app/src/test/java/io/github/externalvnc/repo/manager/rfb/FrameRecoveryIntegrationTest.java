@@ -537,8 +537,11 @@ public class FrameRecoveryIntegrationTest {
                 await(() -> h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "click sent");
 
                 // 6s -> L3 attempt #1 (SUSPECTED silent probe)
+                long refreshBefore = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(6 * SEC);
-                await(() -> epoch1AppleSubs.get() > subsBefore, "L3 attempt 1 sent");
+                await(() -> epoch1AppleSubs.get() > subsBefore
+                                && h.service.pipelineSnapshot().lastRefreshSentNs() > refreshBefore,
+                        "L3 attempt 1 sent");
                 long refresh1Ns = h.service.pipelineSnapshot().lastRefreshSentNs();
                 Thread.sleep(150); // let multiple Cursor & ServerAck packets arrive
                 assertEquals("Non-pixel Cursor/Ack must not advance lastActualPixelChangeNs",
@@ -763,10 +766,16 @@ public class FrameRecoveryIntegrationTest {
                 h.runOnUi(() -> h.service.key(0x0063, true));
                 await(() -> keys1.get() >= 1 && h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "key");
 
+                long refreshBefore = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(6 * SEC);
-                await(() -> subs1.get() >= baseSubs + 1, "L3 #1");
+                await(() -> subs1.get() >= baseSubs + 1
+                                && h.service.pipelineSnapshot().lastRefreshSentNs() > refreshBefore,
+                        "L3 #1");
+                long refresh1Ns = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(11 * SEC);
-                await(() -> subs1.get() >= baseSubs + 2, "L3 #2");
+                await(() -> subs1.get() >= baseSubs + 2
+                                && h.service.pipelineSnapshot().lastRefreshSentNs() > refresh1Ns,
+                        "L3 #2");
                 h.advanceAndTick(11 * SEC);
 
                 if (!autoReconnect) {

@@ -77,10 +77,19 @@ final class SessionTrafficOrchestrator {
     TrafficControlMode.ApplePushStatus applePushStatus() { return applePushStatus; }
 
     TrafficControlStatus status(boolean pausedByRecovery) {
-        if (controller != null) {
-            return controller.status(pausedByRecovery);
+        TrafficControlStatus base = controller != null
+                ? controller.status(pausedByRecovery)
+                : trafficControlStatus.withPausedByRecovery(pausedByRecovery);
+        TrafficControlMode.ApplePushStatus livePush = applePushStatus;
+        if (livePush != null && !livePush.equals(base.applePush())) {
+            return new TrafficControlStatus(
+                    base.state(), base.pressure(), livePush, base.displayScope(),
+                    base.lastAction(), base.softBudgetMbPerMin(), base.softBudgetExceededUnreachable(),
+                    base.autoEncodingEnabled(), base.weakNetSingleDisplayEnabled(),
+                    base.experimentalApplePushEnabled(), base.experimentalEncodingSwitchEnabled(),
+                    base.serverLimitsFurtherOptimization());
         }
-        return trafficControlStatus.withPausedByRecovery(pausedByRecovery);
+        return base;
     }
 
     void reset(QualitySettings quality, int targetFps, TrafficControlPreferences prefs,
@@ -188,6 +197,21 @@ final class SessionTrafficOrchestrator {
     void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) {
         if (status != null) {
             applePushStatus = status;
+            if (trafficControlStatus != null) {
+                trafficControlStatus = new TrafficControlStatus(
+                        trafficControlStatus.state(),
+                        trafficControlStatus.pressure(),
+                        status,
+                        trafficControlStatus.displayScope(),
+                        trafficControlStatus.lastAction(),
+                        trafficControlStatus.softBudgetMbPerMin(),
+                        trafficControlStatus.softBudgetExceededUnreachable(),
+                        trafficControlStatus.autoEncodingEnabled(),
+                        trafficControlStatus.weakNetSingleDisplayEnabled(),
+                        trafficControlStatus.experimentalApplePushEnabled(),
+                        trafficControlStatus.experimentalEncodingSwitchEnabled(),
+                        trafficControlStatus.serverLimitsFurtherOptimization());
+            }
         }
     }
 

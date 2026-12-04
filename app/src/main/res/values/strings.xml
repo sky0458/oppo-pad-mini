@@ -305,7 +305,11 @@
     <string name="traffic_sidebar_apple_push_default">Apple Push：服务端默认（降低帧率不改变服务端推送频率）</string>
     <string name="traffic_sidebar_apple_push_throttled">Apple Push：实验节流（%1$d ms）</string>
     <string name="traffic_sidebar_apple_push_request_paced">Apple Push：实验请求驱动</string>
+    <string name="traffic_sidebar_apple_push_waiting_send">Apple Push：调整请求已排队，等待发送到服务端…</string>
     <string name="traffic_sidebar_apple_push_verifying">Apple Push：正在验证调整效果…</string>
+    <string name="traffic_sidebar_apple_push_rolling_back">Apple Push：正在回滚至服务端默认…</string>
+    <string name="traffic_sidebar_apple_push_inconclusive">Apple Push：画面更新不足，本次无法判定（已保持默认）</string>
+    <string name="traffic_sidebar_apple_push_unsupported">Apple Push：服务端不支持该控制（已保持默认）</string>
     <string name="traffic_sidebar_pressure">压力诊断：%1$s · %2$s</string>
     <string name="traffic_pressure_none">正常</string>
     <string name="traffic_pressure_network">网络接收压力</string>
@@ -319,9 +323,11 @@
     <string name="traffic_level_moderate">中度</string>
     <string name="traffic_level_severe">重度</string>
     <string name="traffic_level_critical">临界</string>
+    <string name="traffic_sidebar_action_pending">流量控制：调整请求已排队，等待发送</string>
     <string name="traffic_sidebar_action_verifying">流量控制：正在验证调整效果</string>
     <string name="traffic_sidebar_action_effective">流量控制：最近调整已生效（%1$s）</string>
     <string name="traffic_sidebar_action_rolled_back">流量控制：最近调整已回滚（%1$s）</string>
+    <string name="traffic_sidebar_action_unsupported">流量控制：服务端不支持（%1$s）</string>
     <string name="traffic_sidebar_budget_unreachable">当前实际流量高于目标（%1$.0f MB/分钟），远端服务端限制了进一步优化能力</string>
     <string name="traffic_sidebar_paused_recovery">自动流量控制：画面恢复中已暂停</string>
     <string name="display_restore_all">恢复全部显示器</string>
