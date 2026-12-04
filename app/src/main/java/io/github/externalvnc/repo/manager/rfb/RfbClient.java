@@ -644,15 +644,21 @@ public final class RfbClient implements RemoteConnection {
             encodingSwitch.cancel("no_capabilities");
             return;
         }
-        // Enable bounded transition allowance ONLY for previously-advertised pixel encodings BEFORE flush.
+        // Mark requested target without mutating advertised/effectiveMode before wire flush (FR-02).
         // Never resets Zlib/ZRLE Inflater or MVS cache/baseline (UT-33).
-        encodingCapabilities = currentCaps.withRuntimeSwitchPending(plan.targetMode(), plan.targetAdvertised());
+        encodingCapabilities = currentCaps.withRuntimeSwitchRequested(plan.targetMode());
         listener.onEncodingCapabilities(encodingCapabilities);
         int[] wireIds = toIntArray(plan.targetAdvertised());
         boolean queued = enqueueOutbound(() -> {
             synchronized (writeLock) {
+                EncodingCapabilities beforeWrite = encodingCapabilities;
+                if (beforeWrite != null) {
+                    encodingCapabilities = beforeWrite.withRuntimeSwitchFlushed(
+                            plan.targetMode(), plan.targetAdvertised());
+                }
                 EncodingNegotiator.writeSetEncodings(output, wireIds);
             }
+            listener.onEncodingCapabilities(encodingCapabilities);
             long now = System.nanoTime();
             if (encodingSwitch.markFlushed(plan.switchGeneration(), now)) {
                 requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());

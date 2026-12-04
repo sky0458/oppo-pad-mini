@@ -114,10 +114,13 @@ public class EncodingSwitchCoordinatorTest {
                 ZRLE_LIST, Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
                 0, EncodingCapabilities.FallbackReason.NONE);
 
-        // Switching ZRLE_PREFERRED -> COMPATIBLE: ZRLE (16) moves into bounded transitionAllowed
-        EncodingCapabilities pending = initial.withRuntimeSwitchPending(EncodingMode.COMPATIBLE, COMPAT_LIST);
+        // Switching ZRLE_PREFERRED -> COMPATIBLE: ZRLE (16) moves into bounded transitionAllowed & historicallyAdvertised
+        EncodingCapabilities pending = initial.withRuntimeSwitchFlushed(EncodingMode.COMPATIBLE, COMPAT_LIST);
         assertEquals(ZRLE_LIST, pending.initialAdvertised());
         assertEquals(COMPAT_LIST, pending.advertised());
+        assertEquals("effectiveMode must stay prior until verified commit",
+                EncodingMode.ZRLE_PREFERRED, pending.effectiveMode());
+        assertEquals(EncodingMode.COMPATIBLE, pending.pendingTargetMode());
         assertTrue("In-flight old ZRLE packet must still be allowed during transition",
                 pending.isAllowedEncoding(EncodingId.ZRLE));
         assertTrue(pending.isAllowedEncoding(EncodingId.ZLIB));
@@ -127,11 +130,22 @@ public class EncodingSwitchCoordinatorTest {
         assertFalse("Unadvertised ARD_MVS must remain strictly rejected!",
                 pending.isAllowedEncoding(EncodingId.ARD_MVS));
 
-        // Once committed, transitionAllowed closes cleanly -> old ZRLE is no longer allowed
+        // Once committed, transitionAllowed closes cleanly, effectiveMode promotes to COMPATIBLE,
+        // and historically advertised ZRLE remains decodable for delayed in-flight server packets (FR-02)!
         EncodingCapabilities committed = pending.withRuntimeSwitchCommitted(EncodingId.ZLIB);
         assertTrue(committed.transitionAllowed().isEmpty());
-        assertFalse(committed.isAllowedEncoding(EncodingId.ZRLE));
+        assertEquals(EncodingMode.COMPATIBLE, committed.effectiveMode());
+        assertTrue("RT-04: Delayed historical ZRLE must still decode cleanly",
+                committed.isAllowedEncoding(EncodingId.ZRLE));
+        assertFalse("RT-05: Unadvertised ARD_MVS must remain strictly rejected after commit",
+                committed.isAllowedEncoding(EncodingId.ARD_MVS));
         assertTrue(committed.verified().contains(EncodingId.ZLIB));
+
+        // Marking ZRLE failed immediately revokes it from allowed encodings
+        EncodingCapabilities failedZrle = committed.withVerificationLevel(
+                EncodingId.ZRLE, EncodingCapabilities.VerificationLevel.FAILED);
+        assertFalse("Failed historical encoding must be immediately rejected",
+                failedZrle.isAllowedEncoding(EncodingId.ZRLE));
     }
 
     @Test public void ut33_cancelPreemptsCleanlyWithoutTouchingStatefulDecoders() {
