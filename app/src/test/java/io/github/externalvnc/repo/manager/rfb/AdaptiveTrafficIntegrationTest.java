@@ -64,12 +64,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.Deflater;
+import org.junit.After;
 import org.junit.Test;
 
 /**
@@ -80,6 +82,12 @@ import org.junit.Test;
  */
 public class AdaptiveTrafficIntegrationTest {
     private static final long SEC = TimeUnit.SECONDS.toNanos(1);
+    private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1);
+
+    @After public void closeTimers() throws InterruptedException {
+        timers.shutdownNow();
+        assertTrue(timers.awaitTermination(3, TimeUnit.SECONDS));
+    }
 
     private static int[] handshake(DataInputStream in, DataOutputStream out,
                                    boolean apple, int width, int height) throws IOException {
@@ -571,9 +579,12 @@ public class AdaptiveTrafficIntegrationTest {
     @Test public void it06And07_multiDisplaySetDisplayReducesServerAreaAndRestoresAllDisplays()
             throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(2);
-        RemoteDisplay d1 = new RemoteDisplay(101L, 0, 0, 16, 16, true);
-        RemoteDisplay d2 = new RemoteDisplay(202L, 16, 0, 16, 16, false);
+        int width = 4740, height = 2160, singleWidth = width / 2;
+        RemoteDisplay d1 = new RemoteDisplay(101L, 0, 0, singleWidth, height, true);
+        RemoteDisplay d2 = new RemoteDisplay(202L, singleWidth, 0, singleWidth, height, false);
         BlockingQueue<Long> setDisplayCalls = new LinkedBlockingQueue<>();
+        BlockingQueue<Integer> keys = new LinkedBlockingQueue<>();
+        BlockingQueue<List<Integer>> pointerPositions = new LinkedBlockingQueue<>();
         AtomicBoolean honorSetDisplay = new AtomicBoolean(true);
 
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
@@ -582,8 +593,10 @@ public class AdaptiveTrafficIntegrationTest {
                     s.setSoTimeout(5000);
                     DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
                     DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
-                    handshake(in, out, true, 32, 16);
+                    handshake(in, out, true, width, height);
                     boolean sentInitial = false;
+                    boolean refreshRequested = false;
+                    int currentWidth = width;
                     while (true) {
                         int type = in.read();
                         if (type == -1) break;
@@ -591,11 +604,10 @@ public class AdaptiveTrafficIntegrationTest {
                             in.readFully(new byte[9]);
                             if (!sentInitial) {
                                 sentInitial = true;
-                                sendAppleDisplayInfo2(out, 32, 16, 0L, d1, d2);
-                                sendRawFrame(out, 32, 16, 0x07e0);
-                            } else {
-                                sendRawFrame(out, 16, 16, 0xf800);
+                                sendAppleDisplayInfo2(out, width, height, 0L, d1, d2);
                             }
+                            int pixel = currentWidth == width ? 0x07e0 : 0xf800;
+                            sendRawFrame(out, currentWidth, height, refreshRequested ? 0x001f : pixel);
                         } else if (type == 0x09) {
                             in.readFully(new byte[15]);
                         } else if (type == 0x0d) {
@@ -604,16 +616,19 @@ public class AdaptiveTrafficIntegrationTest {
                             long id = in.readInt() & 0xffffffffL;
                             setDisplayCalls.add(all == 1 ? -1L : id);
                             if (honorSetDisplay.get()) {
-                                if (all == 1) {
-                                    sendAppleDisplayInfo2(out, 32, 16, 0L, d1, d2);
-                                    sendRawFrame(out, 32, 16, 0x07e0);
-                                } else {
-                                    sendAppleDisplayInfo2(out, 16, 16, id, d1, d2);
-                                    sendRawFrame(out, 16, 16, 0xf800);
-                                }
+                                currentWidth = all == 1 ? width : singleWidth;
+                                sendAppleDisplayInfo2(out, currentWidth, height, all == 1 ? 0L : id, d1, d2);
+                                sendRawFrame(out, currentWidth, height, all == 1 ? 0x07e0 : 0xf800);
                             }
+                        } else if (type == 4) {
+                            boolean down = in.readBoolean();
+                            in.readUnsignedShort();
+                            int key = in.readInt();
+                            keys.add(down ? key : -key);
+                            if (!down && key == 0x63) refreshRequested = true;
                         } else if (type == 5) {
-                            in.readFully(new byte[5]);
+                            in.readUnsignedByte();
+                            pointerPositions.add(List.of(in.readUnsignedShort(), in.readUnsignedShort()));
                         }
                     }
                 } catch (IOException ignored) { }
@@ -626,13 +641,15 @@ public class AdaptiveTrafficIntegrationTest {
                 SessionService svc = buildSessionService(profile, EncodingMode.COMPATIBLE,
                         TrafficControlPreferences.defaults().withWeakNetSingleDisplay(true), pool, ui,
                         new AtomicLong(), new CopyOnWriteArrayList<>());
-                AtomicInteger framesApplied = new AtomicInteger();
+                AtomicInteger lastWidth = new AtomicInteger();
+                AtomicInteger lastPixel = new AtomicInteger();
                 ui.submit(() -> {
                     svc.attach(new SessionService.Observer() {
                         @Override public void onState(SessionService.State st) { }
                         @Override public void onFrame(SessionService.Frame f) {
                             svc.frameApplied(f, 1_000_000L);
-                            framesApplied.incrementAndGet();
+                            lastWidth.set(f.width);
+                            lastPixel.set(f.pixels != null ? f.pixels[0] : f.regions.get(0).argb[0]);
                         }
                         @Override public void onCursor(int x, int y) { }
                         @Override public void onDisplaysChanged() { }
@@ -641,21 +658,41 @@ public class AdaptiveTrafficIntegrationTest {
                     svc.focus(true);
                 }).get(3, TimeUnit.SECONDS);
 
-                waitUntil(() -> svc.frameSync() == FrameSyncState.SYNCED && svc.getRemoteDisplays().size() == 2, 4000);
-                // Switch to Display 2 -> server shrinks 32x16 -> 16x16 (50% genuine area reduction)
+                waitUntil(() -> svc.getRemoteDisplays().size() == 2 && svc.acceptsInput()
+                        && lastWidth.get() == width && lastPixel.get() == 0xff00ff00, 4000);
+                ui.submit(() -> svc.move(singleWidth + 16, height / 2)).get(3, TimeUnit.SECONDS);
+                assertEquals(List.of(singleWidth + 16, height / 2), pointerPositions.poll(4, TimeUnit.SECONDS));
                 ui.submit(() -> {
-                    svc.move(24, 8);
+                    assertTrue(svc.key(0x61, true));
+                    assertTrue(svc.key(0x61, false));
                     assertTrue(svc.selectAppleDisplay(202L));
                 }).get(3, TimeUnit.SECONDS);
                 assertEquals(Long.valueOf(202L), setDisplayCalls.poll(5, TimeUnit.SECONDS));
                 waitUntil(() -> svc.displayScopeStatus().serverReducedArea()
-                        && svc.displayScopeStatus().mode() == DisplayScopeStatus.ScopeMode.SINGLE_DISPLAY, 4000);
+                        && svc.displayScopeStatus().mode() == DisplayScopeStatus.ScopeMode.SINGLE_DISPLAY
+                        && lastWidth.get() == singleWidth && lastPixel.get() == 0xffff0000
+                        && svc.acceptsInput(), 4000);
                 assertEquals(50.0, svc.displayScopeStatus().areaReductionPercent(), 1.0);
 
-                // Restore All Displays -> server receives all=1 (-1L) and returns 32x16
-                ui.submit(() -> assertTrue(svc.restoreAllDisplays())).get(3, TimeUnit.SECONDS);
+                ui.submit(() -> {
+                    assertTrue(svc.key(0x62, true));
+                    assertTrue(svc.key(0x62, false));
+                    assertTrue(svc.restoreAllDisplays());
+                }).get(3, TimeUnit.SECONDS);
                 assertEquals(Long.valueOf(-1L), setDisplayCalls.poll(5, TimeUnit.SECONDS));
-                waitUntil(() -> svc.displayScopeStatus().mode() == DisplayScopeStatus.ScopeMode.ALL_DISPLAYS, 4000);
+                waitUntil(() -> svc.displayScopeStatus().mode() == DisplayScopeStatus.ScopeMode.ALL_DISPLAYS
+                        && lastWidth.get() == width && lastPixel.get() == 0xff00ff00
+                        && svc.acceptsInput(), 4000);
+                ui.submit(() -> {
+                    assertTrue(svc.key(0x63, true));
+                    assertTrue(svc.key(0x63, false));
+                    assertTrue(svc.refreshAndRebuild());
+                }).get(3, TimeUnit.SECONDS);
+                for (int expected : new int[]{0x61, -0x61, 0x62, -0x62, 0x63, -0x63}) {
+                    assertEquals(Integer.valueOf(expected), keys.poll(4, TimeUnit.SECONDS));
+                }
+                waitUntil(() -> lastWidth.get() == width && lastPixel.get() == 0xff0000ff
+                        && svc.acceptsInput(), 4000);
 
                 // IT-07: If server ignores SetDisplay, serverReducedArea stays false
                 honorSetDisplay.set(false);
@@ -990,7 +1027,7 @@ public class AdaptiveTrafficIntegrationTest {
         }
     }
 
-    private static SessionService buildSessionService(ConnectionProfile profile,
+    private SessionService buildSessionService(ConnectionProfile profile,
                                                       EncodingMode encodingMode,
                                                       TrafficControlPreferences tcPrefs,
                                                       ExecutorService reader,
@@ -1033,7 +1070,7 @@ public class AdaptiveTrafficIntegrationTest {
                 () -> System.nanoTime() + clockOffset.get(),
                 () -> 0.5,
                 (delayMs, task) -> {
-                    var fut = Executors.newSingleThreadScheduledExecutor().schedule(
+                    var fut = timers.schedule(
                             () -> ui.execute(task), delayMs, TimeUnit.MILLISECONDS);
                     return () -> fut.cancel(false);
                 });
