@@ -43,7 +43,7 @@ final class RfbHandshake {
         boolean appleServer = remoteMinor == 889;
         int minor = remoteMinor >= 8 ? 8 : remoteMinor >= 7 ? 7 : 3;
         listener.onDiagnostic(LogLevel.DEBUG, "RFB greeting=" + protocol.trim() + " negotiated=3." + minor);
-        writeLocked(out, writeLock, String.format(Locale.ROOT, "RFB 003.%03d\n", minor)
+        writeLocked(out, writeLock, ("RFB 003." + String.format(Locale.ROOT, "%03d", minor) + "\n")
                 .getBytes(StandardCharsets.US_ASCII));
 
         int security;

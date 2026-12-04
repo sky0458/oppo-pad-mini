@@ -34,6 +34,7 @@ import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.QualityAdjustmentReason;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.RefreshReason;
@@ -71,7 +72,7 @@ public final class SessionService {
     public record TransportStatus(long epoch, FrameSyncState sync, ConnectionHealth health,
                                   boolean serverPush, boolean fastColor, int targetFps, boolean awaitingRefresh, boolean inputCongested,
                                   int retryAttempt, int retrySeconds, SessionMetrics.Sample sample,
-                                  boolean degraded, Reason lastAdjustment, int previousFps,
+                                  boolean degraded, QualityAdjustmentReason lastAdjustment, int previousFps,
                                   TransportProgress progress, EncodingCapabilities encoding,
                                   io.github.externalvnc.common.EncodingStatistics encodingStats,
                                   FramePipelineProgress.Snapshot pipeline,
@@ -715,7 +716,8 @@ public final class SessionService {
                 activeEvents != null && activeEvents.inputCongested,
                 budget.attempts(), seconds, sample,
                 trafficOrchestrator.qualityStage() == Stage.DEGRADED,
-                trafficOrchestrator.lastAdjustment(), trafficOrchestrator.previousFps(),
+                QualityAdjustmentReason.valueOf(trafficOrchestrator.lastAdjustment().name()),
+                trafficOrchestrator.previousFps(),
                 activeEvents == null ? null : activeEvents.progress,
                 encodingCapabilities, activeEvents == null ? null : activeEvents.metrics.encodingSnapshot(false),
                 activeEvents == null ? null : activeEvents.pipeline.snapshot(),
@@ -1064,7 +1066,13 @@ public final class SessionService {
     private void recordCurrentCursorInteraction() {
         Events activeEvents = current;
         if (activeEvents != null) {
-            displayScope.recordInteractionCoordinate(activeEvents.cursorX, activeEvents.cursorY);
+            int x;
+            int y;
+            synchronized (activeEvents) {
+                x = activeEvents.cursorX;
+                y = activeEvents.cursorY;
+            }
+            displayScope.recordInteractionCoordinate(x, y);
         }
     }
     public int getFramebufferWidth() { return session.frameWidth(); }

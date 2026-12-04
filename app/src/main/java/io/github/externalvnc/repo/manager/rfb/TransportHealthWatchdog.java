@@ -3,7 +3,12 @@ package io.github.externalvnc.repo.manager.rfb;
 import java.util.concurrent.TimeUnit;
 import io.github.externalvnc.common.ConnectionHealth;
 
-import static io.github.externalvnc.common.ConnectionHealth.*;
+import static io.github.externalvnc.common.ConnectionHealth.HEALTHY;
+import static io.github.externalvnc.common.ConnectionHealth.IDLE;
+import static io.github.externalvnc.common.ConnectionHealth.PROBING;
+import static io.github.externalvnc.common.ConnectionHealth.SLOW;
+import static io.github.externalvnc.common.ConnectionHealth.STALLED;
+import static io.github.externalvnc.common.ConnectionHealth.SUSPECTED;
 
 final class TransportHealthWatchdog {
     private static final long IDLE_NS = TimeUnit.SECONDS.toNanos(5);

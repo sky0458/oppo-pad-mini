@@ -221,4 +221,53 @@ public class ApplePushControllerTest {
         assertEquals(PushMode.DEFAULT_PUSH, ctrl.effectiveMode());
         assertFalse(ctrl.isVerifying());
     }
+
+    @Test public void regionRestrictionRequestPacedTimeoutResizeClearAndRollbackEnqueueFailure()
+            throws IOException {
+        ApplePushController ctrl = new ApplePushController(true, 2 * SEC, 6 * SEC);
+        assertTrue(ctrl.isAppleServer());
+        assertEquals(PushMode.DEFAULT_PUSH, ctrl.desiredMode());
+        assertEquals(PushMode.DEFAULT_PUSH, ctrl.pendingMode());
+        assertEquals(0, ctrl.intervalMs());
+
+        java.io.DataOutputStream devNull = new java.io.DataOutputStream(new java.io.ByteArrayOutputStream());
+        assertFalse(ctrl.writeForToken(999L, devNull, 1920, 1080));
+
+        // 1. REQUEST_PACED verified -> rollback enqueue failure marks FAILED cleanly
+        assertTrue(ctrl.requestRequestPaced(true, 1_000_000L, 30.0, 10 * SEC));
+        serializePendingAndMarkSent(ctrl, 1920, 1080, 10 * SEC);
+        assertEquals(VerifyOutcome.EFFECTIVE,
+                ctrl.evaluateVerification(500_000L, 10.0, 6, true, false, 13 * SEC));
+        assertTrue(ctrl.rollbackToDefault("test", 14 * SEC));
+        long rbTok = ctrl.activeTransitionToken();
+        ctrl.onEnqueueFailed(rbTok, "writer_closed");
+        assertEquals(io.github.externalvnc.common.TrafficControlMode.VerificationPhase.FAILED, ctrl.phase());
+
+        // 2. Region restriction verify + resize clears restriction
+        ApplePushController ctrl2 = new ApplePushController(true, 2 * SEC, 6 * SEC);
+        assertTrue(ctrl2.requestRegionRestriction(100, 100, 400, 300, 1920, 1080, true, 1_000_000L, 30.0, 20 * SEC));
+        serializePendingAndMarkSent(ctrl2, 1920, 1080, 20 * SEC);
+        assertFalse(ctrl2.isOutsideRestrictedRegion(120, 120, 50, 50));
+        assertTrue(ctrl2.isOutsideRestrictedRegion(0, 0, 1920, 1080));
+        assertEquals(VerifyOutcome.EFFECTIVE,
+                ctrl2.evaluateVerification(400_000L, 10.0, 6, true, false, 23 * SEC));
+        assertTrue(ctrl2.onFramebufferResized(2560, 1440));
+        assertFalse(ctrl2.isRegionRestricted());
+
+        // 3. Region restriction out-of-bounds triggers rollback -> UNSUPPORTED
+        ApplePushController ctrl3 = new ApplePushController(true, 2 * SEC, 6 * SEC);
+        assertTrue(ctrl3.requestRegionRestriction(0, 0, 400, 300, 1920, 1080, true, 1_000_000L, 30.0, 30 * SEC));
+        serializePendingAndMarkSent(ctrl3, 1920, 1080, 30 * SEC);
+        assertEquals(VerifyOutcome.ROLLED_BACK,
+                ctrl3.evaluateVerification(900_000L, 28.0, 10, true, true, 33 * SEC));
+        assertTrue(ctrl3.isCapabilityRejected(
+                io.github.externalvnc.common.TrafficControlMode.ApplePushCapability.REGION_CONTROL_VERIFIED));
+
+        // 4. REQUEST_PACED with zero pixels after timeout rolls back
+        ApplePushController ctrl4 = new ApplePushController(true, 2 * SEC, 6 * SEC);
+        assertTrue(ctrl4.requestRequestPaced(true, 1_000_000L, 30.0, 40 * SEC));
+        serializePendingAndMarkSent(ctrl4, 1920, 1080, 40 * SEC);
+        assertEquals(VerifyOutcome.ROLLED_BACK,
+                ctrl4.evaluateVerification(0L, 0.0, 0, false, false, 47 * SEC));
+    }
 }

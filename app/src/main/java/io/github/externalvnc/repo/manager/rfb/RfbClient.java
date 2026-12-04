@@ -7,7 +7,6 @@ import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
-import io.github.externalvnc.common.EncodingSwitchEvent;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
@@ -34,7 +33,6 @@ import io.github.externalvnc.repo.manager.rfb.codec.EncodingRegistry;
 import io.github.externalvnc.repo.manager.rfb.codec.PixelFormat;
 import io.github.externalvnc.repo.manager.rfb.codec.PixelReader;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingNegotiator;
-import io.github.externalvnc.repo.manager.rfb.quality.EncodingPolicy;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -162,7 +160,7 @@ public final class RfbClient implements RemoteConnection {
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
 
-    public void runBlocking() {
+    @Override public void runBlocking() {
         if (closed.get()) return;
         if (!active.compareAndSet(false, true)) return;
         if (closed.get()) { active.set(false); return; }
@@ -209,7 +207,6 @@ public final class RfbClient implements RemoteConnection {
                 }
                 long decodeStart = System.nanoTime();
                 messageSince = decodeStart;
-                pipeline.recordMessageStarted(decodeStart);
                 long firstByteNs = requests.beginMessage(kind == 0, progress.lastRead);
                 boolean hadPixels = false;
                 switch (kind) {
@@ -260,7 +257,7 @@ public final class RfbClient implements RemoteConnection {
                 messageSince = 0;
                 pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
                         progress.readingSince, progress.writingSince);
-                pipeline.recordProtocolMessageCompleted(lastProtocol, kind == 0);
+                pipeline.recordProtocolMessageCompleted(pipeline.nowNs(), kind == 0);
                 requests.endMessage(kind == 0, hadPixels);
                 synchronized (messageBoundaryLock) {
                     inMessage = false;
@@ -324,7 +321,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     /** Set before runBlocking(); changing the wire format during a session is unsafe. */
-    public void setFastColor(boolean enabled) {
+    @Override public void setFastColor(boolean enabled) {
         if (ready.get()) throw new IllegalStateException("Pixel format can only change before connect");
         fastColor = enabled;
     }
@@ -382,12 +379,10 @@ public final class RfbClient implements RemoteConnection {
                         + " token=" + token + " detail=" + queuedStatus.detail());
         boolean queued = enqueueOutbound(() -> {
             boolean markedSent = false;
-            long sentAt = 0L;
             synchronized (writeLock) {
                 if (applePush.writeForToken(token, output, frameSize.width, frameSize.height)) {
                     output.flush();
-                    sentAt = System.nanoTime();
-                    markedSent = applePush.markSent(token, sentAt);
+                    markedSent = applePush.markSent(token, System.nanoTime());
                 }
             }
             if (markedSent) {
@@ -794,20 +789,20 @@ public final class RfbClient implements RemoteConnection {
         listener.onFrameRefreshState(next);
     }
 
-    public void setTargetFps(int fps) {
+    @Override public void setTargetFps(int fps) {
         targetFps = FrameRate.normalize(fps);
         requests.setFps(targetFps);
         listener.onDiagnostic(LogLevel.DEBUG, "Target FPS=" + targetFps);
     }
 
     public int getTargetFps() { return targetFps; }
-    public int getFramebufferWidth() { return width; }
-    public int getFramebufferHeight() { return height; }
-    public int getInteractionWidth() { return width == 0 ? 0 : clampPointerX(width - 1) - clampPointerX(0) + 1; }
-    public int getInteractionHeight() { return height == 0 ? 0 : clampPointerY(height - 1) - clampPointerY(0) + 1; }
+    @Override public int getFramebufferWidth() { return width; }
+    @Override public int getFramebufferHeight() { return height; }
+    @Override public int getInteractionWidth() { return width == 0 ? 0 : clampPointerX(width - 1) - clampPointerX(0) + 1; }
+    @Override public int getInteractionHeight() { return height == 0 ? 0 : clampPointerY(height - 1) - clampPointerY(0) + 1; }
 
     /** Limit pointer activity to the locally selected rectangle of a combined framebuffer. */
-    public synchronized void setPointerViewport(int x, int y, int w, int h) {
+    @Override public synchronized void setPointerViewport(int x, int y, int w, int h) {
         pointerViewX = Math.max(0, x);
         pointerViewY = Math.max(0, y);
         pointerViewW = w > 0 && h > 0 ? w : 0;
@@ -833,12 +828,12 @@ public final class RfbClient implements RemoteConnection {
         return Math.max(min, Math.min(max, y));
     }
 
-    public boolean supportsRemoteResize() { return extendedDesktopSize; }
-    public boolean supportsDisplaySwitch() { return appleDisplayList; }
-    public List<RemoteDisplay> getRemoteDisplays() { return remoteDisplays; }
+    @Override public boolean supportsRemoteResize() { return extendedDesktopSize; }
+    @Override public boolean supportsDisplaySwitch() { return appleDisplayList; }
+    @Override public List<RemoteDisplay> getRemoteDisplays() { return remoteDisplays; }
 
     /** Apple Screen Sharing's SetDisplay message; null requests all displays combined. */
-    public boolean selectAppleDisplay(Long id) {
+    @Override public boolean selectAppleDisplay(Long id) {
         if (!appleDisplayList || !appleServer) return false;
         if (id != null) {
             boolean found = false;
@@ -855,7 +850,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     /** This changes the Mac desktop only if its VNC server advertised RFB ExtendedDesktopSize. */
-    public boolean requestDesktopResize(int requestedWidth, int requestedHeight) {
+    @Override public boolean requestDesktopResize(int requestedWidth, int requestedHeight) {
         if (requestedWidth < 1 || requestedHeight < 1
                 || (long) requestedWidth * requestedHeight > MAX_PIXELS
                 || requestedWidth > 65535 || requestedHeight > 65535
@@ -869,7 +864,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     /** Manually request a full screen update if the server sent a blank/incomplete frame. */
-    public boolean requestFullRefresh() {
+    @Override public boolean requestFullRefresh() {
         return requestRefresh(RefreshReason.USER_REFRESH);
     }
 
@@ -1025,6 +1020,7 @@ public final class RfbClient implements RemoteConnection {
             int[] lastPixelBuffer = null;
             long dirtyPixels = 0;
             long framePixelDecodedAtNs = 0L;
+            boolean pixelMessageStarted = false;
             for (int i = 0; i < count; i++) {
                 int x = in.readUnsignedShort(), y = in.readUnsignedShort();
                 int w = in.readUnsignedShort(), h = in.readUnsignedShort();
@@ -1069,6 +1065,10 @@ public final class RfbClient implements RemoteConnection {
                     if (length < 0 || length > 4 * 1024 * 1024) throw protocolError("Invalid Apple cursor length");
                     skip(in, length);
                     continue;
+                }
+                if (!pixelMessageStarted) {
+                    pixelMessageStarted = true;
+                    pipeline.recordMessageStarted(pipeline.nowNs());
                 }
                 DecodeResult result = RectangleDecodeDispatcher.decodePixelRectangle(
                         in, x, y, w, h, encoding, appleServer, encodingMode, encodingCapabilities,
@@ -1207,7 +1207,7 @@ public final class RfbClient implements RemoteConnection {
             long sentAt = System.nanoTime();
             if (work.input()) metrics.inputSent(sentAt - start);
             if (work.meaningful) {
-                pipeline.recordMeaningfulInputSent(work.inputKind, sentAt);
+                pipeline.recordMeaningfulInputSent(work.inputKind, pipeline.nowNs());
                 if (readBefore == Math.max(lastProtocol, progress.lastRead)
                         && lastInteraction <= readBefore) lastInteraction = sentAt;
             }
@@ -1224,7 +1224,7 @@ public final class RfbClient implements RemoteConnection {
         if (!ready.get() || closing) return InputResult.CLOSED;
         InputResult result = outbound.offer(work, release);
         if (result.accepted() && work.meaningful) {
-            pipeline.recordMeaningfulInputAccepted(work.inputKind, System.nanoTime());
+            pipeline.recordMeaningfulInputAccepted(work.inputKind, pipeline.nowNs());
         }
         if (result == InputResult.REJECTED && work.kind != Kind.MOVE) signalBacklog();
         return result;

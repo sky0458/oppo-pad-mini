@@ -83,6 +83,7 @@ public final class ApplePushController {
     private VerificationPhase phase = VerificationPhase.IDLE;
     private VerificationPhase postRollbackPhase = VerificationPhase.IDLE;
     private long activeTransitionToken;
+    private long wireWriteStartedToken;
     private ApplePushCapability verifyingCapability;
     private long requestedAtNs;
     private long verifyStartNs;
@@ -172,6 +173,7 @@ public final class ApplePushController {
         if (phase != VerificationPhase.WAITING_SEND && phase != VerificationPhase.ROLLING_BACK) {
             return false;
         }
+        wireWriteStartedToken = token;
         writePacket(output, fbWidth, fbHeight, pendingMode, pendingIntervalMs,
                 pendingRegionRestricted, pendingRegionX, pendingRegionY,
                 pendingRegionWidth, pendingRegionHeight);
@@ -374,10 +376,19 @@ public final class ApplePushController {
      * Checks whether a rectangle reported by the server falls outside the active restricted region.
      */
     public synchronized boolean isOutsideRestrictedRegion(int x, int y, int w, int h) {
-        if (!sentRegionRestricted || w <= 0 || h <= 0) return false;
-        return x < sentRegionX || y < sentRegionY
-                || x + w > sentRegionX + sentRegionWidth
-                || y + h > sentRegionY + sentRegionHeight;
+        if (w <= 0 || h <= 0) return false;
+        if (sentRegionRestricted) {
+            return x < sentRegionX || y < sentRegionY
+                    || x + w > sentRegionX + sentRegionWidth
+                    || y + h > sentRegionY + sentRegionHeight;
+        }
+        if (phase == VerificationPhase.WAITING_SEND && pendingRegionRestricted
+                && wireWriteStartedToken == activeTransitionToken) {
+            return x < pendingRegionX || y < pendingRegionY
+                    || x + w > pendingRegionX + pendingRegionWidth
+                    || y + h > pendingRegionY + pendingRegionHeight;
+        }
+        return false;
     }
 
     /** Backward-compatible 5-arg overload deriving approximate window frame count from observed FPS. */
@@ -490,7 +501,11 @@ public final class ApplePushController {
 
     public synchronized boolean rollbackToDefault(String reason, long nowNs) {
         if (!appleServer) return false;
-        boolean needsWireRestore = sentMode != PushMode.DEFAULT_PUSH || sentRegionRestricted;
+        boolean wireAlreadyWritten = wireWriteStartedToken == activeTransitionToken
+                && (pendingMode != PushMode.DEFAULT_PUSH || pendingRegionRestricted);
+        boolean needsWireRestore = sentMode != PushMode.DEFAULT_PUSH
+                || sentRegionRestricted
+                || wireAlreadyWritten;
         boolean hadPending = phase == VerificationPhase.WAITING_SEND
                 || phase == VerificationPhase.WAITING_VERIFY
                 || phase == VerificationPhase.ROLLING_BACK;

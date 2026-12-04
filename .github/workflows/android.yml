@@ -32,7 +32,22 @@ jobs:
           echo "Using $SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
-      - run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Run quality gates and assemble debug APK
+        run: gradle --no-daemon :app:qualityGate :app:assembleDebug
+      - name: Upload quality and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-vnc-quality-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/reports/jacoco/jacocoTestDebugUnitTestReport
+            app/build/reports/checkstyle
+            app/build/reports/pmd
+            app/build/reports/spotbugs
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+          if-no-files-found: warn
       - name: Upload development APK
         uses: actions/upload-artifact@v4
         with:

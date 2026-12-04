@@ -835,7 +835,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (drawerOpen) closeDrawer();
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
         onscreenKeyboard.setVisibility(View.VISIBLE);
-        touchpad.requestFocus();
+        if (touchpad != null) touchpad.requestFocus();
         updateInputFocus();
         floatingKeyboardButton.setSelected(true);
         diagnostics.log(LogLevel.DEBUG, "INPUT", "87-key onscreen keyboard opened");

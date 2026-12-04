@@ -76,12 +76,15 @@ final class TcpDialer implements AutoCloseable {
             return winner;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Dial interrupted");
+            InterruptedIOException error = new InterruptedIOException("Dial interrupted");
+            error.initCause(interrupted);
+            throw error;
         } finally {
             stop(winner);
         }
     }
 
+    @SuppressWarnings("PMD.PreserveStackTrace") // Intentionally unwraps Future ExecutionException to its real cause.
     private InetAddress[] resolve(String host, long deadline) throws IOException, InterruptedException {
         Future<InetAddress[]> pending;
         synchronized (this) {
@@ -96,7 +99,9 @@ final class TcpDialer implements AutoCloseable {
         try {
             return pending.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (CancellationException cancelled) {
-            throw new SocketException("Dial closed");
+            SocketException error = new SocketException("Dial closed");
+            error.initCause(cancelled);
+            throw error;
         } catch (TimeoutException timeout) {
             Code code = network != null && TailnetAddresses.isMagicDnsName(host) ? Code.TAILNET_DNS_FAILED : Code.CONNECTION_FAILED;
             throw new BusinessException(code, timeout);
@@ -104,7 +109,7 @@ final class TcpDialer implements AutoCloseable {
             Throwable cause = failed.getCause();
             if (cause instanceof IOException io) throw io;
             if (cause instanceof RuntimeException runtime) throw runtime;
-            throw new IOException(cause);
+            throw new IOException(cause != null ? cause : failed);
         }
     }
 
@@ -162,10 +167,14 @@ final class TcpDialer implements AutoCloseable {
                 if (remaining <= 0) throw new SocketTimeoutException("TCP dial timed out");
                 int timeout = Math.max(1, (int) TimeUnit.NANOSECONDS.toMillis(remaining));
                 socket.connect(new InetSocketAddress(address, port), timeout);
-                results.offer(new Result(socket, null));
+                if (!results.offer(new Result(socket, null))) {
+                    discard(socket);
+                }
             } catch (IOException | RuntimeException failed) {
                 discard(socket);
-                results.offer(new Result(null, failed));
+                if (!results.offer(new Result(null, failed))) {
+                    // Queue is unbounded; failure only occurs if interrupted or shut down.
+                }
             }
         });
     }
@@ -200,7 +209,11 @@ final class TcpDialer implements AutoCloseable {
 
     @Override public synchronized void close() {
         stop(null);
-        results.offer(CANCELLED);
+        boolean queued = results.offer(CANCELLED);
+        if (!queued) {
+            results.clear();
+            results.add(CANCELLED);
+        }
     }
 
     private static void closeSocket(Socket socket) {

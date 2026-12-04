@@ -8,7 +8,6 @@ import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.TrafficAction;
 import io.github.externalvnc.common.TrafficAction.Kind;
 import io.github.externalvnc.common.TrafficAction.Result;
-import io.github.externalvnc.common.TrafficControlMode.ApplePushCapability;
 import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
 import io.github.externalvnc.common.TrafficControlMode.PushMode;
 import io.github.externalvnc.common.TrafficControlPreferences;
@@ -283,7 +282,6 @@ public final class AdaptiveTrafficPolicy {
                 allowSessionObserved && decodeHealthy)) {
             double score = candidateScore(EncodingCapabilities.ENCODING_ARD_MVS, caps, stats);
             if (score > bestScore) {
-                bestScore = score;
                 bestMode = EncodingMode.ARD_MVS_PREFERRED;
             }
         }

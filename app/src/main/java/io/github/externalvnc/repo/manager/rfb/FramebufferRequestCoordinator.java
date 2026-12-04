@@ -9,7 +9,14 @@ import java.util.function.LongSupplier;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.RefreshReason;
 
-import static io.github.externalvnc.common.RefreshReason.*;
+import static io.github.externalvnc.common.RefreshReason.APPLE_REARM;
+import static io.github.externalvnc.common.RefreshReason.DESKTOP_RESIZE;
+import static io.github.externalvnc.common.RefreshReason.HEALTH_PROBE;
+import static io.github.externalvnc.common.RefreshReason.INCREMENTAL;
+import static io.github.externalvnc.common.RefreshReason.INITIAL_SYNC;
+import static io.github.externalvnc.common.RefreshReason.RENDER_RECOVERY;
+import static io.github.externalvnc.common.RefreshReason.SUBSCRIPTION_REBIND;
+import static io.github.externalvnc.common.RefreshReason.USER_REFRESH;
 
 /**
  * One pending writer task, one logical update batch, and a coalesced set of repair intents with

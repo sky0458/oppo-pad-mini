@@ -243,7 +243,8 @@ public class ConnectionsActivity extends AppCompatActivity {
     private void refreshProfiles() {
         List<ConnectionProfile> saved = profiles.list();
         String defaultId = profiles.defaultId();
-        String query = search.getText() == null ? "" : search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        CharSequence rawQuery = search.getText();
+        String query = rawQuery == null ? "" : rawQuery.toString().trim().toLowerCase(Locale.ROOT);
         List<ConnectionProfile> matches = new ArrayList<>();
         for (ConnectionProfile profile : saved) {
             if (!profile.name.toLowerCase(Locale.ROOT).contains(query)
@@ -451,7 +452,8 @@ public class ConnectionsActivity extends AppCompatActivity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putInt(PAGE, page);
-        state.putString(QUERY, search.getText() == null ? "" : search.getText().toString());
+        CharSequence rawQuery = search.getText();
+        state.putString(QUERY, rawQuery == null ? "" : rawQuery.toString());
         state.putLong(ATTEMPT, pendingAttempt);
         state.putFloat(ADD_X, add.horizontal());
         state.putFloat(ADD_Y, add.vertical());

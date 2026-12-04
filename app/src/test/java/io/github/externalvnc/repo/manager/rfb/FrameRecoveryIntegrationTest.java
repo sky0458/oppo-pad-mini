@@ -824,11 +824,13 @@ public class FrameRecoveryIntegrationTest {
                 // Simulate stalled UI apply: frame #2 is decoded into FramebufferState and enqueued, not applied
                 h.observer.autoApply = false;
                 sendSecondUpdate.countDown();
-                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 2L, "seq 2 enqueued");
+                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 2L
+                                && h.observer.lastFrame != null && h.observer.lastFrame.sequence >= 2L,
+                        "seq 2 enqueued and delivered without apply");
                 assertEquals(1L, h.service.pipelineSnapshot().appliedSequence());
 
-                // Re-enable UI apply right before advancing 4s so the L2 local snapshot can be applied
-                h.observer.autoApply = true;
+                // Re-enable UI apply on uiPool so the upcoming L2 local snapshot can be applied
+                h.runOnUi(() -> h.observer.autoApply = true);
                 h.advanceAndTick(4 * SEC);
 
                 await(() -> h.service.recoveryStatus().lastResult() == FrameRecoveryStatus.Result.SUCCEEDED
@@ -1035,9 +1037,16 @@ public class FrameRecoveryIntegrationTest {
                 h.advanceAndTick(6 * SEC);
                 await(() -> appleSubs.get() >= base + 1 && h.service.recoveryStatus().recovering(), "auto L3 active");
 
-                // Preempt with manual refresh
+                // Preempt with manual refresh; hold the simulated remote reply until local rebuild
+                // and remote refresh flush have both executed so the segmented lifecycle is deterministic.
                 h.runOnUi(() -> assertTrue(h.service.refreshAndRebuild()));
-                await(() -> appleSubs.get() >= base + 2, "manual USER_REFRESH sent");
+                await(() -> {
+                    int req = findLogIndex(h.logs, "Manual refresh requested");
+                    return appleSubs.get() >= base + 2
+                            && req >= 0
+                            && findLogIndex(h.logs, "Local frame rebuilt") > req
+                            && findLogIndex(h.logs, "Remote refresh sent") > req;
+                }, "manual USER_REFRESH flushed and local rebuild applied");
                 sendManualFrame.countDown();
 
                 await(() -> h.observer.canvas[0] == 0xff00ff00
@@ -1179,8 +1188,10 @@ public class FrameRecoveryIntegrationTest {
                 h.observer.autoDraw = true;
                 h.observer.autoApply = false;
                 step3ZrleAfterL1L2.countDown();
-                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 3L, "ZRLE enqueued");
-                h.observer.autoApply = true;
+                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 3L
+                                && h.observer.lastFrame != null && h.observer.lastFrame.sequence >= 3L,
+                        "ZRLE enqueued and delivered without apply");
+                h.runOnUi(() -> h.observer.autoApply = true);
                 h.advanceAndTick(4 * SEC);
                 await(() -> h.service.recoveryStatus().lastLevel() == FrameRecoveryLevel.L2_LOCAL_SNAPSHOT
                         && h.service.recoveryStatus().lastResult() == FrameRecoveryStatus.Result.SUCCEEDED,

@@ -213,7 +213,6 @@ public final class EncodingSwitchCoordinator {
         int primaryId = primaryEncodingForMode(resolvedTarget, appleServer);
         if (!nextAdvertised.contains(primaryId)) return null;
 
-        state = State.REQUESTED;
         switchGeneration++;
         switchToken = token;
         priorMode = currentEffective;
@@ -233,7 +232,6 @@ public final class EncodingSwitchCoordinator {
         targetFrameSequence = -1L;
         reasonCode = EncodingSwitchEvent.Reason.REQUESTED;
         reason = "requested";
-
         state = State.WAITING_SAFE_BOUNDARY;
         return currentPlanLocked();
     }

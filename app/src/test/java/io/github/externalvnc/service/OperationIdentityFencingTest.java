@@ -248,6 +248,51 @@ public class OperationIdentityFencingTest {
         });
     }
 
+    @Test public void trafficActionCoordinatorPauseAndTokenFencingBranches() {
+        TrafficActionCoordinator coord = new TrafficActionCoordinator();
+        assertFalse(coord.hasActiveAction());
+        assertEquals(null, coord.activeToken());
+        assertEquals(0L, coord.currentEncodingSwitchGeneration());
+        assertFalse(coord.matchesCurrent(null, 1L, 1L, 1L, 1L));
+        var tok = coord.beginAction(1L, 2L, 3L, 4L, 55L, OperationType.DISPLAY_SCOPE_SWITCH);
+        assertTrue(coord.hasActiveAction());
+        assertEquals(tok, coord.activeToken());
+        assertEquals(55L, tok.trafficActionToken());
+        assertEquals(1L, tok.sessionId());
+        assertEquals(2L, tok.transportEpoch());
+        assertEquals(3L, tok.frameGeneration());
+        assertEquals(4L, tok.outputGeneration());
+        assertTrue(coord.matchesCurrent(tok, 1L, 2L, 4L, 4L));
+        assertFalse(coord.matchesCurrent(tok, 1L, 2L, 2L, 4L));
+        assertFalse(coord.matchesCurrent(tok, 9L, 2L, 4L, 4L));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                false, false, false, io.github.externalvnc.common.FrameSyncState.SYNCED,
+                FrameRecoveryStatus.initial()));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                true, true, false, io.github.externalvnc.common.FrameSyncState.SYNCED,
+                FrameRecoveryStatus.initial()));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                true, false, true, io.github.externalvnc.common.FrameSyncState.SYNCED,
+                FrameRecoveryStatus.initial()));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                true, false, false, io.github.externalvnc.common.FrameSyncState.DESYNCED,
+                FrameRecoveryStatus.initial()));
+        FrameRecoveryStatus healthy = new FrameRecoveryStatus(
+                io.github.externalvnc.common.FrameHealthState.CURRENT,
+                io.github.externalvnc.common.FrameHealthReason.NONE,
+                FrameRecoveryStatus.Phase.IDLE,
+                FrameRecoveryLevel.NONE,
+                FrameRecoveryStatus.Result.NONE,
+                FrameRecoveryLevel.NONE, 0, 0, 0L, false);
+        assertFalse(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                true, false, false, io.github.externalvnc.common.FrameSyncState.SYNCED, healthy));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                true, false, false, io.github.externalvnc.common.FrameSyncState.SYNCED,
+                FrameRecoveryStatus.initial())); // WAITING_SEED pauses auto traffic
+        coord.resetForNewTransport();
+        assertFalse(coord.hasActiveAction());
+    }
+
     private static SavedPasswords emptyPasswords() {
         return new SavedPasswords(new PasswordStore() {
             @Override public boolean hasSavedPassword(String id) { return false; }
