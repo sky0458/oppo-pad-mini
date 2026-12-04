@@ -10,8 +10,6 @@ trap 'rm -rf -- "$scratch"' EXIT
 sources=app/src/main/java/io/github/externalvnc
 harness=scripts/benchmark/RfbLoopbackBenchmark.java
 
-mkdir -p "$scratch/baseline"
-git archive "$baseline" "$sources" | tar -x -C "$scratch/baseline"
 compile() {
     local root=$1
     local classes=$2
@@ -37,6 +35,18 @@ compile() {
     done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)
     javac -d "$classes" "$root"/common/*.java "$root/repo/RemoteConnection.java" "${parts[@]}" "$harness"
 }
+if [[ $baseline == --soak ]]; then
+    if (( $# != 4 )); then
+        printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --soak PROFILE SECONDS CONNECTIONS' >&2
+        exit 2
+    fi
+    compile "$sources" "$scratch/soak"
+    java -Xmx256m -cp "$scratch/soak" RfbLoopbackBenchmark 30 0 0 "$2" "$3" "$4"
+    exit
+fi
+
+mkdir -p "$scratch/baseline"
+git archive "$baseline" "$sources" | tar -x -C "$scratch/baseline"
 compile "$scratch/baseline/$sources" "$scratch/old"
 compile "$sources" "$scratch/new"
 
@@ -44,7 +54,9 @@ printf '%s\n' 'version,trial,target,peer_delay_ms,peer_mbps,frames,incremental,f
 for ((trial = 1; trial <= trials; trial++)); do
     for condition in '0 0' '100 5'; do
         read -r delay cap <<< "$condition"
-        for configuration in 'old 60' 'new 60' 'new 10'; do
+        configuration_order=('old 60' 'new 60' 'new 10')
+        if (( trial % 2 == 0 )); then configuration_order=('new 60' 'old 60' 'new 10'); fi
+        for configuration in "${configuration_order[@]}"; do
             read -r version fps <<< "$configuration"
             result=$(java -cp "$scratch/$version" RfbLoopbackBenchmark "$fps" "$delay" "$cap")
             printf '%s,%d,%s\n' "$version" "$trial" "$result"

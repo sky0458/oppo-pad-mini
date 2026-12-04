@@ -81,7 +81,14 @@ public final class MvsBenchmark {
 
     public static void main(String[] args) throws Exception {
         int trials = args.length > 0 ? Integer.parseInt(args[0]) : 3;
-        Resolution[] resolutions = {
+        boolean release = args.length > 1 && args[1].equals("--release");
+        Resolution[] resolutions = release ? new Resolution[]{
+                new Resolution("320x180", 320, 180),
+                new Resolution("1920x1080", 1920, 1080),
+                new Resolution("2560x1440", 2560, 1440),
+                new Resolution("3840x2160", 3840, 2160),
+                new Resolution("4740x2160", 4740, 2160)
+        } : new Resolution[]{
                 new Resolution("1920x1080", 1920, 1080),
                 new Resolution("2560x1440", 2560, 1440),
                 new Resolution("3840x2160", 3840, 2160)
@@ -90,9 +97,12 @@ public final class MvsBenchmark {
 
         for (Resolution res : resolutions) {
             for (Scenario scenario : Scenario.values()) {
+                if (release && scenario != Scenario.S4_WEB_SCROLL) continue;
                 PacketStep[] steps = buildScenario(res.width, res.height, scenario);
                 // Warm-up passes (not recorded) so JIT steady-state is measured fairly across scenarios
-                runTrial(res.width, res.height, steps);
+                for (int warmup = 0; warmup < (release ? 4 : 1); warmup++) {
+                    runTrial(res.width, res.height, steps);
+                }
                 if (scenario == Scenario.S1_STATIC) runTrial(res.width, res.height, steps);
                 for (int trial = 1; trial <= trials; trial++) {
                     TrialMetrics m = runTrial(res.width, res.height, steps);
@@ -221,7 +231,8 @@ public final class MvsBenchmark {
                 out[0] = step(w, h, false, buildFullDctWithMatches(totalTiles));
                 out[1] = step(w, h, false, buildPartial(totalTiles, 25, 0, 0, true, true, 1));
                 for (int i = 0; i < PARTIAL_FRAMES; i++) {
-                    out[2 + i] = step(w, h, false, buildPartial(totalTiles, 25, 35, 15, true, true, 300));
+                    int seededSlots = Math.min(300, (totalTiles + 7) / 8);
+                    out[2 + i] = step(w, h, false, buildPartial(totalTiles, 25, 35, 15, true, true, seededSlots));
                 }
                 yield out;
             }

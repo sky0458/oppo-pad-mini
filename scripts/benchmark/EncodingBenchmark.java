@@ -1,4 +1,5 @@
 import io.github.externalvnc.repo.manager.rfb.FramebufferState;
+import io.github.externalvnc.repo.manager.rfb.codec.CopyRectDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
@@ -67,7 +68,14 @@ public final class EncodingBenchmark {
 
     public static void main(String[] args) throws Exception {
         int trials = args.length > 0 ? Integer.parseInt(args[0]) : 3;
-        Resolution[] resolutions = {
+        boolean release = args.length > 1 && args[1].equals("--release");
+        Resolution[] resolutions = release ? new Resolution[]{
+                new Resolution("320x180", 320, 180),
+                new Resolution("1920x1080", 1920, 1080),
+                new Resolution("2560x1440", 2560, 1440),
+                new Resolution("3840x2160", 3840, 2160),
+                new Resolution("4740x2160", 4740, 2160)
+        } : new Resolution[]{
                 new Resolution("1920x1080", 1920, 1080),
                 new Resolution("2560x1440", 2560, 1440),
                 new Resolution("3840x2160", 3840, 2160)
@@ -75,6 +83,7 @@ public final class EncodingBenchmark {
         System.out.println("resolution,scenario,codec,trial,frames,pixels_total,payload_bytes,bytes_per_mpix,raw_ref_bytes,ratio,throughput_mpix_s,p50_ms,p95_ms,heap_delta_mib,gc_count,gc_ms,verified");
         for (Resolution res : resolutions) {
             for (Scenario scenario : Scenario.values()) {
+                if (release && scenario != Scenario.S2_TERMINAL) continue;
                 // Generate deterministic frames once per (res, scenario) so all codecs see identical pixels.
                 int[][] frames = generateScenarioFrames(res.width, res.height, scenario, FRAMES_PER_TRIAL);
                 for (CodecCase codec : CodecCase.values()) {
@@ -85,24 +94,94 @@ public final class EncodingBenchmark {
                     }
                     byte[][] encodedFrames = encodeFrames(res.width, res.height, frames, codec);
                     int[][] expectedArgb = expectedFrames(frames, codec);
-                    // Short JIT warm-up on trial 0 (not recorded).
-                    runDecodeOnce(res.width, res.height, encodedFrames, expectedArgb, codec);
+                    for (int warmup = 0; warmup < (release ? 4 : 1); warmup++) {
+                        runDecodeOnce(res.width, res.height, encodedFrames, expectedArgb, codec);
+                    }
                     for (int trial = 1; trial <= trials; trial++) {
                         TrialResult result = runDecodeOnce(res.width, res.height, encodedFrames, expectedArgb, codec);
-                        double mpix = result.totalPixels / 1e6;
-                        double bytesPerMpix = result.payloadBytes / mpix;
-                        double ratio = result.payloadBytes > 0 ? (double) result.rawRefBytes / result.payloadBytes : 0;
-                        double throughput = result.totalDecodeNs > 0 ? (result.totalPixels / 1e6) / (result.totalDecodeNs / 1e9) : 0;
-                        System.out.printf(Locale.ROOT,
-                                "%s,%s_%s,%s,%d,%d,%d,%d,%.1f,%d,%.2f,%.2f,%.3f,%.3f,%.2f,%d,%d,%s%n",
-                                res.label, scenario.code, scenario.name, codec.label, trial,
-                                encodedFrames.length, result.totalPixels, result.payloadBytes, bytesPerMpix,
-                                result.rawRefBytes, ratio, throughput, result.p50Ms, result.p95Ms,
-                                result.heapDeltaMiB, result.gcCount, result.gcMs, result.verified ? "PASS" : "FAIL");
+                        printResult(res, scenario.code + "_" + scenario.name, codec.label, trial,
+                                encodedFrames.length, result);
+                    }
+                }
+            }
+            if (release) {
+                for (boolean mixed : new boolean[]{false, true}) {
+                    for (int warmup = 0; warmup < 4; warmup++) scrollTrial(res, mixed);
+                    for (int trial = 1; trial <= trials; trial++) {
+                        printResult(res, "Scroll", mixed ? "Mixed_Raw_Zlib_CopyRect" : "CopyRect", trial,
+                                160, scrollTrial(res, mixed));
                     }
                 }
             }
         }
+    }
+
+    private static void printResult(Resolution res, String scenario, String codec, int trial, int frames,
+                                    TrialResult result) {
+        double mpix = result.totalPixels / 1e6;
+        double bytesPerMpix = result.payloadBytes / mpix;
+        double ratio = result.payloadBytes > 0 ? (double) result.rawRefBytes / result.payloadBytes : 0;
+        double throughput = result.totalDecodeNs > 0 ? mpix / (result.totalDecodeNs / 1e9) : 0;
+        System.out.printf(Locale.ROOT,
+                "%s,%s,%s,%d,%d,%d,%d,%.1f,%d,%.2f,%.2f,%.3f,%.3f,%.2f,%d,%d,%s%n",
+                res.label, scenario, codec, trial, frames, result.totalPixels, result.payloadBytes, bytesPerMpix,
+                result.rawRefBytes, ratio, throughput, result.p50Ms, result.p95Ms, result.heapDeltaMiB,
+                result.gcCount, result.gcMs, result.verified ? "PASS" : "FAIL");
+    }
+
+    private static TrialResult scrollTrial(Resolution res, boolean mixed) throws Exception {
+        int patch = 64, frames = 160;
+        int[][] pattern = new int[frames][patch * patch];
+        for (int i = 0; i < frames; i++) Arrays.fill(pattern[i], (i & 1) == 0 ? 0xff0000 : 0x00ff00);
+        byte[][] compressed = mixed ? encodeFrames(patch, patch, pattern, CodecCase.ZLIB_565) : null;
+        byte[][] raw = encodeFrames(patch, patch, pattern, CodecCase.RAW_565);
+        int[][] expected = expectedFrames(pattern, CodecCase.RAW_565);
+        var framebuffer = new FramebufferState();
+        framebuffer.resize(res.width, res.height);
+        var context = new DecodeContext(PixelFormat.RGB565_LE, framebuffer, System::nanoTime, false);
+        byte[] source = {0, 0, 0, 0};
+        var times = new long[frames];
+        long bytes = 0, pixels = 0, rawBytes = 0, nanos = 0;
+        long gcCount = totalGcCount(), gcTime = totalGcTimeMs();
+        boolean verified = true;
+        Runtime runtime = Runtime.getRuntime();
+        long heapBefore = runtime.totalMemory() - runtime.freeMemory(), peak = heapBefore;
+        try (var copy = new CopyRectDecoder(); var rawDecoder = new RawDecoder(); var zlib = new ZlibDecoder()) {
+            rawDecoder.decode(new DataInputStream(new ByteArrayInputStream(new byte[res.width * res.height * 2])),
+                    new RectangleHeader(0, 0, res.width, res.height, EncodingId.RAW), context);
+            rawDecoder.decode(new DataInputStream(new ByteArrayInputStream(raw[0])),
+                    new RectangleHeader(0, 0, patch, patch, EncodingId.RAW), context);
+            for (int i = 0; i < frames; i++) {
+                int x = patch + i % (res.width - 2 * patch);
+                long started = System.nanoTime();
+                if (mixed) {
+                    var z = zlib.decode(new DataInputStream(new ByteArrayInputStream(compressed[i])),
+                            new RectangleHeader(0, 0, patch, patch, EncodingId.ZLIB), context);
+                    var overlay = rawDecoder.decode(new DataInputStream(new ByteArrayInputStream(raw[i])),
+                            new RectangleHeader(0, patch, patch, patch, EncodingId.RAW), context);
+                    bytes += z.payloadBytes() + overlay.payloadBytes();
+                    pixels += z.pixelCount() + overlay.pixelCount();
+                    rawBytes += z.rawReferenceBytes() + overlay.rawReferenceBytes();
+                }
+                var c = copy.decode(new DataInputStream(new ByteArrayInputStream(source)),
+                        new RectangleHeader(x, 0, patch, patch, EncodingId.COPY_RECT), context);
+                times[i] = System.nanoTime() - started;
+                nanos += times[i];
+                bytes += c.payloadBytes();
+                pixels += c.pixelCount();
+                int[] wanted = mixed ? expected[i] : expected[0];
+                for (int y = 0; y < patch; y++) {
+                    int origin = y * res.width + x;
+                    verified &= Arrays.equals(wanted, y * patch, (y + 1) * patch,
+                            framebuffer.pixels(), origin, origin + patch);
+                }
+                peak = Math.max(peak, runtime.totalMemory() - runtime.freeMemory());
+            }
+        }
+        Arrays.sort(times);
+        return new TrialResult(pixels, bytes, rawBytes, nanos, times[frames / 2] / 1e6,
+                times[(95 * frames + 99) / 100 - 1] / 1e6, (peak - heapBefore) / (1024.0 * 1024.0),
+                totalGcCount() - gcCount, totalGcTimeMs() - gcTime, verified);
     }
 
     private record TrialResult(long totalPixels, long payloadBytes, long rawRefBytes, long totalDecodeNs,

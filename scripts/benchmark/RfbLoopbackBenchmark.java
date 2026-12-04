@@ -6,6 +6,7 @@ import io.github.externalvnc.repo.manager.rfb.RfbClient;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -34,10 +35,44 @@ public final class RfbLoopbackBenchmark {
     private final AtomicReference<Throwable> error = new AtomicReference<>();
     private volatile long start = Long.MAX_VALUE, end = Long.MAX_VALUE;
     private volatile boolean stopped;
+    private final String profile;
+    private final long durationMs;
+
+    private RfbLoopbackBenchmark(String profile, long durationMs) {
+        this.profile = profile;
+        this.durationMs = durationMs;
+    }
 
     public static void main(String[] args) throws Exception {
         int fps = Integer.parseInt(args[0]), delayMs = Integer.parseInt(args[1]), mbps = Integer.parseInt(args[2]);
-        new RfbLoopbackBenchmark().run(fps, delayMs, mbps);
+        if (args.length == 3) {
+            new RfbLoopbackBenchmark("dynamic", MEASUREMENT_MS).run(fps, delayMs, mbps);
+            return;
+        }
+        String profile = args[3];
+        long seconds = Long.parseLong(args[4]);
+        int connections = Integer.parseInt(args[5]);
+        if (!List.of("static", "dynamic", "mixed").contains(profile)
+                || connections < 1 || seconds < connections) throw new IllegalArgumentException("Invalid soak profile");
+        long before = System.nanoTime();
+        for (int i = 0; i < connections; i++) {
+            long duration = seconds / connections + (i < seconds % connections ? 1 : 0);
+            new RfbLoopbackBenchmark(profile, Math.multiplyExact(1000, duration)).run(fps, delayMs, mbps);
+            logResources(i + 1);
+        }
+        System.out.printf("profile=%s elapsedSeconds=%d completedConnections=%d%n", profile,
+                TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - before), connections);
+    }
+
+    private static void logResources(int connections) {
+        long gc = ManagementFactory.getGarbageCollectorMXBeans().stream().mapToLong(b -> b.getCollectionCount()).sum();
+        long gcMs = ManagementFactory.getGarbageCollectorMXBeans().stream().mapToLong(b -> b.getCollectionTime()).sum();
+        long activeWriters = Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> t.isAlive() && t.getName().equals("rfb-outbound")).count();
+        if (activeWriters != 0) throw new IllegalStateException("Writer remains alive after connection close");
+        System.out.printf("connections=%d heapBytes=%d threads=%d gcCount=%d gcMs=%d outboundThreads=%d%n",
+                connections, ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed(),
+                ManagementFactory.getThreadMXBean().getThreadCount(), gc, gcMs, activeWriters);
     }
 
     private void run(int fps, int delayMs, int mbps) throws Exception {
@@ -66,13 +101,16 @@ public final class RfbLoopbackBenchmark {
             if (!seed.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("Seed timeout", error.get());
             Thread.sleep(1000);
             start = System.nanoTime();
-            end = start + TimeUnit.MILLISECONDS.toNanos(MEASUREMENT_MS);
+            end = start + TimeUnit.MILLISECONDS.toNanos(durationMs);
             for (int i = 0; i < KEYS; i++) {
-                long next = start + i * TimeUnit.MILLISECONDS.toNanos(MEASUREMENT_MS / KEYS);
+                long next = start + i * TimeUnit.MILLISECONDS.toNanos(durationMs / KEYS);
                 TimeUnit.NANOSECONDS.sleep(Math.max(0, next - System.nanoTime()));
                 submitted.set(i, System.nanoTime());
                 client.sendKey(i + 32, true);
                 client.sendKey(i + 32, false);
+                if (profile.equals("mixed") && i % 20 == 0 && !client.requestFullRefresh()) {
+                    throw new IllegalStateException("Refresh rejected on an active session");
+                }
             }
             TimeUnit.NANOSECONDS.sleep(Math.max(0, end - System.nanoTime()));
             stopped = true;
@@ -80,6 +118,8 @@ public final class RfbLoopbackBenchmark {
             reader.get(4, TimeUnit.SECONDS);
             peer.get(4, TimeUnit.SECONDS);
             if (error.get() != null) throw new IllegalStateException("RFB peer failed", error.get());
+            if (keyDelays.size() != KEYS) throw new IllegalStateException("Input delivery mismatch: " + keyDelays.size());
+            if (!profile.equals("static") && frames.get() == 0) throw new IllegalStateException("No dynamic frames");
             Collections.sort(keyDelays);
             double p95 = keyDelays.isEmpty() ? -1 : keyDelays.get((keyDelays.size() * 95 + 99) / 100 - 1) / 1e6;
             System.out.printf(java.util.Locale.ROOT, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f%n",
@@ -87,6 +127,7 @@ public final class RfbLoopbackBenchmark {
                     bytesFromClient.get(), keyDelays.size(), p95);
         } finally {
             threads.shutdownNow();
+            if (!threads.awaitTermination(4, TimeUnit.SECONDS)) throw new IllegalStateException("Peer threads leaked");
         }
     }
 
@@ -145,6 +186,11 @@ public final class RfbLoopbackBenchmark {
                 byte[] raw = incremental ? patch : fullFrame;
                 java.util.Arrays.fill(raw, (byte) n);
                 if (delayMs > 0) Thread.sleep(delayMs);
+                if (incremental && staticDesktop()) {
+                    out.writeInt(0);
+                    if (measuring()) bytesToClient.addAndGet(4);
+                    continue;
+                }
                 out.writeInt(1);
                 out.writeShort(incremental ? n % (WIDTH - w) : 0);
                 out.writeShort(incremental ? n % (HEIGHT - h) : 0);
@@ -162,6 +208,12 @@ public final class RfbLoopbackBenchmark {
         } catch (IOException bad) {
             if (!stopped) error.compareAndSet(null, bad);
         }
+    }
+
+    private boolean staticDesktop() {
+        if (profile.equals("static")) return true;
+        return profile.equals("mixed")
+                && TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) % 120 >= 60;
     }
 
     private boolean measuring() {
