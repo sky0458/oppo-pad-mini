@@ -23,6 +23,8 @@ import io.github.externalvnc.common.TrafficAction.Result;
 import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
+import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
+import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.TransportProgress;
 import java.util.Arrays;
@@ -209,5 +211,126 @@ public class AdaptiveTrafficControllerTest {
         assertEquals("Control-induced burst must NOT cause FPS or traffic downgrade",
                 10, duringTransient.fpsDecision().fps());
         assertEquals(Kind.NONE, duringTransient.additionalAction().kind());
+    }
+    @Test public void outdatedOutcomeCannotEndCurrentVerificationAndUnknownOutcomeEndsIt() {
+        var prefs = new TrafficControlPreferences(false, false, 5, true, false);
+        var controller = new AdaptiveTrafficController(weakQuality(), 5, prefs, null, null, null);
+        var apple = ApplePushStatus.defaultPush(320, 180);
+        var first = evaluate(controller, trafficEstimate(10), apple, null, 5, 10);
+        assertEquals(Kind.NONE, first.additionalAction().kind());
+        var active = evaluate(controller, trafficEstimate(10), apple, null, 5, 12);
+        long token = active.additionalAction().token();
+        assertEquals(Kind.ADJUST_APPLE_PUSH, active.additionalAction().kind());
+        assertTrue(token > 0);
+        controller.recordActionOutcome(token, Result.VERIFYING, "sent", 13 * SEC);
+        controller.recordActionOutcome(token + 1, Result.CANCELLED, "stale", 14 * SEC);
+        controller.recordActionOutcome(0, Result.UNCONFIRMED, "invalid", 14 * SEC);
+        assertEquals(Result.VERIFYING, controller.status(false).lastAction().result());
+        controller.reconfigureQuality(weakQuality(), 5);
+        assertEquals(TrafficControlStatus.State.VERIFYING, controller.status(false).state());
+        assertEquals(TrafficControlStatus.State.VERIFYING,
+                evaluate(controller, trafficEstimate(10), apple, null, 5, 14).status().state());
+        controller.recordActionOutcome(token, Result.UNCONFIRMED, "rollback", 15 * SEC);
+        assertEquals(TrafficControlStatus.State.COOLDOWN, controller.status(false).state());
+        assertEquals(Result.UNCONFIRMED, controller.status(false).lastAction().result());
+        controller.cancelPendingForPreemption("recovery", 16 * SEC);
+        assertEquals(Result.UNCONFIRMED, controller.status(false).lastAction().result());
+    }
+
+    @Test public void releasingSoftBudgetNeedsBothStableTimeAndSamplesAndRaisedLimitClearsIt() {
+        var settings = new QualitySettings(QualityMode.BALANCED, 0, 0, QualitySettings.Color.RGB565, true);
+        var prefs = new TrafficControlPreferences(false, false, 5, false, false);
+        var controller = new AdaptiveTrafficController(settings, 30, prefs);
+        evaluate(controller, trafficEstimate(10), null, null, 30, 10);
+        var down = evaluate(controller, trafficEstimate(10), null, null, 30, 12);
+        assertEquals(Kind.ADJUST_FPS, down.additionalAction().kind());
+        assertEquals(20, controller.softBudgetFpsCap());
+        for (int second : new int[]{15, 20, 25, 30, 35}) {
+            evaluate(controller, trafficEstimate(1), null, null, 20, second);
+        }
+        assertEquals(20, controller.softBudgetFpsCap());
+        evaluate(controller, trafficEstimate(1), null, null, 20, 55);
+        assertEquals(0, controller.softBudgetFpsCap());
+        evaluate(controller, trafficEstimate(10), null, null, 30, 70);
+        evaluate(controller, trafficEstimate(10), null, null, 30, 72);
+        assertTrue(controller.softBudgetFpsCap() > 0);
+        controller.updatePreferences(prefs.withSoftBudgetMbPerMin(12));
+        assertEquals(0, controller.softBudgetFpsCap());
+        assertEquals(12, controller.preferences().softBudgetMbPerMin(), 0);
+        controller.updatePreferences(null);
+        assertFalse(controller.preferences().hasSoftBudget());
+    }
+
+    @Test public void transportPushOrDisplayVerificationHoldsFpsEvenWithoutOwnedPolicyAction() {
+        var controller = new AdaptiveTrafficController(weakQuality(), 10, null);
+        var display = new DisplayScopeStatus(ScopeMode.ALL_DISPLAYS, null, 0, 2,
+                true, false, false, 100L, 100L, false, true, false);
+        assertEquals(TrafficControlStatus.State.VERIFYING,
+                evaluate(controller, null, null, display, 10, 10).status().state());
+        var push = new ApplePushStatus(io.github.externalvnc.common.TrafficControlMode.PushMode.DEFAULT_PUSH,
+                false, 0, 0, 0, 320, 180, java.util.Set.of(), true,
+                false, "", VerificationPhase.SENDING);
+        assertEquals(TrafficControlStatus.State.VERIFYING,
+                evaluate(controller, null, push, null, 10, 12).status().state());
+        controller.beginControlTransient(14 * SEC);
+        assertEquals(Kind.NONE, evaluate(controller, trafficEstimate(500), push, null, 10, 15).additionalAction().kind());
+    }
+
+    @Test public void loweringAppleLocalFpsKeepsServingBandwidthLimitHonest() {
+        var quality = new QualitySettings(QualityMode.AUTO, 0, 0, QualitySettings.Color.RGB565, true);
+        var controller = new AdaptiveTrafficController(quality, 30, TrafficControlPreferences.defaults());
+        var apple = ApplePushStatus.defaultPush(1280, 720);
+        int target = 30;
+        for (int i = 0; i < 3; i++) {
+            var evaluation = controller.evaluate(netStressedSample(), null,
+                    new TransportProgress(10, 20, 20, 1500, -1, -1), null, null, apple, false, false,
+                    null, null, null, EncodingMode.COMPATIBLE, target, false, (i * 2 + 10) * SEC);
+            if (evaluation.fpsDecision().fps() < target) {
+                assertEquals(Result.UNSUPPORTED, evaluation.status().lastAction().result());
+                assertTrue(evaluation.status().serverLimitsFurtherOptimization());
+                target = evaluation.fpsDecision().fps();
+            }
+        }
+        assertTrue(target < 30);
+
+        var fast = new SessionMetrics.Sample(2 * SEC, 20_000L, 0, 30, 30, 30, 30, 0, 0, 10,
+                0, 0, 0, 0, 0, 0, 4, 4, 4, 0, 0, 0, 1, 0, 4, 4, 4, 4, 0);
+        int lower = target;
+        for (int i = 0; i < 8; i++) {
+            var evaluation = controller.evaluate(fast, null, null, null, null, apple, false, false,
+                    null, null, null, EncodingMode.COMPATIBLE, target, false, (i * 2 + 40) * SEC);
+            target = evaluation.fpsDecision().fps();
+        }
+        assertTrue(target > lower);
+        assertEquals(Result.EFFECTIVE, controller.status(false).lastAction().result());
+        controller.reconfigureQuality(quality, target);
+        assertEquals(TrafficControlStatus.State.WARMING_UP, controller.status(false).state());
+    }
+
+    @Test public void cancellingCurrentPendingActionAndInvalidTrafficSampleDoNotLeaveFalseVerification() {
+        var prefs = new TrafficControlPreferences(false, false, 5, true, false);
+        var controller = new AdaptiveTrafficController(weakQuality(), 5, prefs);
+        var apple = ApplePushStatus.defaultPush(320, 180);
+        evaluate(controller, trafficEstimate(10), apple, null, 5, 10);
+        evaluate(controller, TrafficEstimate.collecting(200, 100, 0, 100, 0), apple, null, 5, 12);
+        var first = evaluate(controller, trafficEstimate(10), apple, null, 5, 14);
+        assertEquals(Kind.NONE, first.additionalAction().kind());
+        var second = evaluate(controller, trafficEstimate(10), apple, null, 5, 16);
+        assertEquals(Kind.ADJUST_APPLE_PUSH, second.additionalAction().kind());
+        controller.cancelPendingForPreemption("manual refresh", 17 * SEC);
+        assertEquals(Result.CANCELLED, controller.status(true).lastAction().result());
+
+        controller.recordActionOutcome(second.additionalAction().token(), Result.VERIFYING, "owner", 18 * SEC);
+        controller.cancelPendingForPreemption("output changed", 19 * SEC);
+        assertEquals(Result.CANCELLED, controller.status(true).lastAction().result());
+    }
+
+    private static AdaptiveTrafficController.Evaluation evaluate(AdaptiveTrafficController controller, TrafficEstimate traffic,
+                                                            ApplePushStatus push, DisplayScopeStatus scope,
+                                                            int fps, int second) {
+        var quiet = new SessionMetrics.Sample(2 * SEC, 1_000L, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, 0, 0, 0, -1, -1, -1, -1, -1);
+        return controller.evaluate(quiet, null, null, null, traffic, push, false, false, scope, null,
+                null, EncodingMode.COMPATIBLE, fps, false, second * SEC);
     }
 }

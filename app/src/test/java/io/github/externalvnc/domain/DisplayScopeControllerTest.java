@@ -161,4 +161,44 @@ public class DisplayScopeControllerTest {
         assertEquals(ScopeMode.ALL_DISPLAYS, ctrl.status().mode());
         assertNull(ctrl.status().activeDisplayId());
     }
+
+    @Test public void absentLayoutsAndSecondaryHotUnplugNeverApplyStaleRequestedDisplay() {
+        var control = new DisplayScopeController();
+        var left = new RemoteDisplay(1, 0, 0, 1920, 1080, true);
+        var right = new RemoteDisplay(2, 1920, 0, 1600, 900, false);
+        var projector = new RemoteDisplay(3, 1920, 0, 1280, 720, false);
+        control.onRemoteDisplaysChanged(null, true);
+        assertNull(control.pickAutoTargetDisplay());
+        control.onRemoteDisplaysChanged(List.of(left, right), true);
+        control.onSwitchRequested(2L, false, SEC);
+        assertFalse(control.onServerGeometry(1600, 900, 1L));
+        control.onRemoteDisplaysChanged(List.of(left, projector), true);
+        assertFalse(control.onServerGeometry(1600, 900, 2L));
+        assertEquals(VerifyResult.IGNORED_BY_SERVER, control.evaluateVerification(30 * SEC));
+        control.onServerGeometry(1280, 720, 3L);
+        assertEquals(Long.valueOf(3), control.status().activeDisplayId());
+        assertFalse(control.status().serverReducedArea());
+        control.setLocalCropActive(true);
+        assertFalse(control.status().serverReducedArea());
+        control.onRemoteDisplaysChanged(List.of(left, right), true);
+        assertNull(control.status().activeDisplayId());
+        assertEquals(ScopeMode.ALL_DISPLAYS, control.status().mode());
+    }
+
+    @Test public void explicitDisplayConfirmationRequiresMatchedDimensionsOrSmallerArea() {
+        var control = new DisplayScopeController();
+        var first = new RemoteDisplay(51, 0, 0, 1920, 1080, true);
+        var second = new RemoteDisplay(52, 1920, 0, 1280, 720, false);
+        control.onRemoteDisplaysChanged(List.of(first, second), true);
+        control.onSwitchRequested(52L, false, SEC);
+        assertFalse(control.onServerGeometry(3200, 1080, 52L));
+        assertFalse(control.onServerGeometry(1280, 720, 51L));
+        assertTrue(control.onServerGeometry(1280, 720, 52L));
+        assertFalse(control.status().serverReducedArea());
+        assertEquals(second, DisplayScopeController.selectPreferredSingleDisplay(List.of(first, second),
+                true, 2100, 600));
+        assertEquals(first, DisplayScopeController.selectPreferredSingleDisplay(List.of(first, second),
+                true, 2100, -1));
+        assertNull(DisplayScopeController.selectPreferredSingleDisplay(null, false, 0, 0));
+    }
 }

@@ -46,6 +46,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.FilterOutputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -405,6 +407,164 @@ public class AdaptiveTrafficIntegrationTest {
             srv.get(3, TimeUnit.SECONDS);
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test public void incompleteAppleControlTerminatesOnlyThatTransportWithTypedFailure() throws Exception {
+        try (var wire = new AppleWire(AppleWriteGate.PARTIAL_TARGET)) {
+            assertTrue(wire.throttle());
+            assertArrayEquals(new byte[]{9, 0, 0, 1, 0}, wire.input.readAllBytes());
+            wire.assertUncertainFailure();
+        }
+    }
+
+    @Test public void watchdogClosesClaimedTargetAndClaimedRollbackWithoutWritingLateBytes() throws Exception {
+        for (var gate : List.of(AppleWriteGate.BEFORE_TARGET, AppleWriteGate.BEFORE_ROLLBACK)) {
+            try (var wire = new AppleWire(gate)) {
+                assertTrue(wire.throttle());
+                if (gate == AppleWriteGate.BEFORE_ROLLBACK) {
+                    assertEquals(250, wire.readSubscription());
+                    assertTrue(wire.client.rollbackApplePush("test"));
+                }
+                assertTrue(wire.writerAtGate.await(4, TimeUnit.SECONDS));
+                wire.client.checkApplePushDeadline(System.nanoTime() + 11 * SEC);
+                assertArrayEquals(new byte[0], wire.input.readAllBytes());
+                wire.assertUncertainFailure();
+            }
+        }
+    }
+
+    @Test public void cancellingAfterBytesBeforeFlushReceiptSendsOneRestoreThenPacesNormally() throws Exception {
+        try (var wire = new AppleWire(AppleWriteGate.AFTER_TARGET)) {
+            assertTrue(wire.throttle());
+            assertEquals(250, wire.readSubscription());
+            assertTrue(wire.writerAtGate.await(4, TimeUnit.SECONDS));
+            assertTrue(wire.client.rollbackApplePush("display changed"));
+            assertEquals(VerificationPhase.CANCEL_PENDING, wire.client.applePushStatus().phase());
+            assertFalse(wire.client.rollbackApplePush("duplicate"));
+            wire.releaseWriter.countDown();
+            assertEquals(0, wire.readSubscription());
+            assertEquals(3, wire.input.readUnsignedByte());
+            assertTrue(wire.input.readBoolean());
+            wire.input.readFully(new byte[8]);
+            assertEquals(VerificationPhase.ROLLBACK_UNCONFIRMED, wire.client.applePushStatus().phase());
+            assertNull(wire.client.applePushStatus().effectiveMode());
+        }
+    }
+
+    private enum AppleWriteGate { PARTIAL_TARGET, BEFORE_TARGET, AFTER_TARGET, BEFORE_ROLLBACK }
+
+    private static final class AppleWire implements AutoCloseable {
+        final CountDownLatch writerAtGate = new CountDownLatch(1);
+        final CountDownLatch releaseWriter = new CountDownLatch(1);
+        final ExecutorService reader = Executors.newSingleThreadExecutor();
+        final AtomicReference<BusinessException> failure = new AtomicReference<>();
+        final RfbClient client;
+        final Future<?> running;
+        final Socket peer;
+        final DataInputStream input;
+
+        AppleWire(AppleWriteGate gate) throws Exception {
+            try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+                server.setSoTimeout(4000);
+                var dialer = new TcpDialer(new TcpDialer.NetworkAccess() {
+                    @Override public InetAddress[] resolve(String host) {
+                        return new InetAddress[]{server.getInetAddress()};
+                    }
+                    @Override public Socket openSocket(InetAddress address) {
+                        return gatedSocket(gate);
+                    }
+                });
+                client = new RfbClient(server.getInetAddress().getHostAddress(), server.getLocalPort(), "", "",
+                        AuthMode.AUTO, new DesktopEvents() {
+                            @Override public void onConnected(String desktop, int width, int height) { }
+                            @Override public void onFrame(int w, int h, int[] pixels) { }
+                            @Override public void onError(BusinessException error) { failure.set(error); }
+                            @Override public void onDisconnected() { }
+                            @Override public void onDiagnostic(LogLevel level, String message) { }
+                        }, dialer, feature -> feature == TrafficExperiment.APPLE_INTERVAL);
+                running = reader.submit(client::runBlocking);
+                peer = server.accept();
+            }
+            peer.setSoTimeout(4000);
+            input = new DataInputStream(peer.getInputStream());
+            try {
+                var output = new DataOutputStream(peer.getOutputStream());
+                handshake(input, output, true, 16, 16);
+                assertEquals(3, input.readUnsignedByte());
+                assertFalse(input.readBoolean());
+                input.readFully(new byte[8]);
+                assertEquals(0, readSubscription());
+                sendRawFrame(output, 16, 16, 0x001f);
+            } catch (Exception | AssertionError error) {
+                close();
+                throw error;
+            }
+        }
+
+        private Socket gatedSocket(AppleWriteGate gate) {
+            return new Socket() {
+                @Override public OutputStream getOutputStream() throws IOException {
+                    return new FilterOutputStream(super.getOutputStream()) {
+                        private int controls;
+
+                        @Override public void write(byte[] data, int offset, int length) throws IOException {
+                            int packet = length == 16 && data[offset] == 9 ? ++controls : 0;
+                            if (packet == 1 && gate == AppleWriteGate.PARTIAL_TARGET) {
+                                out.write(data, offset, 5);
+                                throw new IOException("Interrupted Apple subscription");
+                            }
+                            if ((packet == 1 && gate == AppleWriteGate.BEFORE_TARGET)
+                                    || (packet == 2 && gate == AppleWriteGate.BEFORE_ROLLBACK)) pause();
+                            out.write(data, offset, length);
+                            if (packet == 1 && gate == AppleWriteGate.AFTER_TARGET) pause();
+                        }
+
+                        private void pause() throws IOException {
+                            writerAtGate.countDown();
+                            try {
+                                if (!releaseWriter.await(4, TimeUnit.SECONDS)) throw new IOException("Writer gate expired");
+                            } catch (InterruptedException stopped) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException(stopped);
+                            }
+                        }
+                    };
+                }
+            };
+        }
+
+        boolean throttle() { return client.requestApplePushThrottle(250, true, 1_000_000, 30); }
+
+        int readSubscription() throws IOException {
+            assertEquals(9, input.readUnsignedByte());
+            assertEquals(0, input.readUnsignedByte());
+            assertEquals(1, input.readUnsignedShort());
+            int interval = input.readInt();
+            assertEquals(0, input.readUnsignedShort());
+            assertEquals(0, input.readUnsignedShort());
+            assertEquals(16, input.readUnsignedShort());
+            assertEquals(16, input.readUnsignedShort());
+            return interval;
+        }
+
+        void assertUncertainFailure() throws Exception {
+            running.get(4, TimeUnit.SECONDS);
+            assertNotNull(failure.get());
+            assertEquals(BusinessException.Code.APPLE_PUSH_SEND_UNCERTAIN, failure.get().code());
+            assertNull(failure.get().encodingFailure());
+            assertFalse(client.sendKey(0x61, true).accepted());
+        }
+
+        @Override public void close() throws Exception {
+            client.close();
+            releaseWriter.countDown();
+            peer.close();
+            try {
+                running.get(4, TimeUnit.SECONDS);
+            } finally {
+                reader.shutdownNow();
+            }
         }
     }
 

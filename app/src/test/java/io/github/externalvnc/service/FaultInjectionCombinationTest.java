@@ -24,6 +24,7 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.InputResult;
+import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
@@ -37,9 +38,12 @@ import io.github.externalvnc.common.TrafficControlMode.PushMode;
 import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
+import io.github.externalvnc.common.TrafficExperiment;
+import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.common.TrafficAction;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.DisplayScopeController;
+import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 import io.github.externalvnc.domain.FrameHealthMonitor;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.SavedPasswords;
@@ -704,7 +708,7 @@ public class FaultInjectionCombinationTest {
                     (delay, task) -> {
                         scheduled.add(task);
                         return () -> scheduled.remove(task);
-                    }, experiment -> true);
+                    });
             attachObserver();
         }
 
@@ -772,7 +776,303 @@ public class FaultInjectionCombinationTest {
         }
     }
 
+    @Test public void rollbackCallbackFinishesAppActionDuringOutputPauseAndFencesEarlierStatus() {
+        var rig = new TrafficRig(new TrafficControlPreferences(false, false, 5, true, false));
+        rig.startApple();
+        rig.awaitAction(TrafficAction.Kind.ADJUST_APPLE_PUSH);
+        long token = rig.traffic.status(false).lastAction().token();
+        rig.outputSwitching = true;
+        rig.traffic.updatePreferences(rig.prefs, rig.prefs.withExperimentalApplePushControl(false),
+                true, true, rig.now, rig.session);
+        assertEquals(1, rig.rollbacks);
+        var unconfirmed = rig.makeStatus(VerificationPhase.ROLLBACK_UNCONFIRMED, 8);
+        rig.traffic.onApplePushStatusChanged(unconfirmed, rig.now);
+        rig.traffic.onApplePushStatusChanged(rig.makeStatus(VerificationPhase.SENDING, 7), rig.now);
+        assertEquals(token, rig.traffic.status(true).lastAction().token());
+        assertEquals(TrafficAction.Result.UNCONFIRMED, rig.traffic.status(true).lastAction().result());
+        assertEquals(unconfirmed, rig.traffic.applePushStatus());
+        rig.window();
+        assertEquals(TrafficControlStatus.State.PAUSED_BY_RECOVERY, rig.traffic.status(true).state());
+    }
+
+    @Test public void ignoredIntervalCanOnlySelectPacingWhenBothPolicyAndTransportAllowIt() {
+        var rig = new TrafficRig(new TrafficControlPreferences(false, false, 5, true, false));
+        rig.startApple();
+        rig.awaitAction(TrafficAction.Kind.ADJUST_APPLE_PUSH);
+        assertEquals(1, rig.intervals);
+        rig.traffic.onApplePushStatusChanged(rig.makeStatus(VerificationPhase.UNSUPPORTED, 8), rig.now);
+        assertEquals(TrafficAction.Result.UNSUPPORTED, rig.traffic.status(false).lastAction().result());
+        rig.traffic.onTransientFrameSynced(rig.now);
+        for (int i = 0; i < 30 && rig.paced == 0; i++) rig.window();
+        assertEquals(1, rig.paced);
+        rig.traffic.onApplePushStatusChanged(rig.makeStatus(VerificationPhase.UNSUPPORTED, 10), rig.now);
+        ineligibleApplePreferencesRemainStored(rig.prefs);
+    }
+
+    private static void ineligibleApplePreferencesRemainStored(TrafficControlPreferences stored) {
+        var rig = new TrafficRig(stored);
+        rig.allowExperiments = false;
+        rig.startApple();
+        for (int i = 0; i < 8; i++) rig.window();
+        assertEquals(0, rig.intervals);
+        assertEquals(0, rig.paced);
+        assertTrue(stored.experimentalApplePushControl());
+        assertFalse(rig.traffic.status(false).experimentalApplePushEnabled());
+        assertTrue(rig.traffic.status(false).softBudgetExceededUnreachable());
+    }
+
+    @Test public void confirmedAndIgnoredDisplayTransitionsReleaseTheirOwnAction() {
+        for (boolean serverApplies : new boolean[]{true, false}) {
+            var rig = new TrafficRig(new TrafficControlPreferences(false, true, 5, false, false));
+            rig.startApple();
+            rig.displays.onRemoteDisplaysChanged(List.of(new RemoteDisplay(1, 0, 0, 64, 64, true),
+                    new RemoteDisplay(2, 64, 0, 64, 64, false)), true);
+            rig.displays.onServerGeometry(128, 64, null);
+            rig.awaitAction(TrafficAction.Kind.SWITCH_DISPLAY_SCOPE);
+            assertEquals(1, rig.displayRequests);
+            if (serverApplies) {
+                assertTrue(rig.displays.onServerGeometry(64, 64, 1L));
+                rig.traffic.onDisplayScopeConfirmed(rig.displays.status(), 2, 1, 1, 1, rig.now);
+                assertEquals(TrafficAction.Result.VERIFYING, rig.traffic.status(false).lastAction().result());
+                rig.traffic.onDisplayScopeConfirmed(rig.displays.status(), 1, 1, 1, 1, rig.now);
+                assertEquals(TrafficAction.Result.EFFECTIVE, rig.traffic.status(false).lastAction().result());
+            } else {
+                rig.now += 45 * SEC;
+                rig.window();
+                assertEquals(TrafficAction.Result.UNSUPPORTED, rig.traffic.status(false).lastAction().result());
+            }
+        }
+    }
+
+    @Test public void changedTransportAdmissionOrRefusedSelectionIsReportedWithoutLeakingOwnership() {
+        var push = new TrafficRig(new TrafficControlPreferences(false, false, 5, true, false));
+        push.acceptPush = false;
+        push.startApple();
+        push.awaitAction(TrafficAction.Kind.ADJUST_APPLE_PUSH);
+        assertEquals(TrafficAction.Result.UNSUPPORTED, push.traffic.status(false).lastAction().result());
+        assertEquals(1, push.intervals);
+        assertEquals(0, push.rollbacks);
+
+        var display = new TrafficRig(new TrafficControlPreferences(false, true, 5, false, false));
+        display.acceptDisplay = false;
+        display.startApple();
+        display.displays.onRemoteDisplaysChanged(List.of(new RemoteDisplay(1, 0, 0, 64, 64, true),
+                new RemoteDisplay(2, 64, 0, 64, 64, false)), true);
+        display.displays.onServerGeometry(128, 64, null);
+        display.awaitAction(TrafficAction.Kind.SWITCH_DISPLAY_SCOPE);
+        assertEquals(TrafficAction.Result.UNSUPPORTED, display.traffic.status(false).lastAction().result());
+        assertEquals(1, display.displayRequests);
+
+        var pacingOnly = new TrafficRig(new TrafficControlPreferences(false, false, 5, true, false));
+        pacingOnly.allowInterval = false;
+        pacingOnly.startApple();
+        pacingOnly.awaitAction(TrafficAction.Kind.ADJUST_APPLE_PUSH);
+        assertEquals(0, pacingOnly.intervals);
+        assertEquals(1, pacingOnly.paced);
+    }
+
+    @Test public void terminalEncodingStatusRequiresTheOwnedEpochAndFrameGeneration() {
+        for (int eventCase = 0; eventCase < 4; eventCase++) {
+            var rig = new TrafficRig(new TrafficControlPreferences(true, false, 5, false, true));
+            rig.startApple();
+            rig.encoding = new EncodingCapabilities(EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE, true, "RGB565",
+                    Set.of(0, 1, 6, 16), List.of(6, 1, 0), Set.of(), Set.of(6), Set.of(), 0, null)
+                    .withVerificationLevel(EncodingId.ZRLE, VerificationLevel.DEVICE_VERIFIED);
+            rig.acceptEncoding = eventCase != 3;
+            rig.awaitAction(TrafficAction.Kind.SWITCH_ENCODING);
+            long token = rig.encodingToken;
+            assertTrue(token > 0L);
+            if (!rig.acceptEncoding) {
+                assertEquals(TrafficAction.Result.UNSUPPORTED, rig.traffic.status(false).lastAction().result());
+                continue;
+            }
+            rig.traffic.onEncodingSwitchEvent(null, 1, 1, 1, rig.now);
+            var valid = new EncodingSwitchEvent(token, 1, EncodingSwitchEvent.Phase.EFFECTIVE,
+                    EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED, true, false,
+                    EncodingSwitchEvent.Reason.VERIFIED_EFFECTIVE);
+            rig.traffic.onEncodingSwitchEvent(valid, 1, 2, 1, rig.now);
+            rig.traffic.onEncodingSwitchEvent(new EncodingSwitchEvent(token + 1, 1, EncodingSwitchEvent.Phase.FAILED,
+                    EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED, false, false,
+                    EncodingSwitchEvent.Reason.SEND_REJECTED), 1, 1, 1, rig.now);
+            assertEquals(TrafficAction.Result.VERIFYING, rig.traffic.status(false).lastAction().result());
+            if (eventCase == 2) {
+                rig.traffic.onFrameGenerationChanged(rig.now, true, true, rig.session);
+                assertEquals(1, rig.cancelledEncoding);
+                valid = new EncodingSwitchEvent(token, 1, EncodingSwitchEvent.Phase.ROLLBACK_FAILED,
+                        EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED, false, false,
+                        EncodingSwitchEvent.Reason.ROLLBACK_SEND_FAILED);
+            }
+            rig.traffic.onEncodingSwitchEvent(valid, 1, 1, eventCase == 1 ? 2 : 1, rig.now);
+            assertEquals(eventCase == 0 ? TrafficAction.Result.EFFECTIVE
+                            : eventCase == 1 ? TrafficAction.Result.UNCONFIRMED : TrafficAction.Result.FAILED,
+                    rig.traffic.status(false).lastAction().result());
+        }
+    }
+
+    @Test public void beforeTransportAttachAndRepeatedPolicyResetHaveNoActiveWorkToCancel() {
+        var rig = new TrafficRig(TrafficControlPreferences.defaults());
+        rig.traffic.beginSyncAwareControlTransient(rig.now);
+        rig.traffic.onTransientFrameSynced(rig.now);
+        rig.traffic.updatePreferences(null, rig.prefs, false, false, rig.now, rig.session);
+        rig.traffic.preempt(SessionTrafficOrchestrator.PreemptionCause.MANUAL_REFRESH,
+                "no transport", rig.now, false, false, rig.session);
+        rig.traffic.onEncodingSwitchEvent(new EncodingSwitchEvent(99, 1, EncodingSwitchEvent.Phase.FAILED,
+                EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED, false, false,
+                EncodingSwitchEvent.Reason.SEND_REJECTED), 1, 1, 1, rig.now);
+        rig.traffic.onDisplayScopeConfirmed(rig.displays.status(), 1, 1, 1, 1, rig.now);
+        rig.window();
+        assertEquals(TrafficAction.Kind.NONE, rig.traffic.status(true).lastAction().kind());
+        rig.traffic.reset(QualitySettings.DEFAULT, 10, null, false, 64, 64, 0, true);
+        rig.traffic.onFrameGenerationChanged(rig.now, false, false, rig.session);
+        assertEquals(TrafficAction.Kind.NONE, rig.traffic.status(false).lastAction().kind());
+    }
+
+    @Test public void terminalPushEventsEndOwnershipWithTheObservedResult() {
+        var cases = java.util.Map.of(
+                VerificationPhase.CANCELLED, TrafficAction.Result.CANCELLED,
+                VerificationPhase.INCONCLUSIVE, TrafficAction.Result.ROLLED_BACK,
+                VerificationPhase.SEND_OUTCOME_UNKNOWN, TrafficAction.Result.FAILED);
+        for (var expected : cases.entrySet()) {
+            var rig = new TrafficRig(new TrafficControlPreferences(false, false, 5, true, false));
+            rig.startApple();
+            rig.awaitAction(TrafficAction.Kind.ADJUST_APPLE_PUSH);
+            rig.traffic.onApplePushStatusChanged(null, rig.now);
+            rig.traffic.onApplePushStatusChanged(rig.makeStatus(expected.getKey(), 4), rig.now);
+            assertEquals(expected.getValue(), rig.traffic.status(false).lastAction().result());
+            assertFalse(rig.traffic.applePushStatus().isTransitionInFlight());
+        }
+    }
+
+    @Test public void manualDisplayChangeCanRetireAutomaticOwnerAfterRecoveryPreemption() {
+        var rig = new TrafficRig(new TrafficControlPreferences(false, true, 5, false, false));
+        rig.startApple();
+        rig.displays.onRemoteDisplaysChanged(List.of(new RemoteDisplay(1, 0, 0, 64, 64, true),
+                new RemoteDisplay(2, 64, 0, 64, 64, false)), true);
+        rig.displays.onServerGeometry(128, 64, null);
+        rig.awaitAction(TrafficAction.Kind.SWITCH_DISPLAY_SCOPE);
+        rig.traffic.preempt(SessionTrafficOrchestrator.PreemptionCause.FRAME_RECOVERY,
+                "refresh", rig.now, true, true, rig.session);
+        assertEquals(TrafficAction.Result.VERIFYING, rig.traffic.status(true).lastAction().result());
+        rig.traffic.preempt(SessionTrafficOrchestrator.PreemptionCause.USER_DISPLAY_SWITCH,
+                "manual scope", rig.now, true, true, rig.session);
+        assertEquals(TrafficAction.Result.CANCELLED, rig.traffic.status(false).lastAction().result());
+        rig.traffic.onDisplayScopeConfirmed(rig.displays.status(), 1, 1, 1, 1, rig.now);
+        assertEquals(TrafficAction.Result.CANCELLED, rig.traffic.status(false).lastAction().result());
+    }
+
+    @Test public void standardSoftBudgetAppliesClientRateWithoutAnyAppleCommand() {
+        var rig = new TrafficRig(new TrafficControlPreferences(false, false, 5, false, false));
+        rig.target = 30;
+        rig.start(false);
+        rig.awaitAction(TrafficAction.Kind.ADJUST_FPS);
+        assertEquals(20, rig.target);
+        assertEquals(TrafficAction.Result.EFFECTIVE, rig.traffic.status(false).lastAction().result());
+        assertEquals(0, rig.intervals + rig.paced + rig.rollbacks);
+    }
+
+    private static final class TrafficRig implements SessionTrafficOrchestrator.Host {
+        long now = SEC;
+        int target = 5, intervals, paced, rollbacks, displayRequests;
+        boolean outputSwitching, allowExperiments = true, allowInterval = true;
+        boolean acceptPush = true, acceptDisplay = true, acceptEncoding = true;
+        EncodingCapabilities encoding;
+        long encodingToken;
+        int cancelledEncoding;
+        ApplePushStatus push = ApplePushStatus.defaultPush(64, 64);
+        final TrafficControlPreferences prefs;
+        final FramePipelineProgress pipeline = new FramePipelineProgress(1, () -> now);
+        final SessionMetrics metrics = new SessionMetrics(() -> now);
+        final TrafficEstimator estimator = new TrafficEstimator();
+        final DisplayScopeController displays = new DisplayScopeController();
+        final RemoteSession session = new RemoteSession((p, u, pw, m, ev) -> new StubConn() {
+            @Override public boolean allowsTrafficExperiment(TrafficExperiment experiment) {
+                return allowExperiments && (experiment != TrafficExperiment.APPLE_INTERVAL || allowInterval);
+            }
+            @Override public boolean requestApplePushThrottle(int interval, boolean authorized, long bps, double fps) {
+                intervals++;
+                push = makeStatus(VerificationPhase.WAITING_SEND, 1);
+                return authorized && acceptPush;
+            }
+            @Override public boolean requestAppleRequestPaced(boolean authorized, long bps, double fps) {
+                paced++;
+                push = makeStatus(VerificationPhase.SENDING, 9);
+                return authorized;
+            }
+            @Override public boolean requestAutomaticEncodingSwitch(EncodingMode target, long token) {
+                encodingToken = token;
+                return acceptEncoding;
+            }
+            @Override public void cancelRuntimeEncodingSwitch(long token, String reason) { cancelledEncoding++; }
+            @Override public boolean rollbackApplePush(String reason) {
+                rollbacks++;
+                return true;
+            }
+            @Override public ApplePushStatus applePushStatus() { return push; }
+            @Override public ApplePushStatus evaluateApplePushVerification(long bps, double fps, int frames) {
+                return push;
+            }
+        });
+        final SessionTrafficOrchestrator traffic = new SessionTrafficOrchestrator(this, session::allowsTrafficExperiment);
+
+        TrafficRig(TrafficControlPreferences prefs) { this.prefs = prefs; }
+
+        void startApple() { start(true); }
+
+        void start(boolean apple) {
+            var profile = new ConnectionProfile("test", "Peer", "127.0.0.1", 5900, "", AuthMode.AUTO,
+                    ConnectionMode.DIRECT, 0, 0);
+            session.start(profile, "", "", AuthMode.AUTO, target, true, null);
+            session.connected();
+            pipeline.setServerPush(apple);
+            pipeline.recordGenerationChanged(1, now);
+            estimator.resetForNewLogicalSession(1);
+            var quality = apple ? new QualitySettings(QualityMode.WEAK_NETWORK, 5, 0, QualitySettings.Color.RGB565, true)
+                    : QualitySettings.DEFAULT;
+            traffic.reset(quality, target, prefs, apple, 64, 64, metrics.completedWindows(), false);
+        }
+
+        void window() {
+            metrics.read(2_000_000);
+            for (int i = 0; i < 3; i++) {
+                metrics.received(TimeUnit.MILLISECONDS.toNanos(2), TimeUnit.MILLISECONDS.toNanos(1800), 50);
+                if (encoding != null) {
+                    metrics.decodedRectangle(EncodingId.ZLIB, 4096, 4000, 8192, 0, 2_000_000);
+                    metrics.decodedRectangle(EncodingId.ZRLE, 4096, 2100, 8192, 0, 3_000_000);
+                }
+            }
+            now += 2 * SEC;
+            traffic.evaluateWindow(now, 1, 1, 1, 1, true, false, outputSwitching,
+                    FrameSyncState.SYNCED, null, metrics, pipeline,
+                    pipeline.snapshot(now).serverPush() ? new TransportProgress(10, 50, 50, 1500, -1, -1) : null,
+                    estimator, displays, encoding, EncodingMode.COMPATIBLE, target, prefs, session);
+        }
+
+        void awaitAction(TrafficAction.Kind kind) {
+            for (int i = 0; i < 10 && traffic.status(false).lastAction().kind() != kind; i++) window();
+            assertEquals(kind, traffic.status(false).lastAction().kind());
+        }
+
+        ApplePushStatus makeStatus(VerificationPhase phase, long revision) {
+            push = new ApplePushStatus(PushMode.DEFAULT_PUSH, false, 0, 0, 0, 64, 64, Set.of(),
+                    phase.applePushInFlight(), false, "", phase, null, revision);
+            return push;
+        }
+
+        @Override public void applyTargetFps(int fps, Reason reason) { target = fps; }
+        @Override public boolean selectAutoAppleDisplay(Long id) {
+            displayRequests++;
+            if (acceptDisplay) displays.onSwitchRequested(id, true, now);
+            return acceptDisplay;
+        }
+        @Override public void log(LogLevel level, String category, String message) { }
+        @Override public void notifyTransport() { }
+    }
+
     private static class StubConn implements RemoteConnection {
+        @Override public boolean allowsTrafficExperiment(io.github.externalvnc.common.TrafficExperiment experiment) {
+            return true;
+        }
+
         @Override public void runBlocking() { }
         @Override public void setFastColor(boolean enabled) { }
         @Override public void setTargetFps(int fps) { }

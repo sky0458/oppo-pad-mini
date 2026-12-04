@@ -3,6 +3,7 @@ package io.github.externalvnc.service;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.EnumSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -12,7 +13,6 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
-import java.util.function.Predicate;
 
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
@@ -235,7 +235,7 @@ public final class SessionService {
                 }, (delay, task) -> {
                     var future = TIMERS.schedule(task, delay, TimeUnit.MILLISECONDS);
                     return () -> future.cancel(false);
-                }, SNAPSHOT_WORKER, TrafficExperiment::available);
+                }, SNAPSHOT_WORKER);
     }
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
@@ -243,24 +243,14 @@ public final class SessionService {
                           DiagnosticLog log, Consumer<BusinessException> logFailure,
                           LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays) {
         this(session, profiles, passwords, preferences, reader, ui, log, logFailure, clock, jitter,
-                delays, TrafficExperiment::available);
-    }
-
-    SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
-                   ViewerPreferences preferences, Executor reader, Executor ui,
-                   DiagnosticLog log, Consumer<BusinessException> logFailure,
-                   LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays,
-                   Predicate<TrafficExperiment> experiments) {
-        this(session, profiles, passwords, preferences, reader, ui, log, logFailure, clock, jitter,
-                delays, delays, SNAPSHOT_WORKER, experiments);
+                delays, delays, SNAPSHOT_WORKER);
     }
 
     private SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                            ViewerPreferences preferences, Executor reader, Executor ui,
                            DiagnosticLog log, Consumer<BusinessException> logFailure,
                            LongSupplier clock, DoubleSupplier jitter,
-                           DelayScheduler delays, DelayScheduler backgroundDelays, Executor snapshotWorker,
-                           Predicate<TrafficExperiment> experiments) {
+                           DelayScheduler delays, DelayScheduler backgroundDelays, Executor snapshotWorker) {
         this.session = session;
         this.profiles = profiles;
         this.passwords = passwords;
@@ -292,80 +282,78 @@ public final class SessionService {
             @Override public void notifyTransport() {
                 SessionService.this.notifyTransport(false);
             }
-        }, experiments);
+        }, session::allowsTrafficExperiment);
         snapshotCoordinator = new FrameSnapshotCoordinator(snapshotWorker, backgroundDelays);
         mainThreadHeartbeat = new MainThreadHeartbeat(ui, log, clock);
         recoveryController = new FrameRecoveryController(healthMonitor, recoveryPolicy, recoveryBudget,
-                clock, new RecoveryActions());
-    }
-
-    private final class RecoveryActions implements FrameRecoveryController.Actions {
-        @Override public void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
-            ui.execute(() -> {
-                FrameDeliveryCoordinator target = output;
-                if (target != null && liveRecovery(identity)) target.observer.onLocalRedrawRequested(rebind);
-            });
-        }
-
-        @Override public boolean triggerLocalSnapshot(OperationIdentity identity,
-                                                       FrameSnapshotCoordinator.Callback callback) {
-            if (!liveRecovery(identity)) return false;
-            return snapshotCoordinator.request(identity,
-                    () -> liveRecovery(identity) && session.requestLocalFrameSnapshot(identity), callback);
-        }
-
-        @Override public boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
-            return liveRecovery(identity) && session.redraw(reason, identity);
-        }
-
-        @Override public void cancelRemoteRefresh(OperationIdentity identity) {
-            Events ev = current;
-            if (ev != null && identity.matchesSession(ev.logicalId, ev.epoch)) {
-                session.cancelPendingRefresh(identity);
+                clock, new FrameRecoveryController.Actions() {
+            @Override public void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
+                ui.execute(() -> {
+                    FrameDeliveryCoordinator target = output;
+                    if (target != null && liveRecovery(identity)) target.observer.onLocalRedrawRequested(rebind);
+                });
             }
-        }
 
-        @Override public boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
-            if (!autoReconnect) return false;
-            ui.execute(() -> {
-                Events activeEvents = current;
-                if (!liveRecovery(identity) || !autoReconnect || activeEvents.manualReconnect) return;
-                long now = clock.getAsLong();
-                budget.begin(now);
-                if (!budget.canAttempt(now)) {
-                    recoveryController.cancel("RECONNECT_BUDGET_EXHAUSTED");
-                    return;
+            @Override public boolean triggerLocalSnapshot(OperationIdentity identity,
+                                                           FrameSnapshotCoordinator.Callback callback) {
+                if (!liveRecovery(identity)) return false;
+                return snapshotCoordinator.request(identity,
+                        () -> liveRecovery(identity) && session.requestLocalFrameSnapshot(identity), callback);
+            }
+
+            @Override public boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
+                return liveRecovery(identity) && session.redraw(reason, identity);
+            }
+
+            @Override public void cancelRemoteRefresh(OperationIdentity identity) {
+                Events ev = current;
+                if (ev != null && identity.matchesSession(ev.logicalId, ev.epoch)) {
+                    session.cancelPendingRefresh(identity);
                 }
-                diagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Escalating to L4 transport reconnect reason=" + reason);
-                activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
-                resetOutput(FrameSyncState.WAITING_SEED);
-                session.end(false);
-                notifyTransport(false);
-            });
-            return true;
-        }
+            }
 
-        @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) {
-            frameSync.setRecoverySuppression(suppress, exhausted,
-                    recoveryController != null && recoveryController.status().recovering());
-        }
+            @Override public boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
+                if (!autoReconnect) return false;
+                ui.execute(() -> {
+                    Events activeEvents = current;
+                    if (!liveRecovery(identity) || !autoReconnect || activeEvents.manualReconnect) return;
+                    long now = clock.getAsLong();
+                    budget.begin(now);
+                    if (!budget.canAttempt(now)) {
+                        recoveryController.cancel("RECONNECT_BUDGET_EXHAUSTED");
+                        return;
+                    }
+                    diagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Escalating to L4 transport reconnect reason=" + reason);
+                    activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
+                    resetOutput(FrameSyncState.WAITING_SEED);
+                    session.end(false);
+                    notifyTransport(false);
+                });
+                return true;
+            }
 
-        @Override public void onStatusChanged(FrameRecoveryStatus status) {
-            recoveryStatus = status;
-            frameSync.setRecoveryFlags(status.recovering(), status.exhausted());
-            ui.execute(() -> {
-                if (recoveryStatus != status) return;
-                if (status.recovering()) {
-                    preemptAutoTraffic(PreemptionCause.FRAME_RECOVERY,
-                            "FRAME_RECOVERY_" + status.healthState());
-                }
-                if (output != null) notifyTransport(false);
-            });
-        }
+            @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) {
+                frameSync.setRecoverySuppression(suppress, exhausted,
+                        recoveryController != null && recoveryController.status().recovering());
+            }
 
-        @Override public void log(LogLevel level, String category, String message) {
-            diagnostic(level, category, message);
-        }
+            @Override public void onStatusChanged(FrameRecoveryStatus status) {
+                recoveryStatus = status;
+                frameSync.setRecoveryFlags(status.recovering(), status.exhausted());
+                ui.execute(() -> {
+                    if (recoveryStatus != status) return;
+                    if (status.recovering()) {
+                        preemptAutoTraffic(PreemptionCause.FRAME_RECOVERY,
+                                "FRAME_RECOVERY_" + status.healthState());
+                    }
+                    if (output != null) notifyTransport(false);
+                });
+            }
+
+            @Override public void log(LogLevel level, String category, String message) {
+                diagnostic(level, category, message);
+            }
+        });
     }
 
     public long start(String profileId, ConnectionCredentials overrides) {
@@ -433,7 +421,7 @@ public final class SessionService {
         current = events;
         recoveryController.onTransportStarted(id, epoch, now);
         if (retrying) targetFps = sessionSettings.quality.reconnectFps(targetFps);
-        resetQuality();
+        resetQuality(false);
         if (sessionSettings != null
                 && sessionSettings.encodingMode != encodingFallback.configuredMode()) {
             encodingFallback.reset(sessionSettings.encodingMode);
@@ -499,7 +487,7 @@ public final class SessionService {
                         + " count=" + encodingFallback.fallbackCount());
             }
         }
-        if (!authenticated || (!encodingFallbackTriggered && error != null && !retryable(error.code()))) {
+        if (!authenticated || (!encodingFallbackTriggered && error != null && !RETRYABLE.contains(error.code()))) {
             fail(error == null ? new BusinessException(Code.CONNECTION_FAILED) : error);
             return;
         }
@@ -556,7 +544,7 @@ public final class SessionService {
     public boolean canRetry() {
         return authenticated && (state == State.CONNECTED || state == State.RECONNECT_WAIT
                 || (state == State.FAILED && failure != null
-                        && (retryable(failure.code()) || fallbackRetryAvailable)));
+                        && (RETRYABLE.contains(failure.code()) || fallbackRetryAvailable)));
     }
 
     public boolean retryNow() {
@@ -592,15 +580,11 @@ public final class SessionService {
         return true;
     }
 
-    private static boolean retryable(Code code) {
-        return switch (code) {
-            case CONNECTION_FAILED, TRANSPORT_STALLED, INPUT_BACKLOG, RECONNECT_EXHAUSTED, ENCODING_SWITCH_UNCERTAIN,
-                    APPLE_PUSH_SEND_UNCERTAIN,
-                    TAILNET_VPN_UNAVAILABLE, TAILNET_DNS_FAILED, TAILNET_ROUTE_UNAVAILABLE,
-                    TAILNET_TCP_FAILED -> true;
-            default -> false;
-        };
-    }
+    private static final EnumSet<Code> RETRYABLE = EnumSet.of(
+            Code.CONNECTION_FAILED, Code.TRANSPORT_STALLED, Code.INPUT_BACKLOG, Code.RECONNECT_EXHAUSTED,
+            Code.ENCODING_SWITCH_UNCERTAIN, Code.APPLE_PUSH_SEND_UNCERTAIN,
+            Code.TAILNET_VPN_UNAVAILABLE, Code.TAILNET_DNS_FAILED, Code.TAILNET_ROUTE_UNAVAILABLE,
+            Code.TAILNET_TCP_FAILED);
 
     private void fail(BusinessException error) {
         Events ending = current;
@@ -765,7 +749,7 @@ public final class SessionService {
             preemptAutoTraffic(PreemptionCause.USER_QUALITY_CHANGED, "USER_QUALITY_CHANGED");
             int old = targetFps;
             setTargetFps(next.initialFps());
-            resetQualityForPolicyChange();
+            resetQuality(true);
             trafficOrchestrator.recordAdjustment(sessionSettings.quality.mode(), old, targetFps, Reason.USER_CHANGED);
         }
         if (!autoReconnect && (state == State.RECONNECT_WAIT || state == State.RECONNECTING)) {
@@ -809,14 +793,6 @@ public final class SessionService {
                 : encodingFallback.effectiveMode();
     }
 
-    private void resetQuality() {
-        resetQuality(false);
-    }
-
-    private void resetQualityForPolicyChange() {
-        resetQuality(true);
-    }
-
     private void resetQuality(boolean skipNextWindow) {
         long windows = current == null ? 0L : current.metrics.completedWindows();
         trafficOrchestrator.reset(sessionSettings.quality, targetFps, sessionSettings.trafficControl,
@@ -825,7 +801,7 @@ public final class SessionService {
 
     public void defaultNetworkChanged() {
         // Default Android network changes also occur while a VPN socket remains healthy.
-        if (state == State.CONNECTED) resetQualityForPolicyChange();
+        if (state == State.CONNECTED) resetQuality(true);
     }
 
     private void preemptAutoTraffic(PreemptionCause cause, String detail) {
@@ -1113,8 +1089,8 @@ public final class SessionService {
         return selectAppleDisplay(id, false);
     }
     boolean selectAppleDisplay(Long id, boolean automatic) {
-        if (automatic && !trafficOrchestrator.experimentAvailable(TrafficExperiment.AUTOMATIC_DISPLAY)) return false;
-        if (!session.selectDisplay(id)) return false;
+        if ((automatic && !trafficOrchestrator.experimentAvailable(TrafficExperiment.AUTOMATIC_DISPLAY))
+                || !session.selectDisplay(id)) return false;
         displayScope.onSwitchRequested(id, automatic, clock.getAsLong());
         diagnostic(LogLevel.INFO, "DISPLAY_SCOPE",
                 "action=" + (id == null ? "ALL_DISPLAYS" : (automatic ? "AUTO_SINGLE_DISPLAY" : "USER_SINGLE_DISPLAY"))
@@ -1165,17 +1141,20 @@ public final class SessionService {
         }
         @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
 
-        @Override public void onTcpConnected(EndpointFamily family) {
+        private void postCurrent(Runnable delivery) {
             ui.execute(() -> {
-                if (current == this) endpointFamily = family;
+                if (current == this) delivery.run();
             });
+        }
+
+        @Override public void onTcpConnected(EndpointFamily family) {
+            postCurrent(() -> endpointFamily = family);
         }
 
         @Override public void onNegotiated(AuthMode mode, boolean fast, boolean push) {
             appleServer = push;
             pipeline.setServerPush(push);
-            ui.execute(() -> {
-                if (current != this) return;
+            postCurrent(() -> {
                 effectiveAuth = mode;
                 credentials = new ConnectionCredentials(mode, mode == AuthMode.VNC_PASSWORD ? "" : credentials.username,
                         credentials.password);
@@ -1189,8 +1168,8 @@ public final class SessionService {
         }
 
         @Override public void onEncodingCapabilities(long revision, EncodingCapabilities capabilities) {
-            ui.execute(() -> {
-                if (current != this || capabilities == null) return;
+            postCurrent(() -> {
+                if (capabilities == null) return;
                 if (revision > 0L) {
                     if (revision <= lastCapabilityRevision) return;
                     lastCapabilityRevision = revision;
@@ -1205,9 +1184,10 @@ public final class SessionService {
         }
 
         @Override public void onConnected(String name, int width, int height) {
-            ui.execute(() -> {
-                if (current != this) return;
+            postCurrent(() -> {
                 session.connected();
+                trafficOrchestrator.updatePreferences(null, sessionSettings.trafficControl,
+                        true, serverPush, clock.getAsLong(), session);
                 authenticated = true;
                 failure = null;
                 if (connectedAt == 0) connectedAt = System.currentTimeMillis();
@@ -1224,8 +1204,8 @@ public final class SessionService {
             pipeline.recordGenerationChanged(next, now);
             snapshotCoordinator.cancel();
             recoveryController.onGenerationChanged(epoch, next, now);
-            ui.execute(() -> {
-                if (current != this || generation != next) return;
+            postCurrent(() -> {
+                if (generation != next) return;
                 trafficOrchestrator.onFrameGenerationChanged(now, state == State.CONNECTED, serverPush, session);
                 if (frameSync.appliedGeneration() == next) return;
                 waitingForFrame(FrameSyncState.WAITING_SEED, false);
@@ -1281,14 +1261,11 @@ public final class SessionService {
 
         @Override public void onInputBacklog() {
             inputCongested = true;
-            ui.execute(() -> {
-                if (current == this) notifyTransport(false);
-            });
+            postCurrent(() -> notifyTransport(false));
         }
 
         @Override public void onHealthChanged(ConnectionHealth next) {
-            ui.execute(() -> {
-                if (current != this) return;
+            postCurrent(() -> {
                 health = next;
                 diagnostic(next == ConnectionHealth.STALLED ? LogLevel.WARN : LogLevel.INFO,
                         "HEALTH", "State=" + next);
@@ -1297,8 +1274,8 @@ public final class SessionService {
         }
 
         @Override public void onFrameRefreshState(FrameRefreshState next) {
-            ui.execute(() -> {
-                if (current != this || state != State.CONNECTED) return;
+            postCurrent(() -> {
+                if (state != State.CONNECTED) return;
                 frameRefreshState = next;
                 if (output != null) output.observer.onFrameRefreshState(next);
                 notifyTransport(false);
@@ -1327,8 +1304,7 @@ public final class SessionService {
         }
 
         @Override public void onRemoteDisplaysChanged(List<RemoteDisplay> displays, boolean canSwitch) {
-            ui.execute(() -> {
-                if (current != this) return;
+            postCurrent(() -> {
                 displayScope.onRemoteDisplaysChanged(displays, canSwitch);
                 if (output != null) output.observer.onDisplaysChanged();
                 notifyTransport(false);
@@ -1337,24 +1313,18 @@ public final class SessionService {
 
         @Override public void onEncodingSwitchEvent(EncodingSwitchEvent event) {
             if (event == null) return;
-            ui.execute(() -> {
-                if (current != this) return;
+            postCurrent(() -> {
                 trafficOrchestrator.onEncodingSwitchEvent(event, logicalId, epoch,
                         generation, clock.getAsLong());
             });
         }
 
         @Override public void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) {
-            ui.execute(() -> {
-                if (current != this || status == null) return;
-                trafficOrchestrator.onApplePushStatusChanged(status, clock.getAsLong());
-                notifyTransport(false);
-            });
+            postCurrent(() -> trafficOrchestrator.onApplePushStatusChanged(status, clock.getAsLong()));
         }
 
         @Override public void onFramebufferGeometryChanged(int w, int h, Long activeDisplayId) {
-            ui.execute(() -> {
-                if (current != this) return;
+            postCurrent(() -> {
                 boolean confirmed = displayScope.onServerGeometry(w, h, activeDisplayId);
                 if (confirmed) {
                     DisplayScopeStatus ds = displayScope.status();

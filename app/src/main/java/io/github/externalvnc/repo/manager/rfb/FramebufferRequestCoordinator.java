@@ -54,7 +54,6 @@ final class FramebufferRequestCoordinator {
     private final Predicate<Request> postWriter;
     private final Consumer<RecoveryRefreshEvent> events;
     private final LongSupplier clock;
-    private final long responseTimeout;
     private ScheduledFuture<?> wake;
     private long wakeVersion, nextBatch, newestOwner, cancelledThrough;
     private boolean enabled, stopped, push, readingMessage, ordinary, waitFull;
@@ -65,7 +64,6 @@ final class FramebufferRequestCoordinator {
     private IntentState fullState = IntentState.IDLE;
     private long fullQueuedAt, fullFlushedAt, fullReceiptAt;
     private boolean fullFencesRecovery;
-    private long applePushRevision;
     private final AppleFallbackWindow appleFallback = new AppleFallbackWindow();
 
     FramebufferRequestCoordinator(ScheduledExecutorService timer, BooleanSupplier post, LongSupplier clock) {
@@ -78,7 +76,6 @@ final class FramebufferRequestCoordinator {
         postWriter = post;
         this.clock = clock;
         this.events = events;
-        responseTimeout = FULL_RESPONSE_TIMEOUT_NS;
     }
 
     synchronized void start(boolean applePush) {
@@ -88,26 +85,13 @@ final class FramebufferRequestCoordinator {
         offer(RefreshReason.INITIAL_SYNC, 0);
     }
 
-    synchronized void setApplePushActive(boolean applePush) {
-        if (push == applePush) return;
-        push = applePush;
-        if (!applePush) {
-            ordinary = false;
-            sentOrdinary = false;
-        }
-        arm();
-    }
-
     synchronized void updateApplePush(ApplePushStatus status, long unconfirmedAt) {
-        if (stopped || status.revision() <= applePushRevision) return;
-        applePushRevision = status.revision();
-        if (status.phase() == VerificationPhase.ROLLBACK_UNCONFIRMED) {
-            appleFallback.start(unconfirmedAt);
-            pending.remove(RefreshReason.APPLE_REARM);
-            setApplePushActive(false);
-        } else {
-            setApplePushActive(status.mode() != PushMode.REQUEST_PACED);
-        }
+        if (stopped || !appleFallback.update(status, unconfirmedAt)) return;
+        if (push == appleFallback.push) return;
+        push = appleFallback.push;
+        ordinary &= push;
+        sentOrdinary &= push;
+        arm();
     }
 
     synchronized AppleFallback checkAppleFallback(long now) {
@@ -119,12 +103,20 @@ final class FramebufferRequestCoordinator {
     }
 
     private static final class AppleFallbackWindow {
-        private long started;
-        private boolean waiting, offeredFull, claimedFull;
+        private long revision, started, lastTrustedFrame = Long.MIN_VALUE;
+        private boolean push, waiting, offeredFull, claimedFull;
 
-        void start(long now) {
-            waiting = true;
-            started = now;
+        boolean update(ApplePushStatus status, long unconfirmedAt) {
+            if (status.revision() <= revision) return false;
+            revision = status.revision();
+            if (status.phase() == VerificationPhase.ROLLBACK_UNCONFIRMED) {
+                started = unconfirmedAt;
+                waiting = lastTrustedFrame < started;
+                push = false;
+            } else {
+                push = status.mode() != PushMode.REQUEST_PACED;
+            }
+            return true;
         }
 
         AppleFallback check(long now) {
@@ -139,7 +131,8 @@ final class FramebufferRequestCoordinator {
         }
 
         boolean observeTrustedPixels(long now) {
-            if (!waiting || now < started) return false;
+            lastTrustedFrame = Math.max(lastTrustedFrame, now);
+            if (!waiting || lastTrustedFrame < started) return false;
             waiting = false;
             return true;
         }
@@ -162,8 +155,8 @@ final class FramebufferRequestCoordinator {
                 if (alreadyAdmitted(previous, owner)) return true;
                 if (owner.operationToken() <= Math.max(newestOwner, cancelledThrough)) return false;
                 newestOwner = owner.operationToken();
-                reserved = supersedeReason(reserved, reason, replaced);
-                full = supersedeReason(full, reason, replaced);
+                reserved = withoutIntents(reserved, intent -> intent.reason() == reason, replaced);
+                full = withoutIntents(full, intent -> intent.reason() == reason, replaced);
             }
             if (previous != null) replaced.add(previous);
             pending.put(reason, new Intent(reason, generation, owner));
@@ -191,16 +184,6 @@ final class FramebufferRequestCoordinator {
         return request != null && request.intents().stream().anyMatch(intent -> sameOwner(intent, owner));
     }
 
-    private static Request supersedeReason(Request request, RefreshReason reason, List<Intent> replaced) {
-        if (request == null) return null;
-        List<Intent> remaining = new ArrayList<>();
-        for (Intent intent : request.intents()) {
-            if (intent.reason() == reason) replaced.add(intent);
-            else remaining.add(intent);
-        }
-        return request.withIntents(remaining);
-    }
-
     void cancel(OperationIdentity owner) {
         if (owner == null) return;
         List<Intent> removed = new ArrayList<>();
@@ -209,8 +192,8 @@ final class FramebufferRequestCoordinator {
             // may still complete for already-admitted owners unless that exact owner was cancelled.
             cancelledThrough = Math.max(cancelledThrough, owner.operationToken());
             pending.values().removeIf(intent -> removeOwner(intent, owner, removed));
-            reserved = withoutOwner(reserved, owner, removed);
-            full = withoutOwner(full, owner, removed);
+            reserved = withoutIntents(reserved, intent -> owner.equals(intent.owner()), removed);
+            full = withoutIntents(full, intent -> owner.equals(intent.owner()), removed);
             arm();
         }
         publish(removed, Phase.CANCELLED, 0, false);
@@ -222,11 +205,12 @@ final class FramebufferRequestCoordinator {
         return true;
     }
 
-    private static Request withoutOwner(Request request, OperationIdentity owner, List<Intent> removed) {
+    private static Request withoutIntents(Request request, Predicate<Intent> remove, List<Intent> retired) {
         if (request == null) return null;
         List<Intent> remaining = new ArrayList<>();
         for (Intent intent : request.intents()) {
-            if (!removeOwner(intent, owner, removed)) remaining.add(intent);
+            if (remove.test(intent)) retired.add(intent);
+            else remaining.add(intent);
         }
         return request.withIntents(remaining);
     }
@@ -274,15 +258,13 @@ final class FramebufferRequestCoordinator {
 
     synchronized Expiration expire(long now, boolean activeLargeMessage) {
         long elapsed = now - fullReceiptAt;
-        if (fullState != IntentState.WAITING_RESPONSE || elapsed < responseTimeout
+        if (fullState != IntentState.WAITING_RESPONSE || elapsed < FULL_RESPONSE_TIMEOUT_NS
                 || (activeLargeMessage && elapsed < MAX_FULL_WAIT_NS)) return null;
         fullState = IntentState.TIMED_OUT;
         waitFull = false;
         arm();
         return new Expiration(full, fullReceiptAt);
     }
-
-    boolean checkTimeout(long now, boolean activeLargeMessage) { return expire(now, activeLargeMessage) != null; }
 
     synchronized IntentSnapshot intentSnapshot() {
         return new IntentSnapshot(fullState, full == null ? null : full.reason(),
@@ -304,7 +286,7 @@ final class FramebufferRequestCoordinator {
         List<Intent> stale = new ArrayList<>();
         Request result;
         synchronized (this) {
-            if (stopped || reserved == null || reserved.batch() != queued.batch()) return null;
+            if (!ownsReservation(queued)) return null;
             Request candidate = reserved;
             reserved = null;
             List<Intent> eligible = new ArrayList<>();
@@ -406,7 +388,7 @@ final class FramebufferRequestCoordinator {
         if (isFull(reason)) {
             for (Intent intent : pending.values()) if (isFull(intent.reason())) intents.add(intent);
             pending.values().removeAll(intents);
-            if (push) pending.remove(RefreshReason.APPLE_REARM);
+            pending.remove(RefreshReason.APPLE_REARM);
         } else {
             pending.remove(reason);
             intents.add(new Intent(reason, latestGeneration, null));
@@ -465,7 +447,7 @@ final class FramebufferRequestCoordinator {
         if (queued == null || postWriter.test(queued)) return;
         List<Intent> rejected = Collections.emptyList();
         synchronized (this) {
-            if (reserved != null && reserved.batch() == queued.batch()) {
+            if (ownsReservation(queued)) {
                 rejected = reserved.intents();
                 reserved = null;
                 long retry = ++wakeVersion;
@@ -473,6 +455,10 @@ final class FramebufferRequestCoordinator {
             }
         }
         publish(rejected, Phase.REJECTED, 0, false);
+    }
+
+    private boolean ownsReservation(Request request) {
+        return reserved != null && reserved.batch() == request.batch();
     }
 
     private void publish(List<Intent> intents, Phase phase, long time, boolean apple) {

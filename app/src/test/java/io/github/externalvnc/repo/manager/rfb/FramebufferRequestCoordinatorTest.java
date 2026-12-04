@@ -3,6 +3,9 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
 import io.github.externalvnc.common.RecoveryRefreshEvent;
+import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
+import io.github.externalvnc.common.TrafficControlMode.PushMode;
+import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -83,7 +86,7 @@ public class FramebufferRequestCoordinatorTest {
 
             // 15s pass before Writer actually flushes -> must NOT time out until flushedAt + 10s.
             schedule.clock.addAndGet(15_000_000_000L);
-            assertFalse(requests.checkTimeout(schedule.clock.get(), false));
+            assertNull(requests.expire(schedule.clock.get(), false));
 
             // Writer flushes at t=16s -> transitions to WAITING_RESPONSE.
             long flushedAt = schedule.clock.get();
@@ -93,10 +96,10 @@ public class FramebufferRequestCoordinatorTest {
 
             // Active large message receiving bytes extends timeout window.
             schedule.clock.addAndGet(10_000_000_000L);
-            assertFalse(requests.checkTimeout(schedule.clock.get(), true));
+            assertNull(requests.expire(schedule.clock.get(), true));
 
             // When not reading an active large message and 10s elapsed from flushedAt -> TIMED_OUT & releases waitFull.
-            assertTrue(requests.checkTimeout(schedule.clock.get(), false));
+            assertNotNull(requests.expire(schedule.clock.get(), false));
             assertEquals(FramebufferRequestCoordinator.IntentState.TIMED_OUT, requests.intentSnapshot().state());
             assertFalse(requests.intentSnapshot().waitingFull());
             // Must NOT auto-re-enqueue infinite full refreshes on its own.
@@ -310,6 +313,112 @@ public class FramebufferRequestCoordinatorTest {
         @Override public void close() {
             requests.stop();
             timer.shutdownNow();
+        }
+    }
+    @Test public void unknownAppleStateUsesPacedIncrementalsAndOnlyOneFullRefreshBeforeDeadline() throws Exception {
+        try (var schedule = new Fixture()) {
+            var requests = schedule.requests;
+            long start = schedule.clock.get();
+            long response = FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS;
+            requests.start(true);
+            schedule.send(INITIAL_SYNC);
+            schedule.update();
+            assertTrue(requests.offer(APPLE_REARM, 1));
+            requests.updateApplePush(pushStatus(2, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH),
+                    start);
+            requests.updateApplePush(pushStatus(1, VerificationPhase.WAITING_VERIFY, PushMode.THROTTLED_PUSH),
+                    start);
+            schedule.send(INCREMENTAL);
+            assertNull(requests.take());
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, requests.checkAppleFallback(start - 1));
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.REQUEST_FULL,
+                    requests.checkAppleFallback(start + response));
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE,
+                    requests.checkAppleFallback(start + response + 1));
+            schedule.clock.set(start + response);
+            assertTrue(requests.offer(SUBSCRIPTION_REBIND, 1));
+            schedule.send(SUBSCRIPTION_REBIND);
+            assertTrue(requests.offer(USER_REFRESH, 1));
+            assertTrue(requests.offer(DESKTOP_RESIZE, 2));
+            assertNull(requests.take());
+            requests.onTrustedAppleFallbackFrame(start - 1);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.EXPIRED,
+                    requests.checkAppleFallback(start + 2 * response));
+            requests.onTrustedAppleFallbackFrame(start + 2 * response);
+            schedule.update();
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE,
+                    requests.checkAppleFallback(start + 3 * response));
+            assertNotNull(requests.take());
+        }
+    }
+
+    @Test public void newGeometryCanClaimFallbackFullBeforeWatchdogAndProgressCannotExtendFullWaitForever() throws Exception {
+        try (var schedule = new Fixture()) {
+            var requests = schedule.requests;
+            long start = schedule.clock.get();
+            requests.start(true);
+            schedule.send(INITIAL_SYNC);
+            schedule.update();
+            requests.updateApplePush(pushStatus(1, VerificationPhase.WAITING_VERIFY, PushMode.REQUEST_PACED), 0);
+            requests.updateApplePush(pushStatus(2, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH),
+                    start);
+            requests.offer(DESKTOP_RESIZE, 2);
+            schedule.send(DESKTOP_RESIZE);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE,
+                    requests.checkAppleFallback(start + FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS));
+            long ceiling = start + FramebufferRequestCoordinator.MAX_FULL_WAIT_NS;
+            assertNull(requests.expire(ceiling - 1, true));
+            assertNotNull(requests.expire(ceiling, true));
+            requests.stop();
+            requests.updateApplePush(pushStatus(3, VerificationPhase.IDLE, PushMode.DEFAULT_PUSH), start);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, requests.checkAppleFallback(ceiling));
+        }
+    }
+
+    private static ApplePushStatus pushStatus(long revision, VerificationPhase phase, PushMode mode) {
+        return new ApplePushStatus(mode, false, 0, 0, 0, 16, 16,
+                java.util.Set.of(), false, false, "", phase, null, revision);
+    }
+    @Test public void queuedHealthProbeCanBeClearedButOwnedRecoverySurvivesWatchdogCleanup() throws Exception {
+        try (var fixture = new Fixture()) {
+            var queue = fixture.requests;
+            assertFalse(queue.offer(HEALTH_PROBE, 0));
+            queue.start(true);
+            fixture.send(INITIAL_SYNC);
+            fixture.update();
+            assertTrue(queue.offer(HEALTH_PROBE, 1));
+            queue.clearHealthIntent();
+            assertNull(queue.take());
+
+            var owner = OperationIdentity.of(2, 1, 1, 0, 0, 1, OperationType.FRAME_RECOVERY_L3);
+            assertTrue(queue.offer(HEALTH_PROBE, 1, owner));
+            assertTrue(queue.offer(HEALTH_PROBE, 1, owner));
+            assertTrue(queue.offer(HEALTH_PROBE, 1));
+            queue.clearHealthIntent();
+            var actual = fixture.send(HEALTH_PROBE);
+            assertEquals(List.of(owner), actual.intents().stream()
+                    .map(FramebufferRequestCoordinator.Intent::owner).toList());
+            assertTrue(queue.offer(HEALTH_PROBE, 1, owner));
+            assertNull(queue.take());
+            queue.stop();
+            queue.start(true);
+            assertFalse(queue.offer(HEALTH_PROBE, 1));
+            assertTrue(queue.sent(actual, fixture.clock.get()).isEmpty());
+        }
+    }
+
+    @Test public void writerSelectedBeforeReaderBoundaryDefersExactlyOneOwnedRequest() throws Exception {
+        try (var fixture = new OwnedRequests()) {
+            var owner = fixture.owner(1);
+            assertTrue(fixture.requests.offer(RENDER_RECOVERY, 1, owner));
+            var before = fixture.queued();
+            fixture.requests.beginMessage(false, fixture.time.get());
+            assertNull(fixture.requests.begin(before, 1));
+            fixture.requests.endMessage(false, false);
+            var after = fixture.queued();
+            assertNotEquals(before.batch(), after.batch());
+            assertNull(fixture.requests.begin(before, 1));
+            assertEquals(owner, fixture.requests.begin(after, 1).intents().get(0).owner());
         }
     }
 }

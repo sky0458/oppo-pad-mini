@@ -221,4 +221,94 @@ public class EncodingSwitchLifecycleTest {
         assertEquals(State.EFFECTIVE, coord.snapshot().state());
         assertTrue(coord.toEvent().effective());
     }
+    @Test public void automaticAdmissionRequiresConfirmedDeviceAndAdvertisesOnlyVerifiedPixels() {
+        var coordinator = new EncodingSwitchCoordinator((EncodingSwitchCoordinator.Config) null);
+        var reason = EncodingCapabilities.VerificationLevel.DEVICE_VERIFIED;
+        var requested = List.of(EncodingId.ARD_THOUSANDS, EncodingId.ZLIB, -223);
+        assertNull(coordinator.requestAutomaticSwitch(EncodingMode.ARD_THOUSANDS_PREFERRED, requested, 19, SEC));
+        assertEquals(0, coordinator.toEvent().switchToken());
+        var base = new EncodingCapabilities(EncodingMode.AUTO, EncodingMode.COMPATIBLE, true, "RGB565",
+                Set.of(EncodingId.ZLIB, EncodingId.ARD_THOUSANDS), List.of(EncodingId.ZLIB), Set.of(),
+                Set.of(EncodingId.ZLIB), Set.of(), 0, null).withVerificationLevel(EncodingId.ARD_THOUSANDS, reason);
+        coordinator.initialize(base.withUnconfirmedPolicy(List.of(EncodingId.ZLIB)));
+        assertNull(coordinator.requestAutomaticSwitch(EncodingMode.ARD_THOUSANDS_PREFERRED, requested, 19, SEC));
+        coordinator.initialize(base);
+        assertNull(coordinator.requestAutomaticSwitch(null, requested, 19, SEC));
+        var plan = coordinator.requestAutomaticSwitch(EncodingMode.ARD_THOUSANDS_PREFERRED,
+                List.of(EncodingId.ARD_THOUSANDS, EncodingId.ZRLE, EncodingId.ZLIB, -223), 19, SEC);
+        assertNotNull(plan);
+        assertEquals(requested, plan.targetAdvertised());
+        assertEquals(EncodingId.ARD_THOUSANDS, plan.targetPrimaryEncodingId());
+        var standard = new EncodingSwitchCoordinator();
+        standard.initialize(new EncodingCapabilities(EncodingMode.AUTO, EncodingMode.COMPATIBLE, false, "RGB565",
+                Set.of(EncodingId.ZLIB), List.of(EncodingId.ZLIB), Set.of(), Set.of(EncodingId.ZLIB), Set.of(), 0, null));
+        assertNull(standard.requestAutomaticSwitch(EncodingMode.ARD_THOUSANDS_PREFERRED, requested, 19, SEC));
+    }
+
+    @Test public void invalidIntentListsDoNotCreateAnOwnedSwitchOrAcceptStaleWriter() {
+        var coordinator = new EncodingSwitchCoordinator();
+        assertNull(coordinator.requestSwitch(null, EncodingMode.ZRLE_PREFERRED, COMPAT, ZRLE, false, true, 1));
+        assertNull(coordinator.requestSwitch(EncodingMode.COMPATIBLE, null, COMPAT, ZRLE, false, true, 1));
+        assertNull(coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE,
+                COMPAT, COMPAT, false, true, 1));
+        assertNull(coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                null, ZRLE, false, true, 1));
+        assertNull(coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, null, false, true, 1));
+        assertNull(coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, COMPAT, false, true, 1));
+
+        var plan = coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 2, SEC);
+        assertTrue(coordinator.isWaitingSafeBoundary());
+        assertNull(coordinator.onEnqueueFailed(plan.switchGeneration() + 1, SEC));
+        assertNull(coordinator.onEnqueueFailed(plan.switchGeneration(), SEC));
+        assertNull(coordinator.cancelOwned(3, EncodingSwitchEvent.Reason.CANCELLED_USER, SEC));
+        assertNotNull(coordinator.takeReadyForBoundaryFlush(SEC));
+        assertFalse(coordinator.beginSending(plan.switchGeneration() + 1, SEC));
+        coordinator.deferQueued(plan.switchGeneration(), false, 2 * SEC);
+        assertTrue(coordinator.isWaitingSafeBoundary());
+        assertNotNull(coordinator.takeReadyForBoundaryFlush(2 * SEC));
+        coordinator.transportClosed(2 * SEC);
+        assertEquals(State.CANCELLED, coordinator.snapshot().state());
+        assertFalse(coordinator.markFlushed(plan.switchGeneration(), 2 * SEC));
+        assertNull(coordinator.cancel("already terminal"));
+    }
+
+    @Test public void rollbackWriterReceiptsStayOwnedAndStopOnTransportTermination() {
+        var coordinator = new EncodingSwitchCoordinator();
+        var plan = coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 4, SEC);
+        long generation = plan.switchGeneration();
+        assertFalse(coordinator.beginRollbackSend(generation, SEC));
+        coordinator.takeReadyForBoundaryFlush(SEC);
+        assertTrue(coordinator.beginSending(generation, SEC));
+        assertFalse(coordinator.markFlushed(generation + 1, SEC));
+        assertFalse(coordinator.onTargetFramePublished(generation + 1, 1, 2, SEC));
+        assertFalse(coordinator.onTargetFramePublished(generation, 1, 2, SEC));
+        assertTrue(coordinator.markFlushed(generation, SEC));
+        assertNotNull(coordinator.cancelDetailed("manual refresh", null));
+        assertNull(coordinator.cancelDetailed("already rolling back", null));
+        assertNotNull(coordinator.takeRollbackForBoundaryFlush(2 * SEC));
+        assertFalse(coordinator.beginRollbackSend(generation + 1, 2 * SEC));
+        assertTrue(coordinator.beginRollbackSend(generation, 2 * SEC));
+        assertFalse(coordinator.markRollbackFlushed(generation + 1, 2 * SEC));
+        assertNull(coordinator.onSendFailed(generation + 1, 2 * SEC));
+        coordinator.transportClosed(2 * SEC);
+        assertEquals(State.SEND_OUTCOME_UNKNOWN, coordinator.snapshot().state());
+        assertFalse(coordinator.markRollbackFlushed(generation, 3 * SEC));
+        assertEquals(TimeoutOutcome.NONE, coordinator.checkTimeout(20 * SEC));
+    }
+
+    @Test public void totalDeadlineCanBeReachedWhileActualWriterIsStillSending() {
+        var config = new EncodingSwitchCoordinator.Config(30 * SEC, 30 * SEC, 30 * SEC, 30 * SEC,
+                30 * SEC, 30 * SEC, 30 * SEC, 5 * SEC);
+        var coordinator = new EncodingSwitchCoordinator(config);
+        var plan = coordinator.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 4, SEC);
+        coordinator.takeReadyForBoundaryFlush(3 * SEC);
+        assertTrue(coordinator.beginSending(plan.switchGeneration(), 4 * SEC));
+        assertEquals(TimeoutOutcome.SEND_UNKNOWN, coordinator.checkTimeout(6 * SEC));
+        assertEquals(EncodingSwitchEvent.Reason.TOTAL_CEILING_TIMEOUT, coordinator.snapshot().reasonCode());
+    }
 }

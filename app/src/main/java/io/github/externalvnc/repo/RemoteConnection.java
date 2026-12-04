@@ -7,6 +7,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.InputResult;
 
@@ -46,6 +47,7 @@ public interface RemoteConnection extends AutoCloseable {
     InputResult click(int button);
     InputResult scrollSteps(boolean up, int count);
     InputResult sendKey(int keysym, boolean pressed);
+    default boolean allowsTrafficExperiment(TrafficExperiment experiment) { return false; }
     default boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,
                                              long baselineBps, double baselineFps) { return false; }
     default boolean requestAppleRequestPaced(boolean experimentalAuthorized,

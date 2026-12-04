@@ -140,10 +140,8 @@ public final class RfbClient implements RemoteConnection {
     private final AtomicBoolean pixelsSincePushSwitch = new AtomicBoolean();
     private final AtomicBoolean rectOutsideRegionSincePushSwitch = new AtomicBoolean();
     private final EncodingSwitchCoordinator encodingSwitch = new EncodingSwitchCoordinator();
-    private final ApplePushWriter applePushWriter = new ApplePushWriter();
 
     private record FrameSize(int width, int height) { }
-    private record RefreshWrite(FrameSize size, boolean rearmed) { }
     private record SnapshotRequest(long generation, OperationIdentity identity) { }
 
     public RfbClient(String host, int port, String username, String password,
@@ -369,98 +367,89 @@ public final class RfbClient implements RemoteConnection {
         }
     }
 
-    private RefreshWrite requestUpdate(boolean incremental) throws IOException {
+    private boolean requestUpdate(FrameSize size, boolean full) throws IOException {
         synchronized (writeLock) {
-            FrameSize size = frameSize;
-            output.writeByte(3); output.writeByte(incremental ? 1 : 0);
+            output.writeByte(3); output.writeByte(full ? 0 : 1);
             output.writeShort(0); output.writeShort(0);
             output.writeShort(size.width); output.writeShort(size.height);
-            boolean rearmed = !incremental && applePush.writeDefaultSubscription(output, size.width, size.height);
+            boolean rearmed = full && applePush.writeDefaultSubscription(output, size.width, size.height);
             output.flush();
-            metrics.requested(!incremental);
-            return new RefreshWrite(size, rearmed);
+            metrics.requested(full);
+            return rearmed;
         }
     }
 
-    /** Dispatches receipts from the single Writer and the independent transport watchdog. */
-    private final class ApplePushWriter {
-        boolean enqueue(long token) {
-            if (token == 0L) return false;
-            boolean queued = enqueueOutbound(() -> send(token), false);
-            if (!queued) apply(applePush.enqueueFailed(token, System.nanoTime()), null);
-            return queued;
-        }
+    private boolean enqueueApplePush(long token) {
+        if (token == 0L) return false;
+        pixelsSincePushSwitch.set(false);
+        rectOutsideRegionSincePushSwitch.set(false);
+        listener.onApplePushStatusChanged(applePush.status(width, height));
+        boolean queued = enqueueOutbound(() -> sendApplePush(token), false);
+        if (!queued) applyApplePushReceipt(applePush.enqueueFailed(token, System.nanoTime()), null);
+        return queued;
+    }
 
-        private void send(long token) {
-            ApplePushController.Change change;
-            try {
-                synchronized (writeLock) {
-                    var subscription = applePush.claim(token, System.nanoTime());
-                    if (subscription == null) return;
-                    FrameSize size = frameSize;
-                    subscription.write(output, size.width, size.height);
-                    output.flush();
-                    change = applePush.flushed(token, System.nanoTime());
-                }
-            } catch (IOException error) {
-                apply(applePush.writeFailed(token), error);
-                return;
+    private void sendApplePush(long token) {
+        ApplePushController.Change change;
+        try {
+            synchronized (writeLock) {
+                FrameSize size = frameSize;
+                change = applePush.writeClaimed(token, output, size.width, size.height);
             }
-            if (change.changed()) pipeline.recordAppleSubscribeSent(pipeline.nowNs());
-            apply(change, null);
+        } catch (IOException error) {
+            applyApplePushReceipt(applePush.writeFailed(token), error);
+            return;
         }
+        if (change.changed()) pipeline.recordAppleSubscribeSent(pipeline.nowNs());
+        applyApplePushReceipt(change, null);
+    }
 
-        void apply(ApplePushController.Change change, IOException error) {
-            if (!change.changed() || closed.get()) return;
-            ApplePushStatus status = applePush.status(width, height);
-            if (status.phase() == VerificationPhase.SEND_OUTCOME_UNKNOWN) {
-                finish(new BusinessException(Code.APPLE_PUSH_SEND_UNCERTAIN, error));
-            } else {
-                requests.updateApplePush(status, applePush.rollbackUnconfirmedAt());
-            }
-            listener.onApplePushStatusChanged(status);
-            listener.onDiagnostic(status.phase().applePushUncertain() ? LogLevel.WARN : LogLevel.DEBUG,
-                    "APPLE_PUSH", "phase=" + status.phase() + " revision=" + status.revision());
-            if (change.rollbackToken() != 0L) enqueue(change.rollbackToken());
+    private void applyApplePushReceipt(ApplePushController.Change change, IOException error) {
+        if (!change.changed() || closed.get()) return;
+        ApplePushStatus status = applePush.status(width, height);
+        if (status.phase() == VerificationPhase.SEND_OUTCOME_UNKNOWN) {
+            finish(new BusinessException(Code.APPLE_PUSH_SEND_UNCERTAIN, error));
+        } else {
+            requests.updateApplePush(status, applePush.rollbackUnconfirmedAt());
         }
+        listener.onApplePushStatusChanged(status);
+        listener.onDiagnostic(status.phase().applePushUncertain() ? LogLevel.WARN : LogLevel.DEBUG,
+                "APPLE_PUSH", "phase=" + status.phase() + " revision=" + status.revision());
+        if (change.rollbackToken() != 0L) enqueueApplePush(change.rollbackToken());
+    }
+
+    @Override public boolean allowsTrafficExperiment(TrafficExperiment experiment) {
+        return experiments.test(experiment);
     }
 
     private boolean allowsAppleExperiment(TrafficExperiment experiment, boolean authorized) {
-        return ready.get() && !closing && appleServer && authorized && experiments.test(experiment)
+        return ready.get() && !closing && appleServer && authorized && allowsTrafficExperiment(experiment)
                 && !encodingSwitch.isInFlight();
     }
 
     @Override public boolean requestApplePushThrottle(int intervalMs, boolean authorized,
                                                       long baselineBps, double baselineFps) {
-        if (!allowsAppleExperiment(TrafficExperiment.APPLE_INTERVAL, authorized)) return false;
-        return startApplePush(applePush.requestThrottledPush(intervalMs, baselineBps, baselineFps,
-                System.nanoTime()));
+        return allowsAppleExperiment(TrafficExperiment.APPLE_INTERVAL, authorized)
+                && enqueueApplePush(applePush.requestThrottledPush(intervalMs, baselineBps, baselineFps,
+                        System.nanoTime()));
     }
 
     @Override public boolean requestAppleRequestPaced(boolean authorized, long baselineBps, double baselineFps) {
-        if (!allowsAppleExperiment(TrafficExperiment.APPLE_REQUEST_PACING, authorized)) return false;
-        return startApplePush(applePush.requestRequestPaced(baselineBps, baselineFps, System.nanoTime()));
+        return allowsAppleExperiment(TrafficExperiment.APPLE_REQUEST_PACING, authorized)
+                && enqueueApplePush(applePush.requestRequestPaced(baselineBps, baselineFps, System.nanoTime()));
     }
 
     @Override public boolean requestAppleRegionSubscription(int x, int y, int w, int h, boolean authorized,
                                                             long baselineBps, double baselineFps) {
         if (!allowsAppleExperiment(TrafficExperiment.APPLE_REGION, authorized)) return false;
         FrameSize size = frameSize;
-        return startApplePush(applePush.requestRegionRestriction(x, y, w, h, size.width, size.height,
+        return enqueueApplePush(applePush.requestRegionRestriction(x, y, w, h, size.width, size.height,
                 baselineBps, baselineFps, System.nanoTime()));
-    }
-
-    private boolean startApplePush(long token) {
-        if (token == 0L) return false;
-        pixelsSincePushSwitch.set(false);
-        rectOutsideRegionSincePushSwitch.set(false);
-        listener.onApplePushStatusChanged(applePush.status(width, height));
-        return applePushWriter.enqueue(token);
     }
 
     @Override public boolean rollbackApplePush(String reason) {
         var change = applePush.cancel(reason, System.nanoTime());
-        applePushWriter.apply(change, null);
+        applyApplePushReceipt(change, null);
         return change.changed();
     }
 
@@ -472,7 +461,7 @@ public final class RfbClient implements RemoteConnection {
                                                                    int receivedFrames) {
         var change = applePush.observe(observedBps, observedFps, receivedFrames, pixelsSincePushSwitch.get(),
                 rectOutsideRegionSincePushSwitch.get(), System.nanoTime());
-        applePushWriter.apply(change, null);
+        applyApplePushReceipt(change, null);
         return applePushStatus();
     }
 
@@ -489,8 +478,8 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private boolean requestEncodingSwitch(EncodingMode target, boolean authorized, boolean automatic, long token) {
-        if (!experiments.test(TrafficExperiment.RUNTIME_ENCODING)
-                || (automatic && !experiments.test(TrafficExperiment.AUTOMATIC_ENCODING))
+        if (!allowsTrafficExperiment(TrafficExperiment.RUNTIME_ENCODING)
+                || (automatic && !allowsTrafficExperiment(TrafficExperiment.AUTOMATIC_ENCODING))
                 || applePush.blocksConflictingControls()) return false;
         EncodingCapabilities caps = encodingSwitch.capabilities();
         if (!ready.get() || closing || caps == null || target == null) return false;
@@ -630,16 +619,17 @@ public final class RfbClient implements RemoteConnection {
         long priorProgress = Math.max(progress.lastRead, lastProtocol);
         if (full && reason != RefreshReason.INITIAL_SYNC) setRefreshState(FrameRefreshState.REFRESHING);
         publishRefreshEvents(request.intents(), Phase.SENDING, pipeline.nowNs(), false);
-        RefreshWrite sent = requestUpdate(!full);
+        FrameSize size = frameSize;
+        boolean rearmed = requestUpdate(size, full);
         long wireFlushedAt = System.nanoTime();
         long pipelineFlushedAt = pipeline.nowNs();
-        if (full) recordFullRefresh(reason, sent, pipelineFlushedAt);
+        if (full) recordFullRefresh(reason, size, rearmed, pipelineFlushedAt);
         if (request.healthProbe() || request.manual() || (full && waitingForSeedSince != 0)) {
             health.flushedProbe(wireFlushedAt, priorProgress);
         }
         var intents = requests.sent(request, wireFlushedAt, pipelineFlushedAt);
-        publishRefreshEvents(intents, Phase.FLUSHED, pipelineFlushedAt, full && sent.rearmed);
-        if (full) listener.onRecoveryRefreshSent(request.generation(), reason, pipelineFlushedAt, sent.rearmed);
+        publishRefreshEvents(intents, Phase.FLUSHED, pipelineFlushedAt, rearmed);
+        if (full) listener.onRecoveryRefreshSent(request.generation(), reason, pipelineFlushedAt, rearmed);
     }
 
     private void sendAppleRearm(FramebufferRequestCoordinator.Request request) throws IOException {
@@ -653,10 +643,9 @@ public final class RfbClient implements RemoteConnection {
         listener.onDiagnostic(LogLevel.DEBUG, "APPLE_PUSH", "action=REARM_SENT");
     }
 
-    private void recordFullRefresh(RefreshReason reason, RefreshWrite sent, long flushedAt) {
+    private void recordFullRefresh(RefreshReason reason, FrameSize size, boolean rearmed, long flushedAt) {
         pipeline.recordRefreshSent(flushedAt);
-        FrameSize size = sent.size;
-        if (sent.rearmed) {
+        if (rearmed) {
             pipeline.recordAppleSubscribeSent(flushedAt);
             listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
                     "action=RESUBSCRIBE_SENT reason=" + reason + " size=" + size.width + "x" + size.height);
@@ -689,9 +678,7 @@ public final class RfbClient implements RemoteConnection {
             var request = expired.request();
             long stamp = expired.receiptNs();
             listener.onDiagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Remote refresh timed out reason=" + request.reason());
-            for (var intent : request.intents()) {
-                if (intent.owner() != null) listener.onRecoveryRefreshEvent(intent.event(Phase.TIMED_OUT, stamp, false));
-            }
+            publishRefreshEvents(request.intents(), Phase.TIMED_OUT, stamp, false);
             listener.onRecoveryRefreshTimedOut(request.generation(), request.reason(), stamp);
         }
         checkApplePushDeadline(now);
@@ -711,7 +698,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     void checkApplePushDeadline(long now) {
-        applePushWriter.apply(applePush.checkDeadline(now), null);
+        applyApplePushReceipt(applePush.checkDeadline(now), null);
         switch (requests.checkAppleFallback(now)) {
             case REQUEST_FULL -> requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
             case EXPIRED -> finish(new BusinessException(Code.TRANSPORT_STALLED));
@@ -907,7 +894,7 @@ public final class RfbClient implements RemoteConnection {
                 cursorY = clampPointerY(h / 2);
             }
             waitingForSeedSince = now;
-            applePushWriter.apply(applePush.onFramebufferResized(now), null);
+            applyApplePushReceipt(applePush.onFramebufferResized(now), null);
             pipeline.recordGenerationChanged(nextGeneration, now);
             encodings.onResize(w, h);
             encodings.onLayoutChanged(++layoutGeneration);
@@ -1137,7 +1124,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private void onTrustedPixels(long now) {
-        requests.onTrustedAppleFallbackFrame(now);
+        if (appleServer) requests.onTrustedAppleFallbackFrame(now);
         setRefreshState(FrameRefreshState.CURRENT);
     }
 

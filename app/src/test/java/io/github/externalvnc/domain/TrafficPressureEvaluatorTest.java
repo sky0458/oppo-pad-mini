@@ -168,4 +168,49 @@ public class TrafficPressureEvaluatorTest {
         last = eval.evaluate(calm, encWithDecodeP95(5L), null, null, 20, 14 * SEC + 41 * SEC);
         assertTrue(last.upgradeReady());
     }
+
+    @Test public void delayedFirstByteClassifiesCurrentNetworkPressureWithoutDecoderPressure() {
+        assertEquals(TrafficPressureReason.INSUFFICIENT_SAMPLES,
+                new TrafficPressureEvaluator(null).evaluate(null, null, null, null, 30, SEC).primaryReason());
+        for (int millis : new int[]{300, 750, 1600}) {
+            var measurements = sample(50_000, 4, 4, 0, 0, 0, 0, 0, 0, millis, 4, 4, 5, -1, -1);
+            var pressure = new TrafficPressureEvaluator().evaluate(measurements, null, null, null, 30, 10 * SEC);
+            assertEquals(Type.NETWORK_PRESSURE, pressure.type());
+            assertEquals(millis >= 1500 ? Level.SEVERE : millis >= 500 ? Level.MODERATE : Level.LIGHT,
+                    pressure.level());
+            assertFalse(pressure.decoderStressed());
+        }
+    }
+
+    @Test public void ageAloneCanSignalLocalQueuePressure() {
+        var render = sample(50_000, 5, 3, 0, 4, 250, 0, 0, 0, 3, 4, 4, 5, 1, 1);
+        var pressure = new TrafficPressureEvaluator().evaluate(render, null, null, null, 30, 10 * SEC);
+        assertEquals(Type.RENDER_PRESSURE, pressure.type());
+        var input = sample(50_000, 5, 5, 0, 0, 0, 1, 1, 40, 3, 4, 4, 5, 180, 180);
+        pressure = new TrafficPressureEvaluator().evaluate(input, null, null, null, 30, 10 * SEC);
+        assertEquals(Type.INPUT_PRESSURE, pressure.type());
+        var queued = sample(50_000, 5, 5, 0, 0, 0, 1, 1, 40, 3, 4, 4, 5, 110, 110);
+        pressure = new TrafficPressureEvaluator().evaluate(queued, null, null, null, 30, 10 * SEC);
+        assertEquals(Type.INPUT_PRESSURE, pressure.type());
+    }
+    @Test public void slowReaderIsOnlyPressureWhenSocketProgressAndRectangleTimingSupportIt() {
+        var active = sample(64_000, 1, 1, 0, 0, 0, 0, 0, 0, -1, 5, 5, 5, -1, -1);
+        var idle = sample(0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1);
+        var pipe = new FramePipelineProgress(1, () -> SEC);
+        pipe.rectangleProgress().start(16, 1024, 768, 90_000L, SEC);
+        pipe.rectangleProgress().payloadConsumed(40_000L, SEC + 300_000_000L);
+        var snapshot = pipe.snapshot(SEC + 300_000_000L);
+        var reader = new TransportProgress(1, 25, 25, 300, -1, -1);
+        var result = new TrafficPressureEvaluator().evaluate(active, null, reader, snapshot, 30, 2 * SEC);
+        assertEquals(TrafficPressureReason.LARGE_RECTANGLE_RECEIVING, result.primaryReason());
+        assertEquals(Level.LIGHT, result.level());
+        assertEquals(TrafficPressureReason.SLOW_NETWORK_PROGRESS,
+                new TrafficPressureEvaluator().evaluate(active, null, reader, null, 30, 2 * SEC).primaryReason());
+        assertFalse(new TrafficPressureEvaluator().evaluate(idle, null, reader, null, 30, 2 * SEC).isStressed());
+
+        var waiting = pipe.snapshot(SEC + 100_000_000L);
+        assertFalse(new TrafficPressureEvaluator().evaluate(idle, null, null, waiting, 30, 2 * SEC).isStressed());
+        assertFalse(new TrafficPressureEvaluator().evaluate(active, encWithDecodeP95(220), null,
+                null, 30, 2 * SEC).decoderStressed());
+    }
 }

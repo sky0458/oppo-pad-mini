@@ -99,6 +99,14 @@ final class ApplePushController {
         return pending;
     }
 
+    Change writeClaimed(long currentToken, DataOutputStream output, int w, int h) throws IOException {
+        Subscription subscription = claim(currentToken, System.nanoTime());
+        if (subscription == null) return Change.NONE;
+        subscription.write(output, w, h);
+        output.flush();
+        return flushed(currentToken, System.nanoTime());
+    }
+
     synchronized Change flushed(long currentToken, long now) {
         if (!owns(currentToken)) return Change.NONE;
         if (now >= deadline && sending()) return checkDeadline(now);

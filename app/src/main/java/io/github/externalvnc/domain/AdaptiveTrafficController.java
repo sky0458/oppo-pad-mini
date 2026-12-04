@@ -95,7 +95,7 @@ public final class AdaptiveTrafficController {
         TrafficControlPreferences prev = preferences;
         preferences = next == null ? TrafficControlPreferences.defaults() : next;
         boolean budgetDisabled = !preferences.hasSoftBudget();
-        boolean budgetRaised = prev != null && prev.hasSoftBudget()
+        boolean budgetRaised = prev.hasSoftBudget()
                 && preferences.hasSoftBudget()
                 && preferences.softBudgetMbPerMin() > prev.softBudgetMbPerMin();
         if (budgetDisabled || budgetRaised) {
@@ -146,26 +146,19 @@ public final class AdaptiveTrafficController {
     }
 
     public synchronized void recordActionOutcome(long token, Result result, String detail, long nowNs) {
-        if (lastAction.token() == token && token > 0L) {
-            lastAction = lastAction.withResult(result, detail, nowNs);
-        }
-        if (result == Result.VERIFYING) {
-            verifyingAction = true;
-            state = State.VERIFYING;
-        } else {
-            verifyingAction = false;
-            if (result == Result.ROLLED_BACK) {
-                state = State.COOLDOWN;
-            } else if (result == Result.EFFECTIVE) {
-                state = State.COOLDOWN;
-            } else if (result == Result.CANCELLED) {
-                state = State.STABLE;
-            }
-        }
+        if (token <= 0L || lastAction.token() != token) return;
+        lastAction = lastAction.withResult(result, detail, nowNs);
+        verifyingAction = lastAction.result() == Result.VERIFYING;
+        state = switch (lastAction.result()) {
+            case VERIFYING -> State.VERIFYING;
+            case CANCELLED -> State.STABLE;
+            case NONE, PENDING -> state;
+            default -> State.COOLDOWN;
+        };
     }
 
     public synchronized void cancelPendingForPreemption(String reason, long nowNs) {
-        if (verifyingAction || lastAction.result() == Result.PENDING || lastAction.result() == Result.VERIFYING) {
+        if (lastAction.result() == Result.PENDING || lastAction.result() == Result.VERIFYING) {
             lastAction = lastAction.withResult(Result.CANCELLED, reason, nowNs);
         }
         verifyingAction = false;

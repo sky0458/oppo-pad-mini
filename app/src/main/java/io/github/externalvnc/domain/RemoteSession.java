@@ -9,6 +9,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.repo.RemoteConnection;
 
@@ -104,6 +105,10 @@ public final class RemoteSession {
         return ready ? transport.getRemoteDisplays() : Collections.emptyList();
     }
     public void setTargetFps(int fps) { if (transport != null) transport.setTargetFps(fps); }
+    public boolean allowsTrafficExperiment(TrafficExperiment experiment) {
+        return ready && transport.allowsTrafficExperiment(experiment);
+    }
+
     public boolean requestApplePushThrottle(int intervalMs, boolean authorized,
                                             long baselineBps, double baselineFps) {
         return ready && transport.requestApplePushThrottle(intervalMs, authorized, baselineBps, baselineFps);
