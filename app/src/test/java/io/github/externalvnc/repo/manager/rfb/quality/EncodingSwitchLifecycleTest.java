@@ -150,6 +150,31 @@ public class EncodingSwitchLifecycleTest {
         assertNull(coord.requestAutomaticSwitch(EncodingMode.ZRLE_PREFERRED, ZRLE, 3L, 12 * SEC));
     }
 
+    @Test public void renewedMessageBoundaryPreservesTheOriginalRollbackDeadline() {
+        var coord = new EncodingSwitchCoordinator();
+        var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 99L, 10 * SEC);
+        long generation = plan.switchGeneration();
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        coord.deferQueued(generation + 1, false, 11 * SEC);
+        assertEquals(State.QUEUED, coord.snapshot().state());
+        coord.deferQueued(generation, false, 11 * SEC);
+        assertEquals(State.WAITING_SAFE_BOUNDARY, coord.snapshot().state());
+        assertNotNull(coord.takeReadyForBoundaryFlush(11 * SEC));
+        assertTrue(coord.beginSending(generation, 11 * SEC));
+        assertTrue(coord.markFlushed(generation, 12 * SEC));
+        assertNotNull(coord.cancelOwned(99L, EncodingSwitchEvent.Reason.CANCELLED_USER, 13 * SEC));
+        assertNotNull(coord.takeRollbackForBoundaryFlush(14 * SEC));
+        coord.deferQueued(generation, true, 20 * SEC);
+        assertEquals(State.ROLLBACK_REQUESTED, coord.snapshot().state());
+        assertNotNull(coord.takeRollbackForBoundaryFlush(21 * SEC));
+        assertTrue(coord.beginRollbackSend(generation, 21 * SEC));
+        assertEquals(TimeoutOutcome.NONE, coord.checkTimeout(22 * SEC));
+        assertEquals(TimeoutOutcome.SEND_UNKNOWN, coord.checkTimeout(23 * SEC));
+        assertEquals(State.SEND_OUTCOME_UNKNOWN, coord.snapshot().state());
+        assertFalse(coord.markRollbackFlushed(generation, 24 * SEC));
+    }
+
     @Test public void rt08_cancelledQueuedTaskRefusesBeginSendingSoWriterNeverWritesStaleSetEncodings() {
         EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
         var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,

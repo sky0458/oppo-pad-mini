@@ -296,4 +296,29 @@ public class LocalSnapshotRecoveryTest {
         assertFalse(coordinator.isInFlight());
         worker.remove().run();
     }
+
+    @Test public void failureReturningAfterANewTransportSnapshotCannotCancelIt() {
+        ArrayDeque<Runnable> workers = new ArrayDeque<>();
+        var coordinator = new FrameSnapshotCoordinator(workers::add, (delay, task) -> () -> { });
+        var original = OperationIdentity.of(1, 2, 3, 0, 4, 1, OperationType.FRAME_RECOVERY_L2);
+        var resized = OperationIdentity.of(1, 2, 4, 0, 4, 2, OperationType.FRAME_RECOVERY_L2);
+        var reconnected = OperationIdentity.of(1, 3, 1, 0, 5, 3, OperationType.FRAME_RECOVERY_L2);
+        AtomicInteger unavailable = new AtomicInteger();
+        var callback = new FrameSnapshotCoordinator.Callback() {
+            @Override public void onUnavailable(long epoch, long generation) { unavailable.incrementAndGet(); }
+            @Override public void onTimedOut(long epoch, long generation) { throw new AssertionError(); }
+        };
+        assertTrue(coordinator.request(original, () -> {
+            assertTrue(coordinator.request(resized, () -> { throw new AssertionError("retired resize"); }, callback));
+            assertTrue(coordinator.request(reconnected, () -> true, callback));
+            return false;
+        }, callback));
+        workers.remove().run();
+        assertTrue(coordinator.isInFlight());
+        assertEquals(0, unavailable.get());
+        assertFalse(coordinator.markDelivered(2, 3, original));
+        workers.remove().run();
+        workers.remove().run();
+        assertTrue(coordinator.markDelivered(3, 1, reconnected));
+    }
 }
