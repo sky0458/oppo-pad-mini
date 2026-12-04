@@ -283,7 +283,7 @@ public final class EncodingSwitchCoordinator {
         return true;
     }
 
-    /** Marks the outbound {@code SetEncodings} flushed on the wire and enters {@link State#WAITING_TARGET_PIXELS}. */
+    /** Marks the outbound {@code SetEncodings} flushed on the wire and enters {@link State#WAITING_TARGET_PIXELS} (or promotes if fast loopback already delivered/applied target frame). */
     public synchronized boolean markFlushed(long expectedSwitchGeneration, long nowNs) {
         if ((state != State.SENDING && state != State.QUEUED)
                 || switchGeneration != expectedSwitchGeneration) {
@@ -292,7 +292,16 @@ public final class EncodingSwitchCoordinator {
         wireSent = true;
         flushedAtNs = nowNs;
         stateEnteredAtNs = nowNs;
-        state = State.FLUSHED;
+        if (targetObserved && pixelUpdated && targetFrameGeneration >= 0L && frameApplied) {
+            commitEffectiveLocked();
+            return true;
+        }
+        if (targetObserved && pixelUpdated && targetFrameGeneration >= 0L) {
+            state = State.WAITING_FRAME_APPLY;
+            reasonCode = EncodingSwitchEvent.Reason.TARGET_PIXELS_OBSERVED;
+            reason = "waiting_frame_apply";
+            return true;
+        }
         state = State.WAITING_TARGET_PIXELS;
         reasonCode = EncodingSwitchEvent.Reason.FLUSHED;
         reason = "waiting_target_pixels";
@@ -328,12 +337,17 @@ public final class EncodingSwitchCoordinator {
             }
             return false;
         }
-        if (state != State.WAITING_TARGET_PIXELS && state != State.WAITING_FRAME_APPLY) return false;
+        if (state != State.SENDING && state != State.WAITING_TARGET_PIXELS
+                && state != State.WAITING_FRAME_APPLY) {
+            return false;
+        }
         pixelUpdated = true;
         if (encodingId == targetPrimaryEncodingId) {
             targetObserved = true;
             return true;
-        } else if (EncodingCapabilities.isPixelEncoding(encodingId) && priorAdvertised.contains(encodingId)) {
+        } else if (state != State.SENDING
+                && EncodingCapabilities.isPixelEncoding(encodingId)
+                && priorAdvertised.contains(encodingId)) {
             oldEncodingPixelsAfterFlush = true;
         }
         return false;
@@ -345,6 +359,13 @@ public final class EncodingSwitchCoordinator {
      * with its own bounded 5-second timeout (FR-03, RT-09, RT-10).
      */
     public synchronized boolean onTargetFramePublished(long frameGeneration, long frameSequence, long nowNs) {
+        if (state == State.SENDING && targetObserved && pixelUpdated) {
+            if (targetFrameGeneration < 0L) {
+                targetFrameGeneration = frameGeneration;
+                targetFrameSequence = frameSequence;
+            }
+            return true;
+        }
         if (state != State.WAITING_TARGET_PIXELS || !targetObserved || !pixelUpdated) return false;
         targetFrameGeneration = frameGeneration;
         targetFrameSequence = frameSequence;
@@ -372,6 +393,11 @@ public final class EncodingSwitchCoordinator {
      * {@code frameSequence >= targetFrameSequence} (FR-03, RT-09, RT-10).
      */
     public synchronized boolean onFrameApplied(long frameGeneration, long frameSequence) {
+        if (state == State.SENDING && targetObserved && pixelUpdated && targetFrameGeneration >= 0L
+                && frameGeneration == targetFrameGeneration && frameSequence >= targetFrameSequence) {
+            frameApplied = true;
+            return false; // Wait for markFlushed to confirm wire write succeeded before committing.
+        }
         if (state == State.WAITING_FRAME_APPLY) {
             if (targetFrameGeneration >= 0L) {
                 if (frameGeneration != targetFrameGeneration || frameSequence < targetFrameSequence) {
