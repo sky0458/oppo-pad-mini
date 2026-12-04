@@ -336,7 +336,7 @@ public final class SessionService {
         budget.reset();
         session.focus(false);
         renderRecoveries.clear();
-        trafficEstimator.resetForNewLogicalSession();
+        trafficEstimator.resetForNewLogicalSession(attempt);
         recoveryController.resetForNewLogicalSession(clock.getAsLong());
         try {
             profileSnapshot = profiles.find(profileId);
@@ -422,7 +422,7 @@ public final class SessionService {
 
     private void transportEnded(Events events) {
         if (current != events) return;
-        trafficEstimator.commitTransportTotals(events.epoch,
+        trafficEstimator.commitTransportTotals(events.logicalId, events.epoch,
                 events.metrics.totalRfbRxBytes(), events.metrics.totalRfbTxBytes());
         snapshotCoordinator.cancel();
         current = null;
@@ -562,7 +562,7 @@ public final class SessionService {
     private void fail(BusinessException error) {
         Events ending = current;
         if (ending != null) {
-            trafficEstimator.commitTransportTotals(ending.epoch,
+            trafficEstimator.commitTransportTotals(ending.logicalId, ending.epoch,
                     ending.metrics.totalRfbRxBytes(), ending.metrics.totalRfbTxBytes());
         }
         current = null;
@@ -862,11 +862,13 @@ public final class SessionService {
         if (window <= sampledWindow) return;
         sampledWindow = window;
 
-        SessionMetrics.Sample sample = activeEvents.metrics.snapshot(true);
+        SessionMetrics.Sample pressureSample = activeEvents.metrics.snapshot(true);
+        SessionMetrics.Sample trafficSample = activeEvents.metrics.snapshot(false);
         EncodingStatistics encStats = activeEvents.metrics.encodingSnapshot(false);
         FramePipelineProgress.Snapshot pipeSnap = activeEvents.pipeline.snapshot(now);
-        TrafficEstimate traffic = trafficEstimator.estimate(true, activeEvents.epoch, sample,
+        TrafficEstimate traffic = trafficEstimator.estimate(true, activeEvents.epoch, trafficSample,
                 activeEvents.metrics.totalRfbRxBytes(), activeEvents.metrics.totalRfbTxBytes());
+        SessionMetrics.Sample sample = pressureSample;
         boolean pausedByRecovery = TrafficActionCoordinator.shouldPauseAutoTraffic(
                 state == State.CONNECTED, activeEvents.manualReconnect, outputSwitching, sync, recoveryStatus);
 
@@ -1036,7 +1038,7 @@ public final class SessionService {
         if (!active() && !canRetry()) return;
         Events ending = current;
         if (ending != null) {
-            trafficEstimator.commitTransportTotals(ending.epoch,
+            trafficEstimator.commitTransportTotals(ending.logicalId, ending.epoch,
                     ending.metrics.totalRfbRxBytes(), ending.metrics.totalRfbTxBytes());
         }
         current = null;

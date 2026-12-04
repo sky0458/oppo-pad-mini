@@ -134,9 +134,16 @@ public class AdaptiveTrafficControllerTest {
         DisplayScopeStatus single = new DisplayScopeStatus(ScopeMode.ALL_DISPLAYS, null, 0, 1, false,
                 false, false, 1920L * 1080L, 1920L * 1080L, false, false, false);
 
-        var eval = ctrl.evaluate(netStressedSample(), null, null, null,
+        // First over-budget window alone does not trigger yet (FR-01 requires 2 consecutive windows)
+        var first = ctrl.evaluate(netStressedSample(), null, null, null,
                 trafficEstimate(32.0), ApplePushStatus.defaultPush(1920, 1080),
                 false, false, single, null, null, EncodingMode.AUTO, 5, false, 10 * SEC);
+        assertEquals(Kind.NONE, first.additionalAction().kind());
+
+        // Second consecutive over-budget window confirms unreachable soft budget
+        var eval = ctrl.evaluate(netStressedSample(), null, null, null,
+                trafficEstimate(32.0), ApplePushStatus.defaultPush(1920, 1080),
+                false, false, single, null, null, EncodingMode.AUTO, 5, false, 12 * SEC);
         assertEquals(Kind.SOFT_BUDGET_UNREACHABLE, eval.additionalAction().kind());
         assertTrue(eval.status().softBudgetExceededUnreachable());
         assertTrue(eval.status().serverLimitsFurtherOptimization());

@@ -39,6 +39,7 @@ public final class AdaptiveTrafficPolicy {
             TrafficControlPreferences preferences,
             TrafficPressure pressure,
             TrafficEstimate traffic,
+            boolean softBudgetConfirmed,
             ApplePushStatus applePush,
             boolean appleIntervalRejected,
             boolean appleRequestPacedRejected,
@@ -72,6 +73,7 @@ public final class AdaptiveTrafficPolicy {
         }
 
         boolean softBudgetExceeded = prefs.hasSoftBudget()
+                && in.softBudgetConfirmed()
                 && in.traffic() != null
                 && in.traffic().isValidSample()
                 && in.traffic().estimatedMbPerMin() > prefs.softBudgetMbPerMin();
