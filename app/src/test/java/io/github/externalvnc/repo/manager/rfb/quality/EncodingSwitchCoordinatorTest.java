@@ -47,25 +47,28 @@ public class EncodingSwitchCoordinatorTest {
         assertNull(coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ARD_MVS_PREFERRED,
                 COMPAT_LIST, MVS_LIST, true, true, 2L));
 
-        // Safe boundary -> FLUSHED -> VERIFYING
-        var flushPlan = coord.takeReadyForBoundaryFlush();
+        // Safe boundary -> QUEUED -> SENDING -> WAITING_TARGET_PIXELS
+        var flushPlan = coord.takeReadyForBoundaryFlush(10 * SEC);
         assertNotNull(flushPlan);
-        assertEquals(State.FLUSHED, coord.snapshot().state());
+        assertEquals(State.QUEUED, coord.snapshot().state());
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
+        assertEquals(State.SENDING, coord.snapshot().state());
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
-        assertEquals(State.VERIFYING, coord.snapshot().state());
+        assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
     }
 
     @Test public void ut30_neverConfirmsOnFlushOrMvsQuantizationAloneRequiresTargetPixelsAndUiApply() {
         EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
         var plan = coord.requestSwitch(EncodingMode.ZRLE_PREFERRED, EncodingMode.ARD_MVS_PREFERRED,
-                ZRLE_LIST, MVS_LIST, true, true, 10L);
+                ZRLE_LIST, MVS_LIST, true, true, 10L, 10 * SEC);
         assertNotNull(plan);
-        assertNotNull(coord.takeReadyForBoundaryFlush());
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         // 1. Flush alone + UI apply -> NOT effective
         assertFalse(coord.onFrameApplied());
-        assertEquals(State.VERIFYING, coord.snapshot().state());
+        assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
 
         // 2. MVS QuantizationUpdate (STATE_UPDATE, updatesPixels=false) -> NEVER confirms!
         coord.onDecodedRectangle(EncodingId.ARD_MVS, false);
@@ -75,7 +78,7 @@ public class EncodingSwitchCoordinatorTest {
         // 3. Old encoding pixels (ZRLE) during transition -> NOT effective!
         coord.onDecodedRectangle(EncodingId.ZRLE, true);
         assertFalse(coord.onFrameApplied());
-        assertEquals(State.VERIFYING, coord.snapshot().state());
+        assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
 
         // 4. Genuine target encoding pixels (ARD_MVS, updatesPixels=true) + UI apply -> EFFECTIVE!
         coord.onDecodedRectangle(EncodingId.ARD_MVS, true);
@@ -87,9 +90,10 @@ public class EncodingSwitchCoordinatorTest {
     @Test public void ut31_serverIgnoringSetEncodingsRollsBackAndMarksUnsupportedWithoutDisconnect() {
         EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator(5 * SEC);
         var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
-                COMPAT_LIST, ZRLE_LIST, false, true, 20L);
+                COMPAT_LIST, ZRLE_LIST, false, true, 20L, 10 * SEC);
         assertNotNull(plan);
-        assertNotNull(coord.takeReadyForBoundaryFlush());
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         // Server keeps sending Zlib (old encoding) and ignores SetEncodings

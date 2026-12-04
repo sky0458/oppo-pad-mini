@@ -1,0 +1,167 @@
+package io.github.externalvnc.repo.manager.rfb.quality;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.EncodingSwitchEvent;
+import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.State;
+import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.junit.Test;
+
+/**
+ * Exhaustive bounded lifecycle regression tests for FR-03 / BUG-03 (RT-06, RT-07, RT-08, RT-09, RT-10).
+ */
+public class EncodingSwitchLifecycleTest {
+    private static final long SEC = TimeUnit.SECONDS.toNanos(1);
+    private static final List<Integer> COMPAT = Arrays.asList(6, 1, 0, -223, -308);
+    private static final List<Integer> ZRLE = Arrays.asList(16, 6, 1, 0, -223, -308);
+
+    @Test public void rt06_everyNonTerminalStateHasBoundedTimeoutAndHard60sCeiling() {
+        // 1. WAITING_SAFE_BOUNDARY timeout (15s)
+        EncodingSwitchCoordinator c1 = new EncodingSwitchCoordinator();
+        assertNotNull(c1.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 1L, 10 * SEC));
+        assertEquals(TimeoutOutcome.NONE, c1.checkTimeout(24 * SEC));
+        assertEquals(TimeoutOutcome.FAILED_BEFORE_WIRE, c1.checkTimeout(25 * SEC));
+        assertEquals(State.FAILED, c1.snapshot().state());
+        assertEquals(EncodingSwitchEvent.Reason.BOUNDARY_TIMEOUT, c1.snapshot().reasonCode());
+        assertFalse(c1.isInFlight());
+
+        // 2. QUEUED timeout (5s)
+        EncodingSwitchCoordinator c2 = new EncodingSwitchCoordinator();
+        assertNotNull(c2.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 2L, 10 * SEC));
+        assertNotNull(c2.takeReadyForBoundaryFlush(11 * SEC));
+        assertEquals(TimeoutOutcome.NONE, c2.checkTimeout(15 * SEC));
+        assertEquals(TimeoutOutcome.FAILED_BEFORE_WIRE, c2.checkTimeout(16 * SEC));
+        assertEquals(State.FAILED, c2.snapshot().state());
+        assertEquals(EncodingSwitchEvent.Reason.QUEUE_TIMEOUT, c2.snapshot().reasonCode());
+
+        // 3. SENDING timeout (15s)
+        EncodingSwitchCoordinator c3 = new EncodingSwitchCoordinator();
+        var p3 = c3.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 3L, 10 * SEC);
+        assertNotNull(c3.takeReadyForBoundaryFlush(11 * SEC));
+        assertTrue(c3.beginSending(p3.switchGeneration(), 12 * SEC));
+        assertEquals(TimeoutOutcome.NONE, c3.checkTimeout(26 * SEC));
+        assertEquals(TimeoutOutcome.FAILED_BEFORE_WIRE, c3.checkTimeout(27 * SEC));
+        assertEquals(State.FAILED, c3.snapshot().state());
+        assertEquals(EncodingSwitchEvent.Reason.SEND_TIMEOUT, c3.snapshot().reasonCode());
+
+        // 4. WAITING_FRAME_APPLY timeout (5s) -> enters ROLLING_BACK -> ROLLING_BACK timeout (10s) -> FAILED
+        EncodingSwitchCoordinator c4 = new EncodingSwitchCoordinator();
+        var p4 = c4.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 4L, 10 * SEC);
+        assertNotNull(c4.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(c4.beginSending(p4.switchGeneration(), 10 * SEC));
+        assertTrue(c4.markFlushed(p4.switchGeneration(), 10 * SEC));
+        assertTrue(c4.onDecodedRectangle(EncodingId.ZRLE, true));
+        assertTrue(c4.onTargetFramePublished(1L, 5L, 12 * SEC));
+        assertEquals(State.WAITING_FRAME_APPLY, c4.snapshot().state());
+        assertEquals(TimeoutOutcome.NONE, c4.checkTimeout(16 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_APPLY_TIMEOUT, c4.checkTimeout(17 * SEC));
+        assertEquals(State.ROLLING_BACK, c4.snapshot().state());
+        assertEquals(TimeoutOutcome.NONE, c4.checkTimeout(26 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, c4.checkTimeout(27 * SEC));
+        assertEquals(State.FAILED, c4.snapshot().state());
+
+        // 5. ROLLBACK_VERIFYING timeout (10s) -> FAILED
+        EncodingSwitchCoordinator c5 = new EncodingSwitchCoordinator();
+        var p5 = c5.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 5L, 10 * SEC);
+        assertNotNull(c5.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(c5.beginSending(p5.switchGeneration(), 10 * SEC));
+        assertTrue(c5.markFlushed(p5.switchGeneration(), 10 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_VERIFY_TIMEOUT, c5.checkTimeout(21 * SEC));
+        assertTrue(c5.markRollbackFlushed(p5.switchGeneration(), 22 * SEC, true));
+        assertEquals(State.ROLLBACK_VERIFYING, c5.snapshot().state());
+        assertEquals(TimeoutOutcome.NONE, c5.checkTimeout(31 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, c5.checkTimeout(32 * SEC));
+        assertEquals(State.FAILED, c5.snapshot().state());
+
+        // 6. Hard 60s overall transaction ceiling overrides everything
+        EncodingSwitchCoordinator c6 = new EncodingSwitchCoordinator();
+        var p6 = c6.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 6L, 10 * SEC);
+        assertNotNull(c6.takeReadyForBoundaryFlush(24 * SEC));
+        assertTrue(c6.beginSending(p6.switchGeneration(), 28 * SEC));
+        assertTrue(c6.markFlushed(p6.switchGeneration(), 42 * SEC));
+        assertTrue(c6.onDecodedRectangle(EncodingId.ZRLE, true));
+        assertTrue(c6.onTargetFramePublished(1L, 10L, 50 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_APPLY_TIMEOUT, c6.checkTimeout(56 * SEC));
+        assertTrue(c6.markRollbackFlushed(p6.switchGeneration(), 65 * SEC, true));
+        // At 70s (= 10s start + 60s ceiling), even though ROLLBACK_VERIFYING only elapsed 5s -> HARD CEILING!
+        assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, c6.checkTimeout(70 * SEC));
+        assertEquals(State.FAILED, c6.snapshot().state());
+        assertEquals(EncodingSwitchEvent.Reason.TOTAL_CEILING_TIMEOUT, c6.snapshot().reasonCode());
+    }
+
+    @Test public void rt07_outboundEnqueueFailureImmediatelyTerminatesSwitchAndEmitsFailedEvent() {
+        EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
+        var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 77L, 10 * SEC);
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertNotNull(coord.onEnqueueFailed(plan.switchGeneration(), 10 * SEC));
+        assertEquals(State.FAILED, coord.snapshot().state());
+        assertFalse(coord.isInFlight());
+        EncodingSwitchEvent ev = coord.toEvent();
+        assertEquals(EncodingSwitchEvent.Phase.FAILED, ev.phase());
+        assertEquals(EncodingSwitchEvent.Reason.SEND_REJECTED, ev.reason());
+        assertFalse(ev.effective());
+        assertTrue(ev.isTerminal());
+    }
+
+    @Test public void rt08_cancelledQueuedTaskRefusesBeginSendingSoWriterNeverWritesStaleSetEncodings() {
+        EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
+        var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 88L, 10 * SEC);
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertEquals(State.QUEUED, coord.snapshot().state());
+
+        // Preempted / cancelled BEFORE Writer pops the queued task!
+        var cancelled = coord.cancelDetailed("PREEMPTED_BY_RECOVERY",
+                EncodingSwitchEvent.Reason.CANCELLED_PREEMPT);
+        assertNotNull(cancelled);
+        assertFalse("Wire was never written -> no rollback SetEncodings needed", cancelled.wireWasSent());
+        assertEquals(State.CANCELLED, coord.snapshot().state());
+
+        // Writer pops the stale queued task -> beginSending MUST return false and skip wire write!
+        assertFalse("RT-08: Stale queued Writer task must NOT begin sending",
+                coord.beginSending(plan.switchGeneration(), 11 * SEC));
+        assertFalse(coord.markFlushed(plan.switchGeneration(), 11 * SEC));
+    }
+
+    @Test public void rt09AndRt10_applyConfirmationStrictlyRequiresExactTargetFrameGenerationAndSequence() {
+        EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
+        var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                COMPAT, ZRLE, false, true, 99L, 10 * SEC);
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
+        assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
+
+        // Target ZRLE pixels decoded and published as frame (gen=2, seq=10)
+        assertTrue(coord.onDecodedRectangle(EncodingId.ZRLE, true));
+        assertTrue(coord.onTargetFramePublished(2L, 10L, 11 * SEC));
+        assertEquals(State.WAITING_FRAME_APPLY, coord.snapshot().state());
+
+        // RT-09: Older frame seq=9 (gen=2) applied on UI MUST NOT confirm!
+        assertFalse("Older frame seq=9 must NOT confirm target seq=10", coord.onFrameApplied(2L, 9L));
+        assertEquals(State.WAITING_FRAME_APPLY, coord.snapshot().state());
+
+        // Wrong generation gen=1 seq=15 MUST NOT confirm!
+        assertFalse("Stale generation gen=1 must NOT confirm gen=2", coord.onFrameApplied(1L, 15L));
+        assertEquals(State.WAITING_FRAME_APPLY, coord.snapshot().state());
+
+        // RT-10: Exact target (gen=2, seq=10) confirms EFFECTIVE!
+        assertTrue(coord.onFrameApplied(2L, 10L));
+        assertEquals(State.EFFECTIVE, coord.snapshot().state());
+        assertTrue(coord.toEvent().effective());
+    }
+}

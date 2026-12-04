@@ -1622,31 +1622,52 @@ public final class SessionService {
             });
         }
 
-        @Override public void onEncodingSwitchState(long switchToken, long switchGeneration, String switchState,
-                                                    boolean effective, boolean serverIgnored, String reason) {
+        @Override public void onEncodingSwitchEvent(io.github.externalvnc.common.EncodingSwitchEvent event) {
+            if (event == null) return;
             ui.execute(() -> {
                 if (current != this || trafficController == null) return;
                 long now = clock.getAsLong();
                 if (activeTrafficToken == null
-                        || activeTrafficToken.trafficActionToken() != switchToken
+                        || activeTrafficToken.trafficActionToken() != event.switchToken()
                         || !trafficCoordinator.matchesCurrent(activeTrafficToken,
                                 logicalId, epoch, generation, outputGeneration)) {
                     return; // Stale callback fenced by 6-tuple task identity token.
                 }
-                if ("EFFECTIVE".equals(switchState) && effective) {
-                    trafficController.recordActionOutcome(switchToken, TrafficAction.Result.EFFECTIVE, reason, now);
-                    activeTrafficToken = null;
-                    trafficCoordinator.clearActive();
-                } else if ("FAILED".equals(switchState)) {
-                    TrafficAction.Result outcome = serverIgnored
-                            ? TrafficAction.Result.UNSUPPORTED : TrafficAction.Result.ROLLED_BACK;
-                    trafficController.recordActionOutcome(switchToken, outcome, reason, now);
-                    activeTrafficToken = null;
-                    trafficCoordinator.clearActive();
-                } else if ("CANCELLED".equals(switchState)) {
-                    trafficController.recordActionOutcome(switchToken, TrafficAction.Result.CANCELLED, reason, now);
-                    activeTrafficToken = null;
-                    trafficCoordinator.clearActive();
+                switch (event.phase()) {
+                    case EFFECTIVE -> {
+                        if (event.effective()) {
+                            trafficController.recordActionOutcome(event.switchToken(),
+                                    TrafficAction.Result.EFFECTIVE, event.reason().name(), now);
+                            activeTrafficToken = null;
+                            trafficCoordinator.clearActive();
+                        }
+                    }
+                    case FAILED -> {
+                        TrafficAction.Result outcome = event.serverIgnored()
+                                ? TrafficAction.Result.UNSUPPORTED
+                                : event.reason() == io.github.externalvnc.common.EncodingSwitchEvent.Reason.SEND_REJECTED
+                                || event.reason() == io.github.externalvnc.common.EncodingSwitchEvent.Reason.BOUNDARY_TIMEOUT
+                                || event.reason() == io.github.externalvnc.common.EncodingSwitchEvent.Reason.QUEUE_TIMEOUT
+                                || event.reason() == io.github.externalvnc.common.EncodingSwitchEvent.Reason.SEND_TIMEOUT
+                                || event.reason() == io.github.externalvnc.common.EncodingSwitchEvent.Reason.SEND_FAILED
+                                ? TrafficAction.Result.FAILED
+                                : TrafficAction.Result.ROLLED_BACK;
+                        trafficController.recordActionOutcome(event.switchToken(), outcome,
+                                event.reason().name(), now);
+                        activeTrafficToken = null;
+                        trafficCoordinator.clearActive();
+                    }
+                    case CANCELLED -> {
+                        trafficController.recordActionOutcome(event.switchToken(),
+                                TrafficAction.Result.CANCELLED, event.reason().name(), now);
+                        activeTrafficToken = null;
+                        trafficCoordinator.clearActive();
+                    }
+                    case REQUESTED, WAITING_SAFE_BOUNDARY, QUEUED, SENDING,
+                            WAITING_TARGET_PIXELS, WAITING_FRAME_APPLY,
+                            ROLLING_BACK, ROLLBACK_VERIFYING -> {
+                        // In-flight transitions keep verifying state active until terminal outcome.
+                    }
                 }
                 trafficControlStatus = trafficController.status(false);
                 notifyTransport(false);
