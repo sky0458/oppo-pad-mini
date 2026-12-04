@@ -112,6 +112,37 @@ def metadata(output, gradle_version, apk):
     return 0
 
 
+def workflow_summary(log, build, destination):
+    lines = ["## Android quality checks", ""]
+    if log.is_file():
+        failures = [line.removeprefix("> Task ").removesuffix(" FAILED")
+                    for line in log.read_text(errors="replace").splitlines()
+                    if line.startswith("> Task ") and line.endswith(" FAILED")]
+        if failures:
+            lines.append("Failed Gradle tasks · " + ", ".join(failures))
+    files = sorted((build / "test-results/testDebugUnitTest").glob("TEST-*.xml"))
+    if files:
+        suites = [ElementTree.parse(source).getroot() for source in files]
+        totals = {key: sum(int(suite.get(key, 0)) for suite in suites)
+                  for key in ("tests", "failures", "errors", "skipped")}
+        lines.append("JUnit · " + ", ".join(f"{count} {key}" for key, count in totals.items()))
+        for suite in suites:
+            for case in suite.findall("testcase"):
+                if case.find("failure") is not None or case.find("error") is not None:
+                    lines.append(f"Failed test · {case.get('classname')}.{case.get('name')}")
+    else:
+        lines.append("JUnit XML unavailable")
+    table = build / "reports/quality/core-coverage-summary.md"
+    lines.extend(["", table.read_text(encoding="utf-8").strip() if table.is_file()
+                  else "JaCoCo core coverage summary unavailable"])
+    summary = "\n".join(lines) + "\n"
+    with destination.open("a", encoding="utf-8") as output:
+        output.write(summary)
+    annotation = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::notice title=Android quality summary::{annotation}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -126,11 +157,17 @@ def main():
     metadata_args.add_argument("output", type=Path)
     metadata_args.add_argument("gradle_version")
     metadata_args.add_argument("apk", type=Path)
+    summary_args = commands.add_parser("workflow-summary")
+    summary_args.add_argument("log", type=Path)
+    summary_args.add_argument("build", type=Path)
+    summary_args.add_argument("destination", type=Path)
     args = parser.parse_args()
     if args.command == "coverage":
         return coverage(args.report, args.output, args.modules)
     if args.command == "pmd":
         return pmd(args.report, args.exceptions)
+    if args.command == "workflow-summary":
+        return workflow_summary(args.log, args.build, args.destination)
     return metadata(args.output, args.gradle_version, args.apk)
 
 

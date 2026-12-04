@@ -34,7 +34,15 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
       - name: Run quality gates and assemble debug APK
         id: quality
-        run: gradle --no-daemon --continue :app:qualityGate :app:assembleDebug
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon --continue --console=plain :app:qualityGate :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"
+      - name: Publish quality summary
+        if: always()
+        run: |
+          python3 scripts/verify-quality-reports.py workflow-summary \
+            "$RUNNER_TEMP/quality-gate.log" app/build "$GITHUB_STEP_SUMMARY"
       - name: Record build metadata
         if: always()
         shell: bash
