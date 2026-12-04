@@ -1,7 +1,7 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -54,30 +54,12 @@ jobs:
             python3 scripts/verify-quality-reports.py metadata \
               app/build/reports/quality/build-metadata.json "$version" "$metadata"
           fi
-      - name: Verify required reports
+      - name: Test the report verifier
+        if: always()
+        run: python3 -m unittest discover -s scripts -p 'test_verify_quality_reports.py'
+      - name: Verify required reports and APK provenance
         if: steps.quality.outcome == 'success'
-        shell: bash
-        run: |
-          paths=(
-            app/build/test-results/testDebugUnitTest/TEST-io.github.externalvnc.ArchitectureRulesTest.xml
-            app/build/reports/tests/testDebugUnitTest/index.html
-            app/build/reports/jacoco/jacocoTestDebugUnitTestReport/html/index.html
-            app/build/reports/jacoco/jacocoTestDebugUnitTestReport/jacocoTestDebugUnitTestReport.xml
-            app/build/reports/checkstyle/main.{html,xml}
-            app/build/reports/pmd/main.{html,xml}
-            app/build/reports/pmd/complexityMain.{html,xml}
-            app/build/reports/spotbugs/debug.{html,xml}
-            app/build/reports/lint-results-debug.{html,xml}
-            app/build/reports/quality/core-coverage-summary.md
-            app/build/reports/quality/build-metadata.json
-            app/build/outputs/apk/debug/output-metadata.json
-          )
-          for report in "${paths[@]}"; do
-            if [[ ! -s "$report" ]]; then
-              echo "::error file=$report::Required report is missing or empty"
-              exit 1
-            fi
-          done
+        run: python3 scripts/verify-quality-reports.py verify-build app/build "$GITHUB_SHA" --run "$GITHUB_RUN_ID"
       - name: Upload quality and test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -93,6 +75,7 @@ jobs:
             app/build/reports/lint-results-debug.html
             app/build/reports/lint-results-debug.xml
             app/build/reports/quality
+            ${{ runner.temp }}/quality-gate.log
             app/build/outputs/apk/debug/output-metadata.json
           if-no-files-found: warn
       - name: Upload development APK

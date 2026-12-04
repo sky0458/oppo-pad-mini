@@ -2,16 +2,24 @@
 """Enforce coverage modules and compare concrete PMD findings with their reviewed baseline."""
 import argparse
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from xml.etree import ElementTree
 
 
 def coverage(report, output, modules):
-    classes = {item.attrib["name"]: item for item in ElementTree.parse(report).findall("./package/class")}
+    root = ElementTree.parse(report).getroot()
+    if root.tag != "report":
+        raise ValueError("Expected a JaCoCo report")
+    items = root.findall("./package/class")
+    classes = {item.attrib["name"]: item for item in items}
+    if len(classes) != len(items):
+        raise ValueError("JaCoCo report contains duplicate classes")
     lines = ["| Module | Line | Branch | Missed branches | Gate |",
              "| --- | ---: | ---: | ---: | --- |"]
     failed = False
@@ -28,14 +36,17 @@ def coverage(report, output, modules):
                 continue
             for counter in item.findall("counter"):
                 totals = counters[counter.attrib["type"]]
-                totals[0] += int(counter.attrib["covered"])
-                totals[1] += int(counter.attrib["missed"])
+                covered, missed = int(counter.attrib["covered"]), int(counter.attrib["missed"])
+                if min(covered, missed) < 0:
+                    raise ValueError("Negative JaCoCo coverage counter")
+                totals[0] += covered
+                totals[1] += missed
         line, branch = counters["LINE"], counters["BRANCH"]
         instruction_covered += counters["INSTRUCTION"][0]
         instruction_missed += counters["INSTRUCTION"][1]
         line_ok = sum(line) > 0 and line[0] * 10 >= sum(line) * 9
         branch_ok = sum(branch) == 0 or branch[0] * 10 >= sum(branch) * 9
-        passed = line_ok and branch_ok
+        passed = line_ok and branch_ok and sum(counters["INSTRUCTION"]) > 0
         failed |= not passed
         line_text = f"{line[0] * 100 / sum(line):.2f}%" if sum(line) else "—"
         branch_text = f"{branch[0] * 100 / sum(branch):.2f}%" if sum(branch) else "N/A"
@@ -56,6 +67,8 @@ def coverage(report, output, modules):
 
 def pmd_findings(report):
     tree = ElementTree.parse(report)
+    if tree.getroot().tag.rsplit("}", 1)[-1] != "pmd":
+        raise ValueError("Expected a PMD report")
     findings = collections.Counter()
     errors = tree.findall(".//{*}error") + tree.findall(".//{*}configerror")
     if errors:
@@ -69,22 +82,59 @@ def pmd_findings(report):
     return findings
 
 
+COMPLEXITY_METRIC = re.compile(
+    r"(?<=complexity of )\d+|(?<=line count of )\d+|(?<=highest )\d+|(?<=Highest = )\d+"
+)
+
+
+def complexity_member(finding):
+    path, rule, class_name, method, message = finding.split("\t", 4)
+    metrics = tuple(int(value) for value in COMPLEXITY_METRIC.findall(message))
+    return (path, rule, class_name, method, COMPLEXITY_METRIC.sub("?", message)), metrics
+
+
+def regressions(current, allowed):
+    historical = collections.defaultdict(dict)
+    for finding, count in allowed.items():
+        member, limits = complexity_member(finding)
+        historical[member][limits] = count
+    grouped = collections.defaultdict(list)
+    for finding in current.elements():
+        member, metrics = complexity_member(finding)
+        grouped[member].append((finding, metrics))
+    unexpected = collections.Counter()
+    for member, findings in grouped.items():
+        limits = historical.get(member, {})
+        # Previous measurements of the same member describe one reviewed finding.
+        # Reductions stay within its limits. Increasing the number of occurrences still fails.
+        allowed_count = max(limits.values(), default=0)
+        acceptable = 0
+        for finding, metrics in findings:
+            if any(all(actual <= maximum for actual, maximum in zip(metrics, cap)) for cap in limits):
+                acceptable += 1
+                if acceptable <= allowed_count:
+                    continue
+            unexpected[finding] += 1
+    return unexpected
+
+
 def pmd(report, exceptions):
     current = pmd_findings(report)
     allowed = collections.Counter(
         line for line in exceptions.read_text(encoding="utf-8").splitlines()
         if line and not line.startswith("#")
     )
-    unexpected = current - allowed
+    unexpected = regressions(current, allowed)
     for issue in sorted(unexpected.elements()):
         print(issue, file=sys.stderr)
     print(f"PMD findings: {sum(current.values())} total, {sum(unexpected.values())} outside the baseline")
     return int(bool(unexpected))
 
 
-def metadata(output, gradle_version, apk):
-    artifact = json.loads(apk.read_text(encoding="utf-8"))
+def metadata(output, gradle_version, apk_metadata):
+    artifact = json.loads(apk_metadata.read_text(encoding="utf-8"))
     version = artifact["elements"][0]
+    apk = apk_metadata.with_name(version["outputFile"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     expected = os.environ.get("GITHUB_SHA")
     if expected and commit != expected:
@@ -106,9 +156,60 @@ def metadata(output, gradle_version, apk):
         "javaVersion": java, "gradleVersion": gradle_version,
         "applicationId": artifact["applicationId"], "versionName": version["versionName"],
         "versionCode": version["versionCode"],
+        "apkSize": apk.stat().st_size, "apkSha256": sha256(apk),
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def sha256(path):
+    with path.open("rb") as artifact:
+        return hashlib.file_digest(artifact, "sha256").hexdigest()
+
+
+REQUIRED = (
+    "test-results/testDebugUnitTest/TEST-io.github.externalvnc.ArchitectureRulesTest.xml",
+    "reports/tests/testDebugUnitTest/index.html",
+    "reports/jacoco/jacocoTestDebugUnitTestReport/html/index.html",
+    "reports/jacoco/jacocoTestDebugUnitTestReport/jacocoTestDebugUnitTestReport.xml",
+    "reports/checkstyle/main.html", "reports/checkstyle/main.xml",
+    "reports/pmd/main.html", "reports/pmd/main.xml",
+    "reports/pmd/complexityMain.html", "reports/pmd/complexityMain.xml",
+    "reports/spotbugs/debug.html", "reports/spotbugs/debug.xml",
+    "reports/lint-results-debug.html", "reports/lint-results-debug.xml",
+    "reports/quality/core-coverage-summary.md", "reports/quality/build-metadata.json",
+    "outputs/apk/debug/output-metadata.json", "outputs/apk/debug/app-debug.apk",
+)
+
+
+def verify_build(build, expected_sha, expected_run=None):
+    for name in REQUIRED:
+        report = build / name
+        if not report.is_file() or report.stat().st_size == 0:
+            raise ValueError(f"Missing or empty required build output {name}")
+    metadata_file = build / "reports/quality/build-metadata.json"
+    artifact = json.loads(metadata_file.read_text(encoding="utf-8"))
+    if artifact["commitSha"] != expected_sha or artifact["workflowRunId"] != expected_run:
+        raise ValueError("Build metadata has a different commit SHA or workflow run")
+    output = json.loads((build / "outputs/apk/debug/output-metadata.json").read_text(encoding="utf-8"))
+    for field, expected in (("applicationId", output["applicationId"]),
+                            ("versionCode", output["elements"][0]["versionCode"]),
+                            ("versionName", output["elements"][0]["versionName"])):
+        if artifact[field] != expected:
+            raise ValueError(f"Inconsistent APK metadata for {field}")
+    apk = build / "outputs/apk/debug/app-debug.apk"
+    if artifact["apkSize"] != apk.stat().st_size or artifact["apkSha256"] != sha256(apk):
+        raise ValueError("APK contents differ from build metadata")
+    suites = list((build / "test-results/testDebugUnitTest").glob("TEST-*.xml"))
+    total_tests = 0
+    for suite in suites:
+        result = ElementTree.parse(suite).getroot()
+        total_tests += int(result.attrib["tests"])
+        if any(int(result.attrib[field]) for field in ("errors", "failures", "skipped")):
+            raise ValueError(f"Test suite has failures, errors or unaccounted skips: {suite.name}")
+    if total_tests <= 0:
+        raise ValueError("JUnit reported no executed tests")
     return 0
 
 
@@ -157,6 +258,10 @@ def main():
     metadata_args.add_argument("output", type=Path)
     metadata_args.add_argument("gradle_version")
     metadata_args.add_argument("apk", type=Path)
+    verify_args = commands.add_parser("verify-build")
+    verify_args.add_argument("build", type=Path)
+    verify_args.add_argument("expected_sha")
+    verify_args.add_argument("--run")
     summary_args = commands.add_parser("workflow-summary")
     summary_args.add_argument("log", type=Path)
     summary_args.add_argument("build", type=Path)
@@ -168,6 +273,8 @@ def main():
         return pmd(args.report, args.exceptions)
     if args.command == "workflow-summary":
         return workflow_summary(args.log, args.build, args.destination)
+    if args.command == "verify-build":
+        return verify_build(args.build, args.expected_sha, args.run)
     return metadata(args.output, args.gradle_version, args.apk)
 
 
