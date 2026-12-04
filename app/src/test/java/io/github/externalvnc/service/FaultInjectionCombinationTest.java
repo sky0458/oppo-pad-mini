@@ -970,10 +970,23 @@ public class FaultInjectionCombinationTest {
         assertEquals(0, rig.intervals + rig.paced + rig.rollbacks);
     }
 
+    @Test public void runtimeSwitchPermissionAloneDoesNotAuthorizeAutomaticEncoding() {
+        var rig = new TrafficRig(new TrafficControlPreferences(true, false, 5, false, true));
+        rig.allowAutomaticEncoding = false;
+        rig.startApple();
+        rig.traffic.updatePreferences(rig.prefs, rig.prefs, false, true, rig.now, rig.session);
+        rig.traffic.onEncodingSwitchEvent(new EncodingSwitchEvent(13, 1, EncodingSwitchEvent.Phase.EFFECTIVE,
+                EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED, true, false,
+                EncodingSwitchEvent.Reason.VERIFIED_EFFECTIVE), 1, 1, 1, rig.now);
+        assertFalse(rig.traffic.status(false).autoEncodingEnabled());
+        assertTrue(rig.traffic.status(false).experimentalEncodingSwitchEnabled());
+        assertEquals(TrafficAction.Kind.NONE, rig.traffic.status(false).lastAction().kind());
+    }
+
     private static final class TrafficRig implements SessionTrafficOrchestrator.Host {
         long now = SEC;
         int target = 5, intervals, paced, rollbacks, displayRequests;
-        boolean outputSwitching, allowExperiments = true, allowInterval = true;
+        boolean outputSwitching, allowExperiments = true, allowInterval = true, allowAutomaticEncoding = true;
         boolean acceptPush = true, acceptDisplay = true, acceptEncoding = true;
         EncodingCapabilities encoding;
         long encodingToken;
@@ -986,7 +999,8 @@ public class FaultInjectionCombinationTest {
         final DisplayScopeController displays = new DisplayScopeController();
         final RemoteSession session = new RemoteSession((p, u, pw, m, ev) -> new StubConn() {
             @Override public boolean allowsTrafficExperiment(TrafficExperiment experiment) {
-                return allowExperiments && (experiment != TrafficExperiment.APPLE_INTERVAL || allowInterval);
+                return allowExperiments && (experiment != TrafficExperiment.APPLE_INTERVAL || allowInterval)
+                        && (experiment != TrafficExperiment.AUTOMATIC_ENCODING || allowAutomaticEncoding);
             }
             @Override public boolean requestApplePushThrottle(int interval, boolean authorized, long bps, double fps) {
                 intervals++;

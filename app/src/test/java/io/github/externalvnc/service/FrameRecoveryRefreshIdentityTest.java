@@ -333,12 +333,128 @@ public class FrameRecoveryRefreshIdentityTest {
         assertTrue(fixture.recovery.isCurrentOperation(fixture.refresh));
     }
 
+    @Test public void noPipelineOrStaleEpochCannotAffectOwnedLocalSnapshot() {
+        var fixture = new Fixture();
+        fixture.manual();
+        var before = fixture.refresh;
+        var local = fixture.snapshot;
+        var stale = new FramePipelineProgress(2, () -> fixture.now);
+        assertFalse(fixture.recovery.startManualRefresh(fixture.now, null));
+        assertFalse(fixture.recovery.startManualRefresh(fixture.now, stale.snapshot(fixture.now)));
+        fixture.recovery.evaluate(fixture.now, null, true, false, false, false, false);
+        fixture.recovery.evaluate(fixture.now, fixture.progress.snapshot(fixture.now),
+                false, true, false, false, false);
+        fixture.recovery.evaluate(fixture.now, stale.snapshot(fixture.now), true, false, true, true, true);
+        fixture.recovery.onGenerationChanged(2, 3, fixture.now);
+        assertTrue(fixture.recovery.isCurrentOperation(before));
+        assertFalse(fixture.recovery.isCurrentOperation(OperationIdentity.of(9, 1, 1, 0, 1,
+                local.operationToken(), local.operationType())));
+        assertFalse(fixture.recovery.isCurrentOperation(OperationIdentity.of(3, 1, 1, 0, 2,
+                local.operationToken(), local.operationType())));
+    }
+
+    @Test public void oldLocalRebuildCallbacksAreDiscardedAfterAnotherManualRefresh() {
+        var fixture = new Fixture();
+        fixture.manual();
+        var previous = fixture.snapshotCallback;
+        fixture.manual();
+        var current = fixture.refresh;
+        previous.onUnavailable(1, 1);
+        previous.onTimedOut(1, 1);
+        fixture.recovery.onRefreshFlushed(1, 1, RefreshReason.USER_REFRESH, fixture.now, true);
+        fixture.now += 12 * SEC;
+        fixture.tick(false);
+        assertTrue(fixture.recovery.isCurrentOperation(current));
+        assertEquals(RECOVERING, fixture.recovery.status().phase());
+        fixture.event(current, Phase.FLUSHED, fixture.now);
+        fixture.now += 2 * SEC;
+        fixture.tick(false);
+        assertEquals(RECOVERING, fixture.recovery.status().phase());
+    }
+
+    @Test public void unclassifiedMessageCanExtendRefreshOnlyWhileReaderMakesProgress() {
+        for (boolean blocked : new boolean[]{false, true}) {
+            var fixture = new Fixture();
+            fixture.manual();
+            fixture.event(fixture.refresh, Phase.FLUSHED, fixture.now);
+            fixture.progress.recordMessageStarted(fixture.now);
+            long blockedAt = blocked ? fixture.now : 0;
+            fixture.now += 11 * SEC;
+            fixture.progress.recordSocketState(fixture.now - SEC, 0, blockedAt, 0);
+            fixture.tick(false);
+            assertEquals(RECOVERING, fixture.recovery.status().phase());
+
+            fixture.now += 16 * SEC;
+            fixture.progress.recordSocketState(fixture.now - 16 * SEC, 0, fixture.now - 16 * SEC, 0);
+            fixture.tick(false);
+            assertEquals(FAILED, fixture.recovery.status().phase());
+        }
+    }
+
+    @Test public void automaticLegacyRefreshCanEndWithMissingProgressWithoutDispatchingNewRequests() {
+        var fixture = new Fixture();
+        fixture.recovery.onTransportStarted(1, fixture.now);
+        fixture.now += 5 * SEC;
+        fixture.recovery.evaluate(fixture.now, fixture.progress.snapshot(fixture.now), true, true, true, false, false);
+        var request = fixture.refresh;
+        fixture.recovery.onRefreshFlushed(1, 1, RefreshReason.RENDER_RECOVERY, 0, true);
+        fixture.recovery.onRefreshTimedOut(1, 1, RefreshReason.RENDER_RECOVERY, 1,
+                null, false, false);
+        assertEquals(EXHAUSTED, fixture.recovery.status().phase());
+        assertEquals(List.of(request), fixture.cancelled);
+    }
+
+    @Test public void laterTransportFaultAfterTwoRefreshesKeepsBudgetExhaustedUntilTrustedPixels() {
+        var fixture = new Fixture();
+        fixture.stallTransportAndExpireTwoRefreshes(false, false);
+        fixture.apply(2, true);
+        assertEquals(SUCCEEDED, fixture.recovery.status().phase());
+        fixture.tick(true);
+        assertEquals(EXHAUSTED, fixture.recovery.status().phase());
+        assertEquals(2, fixture.cancelled.size());
+    }
+
+    @Test public void continuousHealthyOutputReplenishesOnlyAfterFullStabilityWindow() {
+        var fixture = new Fixture();
+        fixture.stallTransportAndExpireTwoRefreshes(false, false);
+        fixture.apply(2, true);
+        fixture.progress.recordFrameEnqueued(1, 2, 0, 0, fixture.now);
+        fixture.progress.recordFrameDrawn(1, 2, fixture.now);
+        fixture.tick(false);
+        fixture.now += 60 * SEC;
+        fixture.tick(false);
+        assertTrue(fixture.logs.stream().anyMatch(message -> message.contains("budget reset after 60s")));
+        fixture.tick(true);
+        assertEquals(FrameRecoveryLevel.L3_REMOTE_REFRESH, fixture.recovery.status().activeLevel());
+    }
+
+    @Test public void l4AndL1WaitThroughTheirDeadlineBeforeRequiringFallback() {
+        var network = new Fixture();
+        network.reconnectAllowed = true;
+        network.stallTransportAndExpireTwoRefreshes(true, true);
+        network.now += 20 * SEC;
+        network.tick(false);
+        assertEquals(FrameRecoveryLevel.L4_RECONNECT_TRANSPORT, network.recovery.status().activeLevel());
+
+        var local = new Fixture();
+        local.now += 5 * SEC;
+        local.progress.recordValidatedFramePublished(1, 2, true, local.now);
+        local.progress.recordFrameEnqueued(1, 2, 1, local.now, local.now);
+        local.progress.recordFrameApplied(1, 2, local.now);
+        local.now += 5 * SEC;
+        local.tick(false);
+        local.now += SEC;
+        local.tick(false);
+        assertEquals(FrameRecoveryLevel.L1_LOCAL_REDRAW, local.recovery.status().activeLevel());
+    }
+
     private static final class Fixture implements FrameRecoveryController.Actions {
         long now = SEC;
         final FramePipelineProgress progress = new FramePipelineProgress(1, () -> now);
         final FrameRecoveryController recovery = new FrameRecoveryController(new FrameHealthMonitor(),
                 new FrameRecoveryPolicy(), new FrameRecoveryBudget(), () -> now, this);
         final List<OperationIdentity> cancelled = new ArrayList<>();
+        final List<String> logs = new ArrayList<>();
         OperationIdentity refresh, snapshot;
         FrameSnapshotCoordinator.Callback snapshotCallback;
         boolean acceptRefresh = true, acceptSnapshot = true, reconnectAllowed;
@@ -411,6 +527,6 @@ public class FrameRecoveryRefreshIdentityTest {
         @Override public void cancelRemoteRefresh(OperationIdentity owner) { cancelled.add(owner); }
         @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) { }
         @Override public void onStatusChanged(FrameRecoveryStatus status) { }
-        @Override public void log(LogLevel level, String category, String message) { }
+        @Override public void log(LogLevel level, String category, String message) { logs.add(message); }
     }
 }
