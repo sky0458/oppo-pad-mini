@@ -145,22 +145,28 @@ public class FrameRecoveryIntegrationTest {
         }
 
         void advanceAndTick(long deltaNs) {
-            clockOffsetNs.addAndGet(deltaNs);
-            List<Runnable> due = scheduler.drainDue(System.nanoTime() + clockOffsetNs.get());
-            for (Runnable task : due) {
-                runOnUi(task);
-            }
+            // The UI may have just published a state and still be scheduling its next deadline.
+            runOnUi(() -> {
+                clockOffsetNs.addAndGet(deltaNs);
+                List<Runnable> due = scheduler.drainDue(System.nanoTime() + clockOffsetNs.get());
+                for (Runnable task : due) task.run();
+            });
         }
 
-        @Override public void close() {
+        @Override public void close() throws InterruptedException {
             try {
                 runOnUi(() -> {
                     service.disconnect();
                     service.detach(observer);
                 });
-            } catch (Throwable ignored) { }
-            readerPool.shutdownNow();
-            uiPool.shutdownNow();
+                readerPool.shutdown();
+                assertTrue("RFB reader stopped after disconnect", readerPool.awaitTermination(5, TimeUnit.SECONDS));
+                uiPool.shutdown();
+                assertTrue("UI drained transport callbacks", uiPool.awaitTermination(5, TimeUnit.SECONDS));
+            } finally {
+                readerPool.shutdownNow();
+                uiPool.shutdownNow();
+            }
         }
     }
 
