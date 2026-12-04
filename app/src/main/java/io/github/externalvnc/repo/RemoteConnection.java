@@ -53,6 +53,10 @@ public interface RemoteConnection extends AutoCloseable {
             long observedBps, double observedFps) {
         return io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }
+    default io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
+            long observedBps, double observedFps, int receivedFrames) {
+        return evaluateApplePushVerification(observedBps, observedFps);
+    }
     default io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
         return io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }

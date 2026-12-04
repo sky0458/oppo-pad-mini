@@ -525,22 +525,41 @@ public final class RfbClient implements RemoteConnection {
         applePush.writeSubscription(output, size.width, size.height);
     }
 
-    private boolean flushApplePushChange(String logAction) {
-        requests.setApplePushActive(applePush.shouldUseServerPush());
-        io.github.externalvnc.common.TrafficControlMode.ApplePushStatus status = applePush.status(width, height);
-        listener.onApplePushStatusChanged(status);
+    private boolean enqueueApplePushTransition(long token, String logAction) {
+        io.github.externalvnc.common.TrafficControlMode.ApplePushStatus queuedStatus =
+                applePush.status(width, height);
+        listener.onApplePushStatusChanged(queuedStatus);
         listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
-                "action=" + logAction + " mode=" + status.mode()
-                        + " intervalMs=" + status.intervalMs()
-                        + " regionRestricted=" + status.regionRestricted()
-                        + " detail=" + status.detail());
-        return enqueueOutbound(() -> {
+                "action=" + logAction + " phase=" + queuedStatus.phase()
+                        + " token=" + token + " detail=" + queuedStatus.detail());
+        boolean queued = enqueueOutbound(() -> {
+            boolean written;
             synchronized (writeLock) {
-                writeAppleSubscription(frameSize);
-                output.flush();
+                written = applePush.writeForToken(token, output, frameSize.width, frameSize.height);
+                if (written) output.flush();
             }
-            pipeline.recordAppleSubscribeSent(System.nanoTime());
+            if (!written) return;
+            long sentAt = System.nanoTime();
+            if (applePush.markSent(token, sentAt)) {
+                requests.setApplePushActive(applePush.shouldUseServerPush());
+                pipeline.recordAppleSubscribeSent(sentAt);
+                io.github.externalvnc.common.TrafficControlMode.ApplePushStatus flushedStatus =
+                        applePush.status(width, height);
+                listener.onApplePushStatusChanged(flushedStatus);
+                listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
+                        "action=" + logAction + "_FLUSHED phase=" + flushedStatus.phase()
+                                + " mode=" + flushedStatus.mode()
+                                + " intervalMs=" + flushedStatus.intervalMs()
+                                + " regionRestricted=" + flushedStatus.regionRestricted());
+            }
         });
+        if (!queued) {
+            applePush.onEnqueueFailed(token, "outbound_rejected");
+            listener.onApplePushStatusChanged(applePush.status(width, height));
+            listener.onDiagnostic(LogLevel.WARN, "APPLE_PUSH",
+                    "action=" + logAction + "_ENQUEUE_REJECTED token=" + token);
+        }
+        return queued;
     }
 
     @Override public boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,
@@ -552,7 +571,7 @@ public final class RfbClient implements RemoteConnection {
         }
         pixelsSincePushSwitch.set(false);
         rectOutsideRegionSincePushSwitch.set(false);
-        return flushApplePushChange("THROTTLE_REQUESTED");
+        return enqueueApplePushTransition(applePush.activeTransitionToken(), "THROTTLE");
     }
 
     @Override public boolean requestAppleRequestPaced(boolean experimentalAuthorized,
@@ -564,7 +583,7 @@ public final class RfbClient implements RemoteConnection {
         }
         pixelsSincePushSwitch.set(false);
         rectOutsideRegionSincePushSwitch.set(false);
-        return flushApplePushChange("REQUEST_PACED_REQUESTED");
+        return enqueueApplePushTransition(applePush.activeTransitionToken(), "REQUEST_PACED");
     }
 
     @Override public boolean requestAppleRegionSubscription(int x, int y, int w, int h,
@@ -577,15 +596,18 @@ public final class RfbClient implements RemoteConnection {
         }
         pixelsSincePushSwitch.set(false);
         rectOutsideRegionSincePushSwitch.set(false);
-        return flushApplePushChange("REGION_REQUESTED");
+        return enqueueApplePushTransition(applePush.activeTransitionToken(), "REGION");
     }
 
     @Override public boolean rollbackApplePush(String reason) {
         if (!appleServer) return false;
-        boolean changed = applePush.rollbackToDefault(reason);
-        if (!changed) return false;
+        boolean needsWireRestore = applePush.rollbackToDefault(reason, System.nanoTime());
+        if (!needsWireRestore) {
+            listener.onApplePushStatusChanged(applePush.status(width, height));
+            return false;
+        }
         if (ready.get() && !closing) {
-            return flushApplePushChange("ROLLBACK_TO_DEFAULT");
+            return enqueueApplePushTransition(applePush.activeTransitionToken(), "ROLLBACK_TO_DEFAULT");
         }
         listener.onApplePushStatusChanged(applePush.status(width, height));
         return true;
@@ -593,8 +615,16 @@ public final class RfbClient implements RemoteConnection {
 
     @Override public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
             long observedBps, double observedFps) {
+        int inferredFrames = observedFps >= ApplePushController.MIN_COMPARABLE_OBSERVED_FPS
+                ? Math.max(ApplePushController.MIN_COMPARABLE_WINDOW_FRAMES, (int) Math.round(observedFps * 2.0))
+                : (int) Math.floor(Math.max(0.0, observedFps) * 2.0);
+        return evaluateApplePushVerification(observedBps, observedFps, inferredFrames);
+    }
+
+    @Override public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
+            long observedBps, double observedFps, int receivedFrames) {
         ApplePushController.VerifyOutcome outcome = applePush.evaluateVerification(
-                observedBps, observedFps,
+                observedBps, observedFps, receivedFrames,
                 pixelsSincePushSwitch.get(),
                 rectOutsideRegionSincePushSwitch.get(),
                 System.nanoTime());
@@ -603,14 +633,18 @@ public final class RfbClient implements RemoteConnection {
             listener.onApplePushStatusChanged(status);
             listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
                     "action=VERIFY_EFFECTIVE mode=" + status.mode() + " caps=" + status.capabilities());
-        } else if (outcome == ApplePushController.VerifyOutcome.ROLLED_BACK) {
-            if (ready.get() && !closing) {
-                flushApplePushChange("VERIFY_ROLLED_BACK");
+        } else if (outcome == ApplePushController.VerifyOutcome.ROLLED_BACK
+                || outcome == ApplePushController.VerifyOutcome.INCONCLUSIVE) {
+            if (status.phase() == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.ROLLING_BACK
+                    && ready.get() && !closing) {
+                enqueueApplePushTransition(applePush.activeTransitionToken(),
+                        outcome == ApplePushController.VerifyOutcome.INCONCLUSIVE
+                                ? "VERIFY_INCONCLUSIVE_ROLLBACK" : "VERIFY_ROLLED_BACK");
             } else {
                 listener.onApplePushStatusChanged(status);
             }
         }
-        return status;
+        return applePush.status(width, height);
     }
 
     @Override public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {

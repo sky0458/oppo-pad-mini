@@ -111,6 +111,11 @@ public final class RemoteSession {
         return ready ? transport.evaluateApplePushVerification(observedBps, observedFps)
                 : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }
+    public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
+            long observedBps, double observedFps, int receivedFrames) {
+        return ready ? transport.evaluateApplePushVerification(observedBps, observedFps, receivedFrames)
+                : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
+    }
     public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
         return ready ? transport.applePushStatus()
                 : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();

@@ -911,32 +911,42 @@ public final class SessionService {
         if (!pausedByRecovery) {
             long observedBps = sample.elapsedNs() > 0L
                     ? (long) (sample.rxBytes() * 1_000_000_000.0 / sample.elapsedNs()) : 0L;
-            if (applePushStatus != null && applePushStatus.verifying()) {
+            if (applePushStatus != null && applePushStatus.isTransitionInFlight()) {
                 TrafficControlMode.ApplePushStatus nextPush =
-                        session.evaluateApplePushVerification(observedBps, sample.receiveFps());
+                        session.evaluateApplePushVerification(observedBps, sample.receiveFps(), sample.received());
                 applePushStatus = nextPush;
-                if (!nextPush.verifying()) {
-                    if (nextPush.rolledBack()) {
-                        if (nextPush.detail().contains("no_real_traffic_reduction")
-                                || nextPush.detail().contains("no_pixels_timeout")) {
-                            if (activeTrafficToken != null) {
-                                // Mark interval/request-paced rejection based on active action detail
-                                String d = trafficController.status(false).lastAction().detail();
-                                if (d.startsWith("THROTTLED_PUSH")) appleIntervalRejected = true;
-                                if (d.startsWith("REQUEST_PACED")) appleRequestPacedRejected = true;
-                            }
+                if (!nextPush.isTransitionInFlight() && activeTrafficToken != null
+                        && activeTrafficToken.operationType()
+                        == io.github.externalvnc.common.OperationIdentity.OperationType.APPLE_PUSH_CHANGE) {
+                    switch (nextPush.phase()) {
+                        case EFFECTIVE -> {
+                            trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                                    TrafficAction.Result.EFFECTIVE, nextPush.mode().name(), now);
+                            activeTrafficToken = null;
+                            trafficCoordinator.clearActive();
                         }
-                        if (activeTrafficToken != null) {
+                        case UNSUPPORTED -> {
+                            TrafficAction last = trafficController.status(false).lastAction();
+                            if (last.detail().startsWith("THROTTLED_PUSH")) appleIntervalRejected = true;
+                            if (last.detail().startsWith("REQUEST_PACED")) appleRequestPacedRejected = true;
+                            trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                                    TrafficAction.Result.UNSUPPORTED, nextPush.detail(), now);
+                            activeTrafficToken = null;
+                            trafficCoordinator.clearActive();
+                        }
+                        case INCONCLUSIVE -> {
                             trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
                                     TrafficAction.Result.ROLLED_BACK, nextPush.detail(), now);
                             activeTrafficToken = null;
                             trafficCoordinator.clearActive();
                         }
-                    } else if (nextPush.isEffectiveAppleControl() && activeTrafficToken != null) {
-                        trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
-                                TrafficAction.Result.EFFECTIVE, nextPush.mode().name(), now);
-                        activeTrafficToken = null;
-                        trafficCoordinator.clearActive();
+                        case FAILED, IDLE -> {
+                            trafficController.recordActionOutcome(activeTrafficToken.trafficActionToken(),
+                                    TrafficAction.Result.FAILED, nextPush.detail(), now);
+                            activeTrafficToken = null;
+                            trafficCoordinator.clearActive();
+                        }
+                        case REQUESTED, WAITING_SEND, WAITING_VERIFY, ROLLING_BACK -> { }
                     }
                 }
             }
