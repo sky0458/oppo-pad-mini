@@ -1021,8 +1021,10 @@ public final class RfbClient implements RemoteConnection {
                 listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC",
                         "Local frame snapshot published gen=" + snap.generation()
                                 + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
-                listener.onValidatedFrame(snap.generation(), snap.sequence(),
-                        snap.width(), snap.height(), null, snap.pixels(), true);
+                io.github.externalvnc.common.FrameMetadata meta = io.github.externalvnc.common.FrameMetadata.trusted(
+                        0L, snap.generation(), snap.sequence(), 0L, now,
+                        true, false, false, encodingSwitch.snapshot().switchGeneration());
+                listener.onValidatedFrame(meta, snap.width(), snap.height(), null, snap.pixels(), true);
                 return true;
             } finally {
                 framebuffer.unlock();
@@ -1172,6 +1174,7 @@ public final class RfbClient implements RemoteConnection {
             int[] initialBuffer = framebuffer.pixels();
             int[] lastPixelBuffer = null;
             long dirtyPixels = 0;
+            long framePixelDecodedAtNs = 0L;
             for (int i = 0; i < count; i++) {
                 int x = in.readUnsignedShort(), y = in.readUnsignedShort();
                 int w = in.readUnsignedShort(), h = in.readUnsignedShort();
@@ -1310,7 +1313,8 @@ public final class RfbClient implements RemoteConnection {
                     if (applePush.isOutsideRestrictedRegion(x, y, w, h)) {
                         rectOutsideRegionSincePushSwitch.set(true);
                     }
-                    pipeline.recordValidPixelDecoded(System.nanoTime(), true, encoding == EncodingId.ARD_MVS);
+                    framePixelDecodedAtNs = System.nanoTime();
+                    pipeline.recordValidPixelDecoded(framePixelDecodedAtNs, true, encoding == EncodingId.ARD_MVS);
                     int[] currentPixels = framebuffer.pixels();
                     if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
                     lastPixelBuffer = currentPixels;
@@ -1347,7 +1351,8 @@ public final class RfbClient implements RemoteConnection {
                         + " ard1002=" + ardThousandsRects + " ard1011=" + ardMvsRects + " copy=" + copyRects
                         + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
             boolean snapshotRequested = pendingLocalSnapshot.getAndSet(false);
-            if ((hasPixels || snapshotRequested) && framebuffer.isComplete()) {
+            boolean completeTrusted = !framebuffer.isTainted() && framebuffer.isComplete();
+            if ((hasPixels || snapshotRequested) && completeTrusted) {
                 waitingForSeedSince = 0;
                 if (hasPixels) setRefreshState(FrameRefreshState.CURRENT);
                 if (initialBuffer != currentPixels || snapshotRequested) patches = null;
@@ -1356,8 +1361,15 @@ public final class RfbClient implements RemoteConnection {
                     encodingSwitch.onTargetFramePublished(framebuffer.generation(), seq, now);
                 }
                 pipeline.recordValidatedFramePublished(framebuffer.generation(), seq, true, now);
-                listener.onValidatedFrame(framebuffer.generation(), seq,
-                        width, height, patches, currentPixels);
+                io.github.externalvnc.common.FrameMetadata meta = io.github.externalvnc.common.FrameMetadata.trusted(
+                        0L, framebuffer.generation(), seq,
+                        hasPixels ? framePixelDecodedAtNs : 0L,
+                        now,
+                        true,
+                        false,
+                        hasPixels,
+                        encodingSwitch.snapshot().switchGeneration());
+                listener.onValidatedFrame(meta, width, height, patches, currentPixels, false);
             }
             return new UpdateOutcome(resizeRects > 0, hasPixels);
         } finally {

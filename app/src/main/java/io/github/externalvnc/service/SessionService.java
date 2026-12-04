@@ -90,17 +90,24 @@ public final class SessionService {
         default void onLocalRedrawRequested(boolean rebindOutput) { }
     }
 
-    /** Complete seed or immutable dirty regions from a validated generation. */
+    /** Complete seed or immutable dirty regions from a validated generation, with per-frame metadata. */
     public static final class Frame {
         public final long epoch, generation, sequence;
         public final int width, height;
         public final int[] pixels;
         public final List<FrameRegion> regions;
+        public final long decodedAtNs;
+        public final long publishedAtNs;
+        public final boolean completeBaseline;
+        public final boolean pixelUpdateObserved;
+        public final long encodingObservationGeneration;
         private final long queuedAt;
         private final int storedPixels;
 
         private Frame(long epoch, long generation, long sequence, int width, int height,
-                      int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels) {
+                      int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
+                      long decodedAtNs, long publishedAtNs, boolean completeBaseline,
+                      boolean pixelUpdateObserved, long encodingObservationGeneration) {
             this.epoch = epoch;
             this.generation = generation;
             this.sequence = sequence;
@@ -110,6 +117,11 @@ public final class SessionService {
             this.regions = regions;
             this.queuedAt = queuedAt;
             this.storedPixels = storedPixels;
+            this.decodedAtNs = decodedAtNs;
+            this.publishedAtNs = publishedAtNs;
+            this.completeBaseline = completeBaseline;
+            this.pixelUpdateObserved = pixelUpdateObserved;
+            this.encodingObservationGeneration = encodingObservationGeneration;
         }
     }
 
@@ -1127,10 +1139,11 @@ public final class SessionService {
         current.metrics.applied(durationNs);
         appliedSequence = frame.sequence;
         current.pipeline.recordFrameApplied(frame.generation, frame.sequence, now);
-        if (frame.pixels != null) {
+        boolean isCompleteBaseline = frame.completeBaseline || frame.pixels != null;
+        if (isCompleteBaseline) {
             snapshotCoordinator.markDelivered(frame.epoch, frame.generation);
         }
-        if (frame.pixels != null && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation
+        if (isCompleteBaseline && (sync != FrameSyncState.SYNCED || appliedGeneration != frame.generation
                 || suppressUntrustedDeltas || autoRecoveryExhausted || recoveryInProgress)) {
             appliedGeneration = frame.generation;
             synchronizedAt = lastDraw = now;
@@ -1143,8 +1156,9 @@ public final class SessionService {
                     + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
             notifyTransport(false);
         }
+        long framePixelChangeNs = frame.pixelUpdateObserved ? frame.decodedAtNs : 0L;
         recoveryController.onFrameApplied(frame.epoch, frame.generation, frame.sequence,
-                frame.pixels != null, current.pipeline.snapshot(now).lastActualPixelChangeNs(), now);
+                isCompleteBaseline, framePixelChangeNs, now);
         session.notifyFrameAppliedForEncodingSwitch(frame.generation, frame.sequence);
     }
 
@@ -1391,28 +1405,44 @@ public final class SessionService {
 
         Subscription(Observer observer) { this.observer = observer; }
 
-        synchronized void enqueue(Events origin, long gen, long sequence, int w, int h,
-                                  List<FrameRegion> regions, int[] framebuffer, boolean pixelsOwned) {
+        synchronized void enqueue(Events origin, io.github.externalvnc.common.FrameMetadata meta,
+                                  int w, int h, List<FrameRegion> regions,
+                                  int[] framebuffer, boolean pixelsOwned) {
+            if (meta == null || meta.framebufferTainted()) return;
+            long gen = meta.frameGeneration();
+            long sequence = meta.frameSequence();
             if (output != this || current != origin || gen != origin.generation) return;
             if (generation == gen && sequence <= lastEnqueuedSequence) return;
-            boolean fullFrame = isFullScreenRegions(regions, w, h);
-            if (suppressUntrustedDeltas && !fullFrame) return;
-            int dirty = regions == null ? framebuffer.length
+            boolean fullRegions = isFullScreenRegions(regions, w, h);
+            boolean uiNeedsBaseline = suppressUntrustedDeltas || autoRecoveryExhausted
+                    || sync != FrameSyncState.SYNCED || appliedGeneration != gen;
+            boolean canPromoteTrustedBaseline = uiNeedsBaseline
+                    && meta.framebufferCompleteTrusted()
+                    && framebuffer != null
+                    && w > 0 && h > 0
+                    && framebuffer.length == (long) w * h;
+            if (suppressUntrustedDeltas && !fullRegions && !canPromoteTrustedBaseline) return;
+            int dirty = regions == null ? (framebuffer == null ? 0 : framebuffer.length)
                     : regions.stream().mapToInt(region -> region.argb.length).sum();
-            boolean overloaded = frames.size() >= 4 || storedPixels + dirty > framebuffer.length;
+            int fbLen = framebuffer == null ? dirty : framebuffer.length;
+            boolean overloaded = frames.size() >= 4 || storedPixels + dirty > fbLen;
             long now = clock.getAsLong();
-            if (fullFrame || generation != gen || overloaded) {
+            if (fullRegions || canPromoteTrustedBaseline || generation != gen || overloaded) {
                 if (generation == gen && overloaded && !frames.isEmpty()) origin.metrics.collapsed();
                 frames.clear();
-                FrameRegion only = regions != null && regions.size() == 1 ? regions.get(0) : null;
+                FrameRegion only = fullRegions && regions != null && regions.size() == 1 ? regions.get(0) : null;
                 int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
                         ? only.argb : (pixelsOwned ? framebuffer : framebuffer.clone());
                 frames.add(new Frame(origin.epoch, gen, sequence, w, h, seed, null,
-                        now, seed.length));
+                        now, seed.length,
+                        meta.decodedAtNs(), meta.publishedAtNs(), true,
+                        meta.pixelUpdateObserved(), meta.encodingObservationGeneration()));
                 storedPixels = seed.length;
             } else {
                 frames.add(new Frame(origin.epoch, gen, sequence, w, h, null, regions,
-                        now, dirty));
+                        now, dirty,
+                        meta.decodedAtNs(), meta.publishedAtNs(), false,
+                        meta.pixelUpdateObserved(), meta.encodingObservationGeneration()));
                 storedPixels += dirty;
             }
             generation = gen;
@@ -1544,11 +1574,25 @@ public final class SessionService {
 
         @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
                                                List<FrameRegion> regions, int[] pixels, boolean pixelsOwned) {
+            long now = clock.getAsLong();
+            long pixelChangeNs = pipeline.snapshot(now).lastActualPixelChangeNs();
+            long decodedAt = pixelChangeNs > 0L ? pixelChangeNs : now;
+            boolean fullRegions = isFullScreenRegions(regions, w, h);
+            io.github.externalvnc.common.FrameMetadata meta = new io.github.externalvnc.common.FrameMetadata(
+                    epoch, gen, sequence, decodedAt, now, fullRegions, false, true, 0L);
+            onValidatedFrame(meta, w, h, regions, pixels, pixelsOwned);
+        }
+
+        @Override public void onValidatedFrame(io.github.externalvnc.common.FrameMetadata meta,
+                                               int w, int h, List<FrameRegion> regions,
+                                               int[] pixels, boolean pixelsOwned) {
+            if (meta == null || meta.framebufferTainted()) return;
             validatedFrame = true;
-            pipeline.recordValidatedFramePublished(gen, sequence, true, clock.getAsLong());
+            pipeline.recordValidatedFramePublished(meta.frameGeneration(), meta.frameSequence(),
+                    meta.framebufferCompleteTrusted(), clock.getAsLong());
             Subscription target = output;
             if (current == this && target != null) {
-                target.enqueue(this, gen, sequence, w, h, regions, pixels, pixelsOwned);
+                target.enqueue(this, meta, w, h, regions, pixels, pixelsOwned);
             }
         }
 
