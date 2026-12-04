@@ -89,7 +89,11 @@ def metadata(output, gradle_version, apk):
     expected = os.environ.get("GITHUB_SHA")
     if expected and commit != expected:
         raise ValueError("The checked-out SHA differs from the workflow SHA")
-    java = subprocess.run(["java", "-version"], capture_output=True, text=True, check=True).stderr.splitlines()[0]
+    java_output = subprocess.run(["java", "-version"], capture_output=True, text=True, check=True)
+    version_lines = (java_output.stdout + java_output.stderr).splitlines()
+    java = next((line for line in version_lines if line.startswith(("openjdk version ", "java version "))), None)
+    if java is None:
+        raise ValueError("Could not identify the Java runtime version")
     server = os.environ.get("GITHUB_SERVER_URL")
     repository = os.environ.get("GITHUB_REPOSITORY")
     run = os.environ.get("GITHUB_RUN_ID")
