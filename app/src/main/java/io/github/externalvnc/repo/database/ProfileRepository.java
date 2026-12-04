@@ -107,7 +107,9 @@ public final class ProfileRepository implements ProfileStore {
             connectionMode = value.has("connectionMode")
                     ? ConnectionMode.valueOf(value.getString("connectionMode")) : ConnectionMode.DIRECT;
         } catch (IllegalArgumentException invalid) {
-            throw new JSONException("Invalid connection mode");
+            JSONException error = new JSONException("Invalid connection mode");
+            error.initCause(invalid);
+            throw error;
         }
         return new ConnectionProfile(id, name, host, port, username, mode, connectionMode,
                 value.optLong("createdAt", System.currentTimeMillis()), value.optLong("lastConnectedAt", 0));

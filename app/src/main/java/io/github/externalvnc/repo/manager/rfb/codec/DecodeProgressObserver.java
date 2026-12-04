@@ -12,6 +12,8 @@ public interface DecodeProgressObserver {
 
     default void onPayloadConsumed(long totalConsumedBytes, long nowNs) { }
 
+    default void onPayloadCompleted(long nowNs) { }
+
     default void onDecodeProgress(long totalDecompressedBytes, long totalDecodedUnits, long nowNs) { }
 
     default void onRectangleEnd() { }

@@ -44,13 +44,6 @@ final class OnScreenKeyboardView extends View {
     private static Key m(String label, int sym, float weight) {
         return new Key(label, sym, weight, true);
     }
-    private static Key[] letterRow(String letters) {
-        Key[] keys = new Key[letters.length()];
-        for (int i = 0; i < letters.length(); i++)
-            keys[i] = k(String.valueOf(letters.charAt(i)),
-                    Character.toLowerCase(letters.charAt(i)));
-        return keys;
-    }
 
     private static final Key[][] MAIN = {
             { k("Esc", 0xff1b), k("F1", 0xffbe), k("F2", 0xffbf), k("F3", 0xffc0),

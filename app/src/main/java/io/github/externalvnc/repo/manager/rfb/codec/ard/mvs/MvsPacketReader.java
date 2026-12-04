@@ -89,6 +89,9 @@ public final class MvsPacketReader {
                 progress.onPayloadConsumed(offset, context.nowNanos());
             }
         }
+        if (context != null) {
+            progress.onPayloadCompleted(context.nowNanos());
+        }
 
         int updateType = buffer[0] & 0xff;
         switch (updateType) {

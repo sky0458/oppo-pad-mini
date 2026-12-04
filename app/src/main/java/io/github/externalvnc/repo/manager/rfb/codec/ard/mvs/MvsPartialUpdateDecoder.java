@@ -184,10 +184,10 @@ public final class MvsPartialUpdateDecoder {
             for (DecodeResult.DirtyRect strip : stripScratch) {
                 framebuffer.markValid(strip.x(), strip.y(), strip.width(), strip.height());
             }
-            dirtyRects = List.copyOf(stripScratch);
+            dirtyRects = Collections.unmodifiableList(new ArrayList<>(stripScratch));
         } else {
             markChangedTilesValid(framebuffer, x, y, width, height, tilesX, tilesY);
-            dirtyRects = List.of(new DecodeResult.DirtyRect(minX, minY, maxX - minX, maxY - minY));
+            dirtyRects = Collections.singletonList(new DecodeResult.DirtyRect(minX, minY, maxX - minX, maxY - minY));
         }
 
         return new Outcome(totalTiles, changedTiles, dctTiles, changedPixels, dirtyRects);

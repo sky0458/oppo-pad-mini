@@ -102,14 +102,9 @@ public final class FrameHealthMonitor {
 
         // Waiting for complete valid seed frame (FR-02, UT-06).
         if (!p.framebufferComplete()) {
-            if (obs.remoteProbeActive() && obs.remoteProbeSentNs() > 0L && !largeMessageActive
-                    && p.lastActualPixelChangeNs() <= obs.remoteProbePriorPixelNs()
-                    && expired(nowNs, obs.remoteProbeSentNs(), config.remoteRecoveryWindowNs())) {
-                FrameHealthReason reason = hasRecentNonPixelTraffic(p, obs.remoteProbeSentNs())
-                        ? FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC
-                        : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
-                return new Assessment(FrameHealthState.RECEIVE_STALLED, reason,
-                        false, durationMs(nowNs, obs.remoteProbeSentNs()));
+            if (!largeMessageActive) {
+                Assessment probe = assessRemoteProbe(nowNs, obs);
+                if (probe != null && probe.state() == FrameHealthState.RECEIVE_STALLED) return probe;
             }
             if (!obs.remoteProbeActive() && !largeMessageActive
                     && expired(nowNs, obs.waitingSeedSinceNs(), config.seedWaitSuspectedNs())) {
@@ -151,19 +146,8 @@ public final class FrameHealthMonitor {
         }
 
         // Active remote probe evaluation (FR-03 §5.10, FR-06 §5.20): only real pixel progress confirms recovery.
-        if (obs.remoteProbeActive() && obs.remoteProbeSentNs() > 0L) {
-            if (p.lastActualPixelChangeNs() <= obs.remoteProbePriorPixelNs()) {
-                if (expired(nowNs, obs.remoteProbeSentNs(), config.remoteRecoveryWindowNs())) {
-                    FrameHealthReason reason = hasRecentNonPixelTraffic(p, obs.remoteProbeSentNs())
-                            ? FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC
-                            : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
-                    return new Assessment(FrameHealthState.RECEIVE_STALLED, reason,
-                            false, durationMs(nowNs, obs.remoteProbeSentNs()));
-                }
-                return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.PIXEL_PROGRESS_MISSING,
-                        false, durationMs(nowNs, obs.remoteProbeSentNs()));
-            }
-        }
+        Assessment probe = assessRemoteProbe(nowNs, obs);
+        if (probe != null) return probe;
 
         // Meaningful input unanswered -> SUSPECTED with at most one bounded probe per input burst (UT-02, UT-03, UT-06, UT-07).
         long inputSent = p.lastMeaningfulInputSentNs();
@@ -182,6 +166,20 @@ public final class FrameHealthMonitor {
             return new Assessment(FrameHealthState.CURRENT, FrameHealthReason.NONE, false, 0L);
         }
         return new Assessment(FrameHealthState.IDLE, FrameHealthReason.STATIC_DESKTOP, false, 0L);
+    }
+
+    private Assessment assessRemoteProbe(long nowNs, Observation obs) {
+        FramePipelineProgress.Snapshot p = obs.progress();
+        long sentAt = obs.remoteProbeSentNs();
+        if (!obs.remoteProbeActive() || sentAt <= 0L
+                || p.lastActualPixelChangeNs() > obs.remoteProbePriorPixelNs()) return null;
+        long duration = durationMs(nowNs, sentAt);
+        if (!expired(nowNs, sentAt, config.remoteRecoveryWindowNs())) {
+            return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.PIXEL_PROGRESS_MISSING, false, duration);
+        }
+        FrameHealthReason reason = hasRecentNonPixelTraffic(p, sentAt)
+                ? FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
+        return new Assessment(FrameHealthState.RECEIVE_STALLED, reason, false, duration);
     }
 
     private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p) {

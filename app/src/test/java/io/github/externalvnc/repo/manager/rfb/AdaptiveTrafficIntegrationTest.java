@@ -362,6 +362,7 @@ public class AdaptiveTrafficIntegrationTest {
             assertNotNull(rolledBack);
             assertEquals(1, rolledBack[0]);
             assertEquals(0, rolledBack[1]);
+            waitUntil(() -> !client.applePushStatus().isTransitionInFlight(), 3000);
 
             // IT-04: Experimental REQUEST_PACED sends 0x09 enabled=0 and triggers standard 0x03 incremental
             assertTrue(client.requestAppleRequestPaced(true, 1_000_000L, 30.0));
@@ -373,6 +374,7 @@ public class AdaptiveTrafficIntegrationTest {
             int[] restored = pushUpdates.poll(5, TimeUnit.SECONDS);
             assertNotNull(restored);
             assertEquals(1, restored[0]);
+            waitUntil(() -> !client.applePushStatus().isTransitionInFlight(), 3000);
 
             // IT-05: Experimental region restriction -> server pushes full 16x16 (out of bounds!) -> rollback!
             assertTrue(client.requestAppleRegionSubscription(0, 0, 8, 8, true, 1_000_000L, 30.0));

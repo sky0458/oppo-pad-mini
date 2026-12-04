@@ -5,7 +5,6 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.RectF;
 import android.os.Bundle;
 import android.view.Display;
 import android.view.KeyEvent;
@@ -171,8 +170,7 @@ public final class InputTestPresentation extends Presentation {
                     margin, 165 * unit, paint);
 
             paint.setColor(pointerCaptured ? 0xff185940 : 0xff604923);
-            canvas.drawRoundRect(new RectF(margin, 195 * unit, 600 * unit,
-                    252 * unit), 12 * unit, 12 * unit, paint);
+            canvas.drawRoundRect(margin, 195 * unit, 600 * unit, 252 * unit, 12 * unit, 12 * unit, paint);
             paint.setColor(Color.WHITE);
             paint.setTextSize(medium);
             canvas.drawText(pointerCaptured ? "Pointer capture: ACTIVE" :
@@ -190,8 +188,8 @@ public final class InputTestPresentation extends Presentation {
             float panelX = margin;
             float panelY = 485 * unit;
             paint.setColor(0xff202e41);
-            canvas.drawRoundRect(new RectF(panelX, panelY,
-                    Math.min(w - margin, 1070 * unit), Math.min(h - margin, 930 * unit)),
+            canvas.drawRoundRect(panelX, panelY,
+                    Math.min(w - margin, 1070 * unit), Math.min(h - margin, 930 * unit),
                     16 * unit, 16 * unit, paint);
             paint.setColor(0xffcad6e5);
             paint.setTextSize(medium);

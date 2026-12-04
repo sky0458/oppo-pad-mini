@@ -9,6 +9,7 @@ import io.github.externalvnc.common.FrameHealthState;
 import io.github.externalvnc.common.FrameRecoveryLevel;
 import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameSyncState;
+import io.github.externalvnc.common.OperationIdentity.OperationType;
 import org.junit.Test;
 
 /**
@@ -52,14 +53,52 @@ public class TrafficActionCoordinatorTest {
         assertNotNull(token);
         assertTrue(coord.matchesCurrent(token, 1L, 2L, 3L, 4L));
 
-        // Any single dimension changing invalidates stale callbacks
+        // The transport and remote geometry own encoding verification.
         assertFalse(coord.matchesCurrent(token, 99L, 2L, 3L, 4L));
         assertFalse(coord.matchesCurrent(token, 1L, 99L, 3L, 4L));
         assertFalse(coord.matchesCurrent(token, 1L, 2L, 99L, 4L));
-        assertFalse(coord.matchesCurrent(token, 1L, 2L, 3L, 99L));
+        assertTrue(coord.matchesCurrent(token, 1L, 2L, 3L, 99L));
 
         // Preemption clears active token
         coord.clearActive();
         assertFalse(coord.matchesCurrent(token, 1L, 2L, 3L, 4L));
+    }
+
+    @Test public void applePushSurvivesBothGeometryAndOutputWhileLocalTokensRequireTheirBinding() {
+        var traffic = new TrafficActionCoordinator();
+        var push = traffic.beginAction(1, 2, 3, 4, 5, OperationType.APPLE_PUSH_CHANGE);
+        assertTrue(traffic.matchesCurrent(push, 1, 2, 9, 9));
+        assertFalse(traffic.matchesCurrent(push, 1, 3, 9, 9));
+        var generic = traffic.beginAction(1, 2, 3, 4, 6, false);
+        assertTrue(traffic.matchesCurrent(generic, 1, 2, 3, 4));
+        assertFalse(traffic.matchesCurrent(generic, 1, 2, 3, 5));
+        var unspecified = traffic.beginAction(1, 2, 3, 4, 7, (OperationType) null);
+        assertTrue(traffic.matchesCurrent(unspecified, 1, 2, 3, 4));
+        assertFalse(traffic.matchesCurrent(generic, 1, 2, 3, 4));
+    }
+
+    @Test public void terminalManualRecoveryRestoresAutomaticTrafficEligibility() {
+        assertFalse(TrafficActionCoordinator.shouldPauseAutoTraffic(
+                true, false, false, FrameSyncState.SYNCED, null));
+        for (var phase : new FrameRecoveryStatus.Phase[]{
+                FrameRecoveryStatus.Phase.IDLE, FrameRecoveryStatus.Phase.SUCCEEDED, FrameRecoveryStatus.Phase.CANCELLED}) {
+            assertFalse(TrafficActionCoordinator.shouldPauseAutoTraffic(true, false, false,
+                    FrameSyncState.SYNCED, recovery(FrameHealthState.CURRENT, phase, FrameRecoveryLevel.NONE, true)));
+        }
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(true, false, false, FrameSyncState.SYNCED,
+                recovery(FrameHealthState.CURRENT, FrameRecoveryStatus.Phase.FAILED, FrameRecoveryLevel.NONE, true)));
+        assertFalse(TrafficActionCoordinator.shouldPauseAutoTraffic(true, false, false, FrameSyncState.SYNCED,
+                recovery(FrameHealthState.SUSPECTED, FrameRecoveryStatus.Phase.DETECTED, FrameRecoveryLevel.NONE, false)));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(true, false, false, FrameSyncState.SYNCED,
+                recovery(FrameHealthState.SUSPECTED, FrameRecoveryStatus.Phase.DETECTED,
+                        FrameRecoveryLevel.L3_REMOTE_REFRESH, false)));
+        assertTrue(TrafficActionCoordinator.shouldPauseAutoTraffic(true, false, false, FrameSyncState.SYNCED,
+                recovery(FrameHealthState.SUSPECTED, FrameRecoveryStatus.Phase.DETECTED, FrameRecoveryLevel.NONE, true)));
+    }
+
+    private static FrameRecoveryStatus recovery(FrameHealthState health, FrameRecoveryStatus.Phase phase,
+                                                FrameRecoveryLevel level, boolean manual) {
+        return new FrameRecoveryStatus(health, FrameHealthReason.NONE, phase, level,
+                FrameRecoveryStatus.Result.NONE, FrameRecoveryLevel.NONE, 0, 0, 0L, manual);
     }
 }

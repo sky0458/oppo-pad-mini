@@ -2,7 +2,6 @@ package io.github.externalvnc.repo.manager.rfb.quality;
 
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
-import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingRegistry;
 import io.github.externalvnc.repo.manager.rfb.codec.PixelFormat;
 import java.io.DataOutputStream;
@@ -15,9 +14,6 @@ import java.util.Set;
 
 /** Serializes RFB SetEncodings (message type 2) and builds the initial EncodingCapabilities state. */
 public final class EncodingNegotiator {
-    private static final Set<Integer> VERIFIED_BASELINE = Set.of(
-            EncodingId.ZLIB, EncodingId.COPY_RECT, EncodingId.RAW);
-
     private EncodingNegotiator() { }
 
     public static EncodingCapabilities negotiate(DataOutputStream output, EncodingMode requestedMode,
@@ -33,8 +29,8 @@ public final class EncodingNegotiator {
         for (int encoding : encodings) advertised.add(encoding);
 
         Set<Integer> verified = new LinkedHashSet<>();
-        for (int id : VERIFIED_BASELINE) {
-            if (registry.supports(id)) verified.add(id);
+        for (int id : registry.registeredIds()) {
+            if (EncodingCapabilities.isCompatibilityBaseline(id)) verified.add(id);
         }
         return new EncodingCapabilities(
                 configured, effective, appleServer, pixelFormat.label(),

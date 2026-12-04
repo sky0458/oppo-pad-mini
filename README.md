@@ -124,14 +124,15 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 ## 构建与验证
 
-使用 JDK 17、Gradle 8.9、Android SDK 35，在仓库根目录运行与 CI 相同的命令。
+使用 JDK 17、Gradle 8.9、Android SDK 35，在仓库根目录运行与 CI 相同的命令（含单元测试、ArchUnit 分层守卫、Checkstyle、PMD、SpotBugs、JaCoCo 核心状态机覆盖率门禁及 Android Lint）：
 
 ```sh
-gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+gradle --no-daemon :app:qualityGate :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖流量估算与跨重连累计、多维压力评估、Apple Push 协议控制与回滚、单显示器范围控制、自适应流量控制与恢复仲裁、编码能力分层与 9 态运行时切换、画面冻结检测与 L1–L5 分级恢复状态机、本地安全快照、显式刷新意图超时、主线程心跳、解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、像素格式与 CPIXEL、编码策略与跳级降级、坐标换算、触摸、日志导出脱敏、认证和 IPv6 优先拨号。回环 RFB 服务端验证标准 RFB 节流、Apple 推送实验控制与回滚、多屏 `SetDisplay` 面积缩减与一键恢复、会话中 `SetEncodings` 与有状态 Zlib/ZRLE 连续性、未通告编码拒绝、断线重连累计流量连续性、Apple 推送停滞重订、非像素/Cursor/MVS 量化/All-Skip 防误判、混合编码与 MVS 缓存跨 L1–L3 完整性、慢速大矩形超时顺延、30 分钟静止桌面零误触发、分包 TCP、resize 与 `DisplayInfo2` 同尺寸切屏、解码失败自动降级、250 帧 MVS 压测、输入顺序与断开释放，以及 Mac 账号 / VNC 密码兼容握手。Robolectric 测试覆盖 VPN DNS 和 Socket 绑定、旧配置迁移与默认关闭高级流量项、连接管理、流量估算与高级流量控制 UI、画面链路与 MVS 诊断侧栏、Pad/HDMI 切屏恢复和 Activity 重建。
+开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。自动化测试覆盖 309 项单元测试、回环协议测试与 Robolectric 窗口测试：含流量估算与 64-epoch 跨重连累计隔离、软预算双窗确认与防抖上限、多维纯解码压力评估、Apple Push 协议控制/可比负载判定/回滚与界面诚实状态（`WAITING_SEND`/`WAITING_VERIFY`/`ROLLING_BACK`/`INCONCLUSIVE`/`UNSUPPORTED`/`EFFECTIVE`）、单显示器范围控制、自适应流量控制与恢复仲裁、编码能力分层与有界 9 态运行时切换及延迟历史编码连续解码、六元组异步身份围栏、可信完整帧缓冲局部更新基线恢复、画面冻结检测与 L1–L5 分级恢复、6 组组合故障注入场景、确定性 60 分钟长稳压测与五分辨率（`320×180`–`4740×2160`）解码快照基准、ArchUnit 8 项分层规则、解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、坐标换算、触摸、日志导出脱敏、认证和 IPv6 优先拨号。
 
+- v0.15.1 代码质量与协议稳定性： [缺陷修复报告](docs/v0.15.1-review-fixes.md) · [状态所有权矩阵](docs/v0.15.1-state-ownership.md) · [架构重构报告](docs/v0.15.1-architecture-refactoring.md) · [质量门禁报告](docs/v0.15.1-quality-gates.md) · [回归测试矩阵](docs/v0.15.1-regression-tests.md) · [性能与长稳基准](docs/v0.15.1-benchmark.md) · [综合验证报告](docs/v0.15.1-validation.md) · [实机验收指南](docs/v0.15.1-device-acceptance.md)
 - v0.15.0 自适应流量控制： [架构设计](docs/v0.15.0-traffic-control-design.md) · [Apple Push 协议调研](docs/v0.15.0-apple-push-research.md) · [运行时编码切换设计](docs/v0.15.0-encoding-switch-design.md) · [流量估算口径](docs/v0.15.0-traffic-estimation.md) · [性能基准报告](docs/v0.15.0-benchmark.md) · [自动化验证报告](docs/v0.15.0-validation.md) · [实机验收指南](docs/v0.15.0-device-acceptance.md)
 - v0.14.1 画面冻结检测与自动恢复： [故障模型与基线审计](docs/v0.14.1-freeze-failure-model.md) · [架构设计](docs/v0.14.1-frame-recovery-design.md) · [自动化验证报告](docs/v0.14.1-validation.md) · [实机验收指南](docs/v0.14.1-device-acceptance.md)
 - v0.14.0 MVS 架构、协议与基准： [MVS 架构设计](docs/v0.14.0-mvs-design.md) · [MVS 协议规范与握手差异分析](docs/v0.14.0-mvs-protocol.md) · [MVS 基准报告](docs/v0.14.0-benchmark.md) · [v0.14.0 验证报告](docs/v0.14.0-validation.md) · [v0.12.0–v0.14.0 实机验收指南](docs/v0.14.0-device-acceptance.md)

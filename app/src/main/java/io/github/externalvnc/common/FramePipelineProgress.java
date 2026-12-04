@@ -146,6 +146,11 @@ public final class FramePipelineProgress {
         this.clock = clock == null ? System::nanoTime : clock;
     }
 
+    /** Returns the current monotonic timestamp on this pipeline's clock. */
+    public long nowNs() {
+        return clock.getAsLong();
+    }
+
     public long epoch() { return epoch; }
 
     public synchronized void setServerPush(boolean push) {

@@ -1,7 +1,7 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main]
+    branches: [main, fix/traffic-stability-v0.15.1]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -32,7 +32,69 @@ jobs:
           echo "Using $SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
-      - run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Run quality gates and assemble debug APK
+        id: quality
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon --continue --console=plain :app:qualityGate :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"
+      - name: Publish quality summary
+        if: always()
+        run: |
+          python3 scripts/verify-quality-reports.py workflow-summary \
+            "$RUNNER_TEMP/quality-gate.log" app/build "$GITHUB_STEP_SUMMARY"
+      - name: Record build metadata
+        if: always()
+        shell: bash
+        run: |
+          metadata=app/build/outputs/apk/debug/output-metadata.json
+          if [[ -f "$metadata" ]]; then
+            version=$(gradle --version | awk '/^Gradle / {print $2}')
+            test -n "$version"
+            python3 scripts/verify-quality-reports.py metadata \
+              app/build/reports/quality/build-metadata.json "$version" "$metadata"
+          fi
+      - name: Verify required reports
+        if: steps.quality.outcome == 'success'
+        shell: bash
+        run: |
+          paths=(
+            app/build/test-results/testDebugUnitTest/TEST-io.github.externalvnc.ArchitectureRulesTest.xml
+            app/build/reports/tests/testDebugUnitTest/index.html
+            app/build/reports/jacoco/jacocoTestDebugUnitTestReport/html/index.html
+            app/build/reports/jacoco/jacocoTestDebugUnitTestReport/jacocoTestDebugUnitTestReport.xml
+            app/build/reports/checkstyle/main.{html,xml}
+            app/build/reports/pmd/main.{html,xml}
+            app/build/reports/pmd/complexityMain.{html,xml}
+            app/build/reports/spotbugs/debug.{html,xml}
+            app/build/reports/lint-results-debug.{html,xml}
+            app/build/reports/quality/core-coverage-summary.md
+            app/build/reports/quality/build-metadata.json
+            app/build/outputs/apk/debug/output-metadata.json
+          )
+          for report in "${paths[@]}"; do
+            if [[ ! -s "$report" ]]; then
+              echo "::error file=$report::Required report is missing or empty"
+              exit 1
+            fi
+          done
+      - name: Upload quality and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-vnc-quality-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testDebugUnitTest/TEST-*.xml
+            app/build/reports/jacoco/jacocoTestDebugUnitTestReport
+            app/build/reports/checkstyle
+            app/build/reports/pmd
+            app/build/reports/spotbugs
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+            app/build/reports/quality
+            app/build/outputs/apk/debug/output-metadata.json
+          if-no-files-found: warn
       - name: Upload development APK
         uses: actions/upload-artifact@v4
         with:

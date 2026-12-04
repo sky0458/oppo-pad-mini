@@ -38,6 +38,30 @@ public final class TrafficControlMode {
         UNSUPPORTED
     }
 
+    /** Truthful UI and protocol lifecycle phase for experimental Apple Push transitions (FR-06). */
+    public enum VerificationPhase {
+        IDLE,
+        REQUESTED,
+        WAITING_SEND,
+        WAITING_VERIFY,
+        EFFECTIVE,
+        ROLLING_BACK,
+        INCONCLUSIVE,
+        UNSUPPORTED,
+        FAILED
+    }
+
+    /** Distinguishes code/CI verification from live session observation and real-device acceptance. */
+    public enum CapabilityVerificationLevel {
+        UNKNOWN,
+        IMPLEMENTED,
+        AUTOMATION_VERIFIED,
+        SESSION_OBSERVED,
+        DEVICE_VERIFIED,
+        UNSUPPORTED,
+        FAILED
+    }
+
     /** Immutable snapshot of Apple Push / RFB pacing state for UI, logging, and controllers. */
     public record ApplePushStatus(
             PushMode mode,
@@ -50,34 +74,58 @@ public final class TrafficControlMode {
             Set<ApplePushCapability> capabilities,
             boolean verifying,
             boolean rolledBack,
-            String detail) {
+            String detail,
+            VerificationPhase phase) {
+
+        public ApplePushStatus(PushMode mode, boolean regionRestricted, int intervalMs,
+                               int regionX, int regionY, int regionWidth, int regionHeight,
+                               Set<ApplePushCapability> capabilities, boolean verifying,
+                               boolean rolledBack, String detail) {
+            this(mode, regionRestricted, intervalMs, regionX, regionY, regionWidth, regionHeight,
+                    capabilities, verifying, rolledBack, detail,
+                    verifying ? VerificationPhase.WAITING_VERIFY
+                            : rolledBack ? VerificationPhase.UNSUPPORTED
+                            : (mode == PushMode.THROTTLED_PUSH || mode == PushMode.REQUEST_PACED
+                            || regionRestricted) ? VerificationPhase.EFFECTIVE
+                            : VerificationPhase.IDLE);
+        }
 
         public ApplePushStatus {
             mode = mode == null ? PushMode.STANDARD_RFB : mode;
-            capabilities = capabilities == null || capabilities.isEmpty()
-                    ? Collections.emptySet()
-                    : Collections.unmodifiableSet(EnumSet.copyOf(capabilities));
+            EnumSet<ApplePushCapability> snapshot = EnumSet.noneOf(ApplePushCapability.class);
+            if (capabilities != null) snapshot.addAll(capabilities);
+            capabilities = Collections.unmodifiableSet(snapshot);
             detail = detail == null ? "" : detail;
+            phase = phase == null ? VerificationPhase.IDLE : phase;
         }
 
         public static ApplePushStatus standardRfb() {
             return new ApplePushStatus(PushMode.STANDARD_RFB, false, 0, 0, 0, 0, 0,
-                    Collections.emptySet(), false, false, "");
+                    Collections.emptySet(), false, false, "", VerificationPhase.IDLE);
         }
 
         public static ApplePushStatus defaultPush(int width, int height) {
             return new ApplePushStatus(PushMode.DEFAULT_PUSH, false, 0, 0, 0,
                     Math.max(0, width), Math.max(0, height),
-                    EnumSet.of(ApplePushCapability.DEFAULT_PUSH_ONLY), false, false, "");
+                    EnumSet.of(ApplePushCapability.DEFAULT_PUSH_ONLY), false, false, "",
+                    VerificationPhase.IDLE);
         }
 
         public boolean isApplePush() {
             return mode != PushMode.STANDARD_RFB;
         }
 
+        public boolean isTransitionInFlight() {
+            return verifying
+                    || phase == VerificationPhase.REQUESTED
+                    || phase == VerificationPhase.WAITING_SEND
+                    || phase == VerificationPhase.WAITING_VERIFY
+                    || phase == VerificationPhase.ROLLING_BACK;
+        }
+
         /** True only when a non-default Apple control mode is currently verified and active. */
         public boolean isEffectiveAppleControl() {
-            if (verifying || rolledBack) return false;
+            if (isTransitionInFlight() || rolledBack || phase != VerificationPhase.EFFECTIVE) return false;
             return (mode == PushMode.THROTTLED_PUSH
                     && capabilities.contains(ApplePushCapability.INTERVAL_CONTROL_VERIFIED))
                     || (mode == PushMode.REQUEST_PACED

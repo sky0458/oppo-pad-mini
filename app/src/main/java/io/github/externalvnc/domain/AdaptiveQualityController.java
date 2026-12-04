@@ -16,7 +16,7 @@ public final class AdaptiveQualityController {
     private static final long SECOND = 1_000_000_000L;
     private static final int[] RATES = FrameRate.values();
     private final QualitySettings policy;
-    private int fps, warmup, stressed, stable, highInput, collapses, probeFrom, probeFps;
+    private int fps, warmup, stressed, stable, highInput, collapses, probeFrom, probeFps, externalCapFps;
     private long changedAt, downAt, blockedUntil;
     private boolean adjusted, downshifted;
 
@@ -24,6 +24,42 @@ public final class AdaptiveQualityController {
         this.policy = policy;
         fps = policy.fixedFps() > 0 ? policy.fixedFps()
                 : Math.max(policy.mode().minimumFps, Math.min(FrameRate.normalize(startFps), policy.cap()));
+    }
+
+    /**
+     * Applies an external ceiling (e.g., soft traffic budget FPS cap) and synchronizes the internal
+     * target FPS so the next evaluation does not snap back up or probe past the budget ceiling.
+     */
+    public void applyExternalFpsCap(int newFps, int capFps, long now) {
+        if (policy.fixedFps() != 0) return;
+        externalCapFps = capFps > 0 ? Math.max(policy.mode().minimumFps, Math.min(FrameRate.normalize(capFps), policy.cap())) : 0;
+        if (newFps > 0) {
+            fps = Math.max(policy.mode().minimumFps, Math.min(FrameRate.normalize(newFps), effectiveCap()));
+            probeFrom = 0;
+            stable = 0;
+            stressed = 0;
+            downAt = changedAt = now;
+            adjusted = downshifted = true;
+        }
+    }
+
+    /** Updates or clears the external FPS cap without forcing an immediate FPS change. */
+    public void updateExternalFpsCap(int capFps) {
+        if (policy.fixedFps() != 0) return;
+        externalCapFps = capFps > 0 ? Math.max(policy.mode().minimumFps, Math.min(FrameRate.normalize(capFps), policy.cap())) : 0;
+    }
+
+    /** Clears any active external soft-budget FPS cap. */
+    public void clearExternalFpsCap() {
+        externalCapFps = 0;
+    }
+
+    public int effectiveCap() {
+        return externalCapFps > 0 ? Math.min(policy.cap(), externalCapFps) : policy.cap();
+    }
+
+    public int currentFps() {
+        return fps;
     }
 
     public Decision evaluate(Sample sample, TransportProgress progress, long now) {
@@ -70,18 +106,22 @@ public final class AdaptiveQualityController {
                 && sample.applyP90Ms() >= 0 && sample.applyP90Ms() <= .7 * period
                 && sample.renderDepth() <= 1 && !queuedInput;
         stable = stableEnough ? stable + 1 : 0;
+        int cap = effectiveCap();
         if (stable >= 5) {
             probeFrom = 0;
-            if (fps < policy.cap() && cooled(now) && (!downshifted || now - downAt >= 15 * SECOND)) {
-                int higher = RATES[Arrays.binarySearch(RATES, fps) + 1];
-                if (higher != probeFps || now >= blockedUntil) {
-                    probeFrom = fps;
-                    probeFps = higher;
-                    fps = higher;
-                    stable = 0;
-                    changedAt = now;
-                    adjusted = true;
-                    return result(Stage.RECOVERING, Reason.RECOVERY_PROBE);
+            if (fps < cap && cooled(now) && (!downshifted || now - downAt >= 15 * SECOND)) {
+                int idx = Arrays.binarySearch(RATES, fps);
+                if (idx >= 0 && idx + 1 < RATES.length) {
+                    int higher = RATES[idx + 1];
+                    if (higher <= cap && (higher != probeFps || now >= blockedUntil)) {
+                        probeFrom = fps;
+                        probeFps = higher;
+                        fps = higher;
+                        stable = 0;
+                        changedAt = now;
+                        adjusted = true;
+                        return result(Stage.RECOVERING, Reason.RECOVERY_PROBE);
+                    }
                 }
             }
         }

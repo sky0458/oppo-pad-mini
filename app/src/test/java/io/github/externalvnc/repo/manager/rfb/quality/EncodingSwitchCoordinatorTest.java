@@ -47,60 +47,68 @@ public class EncodingSwitchCoordinatorTest {
         assertNull(coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ARD_MVS_PREFERRED,
                 COMPAT_LIST, MVS_LIST, true, true, 2L));
 
-        // Safe boundary -> FLUSHED -> VERIFYING
-        var flushPlan = coord.takeReadyForBoundaryFlush();
+        // Safe boundary -> QUEUED -> SENDING -> WAITING_TARGET_PIXELS
+        var flushPlan = coord.takeReadyForBoundaryFlush(10 * SEC);
         assertNotNull(flushPlan);
-        assertEquals(State.FLUSHED, coord.snapshot().state());
+        assertEquals(State.QUEUED, coord.snapshot().state());
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
+        assertEquals(State.SENDING, coord.snapshot().state());
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
-        assertEquals(State.VERIFYING, coord.snapshot().state());
+        assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
     }
 
     @Test public void ut30_neverConfirmsOnFlushOrMvsQuantizationAloneRequiresTargetPixelsAndUiApply() {
         EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
         var plan = coord.requestSwitch(EncodingMode.ZRLE_PREFERRED, EncodingMode.ARD_MVS_PREFERRED,
-                ZRLE_LIST, MVS_LIST, true, true, 10L);
+                ZRLE_LIST, MVS_LIST, true, true, 10L, 10 * SEC);
         assertNotNull(plan);
-        assertNotNull(coord.takeReadyForBoundaryFlush());
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         // 1. Flush alone + UI apply -> NOT effective
-        assertFalse(coord.onFrameApplied());
-        assertEquals(State.VERIFYING, coord.snapshot().state());
+        assertFalse(coord.onFrameApplied(1L, 1L));
+        assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
 
         // 2. MVS QuantizationUpdate (STATE_UPDATE, updatesPixels=false) -> NEVER confirms!
         coord.onDecodedRectangle(EncodingId.ARD_MVS, false);
-        assertFalse(coord.onFrameApplied());
+        assertFalse(coord.onFrameApplied(1L, 1L));
         assertFalse(coord.snapshot().targetObserved());
 
         // 3. Old encoding pixels (ZRLE) during transition -> NOT effective!
         coord.onDecodedRectangle(EncodingId.ZRLE, true);
-        assertFalse(coord.onFrameApplied());
-        assertEquals(State.VERIFYING, coord.snapshot().state());
+        assertFalse(coord.onFrameApplied(1L, 1L));
+        assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
 
         // 4. Genuine target encoding pixels (ARD_MVS, updatesPixels=true) + UI apply -> EFFECTIVE!
         coord.onDecodedRectangle(EncodingId.ARD_MVS, true);
         assertTrue(coord.snapshot().targetObserved());
-        assertTrue(coord.onFrameApplied());
+        assertTrue(coord.onTargetFramePublished(1L, 1L, 11 * SEC));
+        assertTrue(coord.onFrameApplied(1L, 1L));
         assertEquals(State.EFFECTIVE, coord.snapshot().state());
     }
 
     @Test public void ut31_serverIgnoringSetEncodingsRollsBackAndMarksUnsupportedWithoutDisconnect() {
         EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator(5 * SEC);
         var plan = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
-                COMPAT_LIST, ZRLE_LIST, false, true, 20L);
+                COMPAT_LIST, ZRLE_LIST, false, true, 20L, 10 * SEC);
         assertNotNull(plan);
-        assertNotNull(coord.takeReadyForBoundaryFlush());
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         // Server keeps sending Zlib (old encoding) and ignores SetEncodings
         coord.onDecodedRectangle(EncodingId.ZLIB, true);
         assertEquals(TimeoutOutcome.NONE, coord.checkTimeout(13 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_SERVER_IGNORED, coord.checkTimeout(16 * SEC));
-        assertEquals(State.ROLLING_BACK, coord.snapshot().state());
+        assertEquals(State.ROLLBACK_REQUESTED, coord.snapshot().state());
         assertTrue(coord.isServerUnsupported());
 
-        coord.completeRollback("server_ignored_set_encodings");
-        assertEquals(State.FAILED, coord.snapshot().state());
+        assertNotNull(coord.takeRollbackForBoundaryFlush(16 * SEC));
+        assertTrue(coord.beginRollbackSend(plan.switchGeneration(), 16 * SEC));
+        assertTrue(coord.markRollbackFlushed(plan.switchGeneration(), 16 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, coord.checkTimeout(26 * SEC));
+        assertEquals(State.ROLLBACK_UNCONFIRMED, coord.snapshot().state());
 
         // Further mid-session switches on this transport are refused -> safe fallback to reconnect
         assertNull(coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
@@ -114,10 +122,13 @@ public class EncodingSwitchCoordinatorTest {
                 ZRLE_LIST, Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
                 0, EncodingCapabilities.FallbackReason.NONE);
 
-        // Switching ZRLE_PREFERRED -> COMPATIBLE: ZRLE (16) moves into bounded transitionAllowed
-        EncodingCapabilities pending = initial.withRuntimeSwitchPending(EncodingMode.COMPATIBLE, COMPAT_LIST);
+        // Switching ZRLE_PREFERRED -> COMPATIBLE: ZRLE (16) moves into bounded transitionAllowed & historicallyAdvertised
+        EncodingCapabilities pending = initial.withRuntimeSwitchFlushed(EncodingMode.COMPATIBLE, COMPAT_LIST);
         assertEquals(ZRLE_LIST, pending.initialAdvertised());
         assertEquals(COMPAT_LIST, pending.advertised());
+        assertEquals("effectiveMode must stay prior until verified commit",
+                EncodingMode.ZRLE_PREFERRED, pending.effectiveMode());
+        assertEquals(EncodingMode.COMPATIBLE, pending.pendingTargetMode());
         assertTrue("In-flight old ZRLE packet must still be allowed during transition",
                 pending.isAllowedEncoding(EncodingId.ZRLE));
         assertTrue(pending.isAllowedEncoding(EncodingId.ZLIB));
@@ -127,11 +138,22 @@ public class EncodingSwitchCoordinatorTest {
         assertFalse("Unadvertised ARD_MVS must remain strictly rejected!",
                 pending.isAllowedEncoding(EncodingId.ARD_MVS));
 
-        // Once committed, transitionAllowed closes cleanly -> old ZRLE is no longer allowed
+        // Once committed, transitionAllowed closes cleanly, effectiveMode promotes to COMPATIBLE,
+        // and historically advertised ZRLE remains decodable for delayed in-flight server packets (FR-02)!
         EncodingCapabilities committed = pending.withRuntimeSwitchCommitted(EncodingId.ZLIB);
         assertTrue(committed.transitionAllowed().isEmpty());
-        assertFalse(committed.isAllowedEncoding(EncodingId.ZRLE));
+        assertEquals(EncodingMode.COMPATIBLE, committed.effectiveMode());
+        assertTrue("RT-04: Delayed historical ZRLE must still decode cleanly",
+                committed.isAllowedEncoding(EncodingId.ZRLE));
+        assertFalse("RT-05: Unadvertised ARD_MVS must remain strictly rejected after commit",
+                committed.isAllowedEncoding(EncodingId.ARD_MVS));
         assertTrue(committed.verified().contains(EncodingId.ZLIB));
+
+        // Marking ZRLE failed immediately revokes it from allowed encodings
+        EncodingCapabilities failedZrle = committed.withVerificationLevel(
+                EncodingId.ZRLE, EncodingCapabilities.VerificationLevel.FAILED);
+        assertFalse("Failed historical encoding must be immediately rejected",
+                failedZrle.isAllowedEncoding(EncodingId.ZRLE));
     }
 
     @Test public void ut33_cancelPreemptsCleanlyWithoutTouchingStatefulDecoders() {
@@ -140,7 +162,6 @@ public class EncodingSwitchCoordinatorTest {
                 COMPAT_LIST, ZRLE_LIST, false, true, 30L);
         assertNotNull(plan);
         assertNotNull(coord.takeReadyForBoundaryFlush());
-        assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         var cancelled = coord.cancel("FRAME_RECOVERY_PREEMPT");
         assertNotNull(cancelled);

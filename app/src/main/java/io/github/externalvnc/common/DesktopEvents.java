@@ -29,8 +29,23 @@ public interface DesktopEvents {
                                   List<FrameRegion> regions, int[] currentPixels, boolean pixelsOwned) {
         onValidatedFrame(generation, sequence, width, height, regions, currentPixels);
     }
+    /**
+     * Delivers a validated frame with explicit trustworthiness, completion, and per-frame decode
+     * metadata so trusted complete framebuffers promote immediately to UI baselines while tainted
+     * or incomplete framebuffers are strictly rejected (FR-04, FR-05).
+     */
+    default void onValidatedFrame(FrameMetadata metadata, int width, int height,
+                                  List<FrameRegion> regions, int[] currentPixels, boolean pixelsOwned) {
+        if (metadata == null || metadata.framebufferTainted()) return;
+        onValidatedFrame(metadata.frameGeneration(), metadata.frameSequence(),
+                width, height, regions, currentPixels, pixelsOwned);
+    }
     default void onNegotiated(AuthMode mode, boolean fastColor, boolean serverPush) { }
     default void onEncodingCapabilities(EncodingCapabilities capabilities) { }
+    default void onEncodingCapabilities(long revision, EncodingCapabilities capabilities) {
+        onEncodingCapabilities(capabilities);
+    }
+    default void onEncodingSwitchEvent(EncodingSwitchEvent event) { }
     default void onEncodingSwitchState(long switchToken, long switchGeneration, String state,
                                        boolean effective, boolean serverIgnored, String reason) { }
     default void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) { }
@@ -48,8 +63,17 @@ public interface DesktopEvents {
     default void onInputBacklog() { }
     default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
+    default OperationIdentity.SessionIdentity sessionIdentity() { return null; }
+    default void onRecoveryRefreshEvent(RecoveryRefreshEvent event) { }
     default void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) { }
+    default void onRecoveryRefreshSent(long frameGeneration, RefreshReason reason, long flushedAtNs,
+                                       boolean appleResubscribed) {
+        onRecoveryRefreshSent(reason, flushedAtNs, appleResubscribed);
+    }
     default void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) { }
+    default void onRecoveryRefreshTimedOut(long frameGeneration, RefreshReason reason, long flushedAtNs) {
+        onRecoveryRefreshTimedOut(reason, flushedAtNs);
+    }
     void onError(BusinessException error);
     void onDisconnected();
     void onDiagnostic(LogLevel level, String message);

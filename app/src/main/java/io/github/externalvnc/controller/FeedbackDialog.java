@@ -52,6 +52,7 @@ final class FeedbackDialog {
                             String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
                             export.accept("oppo-pad-mini-vnc-" + timestamp + ".log");
                         }
+                        default -> { }
                     }
                 }).setNegativeButton(R.string.feedback_close, null).show();
     }

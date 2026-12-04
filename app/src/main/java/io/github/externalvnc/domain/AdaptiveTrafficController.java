@@ -19,23 +19,39 @@ import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.TrafficPressure;
 import io.github.externalvnc.common.TransportProgress;
 
+import io.github.externalvnc.common.FrameRate;
+import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+
 /**
- * Single unified runtime traffic and FPS decision engine (FR-08, FR-09).
+ * Single unified runtime traffic and FPS decision engine (FR-01, FR-08, FR-09).
  *
  * <p>Delegates baseline FPS stepping to {@link AdaptiveQualityController} so when all v0.15.0
  * advanced toggles are OFF ({@link TrafficControlPreferences#defaults()}), runtime behavior is 100%
- * identical to v0.14.1 (NFR-03). Adds multi-dimensional pressure diagnosis, soft traffic budget
- * guidance, experimental Apple Push control, server single-display narrowing, and runtime encoding
- * switching under a single cooldown and control-transient budget.
+ * identical to v0.14.1 (NFR-03). Adds multi-dimensional pressure diagnosis, 2-window confirmed soft
+ * traffic budget guidance with anti-oscillation {@code softBudgetFpsCap}, experimental Apple Push
+ * control, server single-display narrowing, and runtime encoding switching under a single cooldown
+ * and control-transient budget.
  */
 public final class AdaptiveTrafficController {
+    /** Consecutive valid traffic windows over budget required before triggering soft-budget control. */
+    public static final int SOFT_BUDGET_CONFIRM_WINDOWS = 2;
+    /** Hysteresis ratio (<= 85% of budget) required before lifting a soft-budget FPS cap. */
+    public static final double SOFT_BUDGET_RELEASE_HYSTERESIS = 0.85;
+    /** Minimum consecutive under-budget windows required before lifting a soft-budget FPS cap. */
+    public static final int SOFT_BUDGET_RELEASE_MIN_WINDOWS = 5;
+    /** Minimum sustained under-budget duration (40s) before lifting a soft-budget FPS cap. */
+    public static final long SOFT_BUDGET_RELEASE_MIN_NS = TimeUnit.SECONDS.toNanos(40);
+
+    private static final int[] RATES = FrameRate.values();
+
     public record Evaluation(
             AdaptiveQualityController.Decision fpsDecision,
             TrafficAction additionalAction,
             TrafficControlStatus status) { }
 
-    private final QualitySettings qualitySettings;
-    private final AdaptiveQualityController fpsController;
+    private QualitySettings qualitySettings;
+    private AdaptiveQualityController fpsController;
     private final TrafficPressureEvaluator pressureEvaluator;
     private final TrafficAdjustmentBudget budget;
     private final AdaptiveTrafficPolicy policy;
@@ -49,6 +65,10 @@ public final class AdaptiveTrafficController {
     private boolean softBudgetUnreachable;
     private boolean serverLimitsFurtherOptimization;
     private boolean verifyingAction;
+    private int consecutiveOverBudgetWindows;
+    private int consecutiveUnderBudgetWindows;
+    private long underBudgetSinceNs;
+    private int softBudgetFpsCap;
 
     public AdaptiveTrafficController(QualitySettings qualitySettings,
                                      int startFps,
@@ -72,10 +92,34 @@ public final class AdaptiveTrafficController {
     }
 
     public synchronized void updatePreferences(TrafficControlPreferences next) {
+        TrafficControlPreferences prev = preferences;
         preferences = next == null ? TrafficControlPreferences.defaults() : next;
-        if (!preferences.hasSoftBudget()) {
+        boolean budgetDisabled = !preferences.hasSoftBudget();
+        boolean budgetRaised = prev != null && prev.hasSoftBudget()
+                && preferences.hasSoftBudget()
+                && preferences.softBudgetMbPerMin() > prev.softBudgetMbPerMin();
+        if (budgetDisabled || budgetRaised) {
             softBudgetUnreachable = false;
+            clearSoftBudgetCap();
         }
+    }
+
+    public synchronized void reconfigureQuality(QualitySettings quality, int targetFps) {
+        qualitySettings = quality;
+        fpsController = new AdaptiveQualityController(quality, targetFps);
+        if (!verifyingAction) state = State.WARMING_UP;
+    }
+
+    private void clearSoftBudgetCap() {
+        softBudgetFpsCap = 0;
+        consecutiveOverBudgetWindows = 0;
+        consecutiveUnderBudgetWindows = 0;
+        underBudgetSinceNs = 0L;
+        fpsController.clearExternalFpsCap();
+    }
+
+    public synchronized int softBudgetFpsCap() {
+        return softBudgetFpsCap;
     }
 
     public synchronized TrafficControlPreferences preferences() {
@@ -84,10 +128,21 @@ public final class AdaptiveTrafficController {
 
     public synchronized void beginControlTransient(long nowNs) {
         budget.beginControlTransient(nowNs);
+        consecutiveOverBudgetWindows = 0;
     }
 
     public synchronized void beginControlTransient(long nowNs, long durationNs) {
         budget.beginControlTransient(nowNs, durationNs);
+        consecutiveOverBudgetWindows = 0;
+    }
+
+    public synchronized void beginSyncAwareControlTransient(long nowNs) {
+        budget.beginSyncAwareControlTransient(nowNs);
+        consecutiveOverBudgetWindows = 0;
+    }
+
+    public synchronized void onTransientFrameSynced(long nowNs) {
+        budget.onTransientFrameSynced(nowNs);
     }
 
     public synchronized void recordActionOutcome(long token, Result result, String detail, long nowNs) {
@@ -114,6 +169,7 @@ public final class AdaptiveTrafficController {
             lastAction = lastAction.withResult(Result.CANCELLED, reason, nowNs);
         }
         verifyingAction = false;
+        consecutiveOverBudgetWindows = 0;
         state = State.PAUSED_BY_RECOVERY;
     }
 
@@ -140,6 +196,7 @@ public final class AdaptiveTrafficController {
                 pipeline, currentTargetFps, nowNs);
 
         if (pausedByRecovery) {
+            consecutiveOverBudgetWindows = 0;
             state = State.PAUSED_BY_RECOVERY;
             AdaptiveQualityController.Decision hold = new AdaptiveQualityController.Decision(
                     currentTargetFps, AdaptiveQualityController.Stage.UNKNOWN,
@@ -147,14 +204,28 @@ public final class AdaptiveTrafficController {
             return new Evaluation(hold, TrafficAction.none(), snapshot(true));
         }
 
-        // Control-transient exclusion window: do NOT trigger downgrades on self-induced full frames (UT-34).
+        // Control-transient exclusion window: do NOT trigger downgrades on self-induced full frames (UT-34, RT-26).
         if (budget.isInControlTransient(nowNs)) {
+            consecutiveOverBudgetWindows = 0;
             AdaptiveQualityController.Decision hold = new AdaptiveQualityController.Decision(
                     currentTargetFps, AdaptiveQualityController.Stage.STABLE,
                     AdaptiveQualityController.Reason.NONE);
             state = verifyingAction ? State.VERIFYING : State.COOLDOWN;
             return new Evaluation(hold, TrafficAction.none(), snapshot(false));
         }
+
+        // Single-variable arbitration (FR-09 / BUG-09 / RT-23): check active protocol verification
+        // BEFORE baseline FPS stepping so FPS never steps mid-verification!
+        if (verifyingAction || lastApplePush.isTransitionInFlight() || lastDisplayScope.verifying()) {
+            state = State.VERIFYING;
+            AdaptiveQualityController.Decision hold = new AdaptiveQualityController.Decision(
+                    currentTargetFps, AdaptiveQualityController.Stage.STABLE,
+                    AdaptiveQualityController.Reason.NONE);
+            return new Evaluation(hold, TrafficAction.none(), snapshot(false));
+        }
+
+        updateSoftBudgetWindowTracking(traffic, nowNs);
+        boolean softBudgetConfirmed = consecutiveOverBudgetWindows >= SOFT_BUDGET_CONFIRM_WINDOWS;
 
         // 1. Baseline FPS stepping delegated to AdaptiveQualityController (preserves NFR-03 100%).
         AdaptiveQualityController.Decision fpsDecision = fpsController.evaluate(sample, transportProgress, nowNs);
@@ -176,30 +247,24 @@ public final class AdaptiveTrafficController {
                     null,
                     nowNs);
             serverLimitsFurtherOptimization = appleDefaultNoRealPushDrop;
-            // Notice: do NOT consume normalCooldown for pure baseline FPS unless an extension runs,
-            // OR keep single-variable rule: never also trigger push/display/encoding in the same window!
             state = State.ADJUSTING;
             return new Evaluation(fpsDecision, TrafficAction.none(), snapshot(false));
         }
 
-        // While verifying an experimental push / display / encoding action, hold new adjustments.
-        if (verifyingAction || lastApplePush.verifying() || lastDisplayScope.verifying()) {
-            state = State.VERIFYING;
-            return new Evaluation(fpsDecision, TrafficAction.none(), snapshot(false));
-        }
-
-        // 2. Evaluate additional v0.15.0 traffic control levers (soft budget, push, single-display, encoding).
+        // 2. Evaluate additional traffic control levers (soft budget, push, single-display, encoding).
         AdaptiveTrafficPolicy.Plan plan = policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
                 qualitySettings,
                 preferences,
                 lastPressure,
                 traffic,
+                softBudgetConfirmed,
                 lastApplePush,
                 appleIntervalRejected,
                 appleRequestPacedRejected,
                 lastDisplayScope,
                 candidateSingleDisplayId,
                 encodingCapabilities,
+                encodingStats,
                 currentEncodingMode,
                 currentTargetFps,
                 budget.canAdjustNormal(nowNs),
@@ -213,21 +278,27 @@ public final class AdaptiveTrafficController {
         TrafficAction action = plan.action();
         if (action.isActionable()) {
             long token = budget.nextToken();
-            action = new TrafficAction(token, action.kind(), action.result(), action.detail(),
-                    action.fromFps(), action.toFps(), action.displayId(), action.targetEncoding(), nowNs);
+            action = action.withToken(token, nowNs);
             lastAction = action;
             if (action.kind() == Kind.SWITCH_ENCODING) {
                 budget.recordEncodingAction(nowNs);
-                budget.beginControlTransient(nowNs);
+                budget.beginSyncAwareControlTransient(nowNs);
                 verifyingAction = true;
                 state = State.VERIFYING;
             } else if (action.kind() == Kind.SWITCH_DISPLAY_SCOPE || action.kind() == Kind.ADJUST_APPLE_PUSH) {
                 budget.recordNormalAction(nowNs);
-                budget.beginControlTransient(nowNs);
+                budget.beginSyncAwareControlTransient(nowNs);
                 verifyingAction = true;
                 state = State.VERIFYING;
             } else if (action.kind() == Kind.ADJUST_FPS) {
                 budget.recordNormalAction(nowNs);
+                if (action.toFps() > 0 && qualitySettings.fixedFps() == 0) {
+                    softBudgetFpsCap = action.toFps();
+                    fpsController.applyExternalFpsCap(action.toFps(), softBudgetFpsCap, nowNs);
+                    consecutiveOverBudgetWindows = 0;
+                    consecutiveUnderBudgetWindows = 0;
+                    underBudgetSinceNs = 0L;
+                }
                 state = State.ADJUSTING;
             } else if (action.kind() == Kind.SOFT_BUDGET_UNREACHABLE) {
                 state = State.PRESSURE_DETECTED;
@@ -244,6 +315,53 @@ public final class AdaptiveTrafficController {
             state = State.STABLE;
         }
         return new Evaluation(fpsDecision, TrafficAction.none(), snapshot(false));
+    }
+
+    private void updateSoftBudgetWindowTracking(TrafficEstimate traffic, long nowNs) {
+        if (!preferences.hasSoftBudget() || traffic == null || !traffic.isValidSample()) {
+            consecutiveOverBudgetWindows = 0;
+            consecutiveUnderBudgetWindows = 0;
+            underBudgetSinceNs = 0L;
+            return;
+        }
+        double limit = preferences.softBudgetMbPerMin();
+        double observed = traffic.estimatedMbPerMin();
+        if (observed > limit) {
+            consecutiveOverBudgetWindows++;
+            consecutiveUnderBudgetWindows = 0;
+            underBudgetSinceNs = 0L;
+            return;
+        }
+        consecutiveOverBudgetWindows = 0;
+        softBudgetUnreachable = false;
+        if (softBudgetFpsCap > 0 && observed <= limit * SOFT_BUDGET_RELEASE_HYSTERESIS) {
+            if (consecutiveUnderBudgetWindows == 0) {
+                underBudgetSinceNs = nowNs;
+            }
+            consecutiveUnderBudgetWindows++;
+            if (consecutiveUnderBudgetWindows >= SOFT_BUDGET_RELEASE_MIN_WINDOWS
+                    && nowNs - underBudgetSinceNs >= SOFT_BUDGET_RELEASE_MIN_NS) {
+                int nextCap = raiseOneFpsStep(softBudgetFpsCap, qualitySettings.cap());
+                if (nextCap >= qualitySettings.cap()) {
+                    softBudgetFpsCap = 0;
+                    fpsController.clearExternalFpsCap();
+                } else {
+                    softBudgetFpsCap = nextCap;
+                    fpsController.updateExternalFpsCap(softBudgetFpsCap);
+                }
+                consecutiveUnderBudgetWindows = 0;
+                underBudgetSinceNs = 0L;
+            }
+        } else {
+            consecutiveUnderBudgetWindows = 0;
+            underBudgetSinceNs = 0L;
+        }
+    }
+
+    private static int raiseOneFpsStep(int currentCap, int policyCap) {
+        int idx = Arrays.binarySearch(RATES, FrameRate.normalize(currentCap));
+        if (idx < 0 || idx + 1 >= RATES.length) return policyCap;
+        return Math.min(policyCap, RATES[idx + 1]);
     }
 
     public synchronized TrafficControlStatus status(boolean pausedByRecovery) {

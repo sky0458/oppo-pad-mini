@@ -215,7 +215,10 @@ final class ProfileDialogs {
     }
 
     private record Field(TextInputLayout layout, TextInputEditText input) {
-        String value() { return input.getText() == null ? "" : input.getText().toString(); }
+        String value() {
+            CharSequence text = input.getText();
+            return text == null ? "" : text.toString();
+        }
         void error(int message) {
             layout.setError(input.getContext().getText(message));
             input.requestFocus();

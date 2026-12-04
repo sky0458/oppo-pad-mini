@@ -8,6 +8,8 @@ import io.github.externalvnc.repo.manager.rfb.FramebufferState;
  * Per-transport context passed serially from the reader thread to each RectangleDecoder.
  * Holds small reusable transport-scoped byte scratch buffers so mixed-encoding sessions avoid
  * retaining full-rectangle arrays per decoder; stateful Inflaters stay strictly private per decoder.
+ * Decoders borrow the scratch arrays during a rectangle and must release their references before
+ * returning. The reader serializes all use and callers never publish scratch data as frame pixels.
  */
 public final class DecodeContext {
     public static final int STREAM_CHUNK_BYTES = 32 * 1024;

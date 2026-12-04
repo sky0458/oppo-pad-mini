@@ -20,7 +20,7 @@ import io.github.externalvnc.repo.manager.rfb.codec.RectangleDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.util.List;
+import java.util.Collections;
 
 /**
  * Apple Remote Desktop / Screen Sharing MVS (encoding 1011) stateful rectangle decoder.
@@ -118,7 +118,7 @@ public final class ArdMvsDecoder implements RectangleDecoder {
                             header.x(), header.y(), header.width(), header.height(),
                             wireBytes, readNs, decodeNs, 0L,
                             (long) header.width() * header.height(),
-                            List.of(new DecodeResult.DirtyRect(
+                            Collections.singletonList(new DecodeResult.DirtyRect(
                                     header.x(), header.y(), header.width(), header.height())),
                             outcome.totalTiles(), outcome.totalTiles());
                 }

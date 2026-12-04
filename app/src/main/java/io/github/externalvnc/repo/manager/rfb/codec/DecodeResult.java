@@ -1,5 +1,6 @@
 package io.github.externalvnc.repo.manager.rfb.codec;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -18,7 +19,15 @@ public record DecodeResult(int encodingId, DecodeEffect effect, int x, int y, in
 
     public DecodeResult {
         Objects.requireNonNull(effect, "effect");
-        dirtyRects = dirtyRects == null ? Collections.emptyList() : List.copyOf(dirtyRects);
+        if (dirtyRects == null || dirtyRects.isEmpty()) {
+            dirtyRects = Collections.emptyList();
+        } else if (dirtyRects.size() == 1) {
+            dirtyRects = Collections.singletonList(Objects.requireNonNull(dirtyRects.get(0)));
+        } else {
+            List<DirtyRect> copy = new ArrayList<>(dirtyRects.size());
+            for (DirtyRect rect : dirtyRects) copy.add(Objects.requireNonNull(rect));
+            dirtyRects = Collections.unmodifiableList(copy);
+        }
     }
 
     /** Legacy full-rectangle PIXEL_UPDATE constructor used by Raw, CopyRect, Zlib, ZRLE and ARD Thousands. */
@@ -27,7 +36,8 @@ public record DecodeResult(int encodingId, DecodeEffect effect, int x, int y, in
         this(encodingId, DecodeEffect.PIXEL_UPDATE, x, y, width, height,
                 payloadBytes, readNs, decodeNs, rawReferenceBytes,
                 (long) width * height,
-                width > 0 && height > 0 ? List.of(new DirtyRect(x, y, width, height)) : Collections.emptyList(),
+                width > 0 && height > 0
+                        ? Collections.singletonList(new DirtyRect(x, y, width, height)) : Collections.emptyList(),
                 0, 0);
     }
 

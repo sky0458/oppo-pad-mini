@@ -3,6 +3,7 @@ package io.github.externalvnc.service;
 import io.github.externalvnc.common.LogLevel;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
@@ -29,8 +30,8 @@ final class MainThreadHeartbeat {
     private final AtomicLong pendingSentNs = new AtomicLong();
     private final AtomicLong lastReportNs = new AtomicLong();
     private final AtomicReference<Thread> observedUiThread = new AtomicReference<>();
+    private final AtomicInteger unresponsiveReports = new AtomicInteger();
     private volatile long lastAckLatencyMs = -1L;
-    private volatile int unresponsiveReports;
 
     MainThreadHeartbeat(Executor uiDispatcher, SessionService.DiagnosticLog log) {
         this(uiDispatcher, log, System::nanoTime, UNRESPONSIVE_THRESHOLD_NS, REPORT_COOLDOWN_NS);
@@ -62,7 +63,7 @@ final class MainThreadHeartbeat {
                 long prevReport = lastReportNs.get();
                 if (prevReport == 0L || nowNs - prevReport >= reportCooldownNs) {
                     if (lastReportNs.compareAndSet(prevReport, nowNs)) {
-                        unresponsiveReports++;
+                        unresponsiveReports.incrementAndGet();
                         long ageMs = TimeUnit.NANOSECONDS.toMillis(elapsedNs);
                         log.accept(LogLevel.WARN, "RENDER",
                                 "MainThreadHeartbeat unresponsive ageMs=" + ageMs + stackSummary());
@@ -92,7 +93,7 @@ final class MainThreadHeartbeat {
         pendingSentNs.set(0L);
     }
 
-    int unresponsiveReports() { return unresponsiveReports; }
+    int unresponsiveReports() { return unresponsiveReports.get(); }
     long lastAckLatencyMs() { return lastAckLatencyMs; }
     boolean hasPendingPing() { return pendingSentNs.get() != 0L; }
 

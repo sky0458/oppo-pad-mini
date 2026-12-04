@@ -835,7 +835,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (drawerOpen) closeDrawer();
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
         onscreenKeyboard.setVisibility(View.VISIBLE);
-        touchpad.requestFocus();
+        if (touchpad != null) touchpad.requestFocus();
         updateInputFocus();
         floatingKeyboardButton.setSelected(true);
         diagnostics.log(LogLevel.DEBUG, "INPUT", "87-key onscreen keyboard opened");
@@ -1138,7 +1138,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void logDrawnFrame(RemoteFrameView view, long sequence) {
-        if (!resumed || activeOutput().frame != view) return;
+        if (!resumed || activeOutput().frame != view || !sessions.attachedTo(this)) return;
         sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence);
         if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
         long now = SystemClock.uptimeMillis();
@@ -1262,6 +1262,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                     getString(QualityControls.encodingLabel(shownMode))));
         }
 
+        if (caps != null && !caps.policyConfirmed()) {
+            text.append('\n').append(getText(R.string.encoding_policy_unconfirmed));
+        }
+
         String observedText = caps != null && !caps.observedNames().isEmpty()
                 ? String.join(" / ", caps.observedNames())
                 : getString(R.string.encoding_unobserved);
@@ -1282,11 +1286,26 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
         if (serverPush && tc != null) {
             var push = tc.applePush();
-            if (push.verifying()) {
+            var phase = push.phase();
+            if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.REQUESTED
+                    || phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.WAITING_SEND) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_waiting_send));
+            } else if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.ROLLING_BACK) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_rolling_back));
+            } else if (push.verifying()
+                    || phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.WAITING_VERIFY) {
                 text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_verifying));
-            } else if (push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.THROTTLED_PUSH) {
+            } else if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.INCONCLUSIVE) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_inconclusive));
+            } else if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.UNSUPPORTED
+                    || phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.FAILED
+                    || push.rolledBack()) {
+                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_unsupported));
+            } else if (push.isEffectiveAppleControl()
+                    && push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.THROTTLED_PUSH) {
                 text.append('\n').append(getString(R.string.traffic_sidebar_apple_push_throttled, push.intervalMs()));
-            } else if (push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.REQUEST_PACED) {
+            } else if (push.isEffectiveAppleControl()
+                    && push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.REQUEST_PACED) {
                 text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_request_paced));
             } else {
                 text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_default));
@@ -1306,12 +1325,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             }
             var action = tc.lastAction();
             if (action.isActionable() && action.kind() != io.github.externalvnc.common.TrafficAction.Kind.SOFT_BUDGET_UNREACHABLE) {
-                if (action.result() == io.github.externalvnc.common.TrafficAction.Result.VERIFYING) {
+                if (action.result() == io.github.externalvnc.common.TrafficAction.Result.PENDING) {
+                    text.append('\n').append(getText(R.string.traffic_sidebar_action_pending));
+                } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.VERIFYING) {
                     text.append('\n').append(getText(R.string.traffic_sidebar_action_verifying));
                 } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.EFFECTIVE) {
                     text.append('\n').append(getString(R.string.traffic_sidebar_action_effective, action.kind().name()));
                 } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.ROLLED_BACK) {
                     text.append('\n').append(getString(R.string.traffic_sidebar_action_rolled_back, action.kind().name()));
+                } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.UNCONFIRMED) {
+                    text.append(' ').append(getText(R.string.encoding_policy_unconfirmed));
+                } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.UNSUPPORTED) {
+                    text.append('\n').append(getString(R.string.traffic_sidebar_action_unsupported, action.kind().name()));
                 }
             }
         }
@@ -1420,7 +1445,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                         getString(pressureTypeLabel(pr.type())),
                         getString(pressureLevelLabel(pr.level())),
                         pr.primaryReason().name(),
-                        tc.applePush().mode().name(),
+                        tc.applePush().mode().name() + "/" + tc.applePush().phase().name(),
                         ds.mode().name(),
                         areaReduction,
                         tc.lastAction().kind().name(),

@@ -145,22 +145,28 @@ public class FrameRecoveryIntegrationTest {
         }
 
         void advanceAndTick(long deltaNs) {
-            clockOffsetNs.addAndGet(deltaNs);
-            List<Runnable> due = scheduler.drainDue(System.nanoTime() + clockOffsetNs.get());
-            for (Runnable task : due) {
-                runOnUi(task);
-            }
+            // The UI may have just published a state and still be scheduling its next deadline.
+            runOnUi(() -> {
+                clockOffsetNs.addAndGet(deltaNs);
+                List<Runnable> due = scheduler.drainDue(System.nanoTime() + clockOffsetNs.get());
+                for (Runnable task : due) task.run();
+            });
         }
 
-        @Override public void close() {
+        @Override public void close() throws InterruptedException {
             try {
                 runOnUi(() -> {
                     service.disconnect();
                     service.detach(observer);
                 });
-            } catch (Throwable ignored) { }
-            readerPool.shutdownNow();
-            uiPool.shutdownNow();
+                readerPool.shutdown();
+                assertTrue("RFB reader stopped after disconnect", readerPool.awaitTermination(5, TimeUnit.SECONDS));
+                uiPool.shutdown();
+                assertTrue("UI drained transport callbacks", uiPool.awaitTermination(5, TimeUnit.SECONDS));
+            } finally {
+                readerPool.shutdownNow();
+                uiPool.shutdownNow();
+            }
         }
     }
 
@@ -537,8 +543,11 @@ public class FrameRecoveryIntegrationTest {
                 await(() -> h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "click sent");
 
                 // 6s -> L3 attempt #1 (SUSPECTED silent probe)
+                long refreshBefore = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(6 * SEC);
-                await(() -> epoch1AppleSubs.get() > subsBefore, "L3 attempt 1 sent");
+                await(() -> epoch1AppleSubs.get() > subsBefore
+                                && h.service.pipelineSnapshot().lastRefreshSentNs() > refreshBefore,
+                        "L3 attempt 1 sent");
                 long refresh1Ns = h.service.pipelineSnapshot().lastRefreshSentNs();
                 Thread.sleep(150); // let multiple Cursor & ServerAck packets arrive
                 assertEquals("Non-pixel Cursor/Ack must not advance lastActualPixelChangeNs",
@@ -695,8 +704,10 @@ public class FrameRecoveryIntegrationTest {
                 h.runOnUi(() -> h.service.key(0x0062, true));
                 await(() -> keys.get() >= 1 && h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "key");
 
+                long seedFlush = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(6 * SEC);
-                await(() -> appleSubs.get() >= baseSubs + 1, "1st L3 flushed");
+                await(() -> appleSubs.get() >= baseSubs + 1
+                        && h.service.pipelineSnapshot().lastRefreshSentNs() > seedFlush, "1st L3 flushed");
                 long firstFlush = h.service.pipelineSnapshot().lastRefreshSentNs();
 
                 // 11s timeout releases coordinator waitFull and triggers 2nd L3
@@ -763,10 +774,16 @@ public class FrameRecoveryIntegrationTest {
                 h.runOnUi(() -> h.service.key(0x0063, true));
                 await(() -> keys1.get() >= 1 && h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "key");
 
+                long refreshBefore = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(6 * SEC);
-                await(() -> subs1.get() >= baseSubs + 1, "L3 #1");
+                await(() -> subs1.get() >= baseSubs + 1
+                                && h.service.pipelineSnapshot().lastRefreshSentNs() > refreshBefore,
+                        "L3 #1");
+                long refresh1Ns = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(11 * SEC);
-                await(() -> subs1.get() >= baseSubs + 2, "L3 #2");
+                await(() -> subs1.get() >= baseSubs + 2
+                                && h.service.pipelineSnapshot().lastRefreshSentNs() > refresh1Ns,
+                        "L3 #2");
                 h.advanceAndTick(11 * SEC);
 
                 if (!autoReconnect) {
@@ -824,11 +841,13 @@ public class FrameRecoveryIntegrationTest {
                 // Simulate stalled UI apply: frame #2 is decoded into FramebufferState and enqueued, not applied
                 h.observer.autoApply = false;
                 sendSecondUpdate.countDown();
-                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 2L, "seq 2 enqueued");
+                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 2L
+                                && h.observer.lastFrame != null && h.observer.lastFrame.sequence >= 2L,
+                        "seq 2 enqueued and delivered without apply");
                 assertEquals(1L, h.service.pipelineSnapshot().appliedSequence());
 
-                // Re-enable UI apply right before advancing 4s so the L2 local snapshot can be applied
-                h.observer.autoApply = true;
+                // Re-enable UI apply on uiPool so the upcoming L2 local snapshot can be applied
+                h.runOnUi(() -> h.observer.autoApply = true);
                 h.advanceAndTick(4 * SEC);
 
                 await(() -> h.service.recoveryStatus().lastResult() == FrameRecoveryStatus.Result.SUCCEEDED
@@ -1030,14 +1049,27 @@ public class FrameRecoveryIntegrationTest {
             try (Harness h = new Harness(ss.getLocalPort(), EncodingMode.COMPATIBLE, true)) {
                 await(() -> h.service.frameSync() == FrameSyncState.SYNCED, "seed");
                 int base = appleSubs.get();
+                long seedFlush = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.runOnUi(() -> h.service.key(0x0065, true));
                 await(() -> keys.get() >= 1 && h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "key");
                 h.advanceAndTick(6 * SEC);
-                await(() -> appleSubs.get() >= base + 1 && h.service.recoveryStatus().recovering(), "auto L3 active");
+                await(() -> appleSubs.get() >= base + 1 && h.service.recoveryStatus().recovering()
+                        && h.service.pipelineSnapshot().lastRefreshSentNs() > seedFlush, "auto L3 flushed");
 
-                // Preempt with manual refresh
+                // Preempt with manual refresh; hold the simulated remote reply until local rebuild
+                // and remote refresh flush have both executed so the segmented lifecycle is deterministic.
                 h.runOnUi(() -> assertTrue(h.service.refreshAndRebuild()));
-                await(() -> appleSubs.get() >= base + 2, "manual USER_REFRESH sent");
+                await(() -> findLogIndex(h.logs, "Local frame rebuilt") > findLogIndex(h.logs, "Manual refresh requested"),
+                        "manual local snapshot applied before advancing its deadline");
+                // The cancelled probe still owns its physical response window.
+                h.advanceAndTick(11 * SEC);
+                await(() -> {
+                    int req = findLogIndex(h.logs, "Manual refresh requested");
+                    return appleSubs.get() >= base + 2
+                            && req >= 0
+                            && findLogIndex(h.logs, "Local frame rebuilt") > req
+                            && findLogIndex(h.logs, "Remote refresh sent") > req;
+                }, "manual USER_REFRESH flushed and local rebuild applied");
                 sendManualFrame.countDown();
 
                 await(() -> h.observer.canvas[0] == 0xff00ff00
@@ -1179,8 +1211,10 @@ public class FrameRecoveryIntegrationTest {
                 h.observer.autoDraw = true;
                 h.observer.autoApply = false;
                 step3ZrleAfterL1L2.countDown();
-                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 3L, "ZRLE enqueued");
-                h.observer.autoApply = true;
+                await(() -> h.service.pipelineSnapshot().enqueuedSequence() >= 3L
+                                && h.observer.lastFrame != null && h.observer.lastFrame.sequence >= 3L,
+                        "ZRLE enqueued and delivered without apply");
+                h.runOnUi(() -> h.observer.autoApply = true);
                 h.advanceAndTick(4 * SEC);
                 await(() -> h.service.recoveryStatus().lastLevel() == FrameRecoveryLevel.L2_LOCAL_SNAPSHOT
                         && h.service.recoveryStatus().lastResult() == FrameRecoveryStatus.Result.SUCCEEDED,

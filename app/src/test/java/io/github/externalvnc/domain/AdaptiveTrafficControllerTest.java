@@ -1,5 +1,8 @@
 package io.github.externalvnc.domain;
 
+import static io.github.externalvnc.EncodingPolicySamples.observation;
+import static io.github.externalvnc.EncodingPolicySamples.samples;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -134,9 +137,16 @@ public class AdaptiveTrafficControllerTest {
         DisplayScopeStatus single = new DisplayScopeStatus(ScopeMode.ALL_DISPLAYS, null, 0, 1, false,
                 false, false, 1920L * 1080L, 1920L * 1080L, false, false, false);
 
-        var eval = ctrl.evaluate(netStressedSample(), null, null, null,
+        // First over-budget window alone does not trigger yet (FR-01 requires 2 consecutive windows)
+        var first = ctrl.evaluate(netStressedSample(), null, null, null,
                 trafficEstimate(32.0), ApplePushStatus.defaultPush(1920, 1080),
                 false, false, single, null, null, EncodingMode.AUTO, 5, false, 10 * SEC);
+        assertEquals(Kind.NONE, first.additionalAction().kind());
+
+        // Second consecutive over-budget window confirms unreachable soft budget
+        var eval = ctrl.evaluate(netStressedSample(), null, null, null,
+                trafficEstimate(32.0), ApplePushStatus.defaultPush(1920, 1080),
+                false, false, single, null, null, EncodingMode.AUTO, 5, false, 12 * SEC);
         assertEquals(Kind.SOFT_BUDGET_UNREACHABLE, eval.additionalAction().kind());
         assertTrue(eval.status().softBudgetExceededUnreachable());
         assertTrue(eval.status().serverLimitsFurtherOptimization());
@@ -149,7 +159,8 @@ public class AdaptiveTrafficControllerTest {
                 new LinkedHashSet<>(Arrays.asList(0, 1, 6, 16, 1002, 1011)),
                 Arrays.asList(1011, 16, 1002, 6, 1, 0),
                 new LinkedHashSet<>(Collections.singletonList(1011)),
-                Collections.emptySet(), Collections.emptySet(), 0, EncodingCapabilities.FallbackReason.NONE);
+                Collections.emptySet(), Collections.emptySet(), 0, EncodingCapabilities.FallbackReason.NONE)
+                .withVerificationLevel(16, EncodingCapabilities.VerificationLevel.DEVICE_VERIFIED);
 
         // Ordinary network pressure while already on ARD_MVS_PREFERRED -> MUST NOT downgrade!
         AdaptiveTrafficController netCtrl = new AdaptiveTrafficController(weakQuality(), 5, prefs);
@@ -168,12 +179,13 @@ public class AdaptiveTrafficControllerTest {
 
         // Pure decoder CPU pressure on MVS (no network stress) with authorization -> switch MVS -> ZRLE
         AdaptiveTrafficController decCtrl = new AdaptiveTrafficController(weakQuality(), 5, prefs);
-        decCtrl.evaluate(decoderStressedSample(), encDecodeP95(160L),
+        EncodingStatistics matching = samples(160L, observation(1011, 750L, 160L), observation(16, 1000L, 10L));
+        decCtrl.evaluate(decoderStressedSample(), matching,
                 new TransportProgress(10, 10, 10, -1, -1, -1), null,
                 trafficEstimate(5.0), ApplePushStatus.defaultPush(1920, 1080),
                 false, false, DisplayScopeStatus.initial(), null, mvsCaps,
                 EncodingMode.ARD_MVS_PREFERRED, 5, false, 10 * SEC);
-        var decEval = decCtrl.evaluate(decoderStressedSample(), encDecodeP95(160L),
+        var decEval = decCtrl.evaluate(decoderStressedSample(), matching,
                 new TransportProgress(10, 10, 10, -1, -1, -1), null,
                 trafficEstimate(5.0), ApplePushStatus.defaultPush(1920, 1080),
                 false, false, DisplayScopeStatus.initial(), null, mvsCaps,

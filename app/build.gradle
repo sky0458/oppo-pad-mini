@@ -1,4 +1,10 @@
-plugins { id 'com.android.application' }
+plugins {
+    id 'com.android.application'
+    id 'checkstyle'
+    id 'pmd'
+    id 'jacoco'
+    id 'com.github.spotbugs'
+}
 
 configurations { robolectricSdk }
 
@@ -10,14 +16,18 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 19
-        versionName '0.15.0'
+        versionCode 20
+        versionName '0.15.1'
     }
 
     testOptions.unitTests {
         includeAndroidResources = true
         all {
             inputs.files(configurations.robolectricSdk)
+            jacoco {
+                includeNoLocationClasses = true
+                excludes = ['jdk.internal.*']
+            }
             doFirst {
                 systemProperty 'robolectric.dependency.dir', configurations.robolectricSdk.singleFile.parent
             }
@@ -28,6 +38,15 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    lint {
+        abortOnError true
+        warningsAsErrors false
+        checkReleaseBuilds false
+        htmlReport true
+        xmlReport true
+        disable 'GradleDependency', 'AndroidGradlePluginVersion', 'NewerVersionAvailable'
+    }
 }
 
 dependencies {
@@ -35,6 +54,187 @@ dependencies {
     implementation 'androidx.recyclerview:recyclerview:1.3.2'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'com.tngtech.archunit:archunit-junit4:1.3.0'
     // Resolve the test Android runtime with Gradle, including on offline CI workers.
     robolectricSdk 'org.robolectric:android-all-instrumented:15-robolectric-12650502-i7@jar'
+}
+
+checkstyle {
+    toolVersion = '10.17.0'
+    configFile = rootProject.file('config/checkstyle/checkstyle.xml')
+    ignoreFailures = false
+    maxWarnings = 0
+}
+
+tasks.register('checkstyleMain', Checkstyle) {
+    description = 'Runs Checkstyle static checks on main Java sources.'
+    group = 'verification'
+    source 'src/main/java'
+    include '**/*.java'
+    classpath = files()
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+pmd {
+    toolVersion = '7.8.0'
+    ignoreFailures = false
+    ruleSets = []
+    ruleSetFiles = files(rootProject.file('config/pmd/pmd-ruleset.xml'))
+}
+
+tasks.register('pmdMain', Pmd) {
+    dependsOn 'compileDebugJavaWithJavac'
+    description = 'Runs PMD static analysis on main Java sources.'
+    group = 'verification'
+    source 'src/main/java'
+    include '**/*.java'
+    classpath = files(
+            layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+            configurations.debugCompileClasspath
+    )
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+spotbugs {
+    toolVersion = '4.8.6'
+    ignoreFailures = false
+    effort = com.github.spotbugs.snom.Effort.valueOf('DEFAULT')
+    reportLevel = com.github.spotbugs.snom.Confidence.valueOf('MEDIUM')
+    excludeFilter = rootProject.file('config/spotbugs/exclude.xml')
+}
+
+tasks.withType(com.github.spotbugs.snom.SpotBugsTask).configureEach {
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+jacoco {
+    toolVersion = '0.8.12'
+}
+
+def jacocoDebugClasses = fileTree(
+        dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+        excludes: [
+                '**/R.class',
+                '**/R$*.class',
+                '**/BuildConfig.*',
+                '**/Manifest*.*',
+                '**/*Test*.*'
+        ]
+)
+
+def coreModules = [
+        'io.github.externalvnc.domain.TrafficEstimator',
+        'io.github.externalvnc.domain.AdaptiveTrafficController',
+        'io.github.externalvnc.domain.AdaptiveTrafficPolicy',
+        'io.github.externalvnc.domain.TrafficAdjustmentBudget',
+        'io.github.externalvnc.domain.TrafficPressureEvaluator',
+        'io.github.externalvnc.domain.DisplayScopeController',
+        'io.github.externalvnc.common.EncodingCapabilities',
+        'io.github.externalvnc.common.OperationIdentity',
+        'io.github.externalvnc.common.FrameMetadata',
+        'io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator',
+        'io.github.externalvnc.repo.manager.rfb.ApplePushController',
+        'io.github.externalvnc.service.TrafficActionCoordinator',
+        'io.github.externalvnc.service.FrameSyncCoordinator',
+        'io.github.externalvnc.service.FrameDeliveryCoordinator',
+        'io.github.externalvnc.service.FrameRecoveryController',
+        'io.github.externalvnc.domain.FrameHealthMonitor',
+        'io.github.externalvnc.service.SessionTrafficOrchestrator',
+        'io.github.externalvnc.repo.manager.rfb.FramebufferRequestCoordinator',
+        'io.github.externalvnc.service.FrameSnapshotCoordinator',
+]
+def jacocoCoreStateMachineClasses = fileTree(
+        dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+        includes: coreModules.collectMany { name ->
+            def path = name.replace('.', '/')
+            [path + '.class', path + '$*.class']
+        }
+)
+
+
+tasks.register('jacocoTestDebugUnitTestReport', JacocoReport) {
+    dependsOn 'testDebugUnitTest'
+    description = 'Generates JaCoCo XML and HTML code coverage reports for debug unit tests.'
+    group = 'verification'
+    reports {
+        xml.required = true
+        html.required = true
+    }
+    sourceDirectories.setFrom(files('src/main/java'))
+    classDirectories.setFrom(jacocoDebugClasses)
+    executionData.setFrom(fileTree(dir: layout.buildDirectory, includes: ['jacoco/testDebugUnitTest.exec']))
+}
+
+tasks.register('jacocoCoreCoverageVerification', JacocoCoverageVerification) {
+    dependsOn 'testDebugUnitTest'
+    description = 'Verifies the aggregate 90% instruction threshold for the core modules.'
+    group = 'verification'
+    classDirectories.setFrom(jacocoCoreStateMachineClasses)
+    executionData.setFrom(fileTree(dir: layout.buildDirectory, includes: ['jacoco/testDebugUnitTest.exec']))
+    violationRules {
+        rule {
+            element = 'BUNDLE'
+            limit {
+                counter = 'INSTRUCTION'
+                value = 'COVEREDRATIO'
+                minimum = 0.90
+            }
+        }
+    }
+}
+
+tasks.register('verifyCoreCoverageModules', Exec) {
+    dependsOn 'jacocoTestDebugUnitTestReport'
+    group = 'verification'
+    def xml = layout.buildDirectory.file('reports/jacoco/jacocoTestDebugUnitTestReport/jacocoTestDebugUnitTestReport.xml')
+    def table = layout.buildDirectory.file('reports/quality/core-coverage-summary.md')
+    def verifier = rootProject.file('scripts/verify-quality-reports.py')
+    inputs.file(xml)
+    inputs.file(verifier)
+    inputs.property('coreModules', coreModules)
+    outputs.file(table)
+    commandLine(['python3', verifier, 'coverage',
+            xml.get().asFile, table.get().asFile] + coreModules)
+}
+
+tasks.register('pmdComplexityMain', Pmd) {
+    dependsOn 'compileDebugJavaWithJavac'
+    group = 'verification'
+    source 'src/main/java'
+    include '**/*.java'
+    classpath = files(
+            layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+            configurations.debugCompileClasspath)
+    ruleSetFiles = files(rootProject.file('config/pmd/complexity-ruleset.xml'))
+    // The verification task below enforces the member-specific baseline using this raw report.
+    ignoreFailures = true
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+tasks.register('verifyPmdComplexity', Exec) {
+    dependsOn 'pmdComplexityMain'
+    group = 'verification'
+    commandLine 'python3', rootProject.file('scripts/verify-quality-reports.py'), 'pmd',
+            layout.buildDirectory.file('reports/pmd/complexityMain.xml').get().asFile,
+            rootProject.file('config/pmd/complexity-baseline.tsv')
+}
+
+tasks.register('qualityGate') {
+    description = 'Runs all v0.15.1 CI quality gates: unit tests (incl. ArchUnit), Checkstyle, PMD, SpotBugs, JaCoCo, and Android Lint.'
+    group = 'verification'
+    dependsOn 'testDebugUnitTest', 'checkstyleMain', 'pmdMain', 'spotbugsDebug',
+            'jacocoTestDebugUnitTestReport', 'jacocoCoreCoverageVerification', 'verifyCoreCoverageModules',
+            'verifyPmdComplexity', 'lintDebug'
 }

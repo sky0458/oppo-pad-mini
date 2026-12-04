@@ -17,7 +17,7 @@ package io.github.externalvnc.repo.manager.rfb.codec.ard.mvs;
  */
 public final class MvsTables {
     /** Standard JPEG zigzag (libjpeg jpeg_natural_order): zigzag index -> natural (row * 8 + col). */
-    public static final int[] ZIGZAG = {
+    static final int[] ZIGZAG = {
             0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
             12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
             35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
@@ -25,7 +25,7 @@ public final class MvsTables {
     };
 
     /** Default luma quantization table in natural order (matching MVS wire format). */
-    public static final int[] DEFAULT_LUMA_QUANT = {
+    static final int[] DEFAULT_LUMA_QUANT = {
             16, 11, 11, 14, 24, 22, 24, 33,
             11, 12, 11, 11, 26, 18, 19, 23,
             13, 13, 14, 24, 20, 21, 22, 28,
@@ -37,7 +37,7 @@ public final class MvsTables {
     };
 
     /** Default chroma quantization table in natural order (matching MVS wire format). */
-    public static final int[] DEFAULT_CHROMA_QUANT = {
+    static final int[] DEFAULT_CHROMA_QUANT = {
             19, 19, 24, 47, 76, 99, 99, 99,
             19, 21, 26, 66, 99, 99, 99, 99,
             24, 26, 56, 99, 99, 99, 99, 99,
@@ -49,10 +49,10 @@ public final class MvsTables {
     };
 
     /** YCbCr -> RGB fixed-point tables (libjpeg jdcolor.c, 16-bit fixed point), indexed by 0..255. */
-    public static final int[] CR_R_TAB = new int[256];
-    public static final int[] CB_B_TAB = new int[256];
-    public static final int[] CR_G_TAB = new int[256];
-    public static final int[] CB_G_TAB = new int[256];
+    static final int[] CR_R_TAB = new int[256];
+    static final int[] CB_B_TAB = new int[256];
+    static final int[] CR_G_TAB = new int[256];
+    static final int[] CB_G_TAB = new int[256];
 
     static {
         for (int i = 0; i < 256; i++) {

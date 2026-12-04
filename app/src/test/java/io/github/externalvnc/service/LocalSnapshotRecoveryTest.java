@@ -5,6 +5,8 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.OperationIdentity.OperationType;
 import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 import io.github.externalvnc.repo.manager.rfb.RfbClient;
 import java.io.BufferedInputStream;
@@ -256,5 +258,67 @@ public class LocalSnapshotRecoveryTest {
         assertTrue(coordinator.markDelivered(2L, 2L));
         assertFalse(coordinator.isInFlight());
         assertTrue(jobs.isEmpty());
+    }
+
+    @Test public void outputRebindRetiresQueuedSnapshotAndRejectsItsLateDeliveryAndTimeout() {
+        ArrayDeque<Runnable> worker = new ArrayDeque<>(), timeouts = new ArrayDeque<>();
+        var coordinator = new FrameSnapshotCoordinator(worker::add, (delay, task) -> {
+            timeouts.add(task);
+            return () -> { };
+        });
+        var pad = OperationIdentity.of(1, 2, 2, 0, 3, 1, OperationType.FRAME_RECOVERY_L2);
+        var hdmi = OperationIdentity.of(1, 2, 2, 0, 4, 2, OperationType.FRAME_RECOVERY_L2);
+        AtomicInteger accepted = new AtomicInteger();
+        assertTrue(coordinator.request(pad, () -> {
+            throw new AssertionError("Retired snapshot must never reach the framebuffer");
+        }, null));
+        assertTrue(coordinator.request(hdmi, () -> accepted.incrementAndGet() > 0, null));
+        worker.remove().run();
+        timeouts.remove().run();
+        assertTrue(coordinator.isInFlight());
+        assertFalse(coordinator.markDelivered(2, 2, pad));
+        assertFalse(coordinator.markDelivered(2, 2, null));
+        assertFalse(coordinator.markDelivered(3, 2, hdmi));
+        assertFalse(coordinator.markDelivered(2, 3, hdmi));
+        worker.remove().run();
+        assertEquals(1, accepted.get());
+        assertTrue(coordinator.markDelivered(2, 2, hdmi));
+        timeouts.remove().run();
+        assertFalse(coordinator.isInFlight());
+
+        assertTrue(coordinator.request(3, 1, () -> { throw new IllegalStateException("decode closed"); }, null));
+        worker.remove().run();
+        assertFalse(coordinator.isInFlight());
+        assertTrue(coordinator.request(3, 2, () -> true, null));
+        timeouts.remove().run();
+        assertTrue(coordinator.isInFlight());
+        timeouts.remove().run();
+        assertFalse(coordinator.isInFlight());
+        worker.remove().run();
+    }
+
+    @Test public void failureReturningAfterANewTransportSnapshotCannotCancelIt() {
+        ArrayDeque<Runnable> workers = new ArrayDeque<>();
+        var coordinator = new FrameSnapshotCoordinator(workers::add, (delay, task) -> () -> { });
+        var original = OperationIdentity.of(1, 2, 3, 0, 4, 1, OperationType.FRAME_RECOVERY_L2);
+        var resized = OperationIdentity.of(1, 2, 4, 0, 4, 2, OperationType.FRAME_RECOVERY_L2);
+        var reconnected = OperationIdentity.of(1, 3, 1, 0, 5, 3, OperationType.FRAME_RECOVERY_L2);
+        AtomicInteger unavailable = new AtomicInteger();
+        var callback = new FrameSnapshotCoordinator.Callback() {
+            @Override public void onUnavailable(long epoch, long generation) { unavailable.incrementAndGet(); }
+            @Override public void onTimedOut(long epoch, long generation) { throw new AssertionError(); }
+        };
+        assertTrue(coordinator.request(original, () -> {
+            assertTrue(coordinator.request(resized, () -> { throw new AssertionError("retired resize"); }, callback));
+            assertTrue(coordinator.request(reconnected, () -> true, callback));
+            return false;
+        }, callback));
+        workers.remove().run();
+        assertTrue(coordinator.isInFlight());
+        assertEquals(0, unavailable.get());
+        assertFalse(coordinator.markDelivered(2, 3, original));
+        workers.remove().run();
+        workers.remove().run();
+        assertTrue(coordinator.markDelivered(3, 1, reconnected));
     }
 }

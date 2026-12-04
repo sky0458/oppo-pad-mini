@@ -127,21 +127,16 @@ public final class DisplayScopeController {
             baselineAllDisplaysAreaPixels = Math.max(baselineAllDisplaysAreaPixels, area);
         }
 
-        if (verifying && requestedDisplayId != null) {
-            RemoteDisplay target = findDisplay(requestedDisplayId);
-            boolean areaReduced = baselineAllDisplaysAreaPixels > 0L
-                    && area <= (long) (baselineAllDisplaysAreaPixels * (1.0 - MIN_AREA_REDUCTION_RATIO));
-            boolean matchesTargetDims = target != null && target.width == width && target.height == height;
-            boolean matchesTargetId = matchedById != null && matchedById.id == requestedDisplayId;
-            if (areaReduced || (matchesTargetId && (matchesTargetDims || area < baselineAllDisplaysAreaPixels))) {
-                verifying = false;
-                serverIgnoredSwitch = false;
-                mode = ScopeMode.SINGLE_DISPLAY;
-                activeDisplayId = requestedDisplayId;
-                serverReducedArea = baselineAllDisplaysAreaPixels <= 0L || area < baselineAllDisplaysAreaPixels;
-                return true;
-            }
-        } else if (!verifying && displays.size() > 1) {
+        if (verifying) {
+            if (!matchesRequestedGeometry(width, height, reportedActiveId)) return false;
+            verifying = false;
+            serverIgnoredSwitch = false;
+            mode = ScopeMode.SINGLE_DISPLAY;
+            activeDisplayId = requestedDisplayId;
+            serverReducedArea = baselineAllDisplaysAreaPixels > 0L && area < baselineAllDisplaysAreaPixels;
+            return true;
+        }
+        if (displays.size() > 1) {
             if (matchedById != null) {
                 mode = ScopeMode.SINGLE_DISPLAY;
                 activeDisplayId = matchedById.id;
@@ -156,6 +151,19 @@ public final class DisplayScopeController {
             }
         }
         return false;
+    }
+
+    private boolean matchesRequestedGeometry(int width, int height, Long reportedActiveId) {
+        if (requestedDisplayId == null) return false;
+        RemoteDisplay target = findDisplay(requestedDisplayId);
+        if (target == null) return false;
+        boolean matchesDimensions = target.width == width && target.height == height;
+        long area = (long) width * height;
+        boolean reduced = baselineAllDisplaysAreaPixels > 0L
+                && area <= (long) (baselineAllDisplaysAreaPixels * (1.0 - MIN_AREA_REDUCTION_RATIO));
+        if (reportedActiveId != null) return reportedActiveId.equals(requestedDisplayId) && (matchesDimensions || reduced);
+        return reduced && matchesDimensions
+                && displays.stream().filter(d -> d.width == width && d.height == height).count() == 1;
     }
 
     /** Returns true when automatic weak-net single-display narrowing is eligible. */

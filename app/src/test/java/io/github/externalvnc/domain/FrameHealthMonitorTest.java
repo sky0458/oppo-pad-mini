@@ -248,4 +248,71 @@ public class FrameHealthMonitorTest {
         var stalled = monitor.evaluate(19 * SEC, baseObs(p.snapshot(19 * SEC)));
         assertEquals(FrameHealthState.DRAW_STALLED, stalled.state());
     }
+
+    @Test public void remoteProbeDistinguishesSilenceMetadataTrafficAndAppliedPixels() {
+        AtomicLong clock = new AtomicLong(10 * SEC);
+        var monitor = new FrameHealthMonitor(null);
+        assertEquals(FrameHealthReason.WAITING_INITIAL_SEED, monitor.evaluate(clock.get(), null).reason());
+        assertEquals(FrameHealthReason.WAITING_INITIAL_SEED, monitor.evaluate(clock.get(),
+                new FrameHealthMonitor.Observation(null, true, false, false, false,
+                        false, 0, 0, 0, 0)).reason());
+        var pipe = syncedPipeline(clock);
+        var snap = pipe.snapshot(10 * SEC);
+        assertEquals(FrameHealthState.WAITING_SEED, monitor.evaluate(10 * SEC,
+                new FrameHealthMonitor.Observation(snap, false, false, false, false, false, 0, 0, 0, 0)).state());
+        assertEquals(FrameHealthState.RECOVERING, monitor.evaluate(10 * SEC,
+                new FrameHealthMonitor.Observation(snap, true, true, false, false, false, 0, 0, 0, 0)).state());
+        assertEquals(FrameHealthState.RECOVERY_EXHAUSTED, monitor.evaluate(10 * SEC,
+                new FrameHealthMonitor.Observation(snap, true, false, true, false, false, 0, 0, 0, 0)).state());
+
+        assertEquals(FrameHealthReason.PIXEL_PROGRESS_MISSING,
+                monitor.evaluate(9 * SEC, remoteProbe(pipe, 9 * SEC, 10 * SEC)).reason());
+        assertEquals(FrameHealthReason.PIXEL_PROGRESS_MISSING,
+                monitor.evaluate(12 * SEC, remoteProbe(pipe, 12 * SEC, 10 * SEC)).reason());
+        assertEquals(FrameHealthReason.REMOTE_REFRESH_TIMED_OUT,
+                monitor.evaluate(20 * SEC, remoteProbe(pipe, 20 * SEC, 10 * SEC)).reason());
+        pipe.recordMvsStateUpdate(17 * SEC);
+        assertEquals(FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC,
+                monitor.evaluate(20 * SEC, remoteProbe(pipe, 20 * SEC, 10 * SEC)).reason());
+        pipe = syncedPipeline(clock);
+        pipe.recordSocketState(17 * SEC, 10 * SEC, 0, 0);
+        assertEquals(FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC,
+                monitor.evaluate(20 * SEC, remoteProbe(pipe, 20 * SEC, 10 * SEC)).reason());
+        pipe.recordValidPixelDecoded(19 * SEC, true, false);
+        assertEquals(FrameHealthState.CURRENT,
+                monitor.evaluate(20 * SEC, remoteProbe(pipe, 20 * SEC, 10 * SEC)).state());
+        assertEquals(FrameHealthState.CURRENT,
+                monitor.evaluate(20 * SEC, remoteProbe(pipe, 20 * SEC, 0)).state());
+    }
+
+    @Test public void seedProbeAndLocalLagUseIndependentDeadlines() {
+        AtomicLong clock = new AtomicLong(10 * SEC);
+        var monitor = new FrameHealthMonitor();
+        var pipe = syncedPipeline(clock);
+        pipe.recordGenerationChanged(2, 7 * SEC);
+        var pending = new FrameHealthMonitor.Observation(pipe.snapshot(17 * SEC), true, false, false,
+                false, false, 0, 0, 7 * SEC, 0);
+        assertTrue(monitor.evaluate(17 * SEC, pending).suggestRemoteProbe());
+        pipe.recordMessageStarted(16 * SEC);
+        var activeRead = new FrameHealthMonitor.Observation(pipe.snapshot(17 * SEC), true, false, false,
+                false, false, 0, 0, 7 * SEC, 0);
+        assertEquals(FrameHealthReason.LARGE_MESSAGE_READING, monitor.evaluate(17 * SEC, activeRead).reason());
+        pipe.recordSocketState(18 * SEC, 0, 18 * SEC, 0);
+        assertEquals(FrameHealthReason.REMOTE_REFRESH_TIMED_OUT,
+                monitor.evaluate(35 * SEC, remoteProbe(pipe, 35 * SEC, 20 * SEC)).reason());
+
+        pipe = syncedPipeline(clock);
+        pipe.recordValidatedFramePublished(1, 2, true, 19 * SEC);
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED, monitor.evaluate(20 * SEC, baseObs(pipe.snapshot(20 * SEC))).state());
+        pipe.recordFrameEnqueued(1, 2, 1, 19 * SEC, 19 * SEC);
+        assertNotEquals(FrameHealthState.APPLY_STALLED, monitor.evaluate(20 * SEC, baseObs(pipe.snapshot(20 * SEC))).state());
+        pipe.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 18 * SEC);
+        pipe.recordValidPixelDecoded(19 * SEC, true, false);
+        assertFalse(monitor.evaluate(20 * SEC, baseObs(pipe.snapshot(20 * SEC))).suggestRemoteProbe());
+    }
+
+    private static FrameHealthMonitor.Observation remoteProbe(FramePipelineProgress pipe, long now, long sentAt) {
+        return new FrameHealthMonitor.Observation(pipe.snapshot(now), true, false, false,
+                false, true, sentAt, 2 * SEC, 7 * SEC, 0);
+    }
 }

@@ -23,13 +23,30 @@ public final class RectangleProgress {
             long decodedUnits,
             long receiveStartNs,
             long lastReceiveProgressNs,
+            long payloadCompletedNs,
             long decodeStartNs,
             long lastDecodeProgressNs,
             long capturedAtNs) {
 
+        public Snapshot(boolean active, int encodingId, int width, int height,
+                        long payloadTotalBytes, long payloadConsumedBytes,
+                        long decompressedBytes, long decodedUnits,
+                        long receiveStartNs, long lastReceiveProgressNs,
+                        long decodeStartNs, long lastDecodeProgressNs, long capturedAtNs) {
+            this(active, encodingId, width, height, payloadTotalBytes, payloadConsumedBytes,
+                    decompressedBytes, decodedUnits, receiveStartNs, lastReceiveProgressNs,
+                    0L, decodeStartNs, lastDecodeProgressNs, capturedAtNs);
+        }
+
         public static Snapshot idle(long nowNs) {
             return new Snapshot(false, 0, 0, 0, UNKNOWN_TOTAL, 0L, 0L, 0L,
-                    0L, 0L, 0L, 0L, nowNs);
+                    0L, 0L, 0L, 0L, 0L, nowNs);
+        }
+
+        public boolean payloadCompleted() {
+            if (!active) return false;
+            return payloadCompletedNs > 0L
+                    || (payloadTotalBytes > 0L && payloadConsumedBytes >= payloadTotalBytes);
         }
 
         public long remainingBytes() {
@@ -38,8 +55,18 @@ public final class RectangleProgress {
         }
 
         public long receiveElapsedMs() {
-            if (!active || receiveStartNs <= 0L || capturedAtNs < receiveStartNs) return -1L;
-            return TimeUnit.NANOSECONDS.toMillis(capturedAtNs - receiveStartNs);
+            if (!active || receiveStartNs <= 0L) return -1L;
+            long end = payloadCompletedNs > 0L ? payloadCompletedNs : capturedAtNs;
+            if (end < receiveStartNs) return -1L;
+            return TimeUnit.NANOSECONDS.toMillis(end - receiveStartNs);
+        }
+
+        /** Pure CPU decode elapsed time after payload reception completed (FR-10 / RT-25). */
+        public long decodeElapsedMs() {
+            if (!active || !payloadCompleted()) return -1L;
+            long start = payloadCompletedNs > 0L ? payloadCompletedNs : decodeStartNs;
+            if (start <= 0L || capturedAtNs < start) return -1L;
+            return TimeUnit.NANOSECONDS.toMillis(capturedAtNs - start);
         }
 
         public long sinceLastReceiveProgressMs() {
@@ -82,7 +109,7 @@ public final class RectangleProgress {
             if (totalElapsed >= maxActiveExtensionNs) return true;
             long lastProgress = Math.max(Math.max(receiveStartNs, lastReceiveProgressNs), lastDecodeProgressNs);
             if (capturedAtNs - lastProgress >= stallTimeoutNs) return true;
-            if (totalElapsed >= stallTimeoutNs && minBytesPerSec > 0L) {
+            if (!payloadCompleted() && totalElapsed >= stallTimeoutNs && minBytesPerSec > 0L) {
                 double bps = payloadConsumedBytes * 1_000_000_000.0 / (double) totalElapsed;
                 if (bps < minBytesPerSec) return true;
             }
@@ -100,6 +127,7 @@ public final class RectangleProgress {
     private long decodedUnits;
     private long receiveStartNs;
     private long lastReceiveProgressNs;
+    private long payloadCompletedNs;
     private long decodeStartNs;
     private long lastDecodeProgressNs;
 
@@ -114,6 +142,7 @@ public final class RectangleProgress {
         this.decodedUnits = 0L;
         this.receiveStartNs = nowNs;
         this.lastReceiveProgressNs = nowNs;
+        this.payloadCompletedNs = 0L;
         this.decodeStartNs = 0L;
         this.lastDecodeProgressNs = 0L;
     }
@@ -123,6 +152,19 @@ public final class RectangleProgress {
         if (totalConsumedBytes > this.payloadConsumedBytes) {
             this.payloadConsumedBytes = totalConsumedBytes;
             this.lastReceiveProgressNs = nowNs;
+        }
+        if (this.payloadTotalBytes > 0L && this.payloadConsumedBytes >= this.payloadTotalBytes
+                && this.payloadCompletedNs == 0L) {
+            this.payloadCompletedNs = nowNs;
+        }
+    }
+
+    /** Explicitly marks socket payload reception complete so subsequent time counts purely as CPU decode. */
+    public synchronized void markPayloadCompleted(long nowNs) {
+        if (!active) return;
+        if (this.payloadCompletedNs == 0L) {
+            this.payloadCompletedNs = nowNs;
+            if (this.lastReceiveProgressNs < nowNs) this.lastReceiveProgressNs = nowNs;
         }
     }
 
@@ -147,6 +189,7 @@ public final class RectangleProgress {
         this.decodedUnits = 0L;
         this.receiveStartNs = 0L;
         this.lastReceiveProgressNs = 0L;
+        this.payloadCompletedNs = 0L;
         this.decodeStartNs = 0L;
         this.lastDecodeProgressNs = 0L;
     }
@@ -155,6 +198,6 @@ public final class RectangleProgress {
         if (!active) return Snapshot.idle(nowNs);
         return new Snapshot(true, encodingId, width, height, payloadTotalBytes, payloadConsumedBytes,
                 decompressedBytes, decodedUnits, receiveStartNs, lastReceiveProgressNs,
-                decodeStartNs, lastDecodeProgressNs, nowNs);
+                payloadCompletedNs, decodeStartNs, lastDecodeProgressNs, nowNs);
     }
 }
