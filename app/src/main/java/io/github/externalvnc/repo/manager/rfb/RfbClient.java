@@ -380,6 +380,9 @@ public final class RfbClient implements RemoteConnection {
                     @Override public void onPayloadConsumed(long totalConsumedBytes, long nowNs) {
                         pipeline.rectangleProgress().payloadConsumed(totalConsumedBytes, nowNs);
                     }
+                    @Override public void onPayloadCompleted(long nowNs) {
+                        pipeline.rectangleProgress().markPayloadCompleted(nowNs);
+                    }
                     @Override public void onDecodeProgress(long totalDecompressedBytes,
                                                            long totalDecodedUnits, long nowNs) {
                         pipeline.rectangleProgress().decodeProgress(totalDecompressedBytes, totalDecodedUnits, nowNs);

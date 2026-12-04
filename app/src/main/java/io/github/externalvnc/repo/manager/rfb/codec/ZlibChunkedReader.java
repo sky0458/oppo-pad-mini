@@ -162,6 +162,9 @@ public final class ZlibChunkedReader {
         remainingCompressed -= chunk;
         consumedCompressed += chunk;
         context.progress().onPayloadConsumed(consumedCompressed, r1);
+        if (remainingCompressed == 0L) {
+            context.progress().onPayloadCompleted(r1);
+        }
         inflater.setInput(compressedChunk, 0, chunk);
     }
 

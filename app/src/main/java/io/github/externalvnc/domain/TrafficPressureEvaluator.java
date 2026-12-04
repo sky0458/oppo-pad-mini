@@ -84,10 +84,12 @@ public final class TrafficPressureEvaluator {
         double periodMs = 1000.0 / Math.max(1, targetFps);
         RectangleProgress.Snapshot rect = pipeline == null ? null : pipeline.rectangle();
 
-        // --- 1. Network pressure (explicitly never triggered by low RX Mbps alone!) ---
+        // --- 1. Network pressure (explicitly never triggered by low RX Mbps or post-payload CPU decode!) ---
         Level networkLevel = Level.NORMAL;
         TrafficPressureReason networkReason = TrafficPressureReason.NONE;
-        if (rect != null && rect.active()) {
+        boolean rectReceivingPayload = rect != null && rect.active() && !rect.payloadCompleted();
+        boolean rectPureDecoding = rect != null && rect.active() && rect.payloadCompleted();
+        if (rectReceivingPayload) {
             if (rect.isBoundedStalled(config.networkStallTimeoutNs(),
                     config.maxLargeMessageExtensionNs(), config.minActiveBytesPerSec())) {
                 networkLevel = Level.CRITICAL;
@@ -107,7 +109,7 @@ public final class TrafficPressureEvaluator {
                 }
             }
         }
-        if (transportProgress != null && transportProgress.messageAgeMs() > 0L) {
+        if (transportProgress != null && transportProgress.messageAgeMs() > 0L && !rectPureDecoding) {
             long msgAge = transportProgress.messageAgeMs();
             long readAge = transportProgress.readAgeMs();
             if (readAge >= 5_000L) {
@@ -136,20 +138,20 @@ public final class TrafficPressureEvaluator {
             if (networkReason == TrafficPressureReason.NONE) networkReason = TrafficPressureReason.SLOW_NETWORK_PROGRESS;
         }
 
-        // --- 2. Pure decoder pressure (excluding socket read wait!) ---
+        // --- 2. Pure decoder pressure (FR-10 / BUG-10: NEVER subtract unrelated percentiles!) ---
         Level decoderLevel = Level.NORMAL;
-        long pureDecodeP95 = encodingStats != null && encodingStats.overallDecodeP95Ms() >= 0L
+        long pureDecodeMs = encodingStats != null && encodingStats.overallDecodeP95Ms() >= 0L
                 ? encodingStats.overallDecodeP95Ms()
                 : -1L;
-        if (pureDecodeP95 < 0L && sample.decodeP95Ms() >= 0L && sample.firstByteP90Ms() >= 0L
-                && sample.decodeP95Ms() > sample.firstByteP90Ms()) {
-            pureDecodeP95 = sample.decodeP95Ms() - sample.firstByteP90Ms();
+        if (rectPureDecoding) {
+            long activeDecodeMs = rect.decodeElapsedMs();
+            if (activeDecodeMs > pureDecodeMs) pureDecodeMs = activeDecodeMs;
         }
-        if (pureDecodeP95 >= 0L && (sample.received() >= 2 || (rect != null && rect.active()))) {
-            if (pureDecodeP95 >= 250L) decoderLevel = Level.CRITICAL;
-            else if (pureDecodeP95 >= 120L) decoderLevel = Level.SEVERE;
-            else if (pureDecodeP95 >= Math.max(1.5 * periodMs, 60.0)) decoderLevel = Level.MODERATE;
-            else if (pureDecodeP95 >= Math.max(1.1 * periodMs, 35.0)) decoderLevel = Level.LIGHT;
+        if (pureDecodeMs >= 0L && (sample.received() >= 2 || rectPureDecoding)) {
+            if (pureDecodeMs >= 250L) decoderLevel = Level.CRITICAL;
+            else if (pureDecodeMs >= 120L) decoderLevel = Level.SEVERE;
+            else if (pureDecodeMs >= Math.max(1.5 * periodMs, 60.0)) decoderLevel = Level.MODERATE;
+            else if (pureDecodeMs >= Math.max(1.1 * periodMs, 35.0)) decoderLevel = Level.LIGHT;
         }
 
         // --- 3. Local render pressure ---

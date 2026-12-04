@@ -130,6 +130,15 @@ public final class AdaptiveTrafficController {
         consecutiveOverBudgetWindows = 0;
     }
 
+    public synchronized void beginSyncAwareControlTransient(long nowNs) {
+        budget.beginSyncAwareControlTransient(nowNs);
+        consecutiveOverBudgetWindows = 0;
+    }
+
+    public synchronized void onTransientFrameSynced(long nowNs) {
+        budget.onTransientFrameSynced(nowNs);
+    }
+
     public synchronized void recordActionOutcome(long token, Result result, String detail, long nowNs) {
         if (lastAction.token() == token && token > 0L) {
             lastAction = lastAction.withResult(result, detail, nowNs);
@@ -189,13 +198,23 @@ public final class AdaptiveTrafficController {
             return new Evaluation(hold, TrafficAction.none(), snapshot(true));
         }
 
-        // Control-transient exclusion window: do NOT trigger downgrades on self-induced full frames (UT-34).
+        // Control-transient exclusion window: do NOT trigger downgrades on self-induced full frames (UT-34, RT-26).
         if (budget.isInControlTransient(nowNs)) {
             consecutiveOverBudgetWindows = 0;
             AdaptiveQualityController.Decision hold = new AdaptiveQualityController.Decision(
                     currentTargetFps, AdaptiveQualityController.Stage.STABLE,
                     AdaptiveQualityController.Reason.NONE);
             state = verifyingAction ? State.VERIFYING : State.COOLDOWN;
+            return new Evaluation(hold, TrafficAction.none(), snapshot(false));
+        }
+
+        // Single-variable arbitration (FR-09 / BUG-09 / RT-23): check active protocol verification
+        // BEFORE baseline FPS stepping so FPS never steps mid-verification!
+        if (verifyingAction || lastApplePush.isTransitionInFlight() || lastDisplayScope.verifying()) {
+            state = State.VERIFYING;
+            AdaptiveQualityController.Decision hold = new AdaptiveQualityController.Decision(
+                    currentTargetFps, AdaptiveQualityController.Stage.STABLE,
+                    AdaptiveQualityController.Reason.NONE);
             return new Evaluation(hold, TrafficAction.none(), snapshot(false));
         }
 
@@ -226,12 +245,6 @@ public final class AdaptiveTrafficController {
             return new Evaluation(fpsDecision, TrafficAction.none(), snapshot(false));
         }
 
-        // While verifying an experimental push / display / encoding action, hold new adjustments.
-        if (verifyingAction || lastApplePush.verifying() || lastDisplayScope.verifying()) {
-            state = State.VERIFYING;
-            return new Evaluation(fpsDecision, TrafficAction.none(), snapshot(false));
-        }
-
         // 2. Evaluate additional traffic control levers (soft budget, push, single-display, encoding).
         AdaptiveTrafficPolicy.Plan plan = policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
                 qualitySettings,
@@ -245,6 +258,7 @@ public final class AdaptiveTrafficController {
                 lastDisplayScope,
                 candidateSingleDisplayId,
                 encodingCapabilities,
+                encodingStats,
                 currentEncodingMode,
                 currentTargetFps,
                 budget.canAdjustNormal(nowNs),
@@ -258,17 +272,16 @@ public final class AdaptiveTrafficController {
         TrafficAction action = plan.action();
         if (action.isActionable()) {
             long token = budget.nextToken();
-            action = new TrafficAction(token, action.kind(), action.result(), action.detail(),
-                    action.fromFps(), action.toFps(), action.displayId(), action.targetEncoding(), nowNs);
+            action = action.withToken(token, nowNs);
             lastAction = action;
             if (action.kind() == Kind.SWITCH_ENCODING) {
                 budget.recordEncodingAction(nowNs);
-                budget.beginControlTransient(nowNs);
+                budget.beginSyncAwareControlTransient(nowNs);
                 verifyingAction = true;
                 state = State.VERIFYING;
             } else if (action.kind() == Kind.SWITCH_DISPLAY_SCOPE || action.kind() == Kind.ADJUST_APPLE_PUSH) {
                 budget.recordNormalAction(nowNs);
-                budget.beginControlTransient(nowNs);
+                budget.beginSyncAwareControlTransient(nowNs);
                 verifyingAction = true;
                 state = State.VERIFYING;
             } else if (action.kind() == Kind.ADJUST_FPS) {
