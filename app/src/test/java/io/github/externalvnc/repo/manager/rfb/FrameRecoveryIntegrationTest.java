@@ -1043,14 +1043,18 @@ public class FrameRecoveryIntegrationTest {
             try (Harness h = new Harness(ss.getLocalPort(), EncodingMode.COMPATIBLE, true)) {
                 await(() -> h.service.frameSync() == FrameSyncState.SYNCED, "seed");
                 int base = appleSubs.get();
+                long seedFlush = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.runOnUi(() -> h.service.key(0x0065, true));
                 await(() -> keys.get() >= 1 && h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "key");
                 h.advanceAndTick(6 * SEC);
-                await(() -> appleSubs.get() >= base + 1 && h.service.recoveryStatus().recovering(), "auto L3 active");
+                await(() -> appleSubs.get() >= base + 1 && h.service.recoveryStatus().recovering()
+                        && h.service.pipelineSnapshot().lastRefreshSentNs() > seedFlush, "auto L3 flushed");
 
                 // Preempt with manual refresh; hold the simulated remote reply until local rebuild
                 // and remote refresh flush have both executed so the segmented lifecycle is deterministic.
                 h.runOnUi(() -> assertTrue(h.service.refreshAndRebuild()));
+                await(() -> findLogIndex(h.logs, "Local frame rebuilt") > findLogIndex(h.logs, "Manual refresh requested"),
+                        "manual local snapshot applied before advancing its deadline");
                 // The cancelled probe still owns its physical response window.
                 h.advanceAndTick(11 * SEC);
                 await(() -> {

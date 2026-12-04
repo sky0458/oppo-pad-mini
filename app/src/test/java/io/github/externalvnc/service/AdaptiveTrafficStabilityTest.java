@@ -17,6 +17,7 @@ import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingCapabilities.VerificationLevel;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
+import io.github.externalvnc.common.EncodingStatistics;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.InputResult;
@@ -52,6 +53,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -115,6 +117,45 @@ public class AdaptiveTrafficStabilityTest {
                 EncodingMode.COMPATIBLE, 5, true, true, 2L, 10 * SEC));
         assertEquals(TrafficAction.Kind.SWITCH_ENCODING, planZrle.action().kind());
         assertEquals(EncodingMode.ZRLE_PREFERRED, planZrle.action().targetEncoding());
+    }
+
+    @Test public void automaticCompressionRequiresAComparableHealthyObservedGain() {
+        int zlib = EncodingCapabilities.ENCODING_ZLIB, zrle = EncodingCapabilities.ENCODING_ZRLE;
+        EncodingCapabilities verified = new EncodingCapabilities(
+                EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE, false, "RGB565",
+                Set.of(0, 1, zlib, zrle), List.of(zlib, 1, 0), Set.of(), Set.of(zlib), Set.of(), 0, null)
+                .withVerificationLevel(zrle, VerificationLevel.DEVICE_VERIFIED);
+        var previous = observation(zlib, 2000L, 12L);
+        var matching = observation(zrle, 1000L, 14L);
+        for (var trial : List.of(observation(zrle, 2000L, 14L), observation(zrle, 1000L, -1L),
+                observation(zrle, 1000L, 90L),
+                new EncodingStatistics.Entry(zrle, "ZRLE", 5, 4096, 1000, 16_384, 1, 2, 10, 13, 0, 0, 0, 0),
+                new EncodingStatistics.Entry(zrle, "ZRLE", 5, 8192, 1000, 8192, 1, 2, 10, 13, 0, 0, 0, 0),
+                new EncodingStatistics.Entry(zrle, "ZRLE", 4, 4096, 1000, 8192, 1, 2, 10, 13, 0, 0, 0, 0),
+                new EncodingStatistics.Entry(zrle, "ZRLE", 2, 4096, 1000, 8192, 1, 2, 10, 13, 1, 0, 0, 0),
+                new EncodingStatistics.Entry(zrle, "ZRLE", 5, 4096, 1000, 8192, 1, 2, 10, 13, 1, 0, 0, 0))) {
+            assertEquals(trial.toString(), TrafficAction.Kind.NONE,
+                    compressionDecision(verified, samples(16L, previous, trial)).kind());
+        }
+        assertEquals(TrafficAction.Kind.NONE, compressionDecision(verified, samples(16L, matching)).kind());
+        assertEquals(TrafficAction.Kind.NONE, compressionDecision(verified, samples(81L, previous, matching)).kind());
+        assertEquals(TrafficAction.Kind.NONE, compressionDecision(
+                verified.withUnconfirmedPolicy(verified.advertised()), samples(16L, previous, matching)).kind());
+        assertEquals(TrafficAction.Kind.NONE, compressionDecision(
+                verified.withVerificationLevel(zrle, VerificationLevel.FAILED), samples(16L, previous, matching)).kind());
+        assertEquals(EncodingMode.ZRLE_PREFERRED,
+                compressionDecision(verified, samples(16L, previous, matching)).targetEncoding());
+    }
+
+    private static TrafficAction compressionDecision(EncodingCapabilities caps, EncodingStatistics stats) {
+        var pressure = new TrafficPressure(TrafficPressure.Type.MIXED_PRESSURE, TrafficPressure.Level.SEVERE,
+                TrafficPressureReason.SLOW_NETWORK_PROGRESS, true, true, false, false, 3, 0, true, false, 10 * SEC);
+        var input = new AdaptiveTrafficPolicy.Input(
+                new QualitySettings(QualityMode.WEAK_NETWORK, 0, 0, QualitySettings.Color.RGB565, true),
+                new TrafficControlPreferences(true, false, 0.0, false, true), pressure,
+                TrafficEstimate.paused(0, 0), false, ApplePushStatus.standardRfb(), false, false,
+                DisplayScopeStatus.initial(), null, caps, stats, EncodingMode.COMPATIBLE, 5, true, true, 1, 10 * SEC);
+        return new AdaptiveTrafficPolicy().chooseAdditionalAction(input).action();
     }
 
     @Test public void rt22_currentRuntimeEncodingModeUsesEncodingCapabilitiesSingleSourceOfTruth() {
