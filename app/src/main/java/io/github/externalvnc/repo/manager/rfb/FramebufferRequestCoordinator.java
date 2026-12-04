@@ -5,6 +5,9 @@ import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RecoveryRefreshEvent;
 import io.github.externalvnc.common.RecoveryRefreshEvent.Phase;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
+import io.github.externalvnc.common.TrafficControlMode.PushMode;
+import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.Collections;
@@ -21,9 +24,11 @@ import java.util.function.Predicate;
 final class FramebufferRequestCoordinator {
     static final long PROBE_INTERVAL_NS = TimeUnit.SECONDS.toNanos(30);
     static final long FULL_RESPONSE_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(10);
+    static final long MAX_FULL_WAIT_NS = TimeUnit.SECONDS.toNanos(60);
     private static final long MANUAL_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1);
 
     enum IntentState { IDLE, QUEUED, SENT, WAITING_RESPONSE, RESPONSE_OBSERVED, TIMED_OUT, CANCELLED }
+    enum AppleFallback { NONE, REQUEST_FULL, EXPIRED }
 
     record Intent(RefreshReason reason, long generation, OperationIdentity owner) {
         RecoveryRefreshEvent event(Phase phase, long flushedAt, boolean apple) {
@@ -60,6 +65,8 @@ final class FramebufferRequestCoordinator {
     private IntentState fullState = IntentState.IDLE;
     private long fullQueuedAt, fullFlushedAt, fullReceiptAt;
     private boolean fullFencesRecovery;
+    private long applePushRevision;
+    private final AppleFallbackWindow appleFallback = new AppleFallbackWindow();
 
     FramebufferRequestCoordinator(ScheduledExecutorService timer, BooleanSupplier post, LongSupplier clock) {
         this(timer, ignored -> post.getAsBoolean(), clock, ignored -> { });
@@ -89,6 +96,56 @@ final class FramebufferRequestCoordinator {
             sentOrdinary = false;
         }
         arm();
+    }
+
+    synchronized void updateApplePush(ApplePushStatus status, long unconfirmedAt) {
+        if (stopped || status.revision() <= applePushRevision) return;
+        applePushRevision = status.revision();
+        if (status.phase() == VerificationPhase.ROLLBACK_UNCONFIRMED) {
+            appleFallback.start(unconfirmedAt);
+            pending.remove(RefreshReason.APPLE_REARM);
+            setApplePushActive(false);
+        } else {
+            setApplePushActive(status.mode() != PushMode.REQUEST_PACED);
+        }
+    }
+
+    synchronized AppleFallback checkAppleFallback(long now) {
+        return stopped ? AppleFallback.NONE : appleFallback.check(now);
+    }
+
+    synchronized void onTrustedAppleFallbackFrame(long now) {
+        if (appleFallback.observeTrustedPixels(now)) arm();
+    }
+
+    private static final class AppleFallbackWindow {
+        private long started;
+        private boolean waiting, offeredFull, claimedFull;
+
+        void start(long now) {
+            waiting = true;
+            started = now;
+        }
+
+        AppleFallback check(long now) {
+            if (!waiting) return AppleFallback.NONE;
+            long elapsed = now - started;
+            if (elapsed >= 2 * FULL_RESPONSE_TIMEOUT_NS) return AppleFallback.EXPIRED;
+            if (elapsed >= FULL_RESPONSE_TIMEOUT_NS && !offeredFull && !claimedFull) {
+                offeredFull = true;
+                return AppleFallback.REQUEST_FULL;
+            }
+            return AppleFallback.NONE;
+        }
+
+        boolean observeTrustedPixels(long now) {
+            if (!waiting || now < started) return false;
+            waiting = false;
+            return true;
+        }
+
+        void claimFull() { claimedFull |= waiting; }
+        boolean blocksFull() { return waiting && claimedFull; }
     }
 
     boolean offer(RefreshReason reason, long generation) { return offer(reason, generation, null); }
@@ -216,8 +273,9 @@ final class FramebufferRequestCoordinator {
     }
 
     synchronized Expiration expire(long now, boolean activeLargeMessage) {
-        if (fullState != IntentState.WAITING_RESPONSE || activeLargeMessage
-                || now - fullReceiptAt < responseTimeout) return null;
+        long elapsed = now - fullReceiptAt;
+        if (fullState != IntentState.WAITING_RESPONSE || elapsed < responseTimeout
+                || (activeLargeMessage && elapsed < MAX_FULL_WAIT_NS)) return null;
         fullState = IntentState.TIMED_OUT;
         waitFull = false;
         arm();
@@ -277,6 +335,7 @@ final class FramebufferRequestCoordinator {
             ordinary = true;
             sentOrdinary = false;
         } else if (isFull(reason)) {
+            appleFallback.claimFull();
             full = request;
             fullFencesRecovery = intents.stream().anyMatch(intent -> intent.owner() != null);
             waitFull = true;
@@ -367,12 +426,16 @@ final class FramebufferRequestCoordinator {
                     : remaining(sentProbe, lastProbe, PROBE_INTERVAL_NS, now);
             case APPLE_REARM -> push ? 0 : Long.MAX_VALUE;
             case SUBSCRIPTION_REBIND, RENDER_RECOVERY -> waitsForFullResponse() ? Long.MAX_VALUE : 0;
-            case INITIAL_SYNC, DESKTOP_RESIZE -> 0;
+            case INITIAL_SYNC, DESKTOP_RESIZE -> layoutDelay();
         };
     }
 
+    private long layoutDelay() {
+        return appleFallback.blocksFull() ? Long.MAX_VALUE : 0;
+    }
+
     private boolean waitsForFullResponse() {
-        return waitFull || (fullFencesRecovery
+        return appleFallback.blocksFull() || waitFull || (fullFencesRecovery
                 && (fullState == IntentState.WAITING_RESPONSE || fullState == IntentState.SENT));
     }
 

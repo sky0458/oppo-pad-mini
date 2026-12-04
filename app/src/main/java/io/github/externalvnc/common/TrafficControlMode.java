@@ -43,12 +43,30 @@ public final class TrafficControlMode {
         IDLE,
         REQUESTED,
         WAITING_SEND,
+        SENDING,
+        CANCEL_PENDING,
         WAITING_VERIFY,
         EFFECTIVE,
         ROLLING_BACK,
+        ROLLBACK_SENDING,
+        ROLLBACK_UNCONFIRMED,
+        SEND_OUTCOME_UNKNOWN,
         INCONCLUSIVE,
         UNSUPPORTED,
-        FAILED
+        FAILED,
+        CANCELLED;
+
+        public boolean applePushInFlight() {
+            return switch (this) {
+                case REQUESTED, WAITING_SEND, SENDING, CANCEL_PENDING, WAITING_VERIFY,
+                        ROLLING_BACK, ROLLBACK_SENDING -> true;
+                default -> false;
+            };
+        }
+
+        public boolean applePushUncertain() {
+            return this == ROLLBACK_UNCONFIRMED || this == SEND_OUTCOME_UNKNOWN;
+        }
     }
 
     /** Distinguishes code/CI verification from live session observation and real-device acceptance. */
@@ -75,7 +93,18 @@ public final class TrafficControlMode {
             boolean verifying,
             boolean rolledBack,
             String detail,
-            VerificationPhase phase) {
+            VerificationPhase phase,
+            PushMode effectiveMode,
+            long revision) {
+
+        public ApplePushStatus(PushMode mode, boolean regionRestricted, int intervalMs,
+                               int regionX, int regionY, int regionWidth, int regionHeight,
+                               Set<ApplePushCapability> capabilities, boolean verifying,
+                               boolean rolledBack, String detail, VerificationPhase phase) {
+            this(mode, regionRestricted, intervalMs, regionX, regionY, regionWidth, regionHeight,
+                    capabilities, verifying, rolledBack, detail, phase,
+                    phase == VerificationPhase.IDLE || phase == VerificationPhase.EFFECTIVE ? mode : null, 0L);
+        }
 
         public ApplePushStatus(PushMode mode, boolean regionRestricted, int intervalMs,
                                int regionX, int regionY, int regionWidth, int regionHeight,
@@ -116,11 +145,7 @@ public final class TrafficControlMode {
         }
 
         public boolean isTransitionInFlight() {
-            return verifying
-                    || phase == VerificationPhase.REQUESTED
-                    || phase == VerificationPhase.WAITING_SEND
-                    || phase == VerificationPhase.WAITING_VERIFY
-                    || phase == VerificationPhase.ROLLING_BACK;
+            return verifying || phase.applePushInFlight();
         }
 
         /** True only when a non-default Apple control mode is currently verified and active. */

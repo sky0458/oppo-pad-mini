@@ -19,6 +19,7 @@ import io.github.externalvnc.common.TrafficControlMode;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
+import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
@@ -27,6 +28,7 @@ import io.github.externalvnc.domain.DisplayScopeController;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.TrafficEstimator;
 import java.util.Locale;
+import java.util.function.Predicate;
 
 /**
  * Single explicit owner of per-transport adaptive traffic control runtime state, action
@@ -55,6 +57,7 @@ final class SessionTrafficOrchestrator {
 
     private final TrafficActionCoordinator coordinator = new TrafficActionCoordinator();
     private final Host host;
+    private final Predicate<TrafficExperiment> experiments;
     private AdaptiveTrafficController controller;
     private boolean appleIntervalRejected;
     private boolean appleRequestPacedRejected;
@@ -66,8 +69,26 @@ final class SessionTrafficOrchestrator {
     private int previousFps;
     private long sampledWindow;
 
-    SessionTrafficOrchestrator(Host host) {
+    SessionTrafficOrchestrator(Host host, Predicate<TrafficExperiment> experiments) {
         this.host = host;
+        this.experiments = experiments;
+    }
+
+    boolean experimentAvailable(TrafficExperiment experiment) {
+        return experiments.test(experiment);
+    }
+
+    private TrafficControlPreferences availablePreferences(TrafficControlPreferences prefs) {
+        var chosen = prefs == null ? TrafficControlPreferences.defaults() : prefs;
+        boolean runtimeEncoding = chosen.experimentalRuntimeEncodingSwitch()
+                && experimentAvailable(TrafficExperiment.RUNTIME_ENCODING);
+        boolean push = chosen.experimentalApplePushControl()
+                && (experimentAvailable(TrafficExperiment.APPLE_INTERVAL)
+                || experimentAvailable(TrafficExperiment.APPLE_REQUEST_PACING));
+        return new TrafficControlPreferences(
+                chosen.autoEncoding() && runtimeEncoding && experimentAvailable(TrafficExperiment.AUTOMATIC_ENCODING),
+                chosen.weakNetSingleDisplay() && experimentAvailable(TrafficExperiment.AUTOMATIC_DISPLAY),
+                chosen.softBudgetMbPerMin(), push, runtimeEncoding);
     }
 
     Stage qualityStage() { return qualityStage; }
@@ -94,7 +115,7 @@ final class SessionTrafficOrchestrator {
     void reset(QualitySettings quality, int targetFps, TrafficControlPreferences prefs,
                boolean serverPush, int frameWidth, int frameHeight,
                long completedWindows, boolean skipNextWindow) {
-        TrafficControlPreferences tcPrefs = prefs == null ? TrafficControlPreferences.defaults() : prefs;
+        TrafficControlPreferences tcPrefs = availablePreferences(prefs);
         if (skipNextWindow && controller != null) {
             controller.reconfigureQuality(quality, targetFps);
         } else {
@@ -135,7 +156,7 @@ final class SessionTrafficOrchestrator {
     void updatePreferences(TrafficControlPreferences previous, TrafficControlPreferences normalized,
                            boolean connected, boolean serverPush, long nowNs, RemoteSession session) {
         if (controller != null) {
-            controller.updatePreferences(normalized);
+            controller.updatePreferences(availablePreferences(normalized));
         }
         // RT-24: Toggling experimental features OFF immediately cancels any active in-flight task!
         if (previous != null && previous.experimentalApplePushControl()
@@ -178,7 +199,9 @@ final class SessionTrafficOrchestrator {
         if (controller != null) trafficControlStatus = controller.status(cause == PreemptionCause.FRAME_RECOVERY);
         boolean rollbackPush = cause == PreemptionCause.FRAME_RECOVERY
                 || cause == PreemptionCause.MANUAL_REFRESH
-                || cause == PreemptionCause.USER_DISABLED_EXPERIMENTAL_PUSH;
+                || cause == PreemptionCause.USER_DISABLED_EXPERIMENTAL_PUSH
+                || cause == PreemptionCause.USER_DISPLAY_SWITCH
+                || cause == PreemptionCause.FRAME_GENERATION_CHANGED;
         if (connected && serverPush
                 && applePushStatus != null
                 && (applePushStatus.mode() != TrafficControlMode.PushMode.DEFAULT_PUSH
@@ -189,30 +212,26 @@ final class SessionTrafficOrchestrator {
     }
 
     void onFrameGenerationChanged(long nowNs, boolean connected, boolean serverPush, RemoteSession session) {
-        if (ownsAction(OperationType.ENCODING_SWITCH)) {
+        if (ownsAction(OperationType.ENCODING_SWITCH) || ownsAction(OperationType.APPLE_PUSH_CHANGE)) {
             preempt(PreemptionCause.FRAME_GENERATION_CHANGED,
                     "FRAME_GENERATION_CHANGED", nowNs, connected, serverPush, session);
         }
     }
 
-    void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) {
-        if (status != null) {
-            applePushStatus = status;
-            if (trafficControlStatus != null) {
-                trafficControlStatus = new TrafficControlStatus(
-                        trafficControlStatus.state(),
-                        trafficControlStatus.pressure(),
-                        status,
-                        trafficControlStatus.displayScope(),
-                        trafficControlStatus.lastAction(),
-                        trafficControlStatus.softBudgetMbPerMin(),
-                        trafficControlStatus.softBudgetExceededUnreachable(),
-                        trafficControlStatus.autoEncodingEnabled(),
-                        trafficControlStatus.weakNetSingleDisplayEnabled(),
-                        trafficControlStatus.experimentalApplePushEnabled(),
-                        trafficControlStatus.experimentalEncodingSwitchEnabled(),
-                        trafficControlStatus.serverLimitsFurtherOptimization());
+    void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status, long nowNs) {
+        if (status == null || status.revision() < applePushStatus.revision()) return;
+        applePushStatus = status;
+        if (!ownsAction(OperationType.APPLE_PUSH_CHANGE) || status.isTransitionInFlight()) return;
+        switch (status.phase()) {
+            case EFFECTIVE -> finishAction(TrafficAction.Result.EFFECTIVE, status.mode().name(), nowNs);
+            case UNSUPPORTED -> {
+                rememberApplePushRejection(controller.status(false).lastAction().applePushCommand());
+                finishAction(TrafficAction.Result.UNSUPPORTED, status.detail(), nowNs);
             }
+            case CANCELLED -> finishAction(TrafficAction.Result.CANCELLED, status.detail(), nowNs);
+            case ROLLBACK_UNCONFIRMED -> finishAction(TrafficAction.Result.UNCONFIRMED, status.detail(), nowNs);
+            case INCONCLUSIVE -> finishAction(TrafficAction.Result.ROLLED_BACK, status.detail(), nowNs);
+            default -> finishAction(TrafficAction.Result.FAILED, status.detail(), nowNs);
         }
     }
 
@@ -310,7 +329,7 @@ final class SessionTrafficOrchestrator {
         }
         if (eval.additionalAction().isActionable() && !pausedByRecovery && !coordinator.hasActiveAction()) {
             executeTrafficAction(eval.additionalAction(), pressureSample, nowNs,
-                    logicalId, epoch, frameGeneration, outputGeneration, targetFps, prefs, session);
+                    logicalId, epoch, frameGeneration, outputGeneration, targetFps, availablePreferences(prefs), session);
         }
     }
 
@@ -331,18 +350,7 @@ final class SessionTrafficOrchestrator {
                 ? (long) (sample.rxBytes() * 1_000_000_000.0 / sample.elapsedNs()) : 0L;
         TrafficControlMode.ApplePushStatus next =
                 session.evaluateApplePushVerification(observedBps, sample.receiveFps(), sample.received());
-        if (next == null) return;
-        applePushStatus = next;
-        if (!owned || next.isTransitionInFlight()) return;
-        switch (next.phase()) {
-            case EFFECTIVE -> finishAction(TrafficAction.Result.EFFECTIVE, next.mode().name(), nowNs);
-            case UNSUPPORTED -> {
-                rememberApplePushRejection(controller.status(false).lastAction().applePushCommand());
-                finishAction(TrafficAction.Result.UNSUPPORTED, next.detail(), nowNs);
-            }
-            case INCONCLUSIVE -> finishAction(TrafficAction.Result.ROLLED_BACK, next.detail(), nowNs);
-            default -> finishAction(TrafficAction.Result.FAILED, next.detail(), nowNs);
-        }
+        onApplePushStatusChanged(next, nowNs);
     }
 
     private void rememberApplePushRejection(TrafficAction.ApplePushCommand command) {
@@ -369,19 +377,21 @@ final class SessionTrafficOrchestrator {
             case ADJUST_APPLE_PUSH -> {
                 boolean authorized = prefs != null && prefs.experimentalApplePushControl();
                 boolean started = switch (action.applePushCommand()) {
-                    case THROTTLED_PUSH -> session.requestApplePushThrottle(
+                    case THROTTLED_PUSH -> experimentAvailable(TrafficExperiment.APPLE_INTERVAL)
+                            && session.requestApplePushThrottle(
                             action.applePushIntervalMs(), authorized, baselineBps, sample.receiveFps());
-                    case REQUEST_PACED -> session.requestAppleRequestPaced(
+                    case REQUEST_PACED -> experimentAvailable(TrafficExperiment.APPLE_REQUEST_PACING)
+                            && session.requestAppleRequestPaced(
                             authorized, baselineBps, sample.receiveFps());
                     case REGION, NONE -> false;
                 };
                 if (started) {
-                    applePushStatus = session.applePushStatus();
                     coordinator.beginAction(logicalId, epoch,
                             frameGeneration, outputGeneration, action.token(),
                             OperationType.APPLE_PUSH_CHANGE);
                     controller.recordActionOutcome(action.token(), TrafficAction.Result.VERIFYING,
                             action.detail(), nowNs);
+                    onApplePushStatusChanged(session.applePushStatus(), nowNs);
                 } else {
                     controller.recordActionOutcome(action.token(), TrafficAction.Result.UNSUPPORTED,
                             "push_request_rejected", nowNs);

@@ -704,7 +704,7 @@ public class FaultInjectionCombinationTest {
                     (delay, task) -> {
                         scheduled.add(task);
                         return () -> scheduled.remove(task);
-                    });
+                    }, experiment -> true);
             attachObserver();
         }
 

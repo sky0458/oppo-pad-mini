@@ -1284,33 +1284,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 number(sample == null ? -1 : sample.txMbps())));
         text.append('\n').append(getString(R.string.traffic_sidebar_estimate, formatTrafficPerMin(traffic)));
 
-        if (serverPush && tc != null) {
-            var push = tc.applePush();
-            var phase = push.phase();
-            if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.REQUESTED
-                    || phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.WAITING_SEND) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_waiting_send));
-            } else if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.ROLLING_BACK) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_rolling_back));
-            } else if (push.verifying()
-                    || phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.WAITING_VERIFY) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_verifying));
-            } else if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.INCONCLUSIVE) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_inconclusive));
-            } else if (phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.UNSUPPORTED
-                    || phase == io.github.externalvnc.common.TrafficControlMode.VerificationPhase.FAILED
-                    || push.rolledBack()) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_unsupported));
-            } else if (push.isEffectiveAppleControl()
-                    && push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.THROTTLED_PUSH) {
-                text.append('\n').append(getString(R.string.traffic_sidebar_apple_push_throttled, push.intervalMs()));
-            } else if (push.isEffectiveAppleControl()
-                    && push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.REQUEST_PACED) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_request_paced));
-            } else {
-                text.append('\n').append(getText(R.string.traffic_sidebar_apple_push_default));
-            }
-        }
+        if (serverPush && tc != null) text.append('\n').append(QualityControls.applePushLabel(this, tc.applePush()));
         if (tc != null) {
             if (tc.state() == io.github.externalvnc.common.TrafficControlStatus.State.PAUSED_BY_RECOVERY) {
                 text.append('\n').append(getText(R.string.traffic_sidebar_paused_recovery));

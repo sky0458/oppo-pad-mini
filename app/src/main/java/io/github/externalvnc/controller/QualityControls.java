@@ -18,6 +18,7 @@ import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.TrafficControlPreferences;
+import io.github.externalvnc.common.TrafficExperiment;
 
 /** The same explicit quality, encoding, and collapsible advanced traffic choices are available on the settings page and in the viewer. */
 final class QualityControls extends LinearLayout {
@@ -110,28 +111,28 @@ final class QualityControls extends LinearLayout {
         addView(advancedTrafficPanel, new LayoutParams(-1, -2));
 
         MaterialSwitch autoEncodingSwitch = trafficSwitch(context, R.string.traffic_pref_auto_encoding,
-                trafficPrefs.autoEncoding(), checked -> setTraffic(trafficPrefs.withAutoEncoding(checked)));
+                trafficPrefs.autoEncoding(), TrafficExperiment.AUTOMATIC_ENCODING.available(), checked -> setTraffic(trafficPrefs.withAutoEncoding(checked)));
         advancedTrafficPanel.addView(autoEncodingSwitch, new LayoutParams(-1, -2));
 
         MaterialSwitch weakSingleDisplaySwitch = trafficSwitch(context, R.string.traffic_pref_weak_single_display,
-                trafficPrefs.weakNetSingleDisplay(), checked -> setTraffic(trafficPrefs.withWeakNetSingleDisplay(checked)));
+                trafficPrefs.weakNetSingleDisplay(), TrafficExperiment.AUTOMATIC_DISPLAY.available(), checked -> setTraffic(trafficPrefs.withWeakNetSingleDisplay(checked)));
         advancedTrafficPanel.addView(weakSingleDisplaySwitch, new LayoutParams(-1, -2));
 
         softBudgetButton = action(advancedTrafficPanel);
         softBudgetButton.setOnClickListener(v -> chooseSoftBudget());
 
         MaterialSwitch experimentalPushSwitch = trafficSwitch(context, R.string.traffic_pref_experimental_push,
-                trafficPrefs.experimentalApplePushControl(),
+                trafficPrefs.experimentalApplePushControl(), appleExperimentAvailable(),
                 checked -> setTraffic(trafficPrefs.withExperimentalApplePushControl(checked)));
         advancedTrafficPanel.addView(experimentalPushSwitch, new LayoutParams(-1, -2));
 
         MaterialSwitch experimentalEncodingSwitch = trafficSwitch(context,
                 R.string.traffic_pref_experimental_encoding_switch,
-                trafficPrefs.experimentalRuntimeEncodingSwitch(),
+                trafficPrefs.experimentalRuntimeEncodingSwitch(), TrafficExperiment.RUNTIME_ENCODING.available(),
                 checked -> setTraffic(trafficPrefs.withExperimentalRuntimeEncodingSwitch(checked)));
         advancedTrafficPanel.addView(experimentalEncodingSwitch, new LayoutParams(-1, -2));
 
-        TextView expHint = Ui.text(context, context.getText(R.string.traffic_pref_experimental_hint),
+        TextView expHint = Ui.text(context, context.getText(R.string.traffic_experiment_unavailable),
                 com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
         advancedTrafficPanel.addView(expHint, new LayoutParams(-1, -2));
 
@@ -169,11 +170,44 @@ final class QualityControls extends LinearLayout {
         return button;
     }
 
-    private static MaterialSwitch trafficSwitch(Context context, int labelRes, boolean checked,
+    static CharSequence applePushLabel(Context context, io.github.externalvnc.common.TrafficControlMode.ApplePushStatus push) {
+        return switch (push.phase()) {
+            case REQUESTED, WAITING_SEND, SENDING -> context.getText(R.string.traffic_sidebar_apple_push_waiting_send);
+            case CANCEL_PENDING, ROLLING_BACK, ROLLBACK_SENDING ->
+                    context.getText(R.string.traffic_sidebar_apple_push_rolling_back);
+            case ROLLBACK_UNCONFIRMED -> context.getText(R.string.traffic_sidebar_apple_push_unconfirmed);
+            case SEND_OUTCOME_UNKNOWN -> context.getText(R.string.apple_push_send_uncertain);
+            case WAITING_VERIFY -> context.getText(R.string.traffic_sidebar_apple_push_verifying);
+            case INCONCLUSIVE -> context.getText(R.string.traffic_sidebar_apple_push_inconclusive);
+            case UNSUPPORTED, FAILED -> context.getText(R.string.traffic_sidebar_apple_push_unsupported);
+            case EFFECTIVE -> effectiveApplePushLabel(context, push);
+            default -> context.getText(R.string.traffic_sidebar_apple_push_default);
+        };
+    }
+
+    private static CharSequence effectiveApplePushLabel(Context context, io.github.externalvnc.common.TrafficControlMode.ApplePushStatus push) {
+        if (push.isEffectiveAppleControl()) {
+            if (push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.THROTTLED_PUSH) {
+                return context.getString(R.string.traffic_sidebar_apple_push_throttled, push.intervalMs());
+            }
+            if (push.mode() == io.github.externalvnc.common.TrafficControlMode.PushMode.REQUEST_PACED) {
+                return context.getText(R.string.traffic_sidebar_apple_push_request_paced);
+            }
+        }
+        return context.getText(R.string.traffic_sidebar_apple_push_default);
+    }
+
+    private static boolean appleExperimentAvailable() {
+        return TrafficExperiment.APPLE_INTERVAL.available() || TrafficExperiment.APPLE_REQUEST_PACING.available()
+                || TrafficExperiment.APPLE_REGION.available();
+    }
+
+    private static MaterialSwitch trafficSwitch(Context context, int labelRes, boolean checked, boolean enabled,
                                                 Consumer<Boolean> onToggle) {
         MaterialSwitch sw = new MaterialSwitch(context);
         sw.setText(labelRes);
         sw.setChecked(checked);
+        sw.setEnabled(enabled);
         sw.setMinHeight(Ui.dp(context, 48));
         sw.setOnCheckedChangeListener((button, isChecked) -> onToggle.accept(isChecked));
         return sw;

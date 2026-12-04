@@ -338,4 +338,7 @@
     <string name="traffic_diag_rect_active">%1$s %2$dx%3$d · 已接收 %4$s / %5$s · 预计剩余 %6$s</string>
     <string name="encoding_policy_unconfirmed">服务端编码策略尚未确认，当前连接已暂停自动切换编码。</string>
     <string name="encoding_switch_uncertain">编码命令发送结果不确定，连接已关闭。可以立即重连。</string>
+    <string name="apple_push_send_uncertain">Apple Push 命令可能未完整发送，连接已关闭。可以立即重连。</string>
+    <string name="traffic_sidebar_apple_push_unconfirmed">Apple Push 模式未确认，正在使用标准更新请求。</string>
+    <string name="traffic_experiment_unavailable">这些实验功能仍待实机验证，当前版本停用。已保存的偏好会保留。</string>
 </resources>

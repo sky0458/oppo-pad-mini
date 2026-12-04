@@ -64,11 +64,7 @@ final class Ui {
 
     static int failureLabel(BusinessException failure) {
         BusinessException.MissingCredentials missing = failure.missingCredentials();
-        if (missing != null) {
-            if (missing.mode == AuthMode.VNC_PASSWORD) return R.string.auth_missing_vnc_password;
-            if (!missing.username) return R.string.auth_missing_mac_password;
-            return missing.password ? R.string.auth_missing_mac_account : R.string.auth_missing_user;
-        }
+        if (missing != null) return missingCredentialsLabel(missing);
         return switch (failure.code()) {
             case INVALID_PROFILE -> R.string.error_invalid_profile;
             case INVALID_PORT -> R.string.error_invalid_port;
@@ -82,6 +78,7 @@ final class Ui {
             case SESSION_BUSY -> R.string.error_session_busy;
             case CONNECTION_FAILED -> R.string.error_connection_failed;
             case ENCODING_SWITCH_UNCERTAIN -> R.string.encoding_switch_uncertain;
+            case APPLE_PUSH_SEND_UNCERTAIN -> R.string.apple_push_send_uncertain;
             case TRANSPORT_STALLED -> R.string.session_frame_stalled;
             case INPUT_BACKLOG -> R.string.error_input_backlog;
             case RECONNECT_EXHAUSTED -> R.string.error_reconnect_exhausted;
@@ -98,5 +95,11 @@ final class Ui {
             case LOG_EXPORT -> R.string.error_log_export;
             case INTERNAL_ERROR -> R.string.error_internal;
         };
+    }
+
+    private static int missingCredentialsLabel(BusinessException.MissingCredentials missing) {
+        if (missing.mode == AuthMode.VNC_PASSWORD) return R.string.auth_missing_vnc_password;
+        if (!missing.username) return R.string.auth_missing_mac_password;
+        return missing.password ? R.string.auth_missing_mac_account : R.string.auth_missing_user;
     }
 }

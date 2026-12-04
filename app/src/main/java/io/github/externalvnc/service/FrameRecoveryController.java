@@ -280,7 +280,7 @@ final class FrameRecoveryController {
                                 reconnectBudgetAvailable, "L1_TIMED_OUT");
                     }
                 } else if (activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
-                    boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, progress);
+                    boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, progress, actionStartedNs);
                     if (!l3ObservedPixels && (logicalSessionId == 0 || l3Flushed)
                             && progress.lastActualPixelChangeNs() > Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) {
                         l3ObservedPixels = true;
@@ -985,9 +985,9 @@ final class FrameRecoveryController {
      * FIX-05/06: Distinguishes genuine slow large-rectangle reception from pathological stalled
      * micro-progress using RectangleProgress and a hard 60-second extension ceiling.
      */
-    private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p) {
-        if (p == null || p.currentMsgStartNs() <= 0L) return false;
-        if (nowNs - p.currentMsgStartNs() >= MAX_LARGE_MESSAGE_EXTENSION_NS) return false;
+    private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p, long recoveryStart) {
+        long waitStarted = Math.min(recoveryStart, p.currentMsgStartNs());
+        if (p.currentMsgStartNs() <= 0L || nowNs - waitStarted >= MAX_LARGE_MESSAGE_EXTENSION_NS) return false;
         io.github.externalvnc.common.RectangleProgress.Snapshot rect = p.rectangle();
         if (rect != null && rect.active()) {
             return !rect.isBoundedStalled(monitor.config().networkStallTimeoutNs(),

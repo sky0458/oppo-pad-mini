@@ -12,6 +12,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
@@ -46,6 +47,7 @@ import io.github.externalvnc.common.TrafficControlMode;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
+import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
@@ -233,7 +235,7 @@ public final class SessionService {
                 }, (delay, task) -> {
                     var future = TIMERS.schedule(task, delay, TimeUnit.MILLISECONDS);
                     return () -> future.cancel(false);
-                }, SNAPSHOT_WORKER);
+                }, SNAPSHOT_WORKER, TrafficExperiment::available);
     }
 
     public SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
@@ -241,14 +243,24 @@ public final class SessionService {
                           DiagnosticLog log, Consumer<BusinessException> logFailure,
                           LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays) {
         this(session, profiles, passwords, preferences, reader, ui, log, logFailure, clock, jitter,
-                delays, delays, SNAPSHOT_WORKER);
+                delays, TrafficExperiment::available);
+    }
+
+    SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
+                   ViewerPreferences preferences, Executor reader, Executor ui,
+                   DiagnosticLog log, Consumer<BusinessException> logFailure,
+                   LongSupplier clock, DoubleSupplier jitter, DelayScheduler delays,
+                   Predicate<TrafficExperiment> experiments) {
+        this(session, profiles, passwords, preferences, reader, ui, log, logFailure, clock, jitter,
+                delays, delays, SNAPSHOT_WORKER, experiments);
     }
 
     private SessionService(RemoteSession session, SavedProfiles profiles, SavedPasswords passwords,
                            ViewerPreferences preferences, Executor reader, Executor ui,
                            DiagnosticLog log, Consumer<BusinessException> logFailure,
                            LongSupplier clock, DoubleSupplier jitter,
-                           DelayScheduler delays, DelayScheduler backgroundDelays, Executor snapshotWorker) {
+                           DelayScheduler delays, DelayScheduler backgroundDelays, Executor snapshotWorker,
+                           Predicate<TrafficExperiment> experiments) {
         this.session = session;
         this.profiles = profiles;
         this.passwords = passwords;
@@ -280,78 +292,80 @@ public final class SessionService {
             @Override public void notifyTransport() {
                 SessionService.this.notifyTransport(false);
             }
-        });
+        }, experiments);
         snapshotCoordinator = new FrameSnapshotCoordinator(snapshotWorker, backgroundDelays);
         mainThreadHeartbeat = new MainThreadHeartbeat(ui, log, clock);
         recoveryController = new FrameRecoveryController(healthMonitor, recoveryPolicy, recoveryBudget,
-                clock, new FrameRecoveryController.Actions() {
-            @Override public void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
-                ui.execute(() -> {
-                    FrameDeliveryCoordinator target = output;
-                    if (target != null && liveRecovery(identity)) target.observer.onLocalRedrawRequested(rebind);
-                });
-            }
+                clock, new RecoveryActions());
+    }
 
-            @Override public boolean triggerLocalSnapshot(OperationIdentity identity,
-                                                           FrameSnapshotCoordinator.Callback callback) {
-                if (!liveRecovery(identity)) return false;
-                return snapshotCoordinator.request(identity,
-                        () -> liveRecovery(identity) && session.requestLocalFrameSnapshot(identity), callback);
-            }
+    private final class RecoveryActions implements FrameRecoveryController.Actions {
+        @Override public void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
+            ui.execute(() -> {
+                FrameDeliveryCoordinator target = output;
+                if (target != null && liveRecovery(identity)) target.observer.onLocalRedrawRequested(rebind);
+            });
+        }
 
-            @Override public boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
-                return liveRecovery(identity) && session.redraw(reason, identity);
-            }
+        @Override public boolean triggerLocalSnapshot(OperationIdentity identity,
+                                                       FrameSnapshotCoordinator.Callback callback) {
+            if (!liveRecovery(identity)) return false;
+            return snapshotCoordinator.request(identity,
+                    () -> liveRecovery(identity) && session.requestLocalFrameSnapshot(identity), callback);
+        }
 
-            @Override public void cancelRemoteRefresh(OperationIdentity identity) {
-                Events ev = current;
-                if (ev != null && identity.matchesSession(ev.logicalId, ev.epoch)) {
-                    session.cancelPendingRefresh(identity);
+        @Override public boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
+            return liveRecovery(identity) && session.redraw(reason, identity);
+        }
+
+        @Override public void cancelRemoteRefresh(OperationIdentity identity) {
+            Events ev = current;
+            if (ev != null && identity.matchesSession(ev.logicalId, ev.epoch)) {
+                session.cancelPendingRefresh(identity);
+            }
+        }
+
+        @Override public boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
+            if (!autoReconnect) return false;
+            ui.execute(() -> {
+                Events activeEvents = current;
+                if (!liveRecovery(identity) || !autoReconnect || activeEvents.manualReconnect) return;
+                long now = clock.getAsLong();
+                budget.begin(now);
+                if (!budget.canAttempt(now)) {
+                    recoveryController.cancel("RECONNECT_BUDGET_EXHAUSTED");
+                    return;
                 }
-            }
+                diagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Escalating to L4 transport reconnect reason=" + reason);
+                activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
+                resetOutput(FrameSyncState.WAITING_SEED);
+                session.end(false);
+                notifyTransport(false);
+            });
+            return true;
+        }
 
-            @Override public boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
-                if (!autoReconnect) return false;
-                ui.execute(() -> {
-                    Events activeEvents = current;
-                    if (!liveRecovery(identity) || !autoReconnect || activeEvents.manualReconnect) return;
-                    long now = clock.getAsLong();
-                    budget.begin(now);
-                    if (!budget.canAttempt(now)) {
-                        recoveryController.cancel("RECONNECT_BUDGET_EXHAUSTED");
-                        return;
-                    }
-                    diagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Escalating to L4 transport reconnect reason=" + reason);
-                    activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
-                    resetOutput(FrameSyncState.WAITING_SEED);
-                    session.end(false);
-                    notifyTransport(false);
-                });
-                return true;
-            }
+        @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) {
+            frameSync.setRecoverySuppression(suppress, exhausted,
+                    recoveryController != null && recoveryController.status().recovering());
+        }
 
-            @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) {
-                frameSync.setRecoverySuppression(suppress, exhausted,
-                        recoveryController != null && recoveryController.status().recovering());
-            }
+        @Override public void onStatusChanged(FrameRecoveryStatus status) {
+            recoveryStatus = status;
+            frameSync.setRecoveryFlags(status.recovering(), status.exhausted());
+            ui.execute(() -> {
+                if (recoveryStatus != status) return;
+                if (status.recovering()) {
+                    preemptAutoTraffic(PreemptionCause.FRAME_RECOVERY,
+                            "FRAME_RECOVERY_" + status.healthState());
+                }
+                if (output != null) notifyTransport(false);
+            });
+        }
 
-            @Override public void onStatusChanged(FrameRecoveryStatus status) {
-                recoveryStatus = status;
-                frameSync.setRecoveryFlags(status.recovering(), status.exhausted());
-                ui.execute(() -> {
-                    if (recoveryStatus != status) return;
-                    if (status.recovering()) {
-                        preemptAutoTraffic(PreemptionCause.FRAME_RECOVERY,
-                                "FRAME_RECOVERY_" + status.healthState());
-                    }
-                    if (output != null) notifyTransport(false);
-                });
-            }
-
-            @Override public void log(LogLevel level, String category, String message) {
-                diagnostic(level, category, message);
-            }
-        });
+        @Override public void log(LogLevel level, String category, String message) {
+            diagnostic(level, category, message);
+        }
     }
 
     public long start(String profileId, ConnectionCredentials overrides) {
@@ -581,6 +595,7 @@ public final class SessionService {
     private static boolean retryable(Code code) {
         return switch (code) {
             case CONNECTION_FAILED, TRANSPORT_STALLED, INPUT_BACKLOG, RECONNECT_EXHAUSTED, ENCODING_SWITCH_UNCERTAIN,
+                    APPLE_PUSH_SEND_UNCERTAIN,
                     TAILNET_VPN_UNAVAILABLE, TAILNET_DNS_FAILED, TAILNET_ROUTE_UNAVAILABLE,
                     TAILNET_TCP_FAILED -> true;
             default -> false;
@@ -1098,6 +1113,7 @@ public final class SessionService {
         return selectAppleDisplay(id, false);
     }
     boolean selectAppleDisplay(Long id, boolean automatic) {
+        if (automatic && !trafficOrchestrator.experimentAvailable(TrafficExperiment.AUTOMATIC_DISPLAY)) return false;
         if (!session.selectDisplay(id)) return false;
         displayScope.onSwitchRequested(id, automatic, clock.getAsLong());
         diagnostic(LogLevel.INFO, "DISPLAY_SCOPE",
@@ -1331,7 +1347,7 @@ public final class SessionService {
         @Override public void onApplePushStatusChanged(TrafficControlMode.ApplePushStatus status) {
             ui.execute(() -> {
                 if (current != this || status == null) return;
-                trafficOrchestrator.onApplePushStatusChanged(status);
+                trafficOrchestrator.onApplePushStatusChanged(status, clock.getAsLong());
                 notifyTransport(false);
             });
         }

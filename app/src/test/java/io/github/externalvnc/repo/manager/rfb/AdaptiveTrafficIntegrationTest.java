@@ -1,8 +1,10 @@
 package io.github.externalvnc.repo.manager.rfb;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.AuthMode;
@@ -23,6 +25,8 @@ import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlMode.ApplePushCapability;
 import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
+import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
+import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.TrafficControlMode.PushMode;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficEstimate;
@@ -298,8 +302,17 @@ public class AdaptiveTrafficIntegrationTest {
         }
     }
 
-    @Test public void it03And04And05_experimentalApplePushThrottleRequestPacedAndRegionRollback()
-            throws Exception {
+    @Test public void appleCommandsAndFallbackUseExactWirePacketsOnSeparateTransports() throws Exception {
+        appleExperimentOnWire(TrafficExperiment.APPLE_INTERVAL, true);
+        appleExperimentOnWire(TrafficExperiment.APPLE_REQUEST_PACING, true);
+        appleExperimentOnWire(TrafficExperiment.APPLE_REGION, true);
+    }
+
+    @Test public void unverifiedReleaseCannotSendPrivateExperimentsEvenWithUserAuthorization() throws Exception {
+        appleExperimentOnWire(TrafficExperiment.APPLE_INTERVAL, false);
+    }
+
+    private void appleExperimentOnWire(TrafficExperiment experiment, boolean enabledInFixture) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(2);
         BlockingQueue<int[]> pushUpdates = new LinkedBlockingQueue<>();
         AtomicInteger incrementalRequests = new AtomicInteger();
@@ -336,58 +349,56 @@ public class AdaptiveTrafficIntegrationTest {
                 } catch (IOException ignored) { }
             });
 
-            RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO,
-                    new DesktopEvents() {
-                        @Override public void onConnected(String d, int w, int h) { connected.countDown(); }
-                        @Override public void onFrame(int w, int h, int[] px) { frameReceived.countDown(); }
-                        @Override public void onError(BusinessException e) { }
-                        @Override public void onDisconnected() { }
-                        @Override public void onDiagnostic(LogLevel l, String m) { }
-                    });
+            DesktopEvents events = new DesktopEvents() {
+                @Override public void onConnected(String d, int w, int h) { connected.countDown(); }
+                @Override public void onFrame(int w, int h, int[] px) { frameReceived.countDown(); }
+                @Override public void onError(BusinessException e) { }
+                @Override public void onDisconnected() { }
+                @Override public void onDiagnostic(LogLevel l, String m) { }
+            };
+            RfbClient client = enabledInFixture
+                    ? new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO,
+                            events, new TcpDialer(null), selected -> selected == experiment)
+                    : new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events);
             Future<?> cli = pool.submit(client::runBlocking);
             assertTrue(connected.await(5, TimeUnit.SECONDS));
-            assertNotNull(pushUpdates.poll(5, TimeUnit.SECONDS)); // initial default 0x09
+            assertArrayEquals(new int[]{1, 0, 0, 0, 16, 16}, pushUpdates.poll(5, TimeUnit.SECONDS));
             assertTrue(frameReceived.await(5, TimeUnit.SECONDS));
 
-            // IT-03: Experimental throttle sends 0x09 enabled=1, interval=250
-            assertTrue(client.requestApplePushThrottle(250, true, 1_000_000L, 30.0));
-            int[] throttled = pushUpdates.poll(5, TimeUnit.SECONDS);
-            assertNotNull(throttled);
-            assertEquals(1, throttled[0]);
-            assertEquals(250, throttled[1]);
-
-            // Rollback sends 0x09 enabled=1, interval=0
-            assertTrue(client.rollbackApplePush("test_rollback"));
-            int[] rolledBack = pushUpdates.poll(5, TimeUnit.SECONDS);
-            assertNotNull(rolledBack);
-            assertEquals(1, rolledBack[0]);
-            assertEquals(0, rolledBack[1]);
-            waitUntil(() -> !client.applePushStatus().isTransitionInFlight(), 3000);
-
-            // IT-04: Experimental REQUEST_PACED sends 0x09 enabled=0 and triggers standard 0x03 incremental
-            assertTrue(client.requestAppleRequestPaced(true, 1_000_000L, 30.0));
-            int[] disabledPush = pushUpdates.poll(5, TimeUnit.SECONDS);
-            assertNotNull(disabledPush);
-            assertEquals(0, disabledPush[0]);
-            waitUntil(() -> incrementalRequests.get() >= 1, 3000);
-            assertTrue(client.rollbackApplePush("restore_push"));
-            int[] restored = pushUpdates.poll(5, TimeUnit.SECONDS);
-            assertNotNull(restored);
-            assertEquals(1, restored[0]);
-            waitUntil(() -> !client.applePushStatus().isTransitionInFlight(), 3000);
-
-            // IT-05: Experimental region restriction -> server pushes full 16x16 (out of bounds!) -> rollback!
-            assertTrue(client.requestAppleRegionSubscription(0, 0, 8, 8, true, 1_000_000L, 30.0));
-            int[] regionSub = pushUpdates.poll(5, TimeUnit.SECONDS);
-            assertNotNull(regionSub);
-            assertEquals(8, regionSub[4]);
-            waitUntil(() -> {
-                ApplePushStatus st = client.evaluateApplePushVerification(500_000L, 15.0);
-                return !st.regionRestricted() && st.rolledBack();
-            }, 3000);
-            int[] regionRollback = pushUpdates.poll(5, TimeUnit.SECONDS);
-            assertNotNull(regionRollback);
-            assertEquals(16, regionRollback[4]);
+            if (enabledInFixture) {
+                boolean admitted = switch (experiment) {
+                    case APPLE_INTERVAL -> client.requestApplePushThrottle(250, true, 1_000_000L, 30.0);
+                    case APPLE_REQUEST_PACING -> client.requestAppleRequestPaced(true, 1_000_000L, 30.0);
+                    case APPLE_REGION -> client.requestAppleRegionSubscription(0, 0, 8, 8, true, 1_000_000L, 30.0);
+                    default -> throw new AssertionError(experiment);
+                };
+                assertTrue(admitted);
+                int[] requested = pushUpdates.poll(5, TimeUnit.SECONDS);
+                assertNotNull(requested);
+                assertEquals(experiment == TrafficExperiment.APPLE_REQUEST_PACING ? 0 : 1, requested[0]);
+                assertEquals(experiment == TrafficExperiment.APPLE_INTERVAL ? 250 : 0, requested[1]);
+                assertEquals(experiment == TrafficExperiment.APPLE_REGION ? 8 : 16, requested[4]);
+                if (experiment == TrafficExperiment.APPLE_REGION) {
+                    waitUntil(() -> client.evaluateApplePushVerification(500_000, 15).phase()
+                            == VerificationPhase.ROLLBACK_UNCONFIRMED, 3000);
+                } else {
+                    if (experiment == TrafficExperiment.APPLE_REQUEST_PACING) {
+                        waitUntil(() -> incrementalRequests.get() > 0, 3000);
+                    }
+                    assertTrue(client.rollbackApplePush("test_rollback"));
+                }
+                assertArrayEquals(new int[]{1, 0, 0, 0, 16, 16}, pushUpdates.poll(5, TimeUnit.SECONDS));
+                waitUntil(() -> client.applePushStatus().phase() == VerificationPhase.ROLLBACK_UNCONFIRMED, 3000);
+                assertNull(client.applePushStatus().effectiveMode());
+                int previous = incrementalRequests.get();
+                waitUntil(() -> incrementalRequests.get() > previous, 3000);
+            }
+            assertFalse(client.requestApplePushThrottle(250, true, 1_000_000L, 30));
+            assertFalse(client.requestAppleRequestPaced(true, 1_000_000L, 30));
+            assertFalse(client.requestAppleRegionSubscription(0, 0, 8, 8, true, 1_000_000L, 30));
+            assertFalse(client.requestRuntimeEncodingSwitch(EncodingMode.ZRLE_PREFERRED, true, 41));
+            assertFalse(client.requestAutomaticEncodingSwitch(EncodingMode.ZRLE_PREFERRED, 42));
+            assertNull(pushUpdates.poll(150, TimeUnit.MILLISECONDS));
 
             client.close();
             cli.get(3, TimeUnit.SECONDS);
@@ -574,7 +585,7 @@ public class AdaptiveTrafficIntegrationTest {
                         @Override public void onError(BusinessException e) { }
                         @Override public void onDisconnected() { }
                         @Override public void onDiagnostic(LogLevel l, String m) { }
-                    });
+                    }, new TcpDialer(null), option -> option == TrafficExperiment.RUNTIME_ENCODING);
             clientRef.set(client);
             client.setEncodingMode(EncodingMode.COMPATIBLE);
             Future<?> cli = pool.submit(client::runBlocking);
@@ -640,7 +651,7 @@ public class AdaptiveTrafficIntegrationTest {
                         @Override public void onError(BusinessException e) { clientError.set(e); }
                         @Override public void onDisconnected() { }
                         @Override public void onDiagnostic(LogLevel l, String m) { }
-                    });
+                    }, new TcpDialer(null), option -> option == TrafficExperiment.RUNTIME_ENCODING);
             client.setEncodingMode(EncodingMode.ZRLE_PREFERRED);
             Future<?> cli = pool.submit(client::runBlocking);
             assertTrue(gotFrame.await(5, TimeUnit.SECONDS));

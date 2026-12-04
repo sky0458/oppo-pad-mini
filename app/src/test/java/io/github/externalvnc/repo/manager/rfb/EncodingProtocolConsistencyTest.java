@@ -193,7 +193,7 @@ public class EncodingProtocolConsistencyTest {
                         @Override public void onError(BusinessException e) { clientError.set(e); }
                         @Override public void onDisconnected() { }
                         @Override public void onDiagnostic(LogLevel l, String m) { }
-                    });
+                    }, new TcpDialer(null), experiment -> true);
             clientRef.set(client);
             client.setEncodingMode(EncodingMode.ZRLE_PREFERRED);
             Future<?> cli = pool.submit(client::runBlocking);
@@ -408,7 +408,7 @@ public class EncodingProtocolConsistencyTest {
                                 events.add(event);
                                 if (beforeWrite && event.phase() == Phase.SENDING) awaitWriterRelease();
                             }
-                        }, dialer);
+                        }, dialer, experiment -> true);
                 client.setEncodingMode(EncodingMode.COMPATIBLE);
                 running = worker.submit(client::runBlocking);
                 peer = server.accept();
