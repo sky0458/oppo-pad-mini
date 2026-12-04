@@ -34,6 +34,7 @@ public record TrafficAction(
         VERIFYING,
         EFFECTIVE,
         ROLLED_BACK,
+        UNCONFIRMED,
         UNSUPPORTED,
         FAILED,
         CANCELLED

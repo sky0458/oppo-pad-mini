@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
@@ -23,8 +24,10 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.InputResult;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.RecoveryRefreshEvent;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.SessionMetrics;
@@ -34,6 +37,7 @@ import io.github.externalvnc.common.TrafficControlMode.PushMode;
 import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
+import io.github.externalvnc.common.TrafficAction;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.DisplayScopeController;
 import io.github.externalvnc.domain.FrameHealthMonitor;
@@ -56,6 +60,7 @@ import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -243,7 +248,7 @@ public class FaultInjectionCombinationTest {
             }
         };
         h.connectAndSeed(64, 64, true);
-        assertEquals(1L, h.svc.pipelineSnapshot().outputGeneration());
+        long padGeneration = h.svc.pipelineSnapshot().outputGeneration();
 
         // Start manual refresh (L2 local snapshot + L3 remote refresh) on gen=1, PAD outGen=1
         assertTrue(h.svc.refreshAndRebuild());
@@ -293,7 +298,7 @@ public class FaultInjectionCombinationTest {
         h.drainUi();
         assertEquals(FrameSyncState.SYNCED, h.svc.frameSync());
         assertEquals(FramePipelineProgress.OutputType.HDMI, h.svc.pipelineSnapshot().outputType());
-        assertEquals(2L, h.svc.pipelineSnapshot().outputGeneration());
+        assertTrue(h.svc.pipelineSnapshot().outputGeneration() > padGeneration);
     }
 
     // -------------------------------------------------------------------------
@@ -362,17 +367,27 @@ public class FaultInjectionCombinationTest {
 
         h.conn = new StubConn() {
             @Override public void setTargetFps(int fps) { lastFps.set(fps); }
-            @Override public boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean auth, long token) {
-                if (!auth) return false;
+            @Override public boolean requestAutomaticEncodingSwitch(EncodingMode target, long token) {
+                assertEquals(EncodingMode.ZRLE_PREFERRED, target);
                 switchActive.set(true);
                 return true;
             }
-            @Override public void cancelRuntimeEncodingSwitch(String reason) {
-                if (switchActive.getAndSet(false)) cancelSwitchCalls.incrementAndGet();
+            @Override public void cancelRuntimeEncodingSwitch(long token, String reason) {
+                if (switchActive.getAndSet(false)) {
+                    cancelSwitchCalls.incrementAndGet();
+                    h.events.onEncodingSwitchEvent(new EncodingSwitchEvent(token, 1L,
+                            EncodingSwitchEvent.Phase.CANCELLED, EncodingMode.COMPATIBLE,
+                            EncodingMode.ZRLE_PREFERRED, false, false,
+                            EncodingSwitchEvent.Reason.ROLLBACK_OBSERVED));
+                }
             }
-            @Override public boolean requestRefresh(RefreshReason reason) {
+            @Override public boolean requestRefresh(RefreshReason reason, OperationIdentity identity) {
                 redrawCalls.incrementAndGet();
-                h.events.onRecoveryRefreshSent(1L, reason, h.clock.get(), true);
+                long now = h.clock.get();
+                h.events.onRecoveryRefreshEvent(new RecoveryRefreshEvent(
+                        identity, reason, RecoveryRefreshEvent.Phase.SENDING, now, true));
+                h.events.onRecoveryRefreshEvent(new RecoveryRefreshEvent(
+                        identity, reason, RecoveryRefreshEvent.Phase.FLUSHED, now, true));
                 return true;
             }
         };
@@ -389,14 +404,7 @@ public class FaultInjectionCombinationTest {
         h.drainUi();
 
         // Feed sustained severe network/budget pressure until encoding switch launches
-        for (int i = 0; i < 12 && !switchActive.get(); i++) {
-            h.advance(2 * SEC);
-            h.recordRxBytes(1_000_000L);
-            h.runTick();
-        }
-        if (!switchActive.get()) {
-            h.conn.requestRuntimeEncodingSwitch(EncodingMode.ZRLE_PREFERRED, true, 99L);
-        }
+        for (int i = 0; i < 12 && !switchActive.get(); i++) h.encodingWindow();
         assertTrue(switchActive.get());
         int fpsWhileVerifying = lastFps.get();
         for (int i = 0; i < 4; i++) {
@@ -423,6 +431,159 @@ public class FaultInjectionCombinationTest {
         h.events.onValidatedFrame(fresh, 64, 64, null, new int[64 * 64], true);
         h.drainUi();
         assertEquals(FrameRecoveryStatus.Result.SUCCEEDED, h.svc.recoveryStatus().lastResult());
+    }
+
+    @Test public void rt45AndRt50_localRebindPreservesEncodingOwnerUntilExperimentSafelyEnds() {
+        Harness h = new Harness(new QualitySettings(QualityMode.WEAK_NETWORK, 5, 0, QualitySettings.Color.RGB565, true),
+                new TrafficControlPreferences(true, false, 5.0, false, true));
+        AtomicLong submitted = new AtomicLong();
+        List<Long> cancelled = new ArrayList<>();
+        h.conn = new StubConn() {
+            @Override public boolean requestAutomaticEncodingSwitch(EncodingMode target, long token) {
+                assertEquals(EncodingMode.ZRLE_PREFERRED, target);
+                assertEquals(0L, submitted.getAndSet(token));
+                return true;
+            }
+            @Override public void cancelRuntimeEncodingSwitch(long token, String reason) { cancelled.add(token); }
+        };
+        h.connectAndSeed(64, 64, true);
+        h.events.onEncodingCapabilities(new EncodingCapabilities(
+                EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE, true, "RGB565",
+                Set.of(0, 1, 6, 16), List.of(6, 1, 0), Set.of(), Set.of(6), Set.of(), 0, null)
+                .withVerificationLevel(EncodingId.ZRLE, VerificationLevel.DEVICE_VERIFIED));
+        h.drainUi();
+        for (int i = 0; i < 12 && submitted.get() == 0; i++) h.encodingWindow();
+        long owner = submitted.get();
+        assertTrue(owner > 0);
+
+        h.svc.setOutputState(FramePipelineProgress.OutputType.HDMI, 2L, true, true);
+        h.svc.defaultNetworkChanged();
+        h.encodingWindow();
+        assertTrue(cancelled.isEmpty());
+        assertEquals(owner, h.svc.trafficControlStatus().lastAction().token());
+        assertEquals(TrafficAction.Result.VERIFYING, h.svc.trafficControlStatus().lastAction().result());
+
+        h.svc.changeTrafficPreferences(new TrafficControlPreferences(true, false, 5.0, false, false));
+        assertEquals(List.of(owner), cancelled);
+        h.events.onEncodingSwitchEvent(encodingEvent(owner, EncodingSwitchEvent.Phase.CANCEL_PENDING,
+                EncodingSwitchEvent.Reason.CANCELLED_USER));
+        h.drainUi();
+        assertEquals(TrafficAction.Result.VERIFYING, h.svc.trafficControlStatus().lastAction().result());
+        h.events.onEncodingSwitchEvent(encodingEvent(owner, EncodingSwitchEvent.Phase.ROLLBACK_UNCONFIRMED,
+                EncodingSwitchEvent.Reason.ROLLBACK_TIMEOUT));
+        h.drainUi();
+        assertEquals(TrafficAction.Result.UNCONFIRMED, h.svc.trafficControlStatus().lastAction().result());
+        assertEquals(SessionService.State.CONNECTED, h.svc.state());
+    }
+
+    @Test public void rt46_applePushVerificationCompletesWhileLocalOutputSwitchIsInProgress() {
+        Harness h = new Harness(new QualitySettings(QualityMode.WEAK_NETWORK, 5, 0, QualitySettings.Color.RGB565, true),
+                new TrafficControlPreferences(false, false, 5.0, true, false));
+        AtomicReference<ApplePushStatus> push = new AtomicReference<>(ApplePushStatus.defaultPush(64, 64));
+        AtomicInteger commands = new AtomicInteger(), rollbacks = new AtomicInteger();
+        h.conn = new StubConn() {
+            @Override public ApplePushStatus applePushStatus() { return push.get(); }
+            @Override public ApplePushStatus evaluateApplePushVerification(long bps, double fps, int received) {
+                return push.get();
+            }
+            @Override public boolean requestApplePushThrottle(int intervalMs, boolean authorized, long bps, double fps) {
+                assertTrue(authorized);
+                commands.incrementAndGet();
+                push.set(pushStatus(VerificationPhase.WAITING_VERIFY));
+                return true;
+            }
+            @Override public boolean rollbackApplePush(String reason) { rollbacks.incrementAndGet(); return true; }
+        };
+        h.connectAndSeed(64, 64, true);
+        for (int i = 0; i < 12 && commands.get() == 0; i++) h.trafficWindow();
+        assertEquals(1, commands.get());
+        long token = h.svc.trafficControlStatus().lastAction().token();
+        h.svc.setOutputState(FramePipelineProgress.OutputType.HDMI, 2L, true, true);
+        h.trafficWindow();
+        assertEquals(TrafficAction.Result.VERIFYING, h.svc.trafficControlStatus().lastAction().result());
+        push.set(pushStatus(VerificationPhase.EFFECTIVE));
+        h.trafficWindow();
+        assertEquals(token, h.svc.trafficControlStatus().lastAction().token());
+        assertEquals(TrafficAction.Result.EFFECTIVE, h.svc.trafficControlStatus().lastAction().result());
+        assertEquals(0, rollbacks.get());
+        assertEquals(1, commands.get());
+    }
+
+    @Test public void rt47_remoteGeometryConfirmsAutomaticDisplayAcrossActivityRecreation() {
+        Harness h = new Harness(new QualitySettings(QualityMode.WEAK_NETWORK, 5, 0, QualitySettings.Color.RGB565, true),
+                new TrafficControlPreferences(false, true, 5.0, false, false));
+        List<RemoteDisplay> screens = List.of(new RemoteDisplay(7L, 0, 0, 64, 64, true),
+                new RemoteDisplay(8L, 64, 0, 32, 64, false));
+        List<Long> wireSelections = new ArrayList<>();
+        h.conn = new StubConn() {
+            @Override public List<RemoteDisplay> getRemoteDisplays() { return screens; }
+            @Override public boolean supportsDisplaySwitch() { return true; }
+            @Override public boolean selectAppleDisplay(Long id) { wireSelections.add(id); return true; }
+        };
+        h.connectAndSeed(96, 64, true);
+        h.events.onRemoteDisplaysChanged(screens, true);
+        h.events.onFramebufferGeometryChanged(96, 64, null);
+        h.drainUi();
+        for (int i = 0; i < 12 && wireSelections.isEmpty(); i++) h.trafficWindow();
+        assertEquals(List.of(7L), wireSelections);
+        long token = h.svc.trafficControlStatus().lastAction().token();
+        assertTrue(h.svc.displayScopeStatus().verifying());
+        long outputGeneration = h.svc.pipelineSnapshot().outputGeneration();
+        h.svc.detach(h.observer);
+        h.attachObserver();
+        assertTrue(h.svc.pipelineSnapshot().outputGeneration() > outputGeneration);
+
+        h.events.onFramebufferGeometryChanged(32, 64, 8L);
+        h.drainUi();
+        assertTrue(h.svc.displayScopeStatus().verifying());
+        h.events.onFrameGeneration(2L);
+        h.events.onFramebufferGeometryChanged(64, 64, 7L);
+        h.drainUi();
+        assertEquals(Long.valueOf(7L), h.svc.displayScopeStatus().activeDisplayId());
+        assertTrue(h.svc.displayScopeStatus().serverReducedArea());
+        assertEquals(token, h.svc.trafficControlStatus().lastAction().token());
+        assertEquals(TrafficAction.Result.EFFECTIVE, h.svc.trafficControlStatus().lastAction().result());
+        assertEquals(List.of(7L), wireSelections);
+    }
+
+    @Test public void rt52_incompleteEncodingSendRespectsReconnectPreferenceWithoutFallback() {
+        for (boolean autoReconnect : new boolean[]{false, true}) {
+            Harness h = new Harness(
+                    new QualitySettings(QualityMode.AUTO, 0, 0, QualitySettings.Color.RGB565, autoReconnect),
+                    TrafficControlPreferences.defaults());
+            Queue<Runnable> readers = new ArrayDeque<>();
+            h.backgroundExec = readers::add;
+            List<EncodingMode> attemptedModes = new ArrayList<>();
+            h.conn = new StubConn() {
+                @Override public void setEncodingMode(EncodingMode mode) { attemptedModes.add(mode); }
+                @Override public void runBlocking() {
+                    h.events.onError(new BusinessException(BusinessException.Code.ENCODING_SWITCH_UNCERTAIN));
+                }
+            };
+            h.connectAndSeed(64, 64, false);
+            readers.remove().run();
+            h.drainUi();
+            assertEquals(BusinessException.Code.ENCODING_SWITCH_UNCERTAIN, h.svc.status().failure().code());
+            assertEquals(autoReconnect ? SessionService.State.RECONNECT_WAIT : SessionService.State.FAILED,
+                    h.svc.state());
+            h.advance(3 * SEC);
+            h.runTick();
+            assertEquals(autoReconnect ? List.of(EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE)
+                    : List.of(EncodingMode.COMPATIBLE), attemptedModes);
+            assertEquals(autoReconnect ? 1 : 0, readers.size());
+        }
+    }
+
+    private static EncodingSwitchEvent encodingEvent(long token, EncodingSwitchEvent.Phase phase,
+                                                      EncodingSwitchEvent.Reason reason) {
+        return new EncodingSwitchEvent(token, 1L, phase, EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                false, false, reason);
+    }
+
+    private static ApplePushStatus pushStatus(VerificationPhase phase) {
+        return new ApplePushStatus(PushMode.THROTTLED_PUSH, false, 200, 0, 0, 64, 64,
+                Set.of(ApplePushCapability.INTERVAL_CONTROL_VERIFIED), phase == VerificationPhase.WAITING_VERIFY,
+                false, phase.name(), phase);
     }
 
     // -------------------------------------------------------------------------
@@ -502,6 +663,7 @@ public class FaultInjectionCombinationTest {
         java.util.concurrent.Executor backgroundExec = task -> { };
         RemoteConnection conn = new StubConn();
         DesktopEvents events;
+        SessionService.Observer observer;
         final SessionService svc;
 
         Harness(QualitySettings quality, TrafficControlPreferences tc) {
@@ -543,7 +705,11 @@ public class FaultInjectionCombinationTest {
                         scheduled.add(task);
                         return () -> scheduled.remove(task);
                     });
-            svc.attach(new SessionService.Observer() {
+            attachObserver();
+        }
+
+        void attachObserver() {
+            observer = new SessionService.Observer() {
                 @Override public void onState(SessionService.State state) { }
                 @Override public void onFrame(SessionService.Frame frame) {
                     lastDeliveredFrame.set(frame);
@@ -552,14 +718,16 @@ public class FaultInjectionCombinationTest {
                 }
                 @Override public void onCursor(int x, int y) { }
                 @Override public void onDisplaysChanged() { }
-            });
+            };
+            svc.attach(observer);
             svc.setOutputState(FramePipelineProgress.OutputType.PAD, 1L, true, false);
         }
 
         void connectAndSeed(int w, int h, boolean applePush) {
             svc.start("p1", null);
             drainUi();
-            events.onNegotiated(AuthMode.AUTO, applePush, true);
+            events.onNegotiated(AuthMode.AUTO, true, applePush);
+            events.onApplePushStatusChanged(applePush ? ApplePushStatus.defaultPush(w, h) : ApplePushStatus.standardRfb());
             events.onConnected("Mac", w, h);
             drainUi();
             events.onFrameGeneration(1L);
@@ -577,6 +745,20 @@ public class FaultInjectionCombinationTest {
         void recordRxBytes(long bytes) {
             events.metrics().read((int) bytes);
             events.metrics().received(200_000L, 100_000L, 20);
+        }
+
+        void trafficWindow() {
+            advance(2 * SEC);
+            recordRxBytes(1_000_000L);
+            runTick();
+        }
+
+        void encodingWindow() {
+            for (int rect = 0; rect < 5; rect++) {
+                events.metrics().decodedRectangle(EncodingId.ZLIB, 4096, 2000, 8192, 200_000L, 500_000L);
+                events.metrics().decodedRectangle(EncodingId.ZRLE, 4096, 1000, 8192, 200_000L, 500_000L);
+            }
+            trafficWindow();
         }
 
         void runTick() {

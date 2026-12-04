@@ -184,4 +184,16 @@ public class TrafficEstimatorTest {
         // 200,000 B/s * 60 / 1,000,000 = 12.0 MB/min
         assertEquals(12.0, est.estimatedMbPerMin(), 0.05);
     }
+
+    @Test public void absentWindowRetainsTrafficWithoutInventingAZeroSample() {
+        TrafficEstimator estimator = new TrafficEstimator();
+        estimator.resetForNewLogicalSession(5L);
+        estimator.commitTransportTotals(5L, 0L, 9_000L, 1_000L);
+        estimator.commitTransportTotals(5L, 1L, 32L, 8L);
+        TrafficEstimate result = estimator.estimate(true, 2L, null, 170L, 20L);
+        assertEquals(TrafficEstimate.State.COLLECTING, result.state());
+        assertEquals(0, result.windowMs());
+        assertEquals(230L, result.sessionTotalBytes());
+        assertFalse(result.isConfirmedZero());
+    }
 }

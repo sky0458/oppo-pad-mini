@@ -174,7 +174,7 @@
     <string name="quality_request_target">请求目标 %1$d FPS · %2$s</string>
     <string name="quality_metrics_fps">接收 / 应用 / 绘制  %1$s / %2$s / %3$s FPS</string>
     <string name="quality_metrics_mbps">下载 %1$s · 上传 %2$s Mbps</string>
-    <string name="quality_actual_format">%1$d × %2$d · %3$s</string>
+    <string name="settings_slider_value">%1$s · %2$s</string>
     <string name="quality_idle">远端画面暂无变化</string>
     <string name="quality_degraded">负载较高，已降低帧率目标</string>
     <string name="quality_reason_user">用户设置</string>
@@ -336,4 +336,6 @@
     <string name="traffic_diag_control_body">控制器状态：%1$s · 压力：%2$s（%3$s / %4$s）\nApple Push：%5$s · 显示范围：%6$s（面积降幅 %7$s）\n最近动作：%8$s（%9$s）\n当前大矩形：%10$s</string>
     <string name="traffic_diag_rect_idle">空闲</string>
     <string name="traffic_diag_rect_active">%1$s %2$dx%3$d · 已接收 %4$s / %5$s · 预计剩余 %6$s</string>
+    <string name="encoding_policy_unconfirmed">服务端编码策略尚未确认，当前连接已暂停自动切换编码。</string>
+    <string name="encoding_switch_uncertain">编码命令发送结果不确定，连接已关闭。可以立即重连。</string>
 </resources>

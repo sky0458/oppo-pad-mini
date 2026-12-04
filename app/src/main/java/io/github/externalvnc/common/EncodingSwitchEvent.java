@@ -19,11 +19,17 @@ public record EncodingSwitchEvent(
         WAITING_SAFE_BOUNDARY,
         QUEUED,
         SENDING,
+        CANCEL_PENDING,
         WAITING_TARGET_PIXELS,
         WAITING_FRAME_APPLY,
         EFFECTIVE,
-        ROLLING_BACK,
+        ROLLBACK_REQUESTED,
+        ROLLBACK_QUEUED,
+        ROLLBACK_SENDING,
         ROLLBACK_VERIFYING,
+        ROLLBACK_UNCONFIRMED,
+        ROLLBACK_FAILED,
+        SEND_OUTCOME_UNKNOWN,
         FAILED,
         CANCELLED
     }
@@ -46,6 +52,10 @@ public record EncodingSwitchEvent(
         VERIFY_TIMEOUT,
         APPLY_TIMEOUT,
         ROLLBACK_TIMEOUT,
+        ROLLBACK_FLUSHED,
+        ROLLBACK_OBSERVED,
+        ROLLBACK_REJECTED,
+        ROLLBACK_SEND_FAILED,
         TOTAL_CEILING_TIMEOUT,
         CANCELLED_PREEMPT,
         CANCELLED_USER,
@@ -58,6 +68,9 @@ public record EncodingSwitchEvent(
     }
 
     public boolean isTerminal() {
-        return phase == Phase.EFFECTIVE || phase == Phase.FAILED || phase == Phase.CANCELLED;
+        return switch (phase) {
+            case EFFECTIVE, FAILED, CANCELLED, ROLLBACK_UNCONFIRMED, ROLLBACK_FAILED, SEND_OUTCOME_UNKNOWN -> true;
+            default -> false;
+        };
     }
 }

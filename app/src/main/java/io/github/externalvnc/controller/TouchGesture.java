@@ -106,12 +106,16 @@ public final class TouchGesture {
     }
 
     public void up(float x, float y, long durationMs) {
+        if (finish(x, y, durationMs)) input.click(1);
+    }
+
+    boolean finish(float x, float y, long durationMs) {
         if (phase == Phase.TAP || phase == Phase.DRAG) move(x, y);
-        if (phase == Phase.TAP && (direct || durationMs < 300)) {
-            if (direct) point(x, y);
-            input.click(1);
-        } else if (phase == Phase.FINISHING && twoFingerTap && durationMs < 300) input.click(4);
+        boolean primary = phase == Phase.TAP && (direct || durationMs < 300);
+        if (primary && direct) point(x, y);
+        if (phase == Phase.FINISHING && twoFingerTap && durationMs < 300) input.click(4);
         cancel();
+        return primary;
     }
 
     public void cancel() {

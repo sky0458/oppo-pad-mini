@@ -3,22 +3,14 @@ package io.github.externalvnc.repo.manager.rfb.quality;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingSwitchEvent;
+import io.github.externalvnc.common.EncodingSwitchEvent.Reason;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Pure-Java fully-bounded runtime mid-session {@code SetEncodings} coordinator (FR-03, BUG-03,
- * RT-06..RT-10, UT-29..UT-33).
- *
- * <p>Every non-terminal state has an explicit monotonic timeout plus a hard 60-second overall
- * transaction ceiling so an encoding switch can never hang indefinitely or leave
- * {@code verifyingAction = true} stuck. Enqueue, wire send start (with token re-verification),
- * wire flush, target pixel observation, exact {@code (targetFrameGeneration, targetFrameSequence)}
- * UI apply confirmation, and rollback wire confirmation are strictly separated.
- */
+/** Owns the transaction and all changes to the transport's immutable capability snapshot. */
 public final class EncodingSwitchCoordinator {
     public static final long DEFAULT_WAITING_BOUNDARY_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(15);
     public static final long DEFAULT_QUEUED_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(5);
@@ -29,131 +21,86 @@ public final class EncodingSwitchCoordinator {
     public static final long DEFAULT_ROLLBACK_VERIFYING_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(10);
     public static final long DEFAULT_MAX_TOTAL_SWITCH_NS = TimeUnit.SECONDS.toNanos(60);
 
-    public record Config(
-            long waitingBoundaryTimeoutNs,
-            long queuedTimeoutNs,
-            long sendingTimeoutNs,
-            long waitingPixelsTimeoutNs,
-            long waitingApplyTimeoutNs,
-            long rollingBackTimeoutNs,
-            long rollbackVerifyingTimeoutNs,
-            long maxTotalSwitchNs) {
-
+    public record Config(long waitingBoundaryTimeoutNs, long queuedTimeoutNs, long sendingTimeoutNs,
+                         long waitingPixelsTimeoutNs, long waitingApplyTimeoutNs, long rollingBackTimeoutNs,
+                         long rollbackVerifyingTimeoutNs, long maxTotalSwitchNs) {
         public static Config defaults() {
-            return new Config(
-                    DEFAULT_WAITING_BOUNDARY_TIMEOUT_NS,
-                    DEFAULT_QUEUED_TIMEOUT_NS,
-                    DEFAULT_SENDING_TIMEOUT_NS,
-                    DEFAULT_VERIFY_TIMEOUT_NS,
-                    DEFAULT_WAITING_APPLY_TIMEOUT_NS,
-                    DEFAULT_ROLLING_BACK_TIMEOUT_NS,
-                    DEFAULT_ROLLBACK_VERIFYING_TIMEOUT_NS,
+            return new Config(DEFAULT_WAITING_BOUNDARY_TIMEOUT_NS, DEFAULT_QUEUED_TIMEOUT_NS,
+                    DEFAULT_SENDING_TIMEOUT_NS, DEFAULT_VERIFY_TIMEOUT_NS, DEFAULT_WAITING_APPLY_TIMEOUT_NS,
+                    DEFAULT_ROLLING_BACK_TIMEOUT_NS, DEFAULT_ROLLBACK_VERIFYING_TIMEOUT_NS,
                     DEFAULT_MAX_TOTAL_SWITCH_NS);
         }
     }
 
     public enum State {
-        IDLE,
-        REQUESTED,
-        WAITING_SAFE_BOUNDARY,
-        QUEUED,
-        SENDING,
-        FLUSHED,
-        WAITING_TARGET_PIXELS,
-        WAITING_FRAME_APPLY,
-        EFFECTIVE,
-        ROLLING_BACK,
-        ROLLBACK_VERIFYING,
-        FAILED,
-        CANCELLED
+        IDLE, WAITING_SAFE_BOUNDARY, QUEUED, SENDING, CANCEL_PENDING,
+        WAITING_TARGET_PIXELS, WAITING_FRAME_APPLY, EFFECTIVE,
+        ROLLBACK_REQUESTED, ROLLBACK_QUEUED, ROLLBACK_SENDING, ROLLBACK_VERIFYING,
+        ROLLBACK_UNCONFIRMED, ROLLBACK_FAILED, SEND_OUTCOME_UNKNOWN, FAILED, CANCELLED
     }
 
     public enum TimeoutOutcome {
-        NONE,
-        FAILED_BEFORE_WIRE,
-        ROLLBACK_SERVER_IGNORED,
-        ROLLBACK_VERIFY_TIMEOUT,
-        ROLLBACK_APPLY_TIMEOUT,
-        ROLLBACK_TIMED_OUT
+        NONE, FAILED_BEFORE_WIRE, ROLLBACK_SERVER_IGNORED, ROLLBACK_VERIFY_TIMEOUT,
+        ROLLBACK_APPLY_TIMEOUT, ROLLBACK_TIMED_OUT, SEND_UNKNOWN
     }
 
-    public record Plan(
-            long switchGeneration,
-            long switchToken,
-            EncodingMode priorMode,
-            EncodingMode targetMode,
-            List<Integer> priorAdvertised,
-            List<Integer> targetAdvertised,
-            int targetPrimaryEncodingId) { }
+    public record Plan(long switchGeneration, long switchToken, EncodingMode priorMode,
+                       EncodingMode targetMode, List<Integer> priorAdvertised,
+                       List<Integer> targetAdvertised, int targetPrimaryEncodingId) {
+        public Plan {
+            priorAdvertised = Collections.unmodifiableList(new ArrayList<>(priorAdvertised));
+            targetAdvertised = Collections.unmodifiableList(new ArrayList<>(targetAdvertised));
+        }
+    }
 
     public record CancelResult(Plan plan, boolean wireWasSent) { }
 
-    public record Snapshot(
-            State state,
-            long switchGeneration,
-            long switchToken,
-            EncodingMode priorMode,
-            EncodingMode targetMode,
-            int targetPrimaryEncodingId,
-            boolean targetObserved,
-            boolean pixelUpdated,
-            boolean frameApplied,
-            boolean serverIgnoredSwitch,
-            long targetFrameGeneration,
-            long targetFrameSequence,
-            EncodingSwitchEvent.Reason reasonCode,
-            String reason) { }
+    public record Snapshot(State state, long switchGeneration, long switchToken, EncodingMode priorMode,
+                           EncodingMode targetMode, int targetPrimaryEncodingId, boolean targetObserved,
+                           boolean pixelUpdated, boolean frameApplied, boolean serverIgnoredSwitch,
+                           long targetFrameGeneration, long targetFrameSequence,
+                           Reason reasonCode, String reason, boolean rollbackObserved) { }
 
     private final Config config;
-
+    private volatile EncodingCapabilities capabilities;
+    private long capabilitiesRevision;
     private State state = State.IDLE;
-    private long switchGeneration;
-    private long switchToken;
-    private EncodingMode priorMode;
-    private EncodingMode targetMode;
-    private List<Integer> priorAdvertised = Collections.emptyList();
-    private List<Integer> targetAdvertised = Collections.emptyList();
-    private int targetPrimaryEncodingId = -1;
-    private long startedAtNs;
-    private long stateEnteredAtNs;
-    private long flushedAtNs;
-    private boolean wireSent;
-    private boolean targetObserved;
-    private boolean pixelUpdated;
-    private boolean oldEncodingPixelsAfterFlush;
-    private boolean frameApplied;
-    private boolean serverIgnoredSwitch;
-    private long targetFrameGeneration = -1L;
-    private long targetFrameSequence = -1L;
-    private EncodingSwitchEvent.Reason reasonCode = EncodingSwitchEvent.Reason.NONE;
-    private String reason = "";
+    private Plan plan;
+    private long nextGeneration, startedAt, enteredAt, rollbackStartedAt;
+    private boolean wireSent, targetObserved, pixelUpdated, priorObserved, frameApplied;
+    private boolean serverIgnored, rollbackObserved, frozen;
+    private long targetFrameGeneration = -1, targetFrameSequence = -1;
+    private Reason reason = Reason.NONE;
 
-    public EncodingSwitchCoordinator() {
-        this(Config.defaults());
-    }
+    public EncodingSwitchCoordinator() { this(Config.defaults()); }
 
     public EncodingSwitchCoordinator(long verifyTimeoutNs) {
-        long clamped = Math.max(TimeUnit.MILLISECONDS.toNanos(200), verifyTimeoutNs);
-        this.config = new Config(
-                DEFAULT_WAITING_BOUNDARY_TIMEOUT_NS,
-                DEFAULT_QUEUED_TIMEOUT_NS,
-                DEFAULT_SENDING_TIMEOUT_NS,
-                clamped,
-                DEFAULT_WAITING_APPLY_TIMEOUT_NS,
-                DEFAULT_ROLLING_BACK_TIMEOUT_NS,
-                DEFAULT_ROLLBACK_VERIFYING_TIMEOUT_NS,
-                Math.max(DEFAULT_MAX_TOTAL_SWITCH_NS, clamped * 3L));
+        this(new Config(DEFAULT_WAITING_BOUNDARY_TIMEOUT_NS, DEFAULT_QUEUED_TIMEOUT_NS,
+                DEFAULT_SENDING_TIMEOUT_NS, Math.max(TimeUnit.MILLISECONDS.toNanos(200), verifyTimeoutNs),
+                DEFAULT_WAITING_APPLY_TIMEOUT_NS, DEFAULT_ROLLING_BACK_TIMEOUT_NS,
+                DEFAULT_ROLLBACK_VERIFYING_TIMEOUT_NS, DEFAULT_MAX_TOTAL_SWITCH_NS));
     }
 
-    public EncodingSwitchCoordinator(Config config) {
-        this.config = config == null ? Config.defaults() : config;
+    public EncodingSwitchCoordinator(Config config) { this.config = config == null ? Config.defaults() : config; }
+
+    public record CapabilityPublication(long revision, EncodingCapabilities capabilities) { }
+
+    public synchronized void initialize(EncodingCapabilities negotiated) { publish(negotiated); }
+    public EncodingCapabilities capabilities() { return capabilities; }
+    public synchronized CapabilityPublication capabilityPublication() {
+        return new CapabilityPublication(capabilitiesRevision, capabilities);
+    }
+
+    private void publish(EncodingCapabilities next) {
+        if (capabilities == next) return;
+        capabilities = next;
+        capabilitiesRevision++;
     }
 
     public static int primaryEncodingForMode(EncodingMode mode, boolean appleServer) {
-        EncodingMode effective = EncodingPolicy.resolveEffectiveMode(mode, appleServer);
-        return switch (effective) {
-            case ARD_MVS_PREFERRED -> appleServer ? EncodingId.ARD_MVS : EncodingId.ZRLE;
-            case ARD_THOUSANDS_PREFERRED -> appleServer ? EncodingId.ARD_THOUSANDS : EncodingId.ZRLE;
+        return switch (EncodingPolicy.resolveEffectiveMode(mode, appleServer)) {
+            case ARD_MVS_PREFERRED -> EncodingId.ARD_MVS;
+            case ARD_THOUSANDS_PREFERRED -> EncodingId.ARD_THOUSANDS;
             case ZRLE_PREFERRED -> EncodingId.ZRLE;
             case AUTO, COMPATIBLE -> EncodingId.ZLIB;
         };
@@ -161,418 +108,327 @@ public final class EncodingSwitchCoordinator {
 
     public synchronized boolean isInFlight() {
         return switch (state) {
-            case REQUESTED, WAITING_SAFE_BOUNDARY, QUEUED, SENDING, FLUSHED,
-                    WAITING_TARGET_PIXELS, WAITING_FRAME_APPLY,
-                    ROLLING_BACK, ROLLBACK_VERIFYING -> true;
-            case IDLE, EFFECTIVE, FAILED, CANCELLED -> false;
+            case WAITING_SAFE_BOUNDARY, QUEUED, SENDING, CANCEL_PENDING, WAITING_TARGET_PIXELS,
+                    WAITING_FRAME_APPLY, ROLLBACK_REQUESTED, ROLLBACK_QUEUED, ROLLBACK_SENDING,
+                    ROLLBACK_VERIFYING -> true;
+            default -> false;
         };
     }
 
-    public synchronized boolean isServerUnsupported() {
-        return serverIgnoredSwitch;
-    }
+    public synchronized boolean isServerUnsupported() { return serverIgnored; }
+    public synchronized boolean isWaitingSafeBoundary() { return state == State.WAITING_SAFE_BOUNDARY; }
+    public synchronized boolean wasWireSent() { return wireSent; }
 
-    public synchronized boolean isWaitingSafeBoundary() {
-        return state == State.WAITING_SAFE_BOUNDARY;
-    }
-
-    public synchronized boolean wasWireSent() {
-        return wireSent;
-    }
-
-    /** Convenience overload using {@link System#nanoTime()}. */
-    public synchronized Plan requestSwitch(EncodingMode currentEffective,
-                                           EncodingMode requestedTarget,
-                                           List<Integer> currentAdvertised,
-                                           List<Integer> nextAdvertised,
-                                           boolean appleServer,
-                                           boolean experimentalAuthorized,
-                                           long token) {
+    public synchronized Plan requestSwitch(EncodingMode currentEffective, EncodingMode requestedTarget,
+                                           List<Integer> currentAdvertised, List<Integer> nextAdvertised,
+                                           boolean appleServer, boolean authorized, long token) {
         return requestSwitch(currentEffective, requestedTarget, currentAdvertised, nextAdvertised,
-                appleServer, experimentalAuthorized, token, System.nanoTime());
+                appleServer, authorized, token, System.nanoTime());
     }
 
-    /**
-     * Initiates a mid-session encoding switch request. Transitions
-     * {@code IDLE/terminal -> REQUESTED -> WAITING_SAFE_BOUNDARY} with monotonic start timestamp.
-     */
-    public synchronized Plan requestSwitch(EncodingMode currentEffective,
-                                           EncodingMode requestedTarget,
-                                           List<Integer> currentAdvertised,
-                                           List<Integer> nextAdvertised,
-                                           boolean appleServer,
-                                           boolean experimentalAuthorized,
-                                           long token,
-                                           long nowNs) {
-        if (!experimentalAuthorized || serverIgnoredSwitch || isInFlight()) return null;
-        if (requestedTarget == null || currentEffective == null) return null;
-        EncodingMode resolvedTarget = EncodingPolicy.resolveEffectiveMode(requestedTarget, appleServer);
-        if (resolvedTarget == currentEffective) return null;
-        if (currentAdvertised == null || nextAdvertised == null || nextAdvertised.isEmpty()) return null;
-
-        int primaryId = primaryEncodingForMode(resolvedTarget, appleServer);
-        if (!nextAdvertised.contains(primaryId)) return null;
-
-        switchGeneration++;
-        switchToken = token;
-        priorMode = currentEffective;
-        targetMode = resolvedTarget;
-        priorAdvertised = Collections.unmodifiableList(new ArrayList<>(currentAdvertised));
-        targetAdvertised = Collections.unmodifiableList(new ArrayList<>(nextAdvertised));
-        targetPrimaryEncodingId = primaryId;
-        startedAtNs = nowNs;
-        stateEnteredAtNs = nowNs;
-        flushedAtNs = 0L;
-        wireSent = false;
-        targetObserved = false;
-        pixelUpdated = false;
-        oldEncodingPixelsAfterFlush = false;
-        frameApplied = false;
-        targetFrameGeneration = -1L;
-        targetFrameSequence = -1L;
-        reasonCode = EncodingSwitchEvent.Reason.REQUESTED;
-        reason = "requested";
-        state = State.WAITING_SAFE_BOUNDARY;
-        return currentPlanLocked();
+    public synchronized Plan requestSwitch(EncodingMode currentEffective, EncodingMode requestedTarget,
+                                           List<Integer> currentAdvertised, List<Integer> nextAdvertised,
+                                           boolean appleServer, boolean authorized, long token, long now) {
+        if (!authorized || frozen || isInFlight() || requestedTarget == null) return null;
+        if (capabilities != null) {
+            currentEffective = capabilities.effectiveMode();
+            currentAdvertised = capabilities.advertised();
+        }
+        EncodingMode target = EncodingPolicy.resolveEffectiveMode(requestedTarget, appleServer);
+        if (currentEffective == null || target == currentEffective
+                || currentAdvertised == null || nextAdvertised == null) return null;
+        int primary = primaryEncodingForMode(target, appleServer);
+        if (!nextAdvertised.contains(primary)) return null;
+        plan = new Plan(++nextGeneration, token, currentEffective, target, currentAdvertised, nextAdvertised,
+                primary);
+        startedAt = now;
+        wireSent = targetObserved = pixelUpdated = priorObserved = frameApplied = false;
+        rollbackObserved = serverIgnored = false;
+        targetFrameGeneration = targetFrameSequence = -1;
+        if (capabilities != null) publish(capabilities.withRuntimeSwitchRequested(target));
+        enter(State.WAITING_SAFE_BOUNDARY, Reason.REQUESTED, now);
+        return plan;
     }
 
-    /** Compatibility overload using {@link System#nanoTime()}. */
-    public synchronized Plan takeReadyForBoundaryFlush() {
-        return takeReadyForBoundaryFlush(System.nanoTime());
+    public synchronized Plan requestAutomaticSwitch(EncodingMode target, List<Integer> proposed,
+                                                    long token, long now) {
+        EncodingCapabilities current = capabilities;
+        if (current == null || !current.policyConfirmed() || target == null) return null;
+        if (target.isExperimental() && !current.appleServer()) return null;
+        int primary = primaryEncodingForMode(target, current.appleServer());
+        if (!current.isDeviceVerified(primary)) return null;
+        List<Integer> allowed = new ArrayList<>(proposed);
+        allowed.removeIf(id -> EncodingCapabilities.isPixelEncoding(id) && !current.isDeviceVerified(id));
+        return requestSwitch(current.effectiveMode(), target, current.advertised(), allowed,
+                current.appleServer(), true, token, now);
     }
 
-    /**
-     * Called when the reader reaches a safe RFB message boundary (never mid-rectangle).
-     * Transitions {@code WAITING_SAFE_BOUNDARY -> QUEUED} and returns the switch {@link Plan}.
-     */
-    public synchronized Plan takeReadyForBoundaryFlush(long nowNs) {
+    public synchronized Plan takeReadyForBoundaryFlush() { return takeReadyForBoundaryFlush(System.nanoTime()); }
+
+    public synchronized Plan takeReadyForBoundaryFlush(long now) {
         if (state != State.WAITING_SAFE_BOUNDARY) return null;
-        state = State.QUEUED;
-        stateEnteredAtNs = nowNs;
-        reasonCode = EncodingSwitchEvent.Reason.QUEUED;
-        reason = "boundary_flush_queued";
-        return currentPlanLocked();
-    }
-
-    /**
-     * Fails immediately if outbound queue rejected the task before the Writer could execute (RT-07).
-     * No wire packet was sent, so no rollback SetEncodings is needed.
-     */
-    public synchronized Plan onEnqueueFailed(long expectedSwitchGeneration, long nowNs) {
-        if (state != State.QUEUED || switchGeneration != expectedSwitchGeneration) return null;
-        Plan plan = currentPlanLocked();
-        state = State.FAILED;
-        stateEnteredAtNs = nowNs;
-        reasonCode = EncodingSwitchEvent.Reason.SEND_REJECTED;
-        reason = "outbound_rejected";
+        enter(State.QUEUED, Reason.QUEUED, now);
         return plan;
     }
 
-    /**
-     * Called on the Writer thread immediately before writing {@code SetEncodings} on the wire (RT-08).
-     * Re-verifies generation & state so a cancelled or timed-out switch NEVER writes to the socket.
-     */
-    public synchronized boolean beginSending(long expectedSwitchGeneration, long nowNs) {
-        if (state != State.QUEUED || switchGeneration != expectedSwitchGeneration) return false;
-        state = State.SENDING;
-        stateEnteredAtNs = nowNs;
-        reasonCode = EncodingSwitchEvent.Reason.SENDING;
-        reason = "sending";
+    public synchronized Plan takeRollbackForBoundaryFlush(long now) {
+        if (state != State.ROLLBACK_REQUESTED) return null;
+        enter(State.ROLLBACK_QUEUED, reason, now);
+        return plan;
+    }
+
+    /** A new message started while the work waited behind another write. */
+    public synchronized void deferQueued(long generation, boolean rollback, long now) {
+        if (!matches(generation)) return;
+        if (rollback && state == State.ROLLBACK_QUEUED) enter(State.ROLLBACK_REQUESTED, reason, now);
+        if (!rollback && state == State.QUEUED) enter(State.WAITING_SAFE_BOUNDARY, reason, now);
+    }
+
+    public synchronized Plan onEnqueueFailed(long generation, long now) {
+        if (!matches(generation)) return null;
+        if (state == State.ROLLBACK_QUEUED) {
+            freeze(State.ROLLBACK_FAILED, Reason.ROLLBACK_REJECTED, now);
+        } else if (state == State.QUEUED) {
+            abortBeforeWire(State.FAILED, Reason.SEND_REJECTED, now);
+        } else return null;
+        return plan;
+    }
+
+    public synchronized boolean beginSending(long generation, long now) {
+        if (state != State.QUEUED || !matches(generation)) return false;
+        if (capabilities != null) publish(capabilities.withRuntimeSendStarted(plan.targetAdvertised()));
+        enter(State.SENDING, Reason.SENDING, now);
         return true;
     }
 
-    /** Marks the outbound {@code SetEncodings} flushed on the wire and enters {@link State#WAITING_TARGET_PIXELS} (or promotes if fast loopback already delivered/applied target frame). */
-    public synchronized boolean markFlushed(long expectedSwitchGeneration, long nowNs) {
-        if ((state != State.SENDING && state != State.QUEUED)
-                || switchGeneration != expectedSwitchGeneration) {
-            return false;
-        }
+    public synchronized boolean beginRollbackSend(long generation, long now) {
+        if (state != State.ROLLBACK_QUEUED || !matches(generation)) return false;
+        enter(State.ROLLBACK_SENDING, reason, now);
+        return true;
+    }
+
+    public synchronized boolean markFlushed(long generation, long now) {
+        if (!isSendingTarget() || !matches(generation)) return false;
         wireSent = true;
-        flushedAtNs = nowNs;
-        stateEnteredAtNs = nowNs;
-        if (targetObserved && pixelUpdated && targetFrameGeneration >= 0L && frameApplied) {
-            commitEffectiveLocked();
-            return true;
+        if (capabilities != null) {
+            publish(capabilities.withRuntimeSwitchFlushed(plan.targetMode(), plan.targetAdvertised()));
         }
-        if (targetObserved && pixelUpdated && targetFrameGeneration >= 0L) {
-            state = State.WAITING_FRAME_APPLY;
-            reasonCode = EncodingSwitchEvent.Reason.TARGET_PIXELS_OBSERVED;
-            reason = "waiting_frame_apply";
-            return true;
-        }
-        state = State.WAITING_TARGET_PIXELS;
-        reasonCode = EncodingSwitchEvent.Reason.FLUSHED;
-        reason = "waiting_target_pixels";
+        if (state == State.CANCEL_PENDING) requestRollback(reason, now);
+        else if (frameApplied) commit(now);
+        else if (targetFrameGeneration >= 0) enter(State.WAITING_FRAME_APPLY, Reason.TARGET_PIXELS_OBSERVED, now);
+        else enter(State.WAITING_TARGET_PIXELS, Reason.FLUSHED, now);
         return true;
     }
 
-    /** Records an I/O or execution failure during Writer send before flush completed. */
-    public synchronized Plan onSendFailed(long expectedSwitchGeneration, long nowNs) {
-        if ((state != State.QUEUED && state != State.SENDING)
-                || switchGeneration != expectedSwitchGeneration) {
-            return null;
-        }
-        Plan plan = currentPlanLocked();
-        state = State.FAILED;
-        stateEnteredAtNs = nowNs;
-        reasonCode = EncodingSwitchEvent.Reason.SEND_FAILED;
-        reason = "send_failed";
+    public synchronized boolean markRollbackFlushed(long generation, long now) {
+        if (state != State.ROLLBACK_SENDING || !matches(generation)) return false;
+        if (capabilities != null) publish(capabilities.withUnconfirmedPolicy(plan.priorAdvertised()));
+        enter(State.ROLLBACK_VERIFYING, Reason.ROLLBACK_FLUSHED, now);
+        return true;
+    }
+
+    public synchronized Plan onSendFailed(long generation, long now) {
+        if (!matches(generation)) return null;
+        if (isSendingTarget()) freeze(State.SEND_OUTCOME_UNKNOWN, Reason.SEND_FAILED, now);
+        else if (state == State.ROLLBACK_SENDING) freeze(State.ROLLBACK_FAILED, Reason.ROLLBACK_SEND_FAILED, now);
+        else return null;
         return plan;
     }
 
-    /**
-     * Records one decoded pixel rectangle during verification.
-     * Non-pixel state updates (e.g., MVS {@code QuantizationUpdate} / {@code STATE_UPDATE})
-     * NEVER count as target encoding verification or pixel delivery (UT-30).
-     */
-    public synchronized boolean onDecodedRectangle(int encodingId, boolean updatesPixels) {
-        if (!updatesPixels) return false;
+    /** Returns the switch generation only for target pixels observed in the active transaction. */
+    public synchronized long observeRectangle(int encodingId, boolean updatesPixels) {
+        if (capabilities != null) publish(capabilities.withObserved(encodingId));
+        if (!updatesPixels) return 0;
         if (state == State.ROLLBACK_VERIFYING) {
-            if (EncodingCapabilities.isPixelEncoding(encodingId) && priorAdvertised.contains(encodingId)) {
-                state = State.FAILED;
-                reason = "rollback_verified";
-                return true;
-            }
-            return false;
+            recordRollbackEvidence(encodingId);
+            return 0;
         }
-        if (state != State.SENDING && state != State.WAITING_TARGET_PIXELS
-                && state != State.WAITING_FRAME_APPLY) {
-            return false;
-        }
+        if (!observesTargetPixels()) return 0;
         pixelUpdated = true;
-        if (encodingId == targetPrimaryEncodingId) {
+        if (encodingId == plan.targetPrimaryEncodingId()) {
             targetObserved = true;
-            return true;
-        } else if (state != State.SENDING
-                && EncodingCapabilities.isPixelEncoding(encodingId)
-                && priorAdvertised.contains(encodingId)) {
-            oldEncodingPixelsAfterFlush = true;
+            return plan.switchGeneration();
         }
-        return false;
+        if (wireSent && plan.priorAdvertised().contains(encodingId)) priorObserved = true;
+        return 0;
     }
 
-    /**
-     * Binds the exact validated frame {@code (frameGeneration, frameSequence)} that carries the
-     * observed target-encoded pixels and transitions {@code WAITING_TARGET_PIXELS -> WAITING_FRAME_APPLY}
-     * with its own bounded 5-second timeout (FR-03, RT-09, RT-10).
-     */
-    public synchronized boolean onTargetFramePublished(long frameGeneration, long frameSequence, long nowNs) {
-        if (state == State.SENDING && targetObserved && pixelUpdated) {
-            if (targetFrameGeneration < 0L) {
-                targetFrameGeneration = frameGeneration;
-                targetFrameSequence = frameSequence;
-            }
-            return true;
+    private boolean observesTargetPixels() {
+        return state == State.SENDING || state == State.WAITING_TARGET_PIXELS || state == State.WAITING_FRAME_APPLY;
+    }
+
+    private void recordRollbackEvidence(int encodingId) {
+        if (plan.priorAdvertised().contains(encodingId)) {
+            rollbackObserved = true;
+            reason = Reason.ROLLBACK_OBSERVED;
         }
-        if (state != State.WAITING_TARGET_PIXELS || !targetObserved || !pixelUpdated) return false;
+    }
+
+    public boolean onDecodedRectangle(int encodingId, boolean updatesPixels) {
+        return observeRectangle(encodingId, updatesPixels) != 0;
+    }
+
+    public synchronized boolean onTargetFramePublished(long switchGeneration, long frameGeneration,
+                                                        long frameSequence, long now) {
+        if (!matches(switchGeneration) || !targetObserved || targetFrameGeneration >= 0) return false;
+        if (state != State.SENDING && state != State.WAITING_TARGET_PIXELS) return false;
         targetFrameGeneration = frameGeneration;
         targetFrameSequence = frameSequence;
-        state = State.WAITING_FRAME_APPLY;
-        stateEnteredAtNs = nowNs;
-        reasonCode = EncodingSwitchEvent.Reason.TARGET_PIXELS_OBSERVED;
-        reason = "waiting_frame_apply";
+        if (wireSent) enter(State.WAITING_FRAME_APPLY, Reason.TARGET_PIXELS_OBSERVED, now);
         return true;
     }
 
-    /** Legacy zero-arg overload for unit tests that do not bind a specific frame sequence. */
-    public synchronized boolean onFrameApplied() {
-        if (state == State.WAITING_FRAME_APPLY) {
-            if (targetFrameGeneration >= 0L) return false;
-            return commitEffectiveLocked();
-        }
-        if (state == State.WAITING_TARGET_PIXELS && targetObserved && pixelUpdated && targetFrameGeneration < 0L) {
-            return commitEffectiveLocked();
-        }
-        return false;
+    public synchronized boolean onTargetFramePublished(long frameGeneration, long frameSequence, long now) {
+        return onTargetFramePublished(nextGeneration, frameGeneration, frameSequence, now);
     }
 
-    /**
-     * Confirms UI apply ONLY when {@code frameGeneration == targetFrameGeneration} AND
-     * {@code frameSequence >= targetFrameSequence} (FR-03, RT-09, RT-10).
-     */
     public synchronized boolean onFrameApplied(long frameGeneration, long frameSequence) {
-        if (state == State.SENDING && targetObserved && pixelUpdated && targetFrameGeneration >= 0L
-                && frameGeneration == targetFrameGeneration && frameSequence >= targetFrameSequence) {
-            frameApplied = true;
-            return false; // Wait for markFlushed to confirm wire write succeeded before committing.
-        }
-        if (state == State.WAITING_FRAME_APPLY) {
-            if (targetFrameGeneration >= 0L) {
-                if (frameGeneration != targetFrameGeneration || frameSequence < targetFrameSequence) {
-                    return false;
-                }
-            }
-            return commitEffectiveLocked();
-        }
-        if (state == State.WAITING_TARGET_PIXELS && targetObserved && pixelUpdated && targetFrameGeneration < 0L) {
-            return commitEffectiveLocked();
-        }
-        return false;
+        return onFrameApplied(nextGeneration, frameGeneration, frameSequence);
     }
 
-    private boolean commitEffectiveLocked() {
-        frameApplied = true;
-        state = State.EFFECTIVE;
-        reasonCode = EncodingSwitchEvent.Reason.VERIFIED_EFFECTIVE;
-        reason = "verified_effective";
+    public synchronized boolean onFrameApplied(long switchGeneration, long frameGeneration, long frameSequence) {
+        if (!matches(switchGeneration) || targetFrameGeneration < 0
+                || frameGeneration != targetFrameGeneration || frameSequence < targetFrameSequence) return false;
+        if (state == State.SENDING) frameApplied = true;
+        if (state != State.WAITING_FRAME_APPLY) return false;
+        commit(System.nanoTime());
         return true;
     }
 
-    /**
-     * Checks bounded timeout for EVERY non-terminal state plus the hard overall transaction ceiling
-     * (FR-03, BUG-03, RT-06).
-     */
-    public synchronized TimeoutOutcome checkTimeout(long nowNs) {
+    public synchronized TimeoutOutcome checkTimeout(long now) {
         if (!isInFlight()) return TimeoutOutcome.NONE;
-
-        if (startedAtNs > 0L && nowNs - startedAtNs >= config.maxTotalSwitchNs()) {
-            state = State.FAILED;
-            stateEnteredAtNs = nowNs;
-            reasonCode = EncodingSwitchEvent.Reason.TOTAL_CEILING_TIMEOUT;
-            reason = "total_ceiling_timeout";
-            return wireSent ? TimeoutOutcome.ROLLBACK_TIMED_OUT : TimeoutOutcome.FAILED_BEFORE_WIRE;
-        }
-
-        long elapsedInState = Math.max(0L, nowNs - stateEnteredAtNs);
+        boolean ceiling = now - startedAt >= config.maxTotalSwitchNs();
+        long elapsed = now - enteredAt;
         return switch (state) {
-            case REQUESTED, WAITING_SAFE_BOUNDARY -> {
-                if (elapsedInState < config.waitingBoundaryTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.FAILED;
-                stateEnteredAtNs = nowNs;
-                reasonCode = EncodingSwitchEvent.Reason.BOUNDARY_TIMEOUT;
-                reason = "waiting_boundary_timeout";
-                yield TimeoutOutcome.FAILED_BEFORE_WIRE;
-            }
-            case QUEUED -> {
-                if (elapsedInState < config.queuedTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.FAILED;
-                stateEnteredAtNs = nowNs;
-                reasonCode = EncodingSwitchEvent.Reason.QUEUE_TIMEOUT;
-                reason = "queued_timeout";
-                yield TimeoutOutcome.FAILED_BEFORE_WIRE;
-            }
-            case SENDING -> {
-                if (elapsedInState < config.sendingTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.FAILED;
-                stateEnteredAtNs = nowNs;
-                reasonCode = EncodingSwitchEvent.Reason.SEND_TIMEOUT;
-                reason = "sending_timeout";
-                yield TimeoutOutcome.FAILED_BEFORE_WIRE;
-            }
-            case FLUSHED, WAITING_TARGET_PIXELS -> {
-                long ref = flushedAtNs > 0L ? flushedAtNs : stateEnteredAtNs;
-                if (nowNs - ref < config.waitingPixelsTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.ROLLING_BACK;
-                stateEnteredAtNs = nowNs;
-                if (oldEncodingPixelsAfterFlush && !targetObserved) {
-                    serverIgnoredSwitch = true;
-                    reasonCode = EncodingSwitchEvent.Reason.SERVER_IGNORED;
-                    reason = "server_ignored_set_encodings";
-                    yield TimeoutOutcome.ROLLBACK_SERVER_IGNORED;
-                }
-                reasonCode = EncodingSwitchEvent.Reason.VERIFY_TIMEOUT;
-                reason = "verify_timeout";
-                yield TimeoutOutcome.ROLLBACK_VERIFY_TIMEOUT;
-            }
-            case WAITING_FRAME_APPLY -> {
-                if (elapsedInState < config.waitingApplyTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.ROLLING_BACK;
-                stateEnteredAtNs = nowNs;
-                reasonCode = EncodingSwitchEvent.Reason.APPLY_TIMEOUT;
-                reason = "waiting_apply_timeout";
-                yield TimeoutOutcome.ROLLBACK_APPLY_TIMEOUT;
-            }
-            case ROLLING_BACK -> {
-                if (elapsedInState < config.rollingBackTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.FAILED;
-                stateEnteredAtNs = nowNs;
-                reasonCode = EncodingSwitchEvent.Reason.ROLLBACK_TIMEOUT;
-                reason = "rollback_send_timeout";
-                yield TimeoutOutcome.ROLLBACK_TIMED_OUT;
-            }
-            case ROLLBACK_VERIFYING -> {
-                if (elapsedInState < config.rollbackVerifyingTimeoutNs()) yield TimeoutOutcome.NONE;
-                state = State.FAILED;
-                stateEnteredAtNs = nowNs;
-                reasonCode = EncodingSwitchEvent.Reason.ROLLBACK_TIMEOUT;
-                reason = "rollback_verify_timeout";
-                yield TimeoutOutcome.ROLLBACK_TIMED_OUT;
-            }
-            case IDLE, EFFECTIVE, FAILED, CANCELLED -> TimeoutOutcome.NONE;
+            case WAITING_SAFE_BOUNDARY -> beforeWireTimeout(elapsed, config.waitingBoundaryTimeoutNs(),
+                    ceiling, Reason.BOUNDARY_TIMEOUT, now);
+            case QUEUED -> beforeWireTimeout(elapsed, config.queuedTimeoutNs(), ceiling, Reason.QUEUE_TIMEOUT, now);
+            case SENDING, CANCEL_PENDING -> sendingTimeout(elapsed, config.sendingTimeoutNs(), ceiling, now);
+            case WAITING_TARGET_PIXELS -> targetTimeout(elapsed, ceiling, now);
+            case WAITING_FRAME_APPLY -> verificationTimeout(elapsed, config.waitingApplyTimeoutNs(),
+                    ceiling, Reason.APPLY_TIMEOUT, TimeoutOutcome.ROLLBACK_APPLY_TIMEOUT, now);
+            case ROLLBACK_REQUESTED, ROLLBACK_QUEUED -> rollbackTimeout(now - rollbackStartedAt,
+                    config.rollingBackTimeoutNs(), ceiling, now);
+            case ROLLBACK_SENDING -> sendingTimeout(now - rollbackStartedAt, config.rollingBackTimeoutNs(),
+                    ceiling, now);
+            case ROLLBACK_VERIFYING -> rollbackTimeout(elapsed, config.rollbackVerifyingTimeoutNs(), ceiling, now);
+            default -> TimeoutOutcome.NONE;
         };
     }
 
-    public synchronized boolean beginRollbackSend(long expectedSwitchGeneration) {
-        return state == State.ROLLING_BACK && switchGeneration == expectedSwitchGeneration;
+    private TimeoutOutcome beforeWireTimeout(long elapsed, long limit, boolean ceiling, Reason why, long now) {
+        if (!ceiling && elapsed < limit) return TimeoutOutcome.NONE;
+        abortBeforeWire(State.FAILED, ceiling ? Reason.TOTAL_CEILING_TIMEOUT : why, now);
+        return TimeoutOutcome.FAILED_BEFORE_WIRE;
     }
 
-    public synchronized boolean markRollbackFlushed(long expectedSwitchGeneration, long nowNs,
-                                                    boolean waitForPriorPixels) {
-        if (state != State.ROLLING_BACK || switchGeneration != expectedSwitchGeneration) return false;
-        stateEnteredAtNs = nowNs;
-        if (waitForPriorPixels) {
-            state = State.ROLLBACK_VERIFYING;
-            return true;
+    private TimeoutOutcome sendingTimeout(long elapsed, long limit, boolean ceiling, long now) {
+        if (!ceiling && elapsed < limit) return TimeoutOutcome.NONE;
+        freeze(State.SEND_OUTCOME_UNKNOWN, ceiling ? Reason.TOTAL_CEILING_TIMEOUT : Reason.SEND_TIMEOUT, now);
+        return TimeoutOutcome.SEND_UNKNOWN;
+    }
+
+    private TimeoutOutcome targetTimeout(long elapsed, boolean ceiling, long now) {
+        boolean ignored = priorObserved && !targetObserved;
+        TimeoutOutcome result = verificationTimeout(elapsed, config.waitingPixelsTimeoutNs(), ceiling,
+                ignored ? Reason.SERVER_IGNORED : Reason.VERIFY_TIMEOUT,
+                ignored ? TimeoutOutcome.ROLLBACK_SERVER_IGNORED : TimeoutOutcome.ROLLBACK_VERIFY_TIMEOUT, now);
+        if (result == TimeoutOutcome.ROLLBACK_SERVER_IGNORED) serverIgnored = true;
+        return result;
+    }
+
+    private TimeoutOutcome verificationTimeout(long elapsed, long limit, boolean ceiling, Reason why,
+                                               TimeoutOutcome outcome, long now) {
+        if (ceiling) return rollbackTimeout(elapsed, limit, true, now);
+        if (elapsed < limit) return TimeoutOutcome.NONE;
+        requestRollback(why, now);
+        return outcome;
+    }
+
+    private TimeoutOutcome rollbackTimeout(long elapsed, long limit, boolean ceiling, long now) {
+        if (!ceiling && elapsed < limit) return TimeoutOutcome.NONE;
+        freeze(State.ROLLBACK_UNCONFIRMED, ceiling ? Reason.TOTAL_CEILING_TIMEOUT : Reason.ROLLBACK_TIMEOUT, now);
+        return TimeoutOutcome.ROLLBACK_TIMED_OUT;
+    }
+
+    public synchronized CancelResult cancelDetailed(String detail, Reason why) {
+        return cancelDetailed(why == null ? Reason.CANCELLED_PREEMPT : why, System.nanoTime());
+    }
+
+    public synchronized CancelResult cancelOwned(long token, Reason why, long now) {
+        return plan == null || plan.switchToken() != token ? null : cancelDetailed(why, now);
+    }
+
+    public synchronized CancelResult cancelDetailed(Reason why, long now) {
+        switch (state) {
+            case WAITING_SAFE_BOUNDARY, QUEUED -> abortBeforeWire(State.CANCELLED, why, now);
+            case SENDING -> state = State.CANCEL_PENDING; // Preserve the original send deadline.
+            case WAITING_TARGET_PIXELS, WAITING_FRAME_APPLY -> requestRollback(why, now);
+            default -> { return null; }
         }
-        state = State.FAILED;
-        return true;
+        if (state == State.CANCEL_PENDING) reason = why;
+        return new CancelResult(plan, wireSent);
     }
 
-    public synchronized Plan rollbackPlan() {
-        return currentPlanLocked();
+    public synchronized Plan cancel(String detail) {
+        CancelResult result = cancelDetailed(detail, Reason.CANCELLED_PREEMPT);
+        return result == null ? null : result.plan();
     }
 
-    public synchronized void completeRollback(String failReason) {
-        if (state == State.ROLLING_BACK || state == State.ROLLBACK_VERIFYING) {
-            state = State.FAILED;
-            if (failReason != null && !failReason.isEmpty()) reason = failReason;
+    public synchronized void transportClosed(long now) {
+        if (!isInFlight()) return;
+        switch (state) {
+            case WAITING_SAFE_BOUNDARY, QUEUED -> abortBeforeWire(State.CANCELLED, Reason.CANCELLED_DISCONNECT, now);
+            case SENDING, CANCEL_PENDING, ROLLBACK_SENDING ->
+                    freeze(State.SEND_OUTCOME_UNKNOWN, Reason.CANCELLED_DISCONNECT, now);
+            default -> freeze(State.ROLLBACK_UNCONFIRMED, Reason.CANCELLED_DISCONNECT, now);
         }
-    }
-
-    /** Preempts any in-flight switch cleanly and reports whether wire SetEncodings was already sent. */
-    public synchronized CancelResult cancelDetailed(String cancelReason, EncodingSwitchEvent.Reason code) {
-        if (!isInFlight()) return null;
-        Plan plan = currentPlanLocked();
-        boolean sent = wireSent;
-        state = State.CANCELLED;
-        reasonCode = code == null ? EncodingSwitchEvent.Reason.CANCELLED_PREEMPT : code;
-        reason = cancelReason == null ? "cancelled" : cancelReason;
-        return new CancelResult(plan, sent);
-    }
-
-    /** Preempts any in-flight switch cleanly (compatibility helper returning the cancelled Plan). */
-    public synchronized Plan cancel(String cancelReason) {
-        CancelResult res = cancelDetailed(cancelReason, EncodingSwitchEvent.Reason.CANCELLED_PREEMPT);
-        return res == null ? null : res.plan();
     }
 
     public synchronized Snapshot snapshot() {
-        return new Snapshot(state, switchGeneration, switchToken, priorMode, targetMode,
-                targetPrimaryEncodingId, targetObserved, pixelUpdated, frameApplied,
-                serverIgnoredSwitch, targetFrameGeneration, targetFrameSequence, reasonCode, reason);
+        return new Snapshot(state, nextGeneration, plan == null ? 0 : plan.switchToken(),
+                plan == null ? null : plan.priorMode(), plan == null ? null : plan.targetMode(),
+                plan == null ? -1 : plan.targetPrimaryEncodingId(), targetObserved, pixelUpdated, frameApplied,
+                serverIgnored, targetFrameGeneration, targetFrameSequence, reason, reason.name(), rollbackObserved);
     }
 
     public synchronized EncodingSwitchEvent toEvent() {
-        EncodingSwitchEvent.Phase phase = switch (state) {
-            case IDLE, REQUESTED -> EncodingSwitchEvent.Phase.REQUESTED;
-            case WAITING_SAFE_BOUNDARY -> EncodingSwitchEvent.Phase.WAITING_SAFE_BOUNDARY;
-            case QUEUED -> EncodingSwitchEvent.Phase.QUEUED;
-            case SENDING -> EncodingSwitchEvent.Phase.SENDING;
-            case FLUSHED, WAITING_TARGET_PIXELS -> EncodingSwitchEvent.Phase.WAITING_TARGET_PIXELS;
-            case WAITING_FRAME_APPLY -> EncodingSwitchEvent.Phase.WAITING_FRAME_APPLY;
-            case EFFECTIVE -> EncodingSwitchEvent.Phase.EFFECTIVE;
-            case ROLLING_BACK -> EncodingSwitchEvent.Phase.ROLLING_BACK;
-            case ROLLBACK_VERIFYING -> EncodingSwitchEvent.Phase.ROLLBACK_VERIFYING;
-            case FAILED -> EncodingSwitchEvent.Phase.FAILED;
-            case CANCELLED -> EncodingSwitchEvent.Phase.CANCELLED;
-        };
-        return new EncodingSwitchEvent(switchToken, switchGeneration, phase, priorMode, targetMode,
-                state == State.EFFECTIVE, serverIgnoredSwitch, reasonCode);
+        EncodingSwitchEvent.Phase phase = state == State.IDLE
+                ? EncodingSwitchEvent.Phase.REQUESTED : EncodingSwitchEvent.Phase.valueOf(state.name());
+        return new EncodingSwitchEvent(plan == null ? 0 : plan.switchToken(), nextGeneration, phase,
+                plan == null ? null : plan.priorMode(), plan == null ? null : plan.targetMode(),
+                state == State.EFFECTIVE, serverIgnored, reason);
     }
 
-    private Plan currentPlanLocked() {
-        if (priorMode == null || targetMode == null) return null;
-        return new Plan(switchGeneration, switchToken, priorMode, targetMode,
-                priorAdvertised, targetAdvertised, targetPrimaryEncodingId);
+    private boolean matches(long generation) { return plan != null && generation == plan.switchGeneration(); }
+    private boolean isSendingTarget() { return state == State.SENDING || state == State.CANCEL_PENDING; }
+
+    private void enter(State next, Reason why, long now) {
+        state = next;
+        reason = why;
+        enteredAt = now;
+    }
+
+    private void abortBeforeWire(State next, Reason why, long now) {
+        if (capabilities != null) publish(capabilities.withRuntimeSwitchRolledBack(
+                plan.priorMode(), plan.priorAdvertised()));
+        enter(next, why, now);
+    }
+
+    private void requestRollback(Reason why, long now) {
+        rollbackStartedAt = now;
+        enter(State.ROLLBACK_REQUESTED, why, now);
+    }
+
+    private void freeze(State next, Reason why, long now) {
+        frozen = true;
+        if (capabilities != null) publish(capabilities.withUnconfirmedPolicy(capabilities.advertised()));
+        enter(next, why, now);
+    }
+
+    private void commit(long now) {
+        frameApplied = true;
+        if (capabilities != null) publish(capabilities.withRuntimeSwitchCommitted(plan.targetPrimaryEncodingId()));
+        enter(State.EFFECTIVE, Reason.VERIFIED_EFFECTIVE, now);
     }
 }

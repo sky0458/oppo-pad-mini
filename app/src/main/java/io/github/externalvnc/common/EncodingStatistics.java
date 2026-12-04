@@ -1,5 +1,6 @@
 package io.github.externalvnc.common;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -66,7 +67,7 @@ public final class EncodingStatistics {
                               long totalRfbRxBytes, long totalRfbTxBytes,
                               float averageRxMbps, float peakRxMbps, int fallbackCount,
                               MvsStats mvs) {
-        this.entries = Collections.unmodifiableList(entries);
+        this.entries = Collections.unmodifiableList(new ArrayList<>(entries));
         this.activeEncodingId = activeEncodingId;
         this.activeEncodingName = activeEncodingName;
         this.observedArdThousands = observedArdThousands;

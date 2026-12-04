@@ -114,4 +114,51 @@ public class DisplayScopeControllerTest {
         assertFalse(st.autoNarrowed());
         assertFalse(ctrl.canAutoNarrowToSingleDisplay(true));
     }
+
+    @Test public void anonymousGeometryMustMatchOnlyTheRequestedDisplayAndReduceArea() {
+        var ctrl = new DisplayScopeController();
+        var main = new RemoteDisplay(1, 0, 0, 1920, 1080, true);
+        var equal = new RemoteDisplay(2, 1920, 0, 1920, 1080, false);
+        var smaller = new RemoteDisplay(2, 1920, 0, 1280, 720, false);
+        ctrl.onRemoteDisplaysChanged(List.of(main, equal), true);
+        ctrl.onServerGeometry(3840, 1080, null);
+        ctrl.onSwitchRequested(1L, true, 10 * SEC);
+        assertFalse(ctrl.canAutoNarrowToSingleDisplay(true));
+        assertFalse(ctrl.onServerGeometry(1920, 1080, null));
+        assertFalse(ctrl.onServerGeometry(1920, 1080, 2L));
+        assertFalse(ctrl.onServerGeometry(0, 1080, 1L));
+        assertFalse(ctrl.onServerGeometry(1920, 0, 1L));
+        assertTrue(ctrl.status().verifying());
+        ctrl.onRemoteDisplaysChanged(List.of(main, smaller), true);
+        assertFalse(ctrl.onServerGeometry(1280, 720, null));
+        assertTrue(ctrl.onServerGeometry(1920, 1080, null));
+        assertEquals(Long.valueOf(1L), ctrl.status().activeDisplayId());
+        assertTrue(ctrl.status().serverReducedArea());
+        assertFalse(ctrl.canAutoNarrowToSingleDisplay(true));
+
+        ctrl.onRemoteDisplaysChanged(List.of(smaller), false);
+        assertEquals(ScopeMode.ALL_DISPLAYS, ctrl.status().mode());
+        assertEquals(Long.valueOf(2L), ctrl.status().activeDisplayId());
+        assertFalse(ctrl.canAutoNarrowToSingleDisplay(true));
+        assertEquals(smaller, ctrl.pickAutoTargetDisplay());
+        ctrl.onRemoteDisplaysChanged(null, false);
+        assertNull(ctrl.pickAutoTargetDisplay());
+    }
+
+    @Test public void attachedDisplayIdentityRemainsKnownEvenWithoutPriorAreaMeasurement() {
+        var ctrl = new DisplayScopeController();
+        var first = new RemoteDisplay(1, 0, 0, 1920, 1080, true);
+        var second = new RemoteDisplay(2, 1920, 0, 1280, 720, false);
+        ctrl.onRemoteDisplaysChanged(List.of(first, second), true);
+        ctrl.recordInteractionCoordinate(-1, 10);
+        ctrl.recordInteractionCoordinate(10, -1);
+        assertEquals(first, ctrl.pickAutoTargetDisplay());
+        ctrl.onSwitchRequested(2L, false, 10 * SEC);
+        assertFalse(ctrl.onServerGeometry(1280, 720, null));
+        assertTrue(ctrl.onServerGeometry(1280, 720, 2L));
+        assertFalse(ctrl.status().serverReducedArea());
+        ctrl.onRemoteDisplaysChanged(List.of(first, new RemoteDisplay(3, 1920, 0, 1920, 1080, false)), true);
+        assertEquals(ScopeMode.ALL_DISPLAYS, ctrl.status().mode());
+        assertNull(ctrl.status().activeDisplayId());
+    }
 }

@@ -81,6 +81,7 @@ final class Ui {
             case AUTH_REJECTED -> R.string.error_auth_rejected;
             case SESSION_BUSY -> R.string.error_session_busy;
             case CONNECTION_FAILED -> R.string.error_connection_failed;
+            case ENCODING_SWITCH_UNCERTAIN -> R.string.encoding_switch_uncertain;
             case TRANSPORT_STALLED -> R.string.session_frame_stalled;
             case INPUT_BACKLOG -> R.string.error_input_backlog;
             case RECONNECT_EXHAUSTED -> R.string.error_reconnect_exhausted;

@@ -16,7 +16,20 @@ public record FrameMetadata(
         boolean framebufferCompleteTrusted,
         boolean framebufferTainted,
         boolean pixelUpdateObserved,
-        long encodingObservationGeneration) {
+        long encodingObservationGeneration,
+        OperationIdentity snapshotIdentity) {
+
+    public FrameMetadata(long transportEpoch, long frameGeneration, long frameSequence,
+                         long decodedAtNs, long publishedAtNs, boolean framebufferCompleteTrusted,
+                         boolean framebufferTainted, boolean pixelUpdateObserved, long encodingObservationGeneration) {
+        this(transportEpoch, frameGeneration, frameSequence, decodedAtNs, publishedAtNs, framebufferCompleteTrusted,
+                framebufferTainted, pixelUpdateObserved, encodingObservationGeneration, null);
+    }
+
+    public FrameMetadata forSnapshot(OperationIdentity identity) {
+        return new FrameMetadata(transportEpoch, frameGeneration, frameSequence, decodedAtNs, publishedAtNs,
+                framebufferCompleteTrusted, framebufferTainted, pixelUpdateObserved, encodingObservationGeneration, identity);
+    }
 
     public static FrameMetadata trusted(long transportEpoch, long frameGeneration, long frameSequence,
                                         long decodedAtNs, long publishedAtNs,

@@ -16,8 +16,8 @@ import io.github.externalvnc.common.TrafficPressure;
 import io.github.externalvnc.common.TrafficPressure.Type;
 import java.util.Arrays;
 
-import io.github.externalvnc.common.EncodingCapabilities.VerificationLevel;
 import io.github.externalvnc.common.EncodingStatistics;
+import io.github.externalvnc.common.EncodingCapabilities.VerificationLevel;
 
 /**
  * Pure-Java decision policy for adaptive traffic control (FR-07, FR-08, FR-09, BUG-05).
@@ -28,16 +28,18 @@ import io.github.externalvnc.common.EncodingStatistics;
  *   <li>Never downgrades an efficient encoding on ordinary network pressure.</li>
  *   <li>Never selects an unverified encoding (e.g., MVS merely because {@code !failed}) for
  *       automatic encoding upgrades; requires local support, server compatibility, user
- *       authorization, and {@link VerificationLevel#DEVICE_VERIFIED} (or live
- *       {@link VerificationLevel#SESSION_OBSERVED} with healthy metrics under explicit experimental
- *       switch).</li>
+ *       authorization, and {@link VerificationLevel#DEVICE_VERIFIED} with comparable healthy metrics.</li>
  *   <li>Emits strongly typed {@link TrafficAction.ApplePushCommand} actions with zero string
  *       parsing.</li>
  * </ul>
  */
 public final class AdaptiveTrafficPolicy {
     private static final int[] RATES = FrameRate.values();
+    private static final EncodingMode[] COMPRESSION_CANDIDATES = {
+            EncodingMode.ZRLE_PREFERRED, EncodingMode.ARD_THOUSANDS_PREFERRED
+    };
     private static final long HEALTHY_DECODE_P95_MS = 80L;
+    private static final int MIN_ENCODING_SAMPLES = 3;
 
     public record Input(
             QualitySettings quality,
@@ -168,14 +170,14 @@ public final class AdaptiveTrafficPolicy {
             EncodingMode target = null;
             String detail = "";
             if (decoderOnly) {
-                target = lighterDecodeMode(in.currentEncodingMode(), in.encodingCapabilities());
+                target = lighterDecodeMode(in.currentEncodingMode(), in.encodingCapabilities(), in.encodingStats());
                 if (target != null) {
                     detail = "decoder_pressure_to_" + target.name();
                 }
             } else if (networkOrMixed || softBudgetExceeded) {
                 target = selectVerifiedCompressionUpgrade(
                         in.currentEncodingMode(), isApple, in.encodingCapabilities(),
-                        in.encodingStats(), prefs.experimentalRuntimeEncodingSwitch());
+                        in.encodingStats());
                 if (target != null) {
                     detail = "verified_network_upgrade_to_" + target.name();
                 }
@@ -217,20 +219,27 @@ public final class AdaptiveTrafficPolicy {
         }
         return prefs.autoEncoding() && prefs.experimentalRuntimeEncodingSwitch()
                 && selectVerifiedCompressionUpgrade(in.currentEncodingMode(), isApple,
-                in.encodingCapabilities(), in.encodingStats(), true) != null;
+                in.encodingCapabilities(), in.encodingStats()) != null;
     }
 
-    private static EncodingMode lighterDecodeMode(EncodingMode current, EncodingCapabilities caps) {
-        if (caps == null) return null;
-        boolean onMvs = current == EncodingMode.ARD_MVS_PREFERRED || caps.observedArdMvs();
-        if (!onMvs) return null;
-        if (isLocallyUsable(caps, EncodingCapabilities.ENCODING_ZRLE)) {
+    private static EncodingMode lighterDecodeMode(EncodingMode current, EncodingCapabilities caps,
+                                                EncodingStatistics stats) {
+        if (caps == null || !caps.policyConfirmed() || stats == null || current == null
+                || stats.overallDecodeP95Ms() < 0) return null;
+        EncodingStatistics.Entry prior = sample(stats, primary(current));
+        if (prior == null || prior.rectangleCount() < MIN_ENCODING_SAMPLES || prior.decodeP95Ms() < 0) return null;
+        if (fasterCandidate(caps, stats, prior, EncodingCapabilities.ENCODING_ZRLE)) {
             return EncodingMode.ZRLE_PREFERRED;
         }
-        if (isLocallyUsable(caps, EncodingCapabilities.ENCODING_ZLIB)) {
-            return EncodingMode.COMPATIBLE;
-        }
-        return null;
+        return fasterCandidate(caps, stats, prior, EncodingCapabilities.ENCODING_ZLIB)
+                ? EncodingMode.COMPATIBLE : null;
+    }
+
+    private static boolean fasterCandidate(EncodingCapabilities caps, EncodingStatistics stats,
+                                           EncodingStatistics.Entry prior, int id) {
+        if (prior.encodingId() == id || !caps.clientSupported().contains(id) || !caps.isDeviceVerified(id)) return false;
+        EncodingStatistics.Entry trial = sample(stats, id);
+        return healthy(trial) && sameSampleSize(prior, trial) && trial.decodeP95Ms() < prior.decodeP95Ms();
     }
 
     /**
@@ -238,91 +247,64 @@ public final class AdaptiveTrafficPolicy {
      *
      * <p>Never assumes {@code MVS > Thousands > ZRLE > Zlib} unconditionally and NEVER selects an
      * encoding merely because {@code !failed}. Only candidates with explicit
-     * {@link VerificationLevel#DEVICE_VERIFIED} (or live {@link VerificationLevel#SESSION_OBSERVED}
-     * with healthy decode latency under experimental authorization) are eligible.
+     * {@link VerificationLevel#DEVICE_VERIFIED} and comparable healthy sample evidence are eligible.
      */
     private static EncodingMode selectVerifiedCompressionUpgrade(EncodingMode current,
                                                                  boolean appleServer,
                                                                  EncodingCapabilities caps,
-                                                                 EncodingStatistics stats,
-                                                                 boolean experimentalAuthorized) {
-        if (caps == null) return null;
-        EncodingMode mode = current == null ? EncodingMode.AUTO : current;
-        if (mode == EncodingMode.AUTO || mode == EncodingMode.ARD_MVS_PREFERRED) {
-            return null; // Already prioritizing highest verified compression: never downgrade on network stress.
-        }
-        boolean allowSessionObserved = experimentalAuthorized;
-        boolean decodeHealthy = stats == null || stats.overallDecodeP95Ms() < 0L
-                || stats.overallDecodeP95Ms() <= HEALTHY_DECODE_P95_MS;
-
-        EncodingMode bestMode = null;
-        double bestScore = -1.0;
-
-        // Evaluate eligible candidates based on verification level & observed metrics (no blind hardcoded MVS jump!)
-        if (mode != EncodingMode.ZRLE_PREFERRED
-                && isEligibleUpgrade(caps, EncodingCapabilities.ENCODING_ZRLE, false, appleServer,
-                allowSessionObserved && decodeHealthy)) {
-            double score = candidateScore(EncodingCapabilities.ENCODING_ZRLE, caps, stats);
-            if (score > bestScore) {
-                bestScore = score;
-                bestMode = EncodingMode.ZRLE_PREFERRED;
+                                                                 EncodingStatistics stats) {
+        if (caps == null || !caps.policyConfirmed() || stats == null
+                || stats.overallDecodeP95Ms() < 0 || stats.overallDecodeP95Ms() > HEALTHY_DECODE_P95_MS) return null;
+        EncodingMode mode = current == null ? EncodingMode.COMPATIBLE : current.resolveDefault();
+        EncodingStatistics.Entry prior = sample(stats, primary(mode));
+        if (!healthy(prior)) return null;
+        EncodingMode best = null;
+        long lowestBytes = prior.payloadBytes();
+        for (EncodingMode candidate : COMPRESSION_CANDIDATES) {
+            if (candidate == mode || !serverSupports(candidate, appleServer, caps)) continue;
+            int id = primary(candidate);
+            if (!caps.clientSupported().contains(id) || !caps.isDeviceVerified(id)) continue;
+            EncodingStatistics.Entry trial = sample(stats, id);
+            if (healthy(trial) && sameSampleSize(prior, trial) && trial.payloadBytes() < lowestBytes) {
+                best = candidate;
+                lowestBytes = trial.payloadBytes();
             }
         }
-        if (appleServer && mode != EncodingMode.ARD_THOUSANDS_PREFERRED
-                && isEligibleUpgrade(caps, EncodingCapabilities.ENCODING_ARD_THOUSANDS, true, appleServer,
-                allowSessionObserved && decodeHealthy)) {
-            double score = candidateScore(EncodingCapabilities.ENCODING_ARD_THOUSANDS, caps, stats);
-            if (score > bestScore) {
-                bestScore = score;
-                bestMode = EncodingMode.ARD_THOUSANDS_PREFERRED;
-            }
-        }
-        if (appleServer
-                && isEligibleUpgrade(caps, EncodingCapabilities.ENCODING_ARD_MVS, true, appleServer,
-                allowSessionObserved && decodeHealthy)) {
-            double score = candidateScore(EncodingCapabilities.ENCODING_ARD_MVS, caps, stats);
-            if (score > bestScore) {
-                bestMode = EncodingMode.ARD_MVS_PREFERRED;
-            }
-        }
-        return bestMode;
+        return best;
     }
 
-    private static boolean isLocallyUsable(EncodingCapabilities caps, int encodingId) {
-        if (!caps.clientSupported().contains(encodingId)) return false;
-        VerificationLevel lvl = caps.verificationLevel(encodingId);
-        return lvl != VerificationLevel.FAILED && lvl != VerificationLevel.UNSUPPORTED
-                && !caps.failed().contains(encodingId);
+    private static boolean serverSupports(EncodingMode target, boolean appleServer, EncodingCapabilities caps) {
+        return !target.isExperimental() || (appleServer && caps.appleServer());
     }
 
-    private static boolean isEligibleUpgrade(EncodingCapabilities caps, int encodingId,
-                                             boolean requiresAppleServer, boolean appleServer,
-                                             boolean allowSessionObserved) {
-        if (requiresAppleServer && (!appleServer || !caps.appleServer())) return false;
-        if (!isLocallyUsable(caps, encodingId)) return false;
-        VerificationLevel level = caps.verificationLevel(encodingId);
-        if (level == VerificationLevel.DEVICE_VERIFIED) return true;
-        return allowSessionObserved && level == VerificationLevel.SESSION_OBSERVED;
+    private static int primary(EncodingMode mode) {
+        return switch (mode) {
+            case AUTO, COMPATIBLE -> EncodingCapabilities.ENCODING_ZLIB;
+            case ZRLE_PREFERRED -> EncodingCapabilities.ENCODING_ZRLE;
+            case ARD_THOUSANDS_PREFERRED -> EncodingCapabilities.ENCODING_ARD_THOUSANDS;
+            case ARD_MVS_PREFERRED -> EncodingCapabilities.ENCODING_ARD_MVS;
+        };
     }
 
-    private static double candidateScore(int encodingId, EncodingCapabilities caps, EncodingStatistics stats) {
-        // Prefer DEVICE_VERIFIED over SESSION_OBSERVED; incorporate measured savings & decode cost when observed.
-        double score = caps.verificationLevel(encodingId) == VerificationLevel.DEVICE_VERIFIED ? 100.0 : 50.0;
-        if (stats != null && stats.entries() != null) {
-            for (EncodingStatistics.Entry e : stats.entries()) {
-                if (e.encodingId() == encodingId && e.rectangleCount() > 0L) {
-                    if (e.rawReferenceBytes() > 0L && e.payloadBytes() > 0L) {
-                        double savings = 1.0 - ((double) e.payloadBytes() / (double) e.rawReferenceBytes());
-                        score += Math.max(0.0, Math.min(1.0, savings)) * 30.0;
-                    }
-                    if (e.decodeP95Ms() > HEALTHY_DECODE_P95_MS) {
-                        score -= 40.0;
-                    }
-                    return score;
-                }
-            }
+    private static EncodingStatistics.Entry sample(EncodingStatistics stats, int id) {
+        for (EncodingStatistics.Entry candidate : stats.entries()) {
+            if (candidate.encodingId() == id) return candidate;
         }
-        return score;
+        return null;
+    }
+
+    private static boolean healthy(EncodingStatistics.Entry sample) {
+        return sample != null && sample.rectangleCount() >= MIN_ENCODING_SAMPLES
+                && sample.decodeErrors() == 0 && sample.decodeP95Ms() >= 0
+                && sample.decodeP95Ms() <= HEALTHY_DECODE_P95_MS && sample.comparableCompression();
+    }
+
+    private static boolean sameSampleSize(EncodingStatistics.Entry prior, EncodingStatistics.Entry trial) {
+        // Comparing matched observations is conservative. A ranking derived from codec names
+        // cannot establish a traffic benefit. Stateful MVS needs a separate device benchmark.
+        return trial.rawReferenceBytes() == prior.rawReferenceBytes()
+                && trial.pixelCount() == prior.pixelCount()
+                && trial.rectangleCount() == prior.rectangleCount();
     }
 
     private static int lowerFps(int current, int minFps) {

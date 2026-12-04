@@ -7,6 +7,7 @@ import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.EncodingSwitchEvent;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
@@ -16,6 +17,8 @@ import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.RecoveryRefreshEvent.Phase;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.SessionMetrics;
@@ -52,6 +55,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Minimal pure-Java open-source RFB/VNC client (RFC 6143).
@@ -74,7 +78,7 @@ public final class RfbClient implements RemoteConnection {
     private final AtomicBoolean ready = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean backlogScheduled = new AtomicBoolean();
-    private final AtomicBoolean pendingLocalSnapshot = new AtomicBoolean();
+    private final AtomicReference<SnapshotRequest> pendingLocalSnapshot = new AtomicReference<>();
     private static final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, task -> {
         Thread thread = new Thread(task, "rfb-timers");
         thread.setDaemon(true);
@@ -111,7 +115,6 @@ public final class RfbClient implements RemoteConnection {
     private volatile int targetFps = 30;
     private volatile boolean fastColor = true;
     private volatile EncodingMode encodingMode = EncodingMode.AUTO;
-    private volatile EncodingCapabilities encodingCapabilities;
     private volatile boolean extendedDesktopSize;
     private volatile boolean appleServer;
     private volatile boolean appleDisplayInfo2Seen;
@@ -126,10 +129,8 @@ public final class RfbClient implements RemoteConnection {
     private DecodeContext decodeContext;
     private int framebufferUpdates;
     private long layoutGeneration;
-    private final FramebufferRequestCoordinator requests = new FramebufferRequestCoordinator(
-            timers, () -> enqueueOutbound(this::sendNextRequest), System::nanoTime);
-    private volatile long lastRefreshWireFlushedAtNs;
-    private volatile long lastRefreshPipelineFlushedAtNs;
+    private final FramebufferRequestCoordinator requests;
+    private final OperationIdentity.SessionIdentity sessionIdentity;
     private volatile FrameRefreshState refreshState = FrameRefreshState.CURRENT;
     private volatile ApplePushController applePush = new ApplePushController(false);
     private final AtomicBoolean pixelsSincePushSwitch = new AtomicBoolean();
@@ -137,6 +138,7 @@ public final class RfbClient implements RemoteConnection {
     private final EncodingSwitchCoordinator encodingSwitch = new EncodingSwitchCoordinator();
 
     private record FrameSize(int width, int height) { }
+    private record SnapshotRequest(long generation, OperationIdentity identity) { }
 
     public RfbClient(String host, int port, String username, String password,
                      AuthMode authMode, DesktopEvents listener) {
@@ -151,6 +153,10 @@ public final class RfbClient implements RemoteConnection {
         this.password = password == null ? "" : password;
         this.authMode = authMode;
         this.listener = listener;
+        sessionIdentity = listener.sessionIdentity();
+        requests = new FramebufferRequestCoordinator(timers,
+                request -> enqueueOutbound(() -> sendNextRequest(request), false), System::nanoTime,
+                listener::onRecoveryRefreshEvent);
         this.dialer = dialer;
         SessionMetrics provided = listener.metrics();
         metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
@@ -261,8 +267,8 @@ public final class RfbClient implements RemoteConnection {
                 requests.endMessage(kind == 0, hadPixels);
                 synchronized (messageBoundaryLock) {
                     inMessage = false;
-                    flushPendingEncodingSwitchIfReadyLocked();
                 }
+                queueEncodingAtBoundary();
             }
         } catch (BusinessException error) {
             finish(error);
@@ -305,7 +311,7 @@ public final class RfbClient implements RemoteConnection {
         applePush = new ApplePushController(appleServer);
         listener.onNegotiated(hs.selectedMode(), fastColor, appleServer);
         listener.onApplePushStatusChanged(applePush.status(width, height));
-        listener.onEncodingCapabilities(encodingCapabilities);
+        publishEncodingCapabilities();
         listener.onDiagnostic(LogLevel.INFO, "ServerInit desktop=" + width + "x" + height + " (connected)");
         listener.onConnected(hs.desktopName(), width, height);
         listener.onPointerMoved(cursorX, cursorY, width, height);
@@ -332,23 +338,22 @@ public final class RfbClient implements RemoteConnection {
         encodingMode = mode == null ? EncodingMode.AUTO : mode;
     }
 
-    public EncodingCapabilities getEncodingCapabilities() { return encodingCapabilities; }
+    public EncodingCapabilities getEncodingCapabilities() { return encodingSwitch.capabilities(); }
 
     private void setEncodings() throws IOException {
+        EncodingCapabilities initial;
         synchronized (writeLock) {
-            encodingCapabilities = EncodingNegotiator.negotiate(
-                    output, encodingMode, appleServer, pixelFormat, encodings);
+            initial = EncodingNegotiator.negotiate(output, encodingMode, appleServer, pixelFormat, encodings);
         }
+        encodingSwitch.initialize(initial);
         listener.onDiagnostic(LogLevel.DEBUG, "CODEC",
                 "SetEncodings protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
-                        + " configured=" + encodingCapabilities.configuredMode()
-                        + " effective=" + encodingCapabilities.effectiveMode()
-                        + " advertised=" + encodingCapabilities.advertised()
-                        + " baseFormat=" + encodingCapabilities.basePixelFormat());
-        if (encodingCapabilities.advertisedPixelEncodings().contains(EncodingId.ARD_MVS)) {
+                        + " configured=" + initial.configuredMode() + " effective=" + initial.effectiveMode()
+                        + " advertised=" + initial.advertised() + " baseFormat=" + initial.basePixelFormat());
+        if (initial.advertisedPixelEncodings().contains(EncodingId.ARD_MVS)) {
             listener.onDiagnostic(LogLevel.INFO, "MVS",
-                    "MVS negotiated configured=" + encodingCapabilities.configuredMode()
-                            + " effective=" + encodingCapabilities.effectiveMode());
+                    "MVS negotiated configured=" + initial.configuredMode()
+                            + " effective=" + initial.effectiveMode());
         }
     }
 
@@ -495,253 +500,189 @@ public final class RfbClient implements RemoteConnection {
         return applePush.status(width, height);
     }
 
-    @Override public boolean requestRuntimeEncodingSwitch(EncodingMode target,
-                                                          boolean experimentalAuthorized,
-                                                          long switchToken) {
-        if (!ready.get() || closing || encodingCapabilities == null || target == null) return false;
-        int[] nextArr = io.github.externalvnc.repo.manager.rfb.quality.EncodingPolicy.buildEncodings(
+    @Override public boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean authorized, long token) {
+        return requestEncodingSwitch(target, authorized, false, token);
+    }
+
+    @Override public boolean requestAutomaticEncodingSwitch(EncodingMode target, long token) {
+        return requestEncodingSwitch(target, true, true, token);
+    }
+
+    private boolean requestEncodingSwitch(EncodingMode target, boolean authorized, boolean automatic, long token) {
+        EncodingCapabilities caps = encodingSwitch.capabilities();
+        if (!ready.get() || closing || caps == null || target == null) return false;
+        int[] ids = io.github.externalvnc.repo.manager.rfb.quality.EncodingPolicy.buildEncodings(
                 target, appleServer, encodings);
-        List<Integer> nextList = new ArrayList<>(nextArr.length);
-        for (int id : nextArr) nextList.add(id);
-        var plan = encodingSwitch.requestSwitch(
-                encodingCapabilities.effectiveMode(),
-                target,
-                encodingCapabilities.advertised(),
-                nextList,
-                appleServer,
-                experimentalAuthorized,
-                switchToken,
-                System.nanoTime());
+        List<Integer> next = new ArrayList<>(ids.length);
+        for (int id : ids) next.add(id);
+        long now = System.nanoTime();
+        var plan = automatic ? encodingSwitch.requestAutomaticSwitch(target, next, token, now)
+                : encodingSwitch.requestSwitch(caps.effectiveMode(), target, caps.advertised(),
+                        next, appleServer, authorized, token, now);
         if (plan == null) return false;
-        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
-                "action=REQUESTED gen=" + plan.switchGeneration() + " token=" + switchToken
-                        + " from=" + plan.priorMode() + " to=" + plan.targetMode()
-                        + " primary=" + EncodingId.name(plan.targetPrimaryEncodingId()));
-        synchronized (messageBoundaryLock) {
-            if (!inMessage) {
-                flushPendingEncodingSwitchIfReadyLocked();
-            }
-        }
+        emitEncodingSwitchEvent();
+        queueEncodingAtBoundary();
         return true;
     }
 
-    private void flushPendingEncodingSwitchIfReadyLocked() {
-        long now = System.nanoTime();
-        var plan = encodingSwitch.takeReadyForBoundaryFlush(now);
-        if (plan == null) return;
-        EncodingCapabilities currentCaps = encodingCapabilities;
-        if (currentCaps == null) {
-            encodingSwitch.cancelDetailed("no_capabilities",
-                    io.github.externalvnc.common.EncodingSwitchEvent.Reason.CANCELLED_PREEMPT);
-            emitEncodingSwitchEvent();
-            return;
+    private void queueEncodingAtBoundary() {
+        EncodingSwitchCoordinator.Plan plan;
+        boolean rollback;
+        synchronized (messageBoundaryLock) {
+            if (inMessage || closing || !ready.get()) return;
+            long now = System.nanoTime();
+            var repair = encodingSwitch.takeRollbackForBoundaryFlush(now);
+            rollback = repair != null;
+            plan = rollback ? repair : encodingSwitch.takeReadyForBoundaryFlush(now);
         }
-        // Mark requested target without mutating advertised/effectiveMode before wire flush (FR-02).
-        // Never resets Zlib/ZRLE Inflater or MVS cache/baseline (UT-33).
-        encodingCapabilities = currentCaps.withRuntimeSwitchRequested(plan.targetMode());
-        listener.onEncodingCapabilities(encodingCapabilities);
-        int[] wireIds = toIntArray(plan.targetAdvertised());
-        boolean queued = enqueueOutbound(() -> {
-            long sendStart = System.nanoTime();
-            // RT-08: Re-verify switch token/state on Writer thread BEFORE writing on wire!
-            if (!encodingSwitch.beginSending(plan.switchGeneration(), sendStart)) {
+        if (plan == null) return;
+        emitEncodingSwitchEvent();
+        if (!enqueueOutbound(() -> sendEncoding(plan, rollback), false)
+                && encodingSwitch.onEnqueueFailed(plan.switchGeneration(), System.nanoTime()) != null) {
+            emitEncodingSwitchEvent();
+        }
+    }
+
+    private void sendEncoding(EncodingSwitchCoordinator.Plan plan, boolean rollback) {
+        long generation = plan.switchGeneration(), now = System.nanoTime();
+        synchronized (messageBoundaryLock) {
+            if (inMessage) {
+                encodingSwitch.deferQueued(generation, rollback, now);
                 return;
             }
-            boolean flushed;
-            try {
-                synchronized (writeLock) {
-                    EncodingCapabilities beforeWrite = encodingCapabilities;
-                    if (beforeWrite != null) {
-                        encodingCapabilities = beforeWrite.withRuntimeSwitchFlushed(
-                                plan.targetMode(), plan.targetAdvertised());
-                    }
-                    EncodingNegotiator.writeSetEncodings(output, wireIds);
-                }
-                flushed = encodingSwitch.markFlushed(plan.switchGeneration(), System.nanoTime());
-            } catch (IOException error) {
-                encodingSwitch.onSendFailed(plan.switchGeneration(), System.nanoTime());
+            boolean began = rollback ? encodingSwitch.beginRollbackSend(generation, now)
+                    : encodingSwitch.beginSending(generation, now);
+            if (!began) return;
+        }
+        emitEncodingSwitchEvent();
+        try {
+            List<Integer> advertised = rollback ? plan.priorAdvertised() : plan.targetAdvertised();
+            int[] wireIds = advertised.stream().mapToInt(Integer::intValue).toArray();
+            synchronized (writeLock) {
+                EncodingNegotiator.writeSetEncodings(output, wireIds);
+            }
+        } catch (IOException | RuntimeException error) {
+            if (encodingSwitch.onSendFailed(generation, System.nanoTime()) != null) {
+                finish(new BusinessException(Code.ENCODING_SWITCH_UNCERTAIN, error));
                 emitEncodingSwitchEvent();
-                throw error;
             }
-            listener.onEncodingCapabilities(encodingCapabilities);
-            if (flushed) {
-                var snap = encodingSwitch.snapshot();
-                if (snap.state() == EncodingSwitchCoordinator.State.EFFECTIVE) {
-                    commitEffectiveEncodingSwitch(snap, -1L, -1L);
-                } else {
-                    requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
-                    listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
-                            "action=FLUSHED gen=" + plan.switchGeneration()
-                                    + " target=" + plan.targetMode() + " advertised=" + plan.targetAdvertised());
-                    emitEncodingSwitchEvent();
-                }
-            }
-        });
-        if (!queued) {
-            // RT-07: Immediately terminate switch and notify Service so verifyingAction never sticks!
-            encodingSwitch.onEnqueueFailed(plan.switchGeneration(), System.nanoTime());
-            encodingCapabilities = currentCaps.withRuntimeSwitchRolledBack(
-                    plan.priorMode(), plan.priorAdvertised());
-            listener.onEncodingCapabilities(encodingCapabilities);
-            listener.onDiagnostic(LogLevel.WARN, "ENCODING_SWITCH",
-                    "action=SEND_REJECTED gen=" + plan.switchGeneration() + " reason=outbound_rejected");
-            emitEncodingSwitchEvent();
+            return;
+        }
+        onEncodingFlush(generation, rollback);
+    }
+
+    private void onEncodingFlush(long generation, boolean rollback) {
+        long now = System.nanoTime();
+        boolean accepted = rollback ? encodingSwitch.markRollbackFlushed(generation, now)
+                : encodingSwitch.markFlushed(generation, now);
+        if (!accepted) return;
+        emitEncodingSwitchEvent();
+        if (encodingSwitch.snapshot().state() == EncodingSwitchCoordinator.State.ROLLBACK_REQUESTED) {
+            queueEncodingAtBoundary();
+        } else if (!rollback) {
+            requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
         }
     }
 
     @Override public void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) {
-        if (!ready.get() || closing) return;
-        if (encodingSwitch.onFrameApplied(generation, sequence)) {
-            commitEffectiveEncodingSwitch(encodingSwitch.snapshot(), generation, sequence);
-        }
+        notifyFrameAppliedForEncodingSwitch(encodingSwitch.snapshot().switchGeneration(), generation, sequence);
     }
 
-    private void commitEffectiveEncodingSwitch(EncodingSwitchCoordinator.Snapshot snap,
-                                               long generation, long sequence) {
-        encodingMode = snap.targetMode();
-        EncodingCapabilities caps = encodingCapabilities;
-        if (caps != null) {
-            encodingCapabilities = caps.withRuntimeSwitchCommitted(snap.targetPrimaryEncodingId());
-            listener.onEncodingCapabilities(encodingCapabilities);
+    @Override public void notifyFrameAppliedForEncodingSwitch(long switchGeneration, long generation, long sequence) {
+        if (ready.get() && !closing && encodingSwitch.onFrameApplied(switchGeneration, generation, sequence)) {
+            emitEncodingSwitchEvent();
         }
-        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
-                "action=EFFECTIVE gen=" + snap.switchGeneration() + " target=" + snap.targetMode()
-                        + " verified=" + EncodingId.name(snap.targetPrimaryEncodingId())
-                        + " frameGen=" + generation + " frameSeq=" + sequence);
-        emitEncodingSwitchEvent();
     }
 
     @Override public void cancelRuntimeEncodingSwitch(String reason) {
-        var cancelled = encodingSwitch.cancelDetailed(reason,
-                io.github.externalvnc.common.EncodingSwitchEvent.Reason.CANCELLED_PREEMPT);
-        if (cancelled == null || cancelled.plan() == null) return;
-        var plan = cancelled.plan();
-        EncodingCapabilities caps = encodingCapabilities;
-        if (caps != null) {
-            encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
-            listener.onEncodingCapabilities(encodingCapabilities);
+        if (encodingSwitch.cancelDetailed(reason, EncodingSwitchEvent.Reason.CANCELLED_PREEMPT) != null) {
+            emitEncodingSwitchEvent();
+            queueEncodingAtBoundary();
         }
-        // Only send rollback SetEncodings if target SetEncodings was actually written on the wire!
-        if (cancelled.wireWasSent() && ready.get() && !closing) {
-            int[] priorIds = toIntArray(plan.priorAdvertised());
-            enqueueOutbound(() -> {
-                synchronized (writeLock) {
-                    EncodingNegotiator.writeSetEncodings(output, priorIds);
-                }
-            });
-        }
-        listener.onDiagnostic(LogLevel.INFO, "ENCODING_SWITCH",
-                "action=CANCELLED gen=" + plan.switchGeneration()
-                        + " wireSent=" + cancelled.wireWasSent() + " reason=" + reason);
-        emitEncodingSwitchEvent();
     }
 
-    private static int[] toIntArray(List<Integer> list) {
-        int[] out = new int[list.size()];
-        for (int i = 0; i < list.size(); i++) out[i] = list.get(i);
-        return out;
+    @Override public void cancelRuntimeEncodingSwitch(long token, String reason) {
+        if (encodingSwitch.cancelOwned(token, EncodingSwitchEvent.Reason.CANCELLED_PREEMPT,
+                System.nanoTime()) != null) {
+            emitEncodingSwitchEvent();
+            queueEncodingAtBoundary();
+        }
     }
 
-    private void checkEncodingSwitchTimeout(long now) {
+    void checkEncodingSwitchTimeout(long now) {
         var outcome = encodingSwitch.checkTimeout(now);
-        if (outcome == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.NONE) {
-            return;
+        if (outcome == EncodingSwitchCoordinator.TimeoutOutcome.NONE) return;
+        if (outcome == EncodingSwitchCoordinator.TimeoutOutcome.SEND_UNKNOWN) {
+            finish(new BusinessException(Code.ENCODING_SWITCH_UNCERTAIN));
         }
-        var plan = encodingSwitch.rollbackPlan();
-        if (plan == null) return;
-        if (outcome == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.FAILED_BEFORE_WIRE
-                || outcome == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_TIMED_OUT) {
-            EncodingCapabilities caps = encodingCapabilities;
-            if (caps != null) {
-                encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
-                listener.onEncodingCapabilities(encodingCapabilities);
-            }
-            var snap = encodingSwitch.snapshot();
-            listener.onDiagnostic(LogLevel.WARN, "ENCODING_SWITCH",
-                    "action=TIMEOUT_FAILED gen=" + plan.switchGeneration() + " reason=" + snap.reason());
-            emitEncodingSwitchEvent();
-            return;
-        }
-        boolean serverIgnored = outcome
-                == io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_SERVER_IGNORED;
-        EncodingCapabilities caps = encodingCapabilities;
-        if (caps != null) {
-            encodingCapabilities = caps.withRuntimeSwitchRolledBack(plan.priorMode(), plan.priorAdvertised());
-            listener.onEncodingCapabilities(encodingCapabilities);
-        }
-        long switchGen = plan.switchGeneration();
-        boolean rollbackQueued = false;
-        if (ready.get() && !closing) {
-            int[] priorIds = toIntArray(plan.priorAdvertised());
-            rollbackQueued = enqueueOutbound(() -> {
-                if (!encodingSwitch.beginRollbackSend(switchGen)) return;
-                synchronized (writeLock) {
-                    EncodingNegotiator.writeSetEncodings(output, priorIds);
-                }
-                if (!serverIgnored) {
-                    requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
-                }
-                if (encodingSwitch.markRollbackFlushed(switchGen, System.nanoTime(), false)) {
-                    emitEncodingSwitchEvent();
-                }
-            });
-        }
-        if (!rollbackQueued) {
-            String failReason = serverIgnored ? "server_ignored_set_encodings" : "verify_timeout";
-            encodingSwitch.completeRollback(failReason);
-            emitEncodingSwitchEvent();
-        }
-        listener.onDiagnostic(LogLevel.WARN, "ENCODING_SWITCH",
-                "action=ROLLED_BACK gen=" + plan.switchGeneration() + " serverIgnored=" + serverIgnored
-                        + " reason=" + encodingSwitch.snapshot().reason());
+        emitEncodingSwitchEvent();
+        if (outcome != EncodingSwitchCoordinator.TimeoutOutcome.SEND_UNKNOWN) queueEncodingAtBoundary();
+    }
+
+    private void publishEncodingCapabilities() {
+        var publication = encodingSwitch.capabilityPublication();
+        listener.onEncodingCapabilities(publication.revision(), publication.capabilities());
     }
 
     private void emitEncodingSwitchEvent() {
-        io.github.externalvnc.common.EncodingSwitchEvent ev = encodingSwitch.toEvent();
-        listener.onEncodingSwitchEvent(ev);
-        listener.onEncodingSwitchState(ev.switchToken(), ev.switchGeneration(), ev.phase().name(),
-                ev.effective(), ev.serverIgnored(), ev.reason().name());
+        EncodingSwitchEvent event = encodingSwitch.toEvent();
+        publishEncodingCapabilities();
+        listener.onEncodingSwitchEvent(event);
+        listener.onEncodingSwitchState(event.switchToken(), event.switchGeneration(), event.phase().name(),
+                event.effective(), event.serverIgnored(), event.reason().name());
+        listener.onDiagnostic(event.isTerminal() && !event.effective() ? LogLevel.WARN : LogLevel.DEBUG,
+                "ENCODING_SWITCH", "phase=" + event.phase() + " generation=" + event.switchGeneration()
+                        + " token=" + event.switchToken() + " reason=" + event.reason());
     }
 
-    private void sendNextRequest() throws IOException {
-        FramebufferRequestCoordinator.Request request = requests.take();
+    private void sendNextRequest(FramebufferRequestCoordinator.Request queued) throws IOException {
+        FramebufferRequestCoordinator.Request request = requests.begin(queued, framebuffer.generation());
         if (request == null) return;
         RefreshReason reason = request.reason();
         if (reason == RefreshReason.APPLE_REARM) {
-            synchronized (writeLock) {
-                writeAppleSubscription(frameSize);
-                output.flush();
-            }
-            long flushedAt = System.nanoTime();
-            pipeline.recordAppleSubscribeSent(flushedAt);
-            listener.onDiagnostic(LogLevel.DEBUG, "APPLE_PUSH", "action=REARM_SENT");
-            requests.sent(request, flushedAt);
+            sendAppleRearm(request);
             return;
-        } else {
-            boolean full = reason != RefreshReason.INCREMENTAL;
-            long priorProgress = Math.max(progress.lastRead, lastProtocol);
-            if (full && reason != RefreshReason.INITIAL_SYNC) setRefreshState(FrameRefreshState.REFRESHING);
-            FrameSize size = requestUpdate(!full);
-            long wireFlushedAt = System.nanoTime();
-            long pipelineFlushedAt = pipeline.nowNs();
-            if (full) {
-                pipeline.recordRefreshSent(pipelineFlushedAt);
-                if (appleServer) {
-                    pipeline.recordAppleSubscribeSent(pipelineFlushedAt);
-                    listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
-                            "action=RESUBSCRIBE_SENT reason=" + reason + " size=" + size.width + "x" + size.height);
-                }
-                lastRefreshWireFlushedAtNs = wireFlushedAt;
-                lastRefreshPipelineFlushedAtNs = pipelineFlushedAt;
-            }
-            if (request.healthProbe() || request.manual() || (full && waitingForSeedSince != 0))
-                health.flushedProbe(wireFlushedAt, priorProgress);
-            if (full) {
-                listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC", "Full frame request sent reason=" + reason
-                        + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
-            }
-            requests.sent(request, wireFlushedAt);
-            if (full) listener.onRecoveryRefreshSent(request.generation(), reason, pipelineFlushedAt, appleServer);
+        }
+        boolean full = reason != RefreshReason.INCREMENTAL;
+        long priorProgress = Math.max(progress.lastRead, lastProtocol);
+        if (full && reason != RefreshReason.INITIAL_SYNC) setRefreshState(FrameRefreshState.REFRESHING);
+        publishRefreshEvents(request.intents(), Phase.SENDING, pipeline.nowNs());
+        FrameSize size = requestUpdate(!full);
+        long wireFlushedAt = System.nanoTime();
+        long pipelineFlushedAt = pipeline.nowNs();
+        if (full) recordFullRefresh(reason, size, pipelineFlushedAt);
+        if (request.healthProbe() || request.manual() || (full && waitingForSeedSince != 0)) {
+            health.flushedProbe(wireFlushedAt, priorProgress);
+        }
+        var intents = requests.sent(request, wireFlushedAt, pipelineFlushedAt);
+        publishRefreshEvents(intents, Phase.FLUSHED, pipelineFlushedAt);
+        if (full) listener.onRecoveryRefreshSent(request.generation(), reason, pipelineFlushedAt, appleServer);
+    }
+
+    private void sendAppleRearm(FramebufferRequestCoordinator.Request request) throws IOException {
+        synchronized (writeLock) {
+            writeAppleSubscription(frameSize);
+            output.flush();
+        }
+        pipeline.recordAppleSubscribeSent(pipeline.nowNs());
+        requests.sent(request, System.nanoTime());
+        listener.onDiagnostic(LogLevel.DEBUG, "APPLE_PUSH", "action=REARM_SENT");
+    }
+
+    private void recordFullRefresh(RefreshReason reason, FrameSize size, long flushedAt) {
+        pipeline.recordRefreshSent(flushedAt);
+        if (appleServer) {
+            pipeline.recordAppleSubscribeSent(flushedAt);
+            listener.onDiagnostic(LogLevel.INFO, "APPLE_PUSH",
+                    "action=RESUBSCRIBE_SENT reason=" + reason + " size=" + size.width + "x" + size.height);
+        }
+        listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC", "Full frame request sent reason=" + reason
+                + " size=" + size.width + "x" + size.height + " applePush=" + appleServer);
+    }
+
+    private void publishRefreshEvents(List<FramebufferRequestCoordinator.Intent> intents, Phase phase, long time) {
+        for (var intent : intents) {
+            if (intent.owner() != null) listener.onRecoveryRefreshEvent(intent.event(phase, time, appleServer));
         }
     }
 
@@ -757,13 +698,15 @@ public final class RfbClient implements RemoteConnection {
                 age(now, snapshot.writingSince())));
         boolean activeLargeMessage = messageSince > 0L
                 && (progress.readingSince == 0L || now - Math.max(progress.lastRead, progress.readingSince) < 15_000_000_000L);
-        var intentBefore = requests.intentSnapshot();
-        if (requests.checkTimeout(now, activeLargeMessage)) {
-            listener.onDiagnostic(LogLevel.WARN, "FRAME_RECOVERY",
-                    "Remote refresh timed out reason=" + intentBefore.reason());
-            long timedOutAt = intentBefore.flushedAtNs() == lastRefreshWireFlushedAtNs
-                    ? lastRefreshPipelineFlushedAtNs : intentBefore.flushedAtNs();
-            listener.onRecoveryRefreshTimedOut(intentBefore.generation(), intentBefore.reason(), timedOutAt);
+        var expired = requests.expire(pipeline.nowNs(), activeLargeMessage);
+        if (expired != null) {
+            var request = expired.request();
+            long stamp = expired.receiptNs();
+            listener.onDiagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Remote refresh timed out reason=" + request.reason());
+            for (var intent : request.intents()) {
+                if (intent.owner() != null) listener.onRecoveryRefreshEvent(intent.event(Phase.TIMED_OUT, stamp, false));
+            }
+            listener.onRecoveryRefreshTimedOut(request.generation(), request.reason(), stamp);
         }
         checkEncodingSwitchTimeout(now);
         TransportHealthWatchdog.Decision next = health.check(now, snapshot);
@@ -872,8 +815,19 @@ public final class RfbClient implements RemoteConnection {
         return ready.get() && requests.offer(reason, framebuffer.generation());
     }
 
-    @Override public void cancelPendingRefresh() {
-        requests.cancelRecoveryIntent();
+    @Override public boolean requestRefresh(RefreshReason reason, OperationIdentity identity) {
+        return ready.get() && !closing && ownsRecovery(identity)
+                && identity.frame().frameGeneration() == framebuffer.generation()
+                && requests.offer(reason, framebuffer.generation(), identity);
+    }
+
+    @Override public void cancelPendingRefresh(OperationIdentity identity) {
+        if (ownsRecovery(identity)) requests.cancel(identity);
+    }
+
+    private boolean ownsRecovery(OperationIdentity identity) {
+        return identity != null && identity.session().equals(sessionIdentity)
+                && identity.operationType() == OperationIdentity.OperationType.FRAME_RECOVERY_L3;
     }
 
     /**
@@ -885,8 +839,16 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public boolean requestLocalFrameSnapshot(long expectedGeneration) {
-        if (!ready.get() || closing || closed.get()) return false;
-        if (expectedGeneration > 0L && framebuffer.generation() != expectedGeneration) return false;
+        return publishLocalSnapshot(new SnapshotRequest(expectedGeneration, null));
+    }
+
+    @Override public boolean requestLocalFrameSnapshot(OperationIdentity identity) {
+        return identity.session().equals(sessionIdentity)
+                && publishLocalSnapshot(new SnapshotRequest(identity.frame().frameGeneration(), identity));
+    }
+
+    private boolean publishLocalSnapshot(SnapshotRequest request) {
+        if (!canPublishSnapshot(request)) return false;
         boolean acquired;
         try {
             acquired = framebuffer.tryLock(200);
@@ -894,32 +856,38 @@ public final class RfbClient implements RemoteConnection {
             Thread.currentThread().interrupt();
             return false;
         }
-        if (acquired) {
-            try {
-                if (!ready.get() || closing || closed.get()) return false;
-                if (expectedGeneration > 0L && framebuffer.generation() != expectedGeneration) return false;
-                FramebufferState.FullSnapshot snap = framebuffer.snapshotFullLocked();
-                if (snap == null) return false;
-                pendingLocalSnapshot.set(false);
-                long now = pipeline.nowNs();
-                pipeline.recordValidatedFramePublished(snap.generation(), snap.sequence(), true, now);
-                listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC",
-                        "Local frame snapshot published gen=" + snap.generation()
-                                + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
-                FrameMetadata meta = FrameMetadata.trusted(
-                        0L, snap.generation(), snap.sequence(), 0L, now,
-                        true, false, false, encodingSwitch.snapshot().switchGeneration());
-                listener.onValidatedFrame(meta, snap.width(), snap.height(), null, snap.pixels(), true);
-                return true;
-            } finally {
-                framebuffer.unlock();
-            }
+        if (!acquired) {
+            if (!canPublishSnapshot(request)) return false;
+            pendingLocalSnapshot.accumulateAndGet(request, RfbClient::latestSnapshot);
+            return true;
         }
-        // Reader is actively decoding a message; coalesce into the next message boundary without blocking I/O.
-        if (!ready.get() || closing || closed.get()) return false;
-        if (expectedGeneration > 0L && framebuffer.generation() != expectedGeneration) return false;
-        pendingLocalSnapshot.set(true);
-        return true;
+        try {
+            if (!canPublishSnapshot(request)) return false;
+            FramebufferState.FullSnapshot snap = framebuffer.snapshotFullLocked();
+            if (snap == null) return false;
+            long now = pipeline.nowNs();
+            pipeline.recordValidatedFramePublished(snap.generation(), snap.sequence(), true, now);
+            listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC",
+                    "Local frame snapshot published gen=" + snap.generation()
+                            + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
+            FrameMetadata meta = FrameMetadata.trusted(0L, snap.generation(), snap.sequence(), 0L, now,
+                    true, false, false, 0L);
+            listener.onValidatedFrame(meta.forSnapshot(request.identity()), snap.width(), snap.height(), null, snap.pixels(), true);
+            return true;
+        } finally {
+            framebuffer.unlock();
+        }
+    }
+
+    private boolean canPublishSnapshot(SnapshotRequest request) {
+        return ready.get() && !closing && !closed.get()
+                && (request.generation() <= 0L || framebuffer.generation() == request.generation());
+    }
+
+    private static SnapshotRequest latestSnapshot(SnapshotRequest previous, SnapshotRequest next) {
+        if (previous == null || previous.identity() == null) return next;
+        if (next.identity() == null || next.identity().operationToken() < previous.identity().operationToken()) return previous;
+        return next;
     }
 
     private void resize(int w, int h) throws IOException {
@@ -931,7 +899,7 @@ public final class RfbClient implements RemoteConnection {
             } catch (DecodeException error) {
                 throw protocolError(error.getMessage(), error);
             }
-            pendingLocalSnapshot.set(false);
+            pendingLocalSnapshot.set(null);
             long now = System.nanoTime();
             synchronized (this) {
                 width = w;
@@ -1018,6 +986,8 @@ public final class RfbClient implements RemoteConnection {
                     ? new ArrayList<>() : null;
             int[] initialBuffer = framebuffer.pixels();
             int[] lastPixelBuffer = null;
+            int[] targetPixelBuffer = null;
+            long targetSwitchGeneration = 0;
             long dirtyPixels = 0;
             long framePixelDecodedAtNs = 0L;
             boolean pixelMessageStarted = false;
@@ -1070,10 +1040,15 @@ public final class RfbClient implements RemoteConnection {
                     pixelMessageStarted = true;
                     pipeline.recordMessageStarted(pipeline.nowNs());
                 }
+                EncodingCapabilities before = encodingSwitch.capabilities();
                 DecodeResult result = RectangleDecodeDispatcher.decodePixelRectangle(
-                        in, x, y, w, h, encoding, appleServer, encodingMode, encodingCapabilities,
+                        in, x, y, w, h, encoding, appleServer, before.effectiveMode(), before,
                         encodings, framebuffer, decodeContext, pipeline, metrics, listener);
-                encodingSwitch.onDecodedRectangle(encoding, result.updatesPixels());
+                long verified = encodingSwitch.observeRectangle(encoding, result.updatesPixels());
+                if (verified != 0) {
+                    targetSwitchGeneration = verified;
+                    targetPixelBuffer = framebuffer.pixels();
+                }
                 if (encoding == EncodingId.RAW) rawRects++;
                 else if (encoding == EncodingId.ZLIB) zlibRects++;
                 else if (encoding == EncodingId.ZRLE) zrleRects++;
@@ -1081,17 +1056,12 @@ public final class RfbClient implements RemoteConnection {
                 else if (encoding == EncodingId.ARD_MVS) ardMvsRects++;
                 else if (encoding == EncodingId.COPY_RECT) copyRects++;
 
-                EncodingCapabilities before = encodingCapabilities;
-                if (before != null) {
-                    EncodingCapabilities updated = before.withObserved(encoding);
-                    if (updated != before) {
-                        encodingCapabilities = updated;
-                        if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
-                            listener.onDiagnostic(LogLevel.INFO, "MVS",
-                                    "MVS first observed effect=" + result.effect());
-                        }
-                        listener.onEncodingCapabilities(updated);
+                EncodingCapabilities current = encodingSwitch.capabilities();
+                if (current != before) {
+                    if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
+                        listener.onDiagnostic(LogLevel.INFO, "MVS", "MVS first observed effect=" + result.effect());
                     }
+                    publishEncodingCapabilities();
                 }
 
                 if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
@@ -1138,7 +1108,9 @@ public final class RfbClient implements RemoteConnection {
                         + " raw=" + rawRects + " zlib=" + zlibRects + " zrle=" + zrleRects
                         + " ard1002=" + ardThousandsRects + " ard1011=" + ardMvsRects + " copy=" + copyRects
                         + " desktopSize=" + resizeRects + " size=" + width + "x" + height);
-            boolean snapshotRequested = pendingLocalSnapshot.getAndSet(false);
+            SnapshotRequest snapshot = pendingLocalSnapshot.getAndSet(null);
+            boolean snapshotRequested = snapshot != null
+                    && (snapshot.generation() <= 0 || snapshot.generation() == framebuffer.generation());
             boolean completeTrusted = !framebuffer.isTainted() && framebuffer.isComplete();
             if ((hasPixels || snapshotRequested) && completeTrusted) {
                 waitingForSeedSince = 0;
@@ -1146,8 +1118,9 @@ public final class RfbClient implements RemoteConnection {
                 if (initialBuffer != currentPixels || snapshotRequested) patches = null;
                 long seq = framebuffer.nextSequence();
                 long publishedAtNs = pipeline.nowNs();
-                if (hasPixels) {
-                    encodingSwitch.onTargetFramePublished(framebuffer.generation(), seq, now);
+                long encodingEvidence = hasPixels && targetPixelBuffer == currentPixels ? targetSwitchGeneration : 0L;
+                if (encodingEvidence > 0L) {
+                    encodingSwitch.onTargetFramePublished(encodingEvidence, framebuffer.generation(), seq, now);
                 }
                 pipeline.recordValidatedFramePublished(framebuffer.generation(), seq, true, publishedAtNs);
                 FrameMetadata meta = FrameMetadata.trusted(
@@ -1157,7 +1130,8 @@ public final class RfbClient implements RemoteConnection {
                         true,
                         false,
                         hasPixels,
-                        encodingSwitch.snapshot().switchGeneration());
+                        encodingEvidence);
+                if (!hasPixels && snapshotRequested) meta = meta.forSnapshot(snapshot.identity());
                 listener.onValidatedFrame(meta, width, height, patches, currentPixels, false);
             }
             return new UpdateOutcome(resizeRects > 0, hasPixels);
@@ -1187,11 +1161,13 @@ public final class RfbClient implements RemoteConnection {
         void run() throws IOException;
     }
 
-    private boolean enqueueOutbound(OutboundTask task) {
+    private boolean enqueueOutbound(OutboundTask task) { return enqueueOutbound(task, true); }
+
+    private boolean enqueueOutbound(OutboundTask task, boolean fatalOnRejection) {
         if (!ready.get() || closing) return false;
         InputResult result = outbound.offer(new Work(Kind.CONTROL, 0, 0, 0, 0, 1,
                 false, ignored -> task.run()), true);
-        if (result == InputResult.REJECTED && backlogScheduled.compareAndSet(false, true))
+        if (fatalOnRejection && result == InputResult.REJECTED && backlogScheduled.compareAndSet(false, true))
             timers.execute(this::signalBacklog);
         return result.accepted();
     }
@@ -1396,8 +1372,7 @@ public final class RfbClient implements RemoteConnection {
             if (watchdog != null) watchdog.cancel(false);
         }
         dialer.close();
-        encodingSwitch.cancelDetailed("transport_closed",
-                io.github.externalvnc.common.EncodingSwitchEvent.Reason.CANCELLED_DISCONNECT);
+        encodingSwitch.transportClosed(System.nanoTime());
         requests.stop();
         outbound.stop();
         writer.shutdownNow();

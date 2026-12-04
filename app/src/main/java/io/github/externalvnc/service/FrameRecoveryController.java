@@ -8,6 +8,9 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRecoveryStatus.Phase;
 import io.github.externalvnc.common.FrameRecoveryStatus.Result;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.OperationIdentity.OperationType;
+import io.github.externalvnc.common.RecoveryRefreshEvent;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.domain.FrameHealthMonitor;
 import io.github.externalvnc.domain.FrameRecoveryBudget;
@@ -32,18 +35,35 @@ final class FrameRecoveryController {
     static final long MIN_ACTIVE_BYTES_PER_SEC = 512L;
 
     interface Actions {
-        void triggerLocalRedraw(long epoch, long generation, boolean rebindOutput);
+        default void triggerLocalRedraw(long epoch, long generation, boolean rebindOutput) { }
         default void triggerLocalRedraw(long epoch, long generation, long outputGeneration, boolean rebindOutput) {
             triggerLocalRedraw(epoch, generation, rebindOutput);
         }
-        boolean triggerLocalSnapshot(long epoch, long generation, FrameSnapshotCoordinator.Callback callback);
+        default boolean triggerLocalSnapshot(long epoch, long generation, FrameSnapshotCoordinator.Callback callback) {
+            return false;
+        }
         default boolean triggerLocalSnapshot(long epoch, long generation, long outputGeneration,
                                              FrameSnapshotCoordinator.Callback callback) {
             return triggerLocalSnapshot(epoch, generation, callback);
         }
-        boolean triggerRemoteRefresh(long epoch, long generation, RefreshReason reason);
-        void cancelRemoteRefresh();
-        boolean triggerTransportReconnect(long epoch, String reason);
+        default boolean triggerRemoteRefresh(long epoch, long generation, RefreshReason reason) { return false; }
+        default boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
+            return triggerRemoteRefresh(identity.session().transportEpoch(), identity.frame().frameGeneration(), reason);
+        }
+        default void cancelRemoteRefresh() { }
+        default void cancelRemoteRefresh(OperationIdentity identity) { cancelRemoteRefresh(); }
+        default void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
+            triggerLocalRedraw(identity.session().transportEpoch(), identity.frame().frameGeneration(),
+                    identity.output().outputGeneration(), rebind);
+        }
+        default boolean triggerLocalSnapshot(OperationIdentity identity, FrameSnapshotCoordinator.Callback callback) {
+            return triggerLocalSnapshot(identity.session().transportEpoch(), identity.frame().frameGeneration(),
+                    identity.output().outputGeneration(), callback);
+        }
+        default boolean triggerTransportReconnect(long epoch, String reason) { return false; }
+        default boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
+            return triggerTransportReconnect(identity.session().transportEpoch(), reason);
+        }
         void setDeltaSuppression(boolean suppress, boolean exhausted);
         void onStatusChanged(FrameRecoveryStatus status);
         void log(LogLevel level, String category, String message);
@@ -71,7 +91,12 @@ final class FrameRecoveryController {
     private long activeEpoch;
     private long activeGeneration;
     private long activeOutputGeneration;
-    private long activeToken;
+    private long activeToken, logicalSessionId;
+    private OperationIdentity remoteRefresh;
+    private long remoteSendStartedAt;
+    private Applied earlyApplied;
+
+    private record Applied(long sequence, boolean baseline, long pixelAt, long appliedAt) { }
     private long targetDrawSequence;
     private long l2BaselineSequence;
     private long lastRecoveredSequence;
@@ -101,6 +126,7 @@ final class FrameRecoveryController {
     }
 
     synchronized void resetForNewLogicalSession(long nowNs) {
+        retireRemoteRefresh();
         activeToken++;
         budget.resetAll();
         healthState = FrameHealthState.WAITING_SEED;
@@ -136,6 +162,14 @@ final class FrameRecoveryController {
     }
 
     synchronized void onTransportStarted(long nextEpoch, long nowNs) {
+        onTransportStarted(0, nextEpoch, nowNs);
+    }
+
+    synchronized void onTransportStarted(long sessionId, long nextEpoch, long nowNs) {
+        logicalSessionId = sessionId;
+        remoteRefresh = null;
+        earlyApplied = null;
+        remoteSendStartedAt = 0;
         boolean wasL4 = activeLevel == FrameRecoveryLevel.L4_RECONNECT_TRANSPORT
                 && (phase == Phase.RECOVERING || phase == Phase.VERIFYING);
         activeToken++;
@@ -247,7 +281,8 @@ final class FrameRecoveryController {
                     }
                 } else if (activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
                     boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, progress);
-                    if (!l3ObservedPixels && progress.lastActualPixelChangeNs() > priorPixelChangeNs) {
+                    if (!l3ObservedPixels && (logicalSessionId == 0 || l3Flushed)
+                            && progress.lastActualPixelChangeNs() > Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) {
                         l3ObservedPixels = true;
                         l3VerifyingSinceNs = nowNs;
                         phase = Phase.VERIFYING;
@@ -371,6 +406,8 @@ final class FrameRecoveryController {
             if (progress.outputGeneration() > 0L) activeOutputGeneration = progress.outputGeneration();
             activeToken++;
             long token = activeToken;
+            OperationIdentity request = beginRemoteRefresh(progress.generation());
+            OperationIdentity local = operation(OperationType.LOCAL_SNAPSHOT, progress.generation(), progress.outputGeneration());
             long epoch = activeEpoch;
             long gen = activeGeneration;
             phase = Phase.RECOVERING;
@@ -389,7 +426,6 @@ final class FrameRecoveryController {
             l3RequiresFullSeed = false;
             activeL3Reason = RefreshReason.USER_REFRESH;
             manualLocalRebuildPending = progress.framebufferComplete();
-            long outGen = activeOutputGeneration;
             actions.setDeltaSuppression(false, false);
             actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                     "Manual refresh requested epoch=" + epoch + " generation=" + gen
@@ -398,7 +434,7 @@ final class FrameRecoveryController {
             boolean tryLocal = progress.framebufferComplete();
             action = () -> {
                 if (tryLocal) {
-                    actions.triggerLocalSnapshot(epoch, gen, outGen, new FrameSnapshotCoordinator.Callback() {
+                    actions.triggerLocalSnapshot(local, new FrameSnapshotCoordinator.Callback() {
                         @Override public void onUnavailable(long e, long g) {
                             synchronized (FrameRecoveryController.this) {
                                 if (activeToken == token) manualLocalRebuildPending = false;
@@ -411,10 +447,11 @@ final class FrameRecoveryController {
                         }
                     });
                 }
-                boolean sent = actions.triggerRemoteRefresh(epoch, gen, RefreshReason.USER_REFRESH);
+                boolean sent = actions.triggerRemoteRefresh(request, RefreshReason.USER_REFRESH);
                 if (!sent) {
                     synchronized (FrameRecoveryController.this) {
                         if (activeToken == token) {
+                            retireRemoteRefresh();
                             phase = Phase.FAILED;
                             lastResult = Result.FAILED;
                             lastLevel = FrameRecoveryLevel.L3_REMOTE_REFRESH;
@@ -437,7 +474,7 @@ final class FrameRecoveryController {
 
     synchronized void onRefreshFlushed(long epoch, long generation, RefreshReason reason,
                                        long flushedAtNs, boolean appleResubscribed) {
-        if (epoch != activeEpoch) return;
+        if (logicalSessionId != 0 || epoch != activeEpoch) return;
         if (generation > 0L && activeGeneration > 0L && generation != activeGeneration) return;
         if ((phase == Phase.RECOVERING || phase == Phase.VERIFYING)
                 && activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
@@ -463,7 +500,7 @@ final class FrameRecoveryController {
                            boolean autoReconnect, boolean reconnectBudgetAvailable) {
         Runnable postLock = null;
         synchronized (this) {
-            if (epoch != activeEpoch) return;
+            if (logicalSessionId != 0 || epoch != activeEpoch) return;
             if (generation > 0L && activeGeneration > 0L && generation != activeGeneration) return;
             if ((phase == Phase.RECOVERING || phase == Phase.VERIFYING)
                     && activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH
@@ -480,6 +517,64 @@ final class FrameRecoveryController {
             }
         }
         if (postLock != null) postLock.run();
+    }
+
+    void onRemoteRefreshEvent(RecoveryRefreshEvent event, FramePipelineProgress.Snapshot progress,
+                              boolean autoReconnect, boolean reconnectBudgetAvailable) {
+        Runnable next = null;
+        synchronized (this) {
+            if (!event.identity().equals(remoteRefresh)) return;
+            long now = clock.getAsLong();
+            switch (event.phase()) {
+                case SENDING -> remoteSendStartedAt = event.flushedAtNs();
+                case FLUSHED -> {
+                    l3Flushed = true;
+                    l3FlushedAtNs = event.flushedAtNs();
+                    if (manualActive) actions.log(LogLevel.INFO, "FRAME_RECOVERY",
+                            "Remote refresh sent reason=" + event.reason() + " applePush=" + event.appleResubscribed());
+                    if (earlyApplied != null) {
+                        Applied applied = earlyApplied;
+                        earlyApplied = null;
+                        considerRemoteFrame(applied.sequence(), applied.baseline(), applied.pixelAt(), applied.appliedAt());
+                    }
+                }
+                case TIMED_OUT -> {
+                    if (l3Flushed && !l3ObservedPixels && l3FlushedAtNs == event.flushedAtNs()) {
+                        next = handleLevelFailureLocked(now, progress, autoReconnect, reconnectBudgetAvailable,
+                                "COORDINATOR_TIMEOUT");
+                    }
+                }
+                case REJECTED -> enterExhaustedLocked(now, "L3_SEND_REJECTED");
+                case SUPERSEDED, CANCELLED -> cancelActiveLocked(event.phase().name(), now, true);
+            }
+        }
+        if (next != null) next.run();
+    }
+
+    synchronized boolean isCurrentOperation(OperationIdentity identity) {
+        if (identity.operationType() == OperationType.FRAME_RECOVERY_L3) return identity.equals(remoteRefresh);
+        return activeToken == identity.operationToken()
+                && identity.matchesSession(logicalSessionId, activeEpoch)
+                && identity.frame().frameGeneration() == activeGeneration
+                && identity.matchesOutput(activeOutputGeneration);
+    }
+
+    private OperationIdentity operation(OperationType type, long generation, long output) {
+        return OperationIdentity.of(logicalSessionId, activeEpoch, generation, 0, output, activeToken, type);
+    }
+
+    private OperationIdentity beginRemoteRefresh(long generation) {
+        remoteSendStartedAt = 0;
+        earlyApplied = null;
+        remoteRefresh = operation(OperationType.FRAME_RECOVERY_L3, generation, 0);
+        return remoteRefresh;
+    }
+
+    private void retireRemoteRefresh() {
+        OperationIdentity previous = remoteRefresh;
+        remoteRefresh = null;
+        earlyApplied = null;
+        if (previous != null) actions.cancelRemoteRefresh(previous);
     }
 
     /** Called by SessionService when a frame is applied on the UI thread (FR-04, FR-09 §5.31, FIX-07, UT-17/20/21). */
@@ -534,24 +629,28 @@ final class FrameRecoveryController {
                         "Local frame rebuilt epoch=" + epoch + " generation=" + generation + " seq=" + sequence);
                 return;
             }
-            if (actualPixelChangeNs > priorPixelChangeNs) {
-                if (!l3ObservedPixels) {
-                    l3ObservedPixels = true;
-                    l3VerifyingSinceNs = nowNs;
-                    phase = Phase.VERIFYING;
+            if (logicalSessionId != 0 && !l3Flushed) {
+                if (remoteSendStartedAt > 0 && actualPixelChangeNs >= remoteSendStartedAt && fullFrame) {
+                    earlyApplied = new Applied(sequence, true, actualPixelChangeNs, nowNs);
                 }
-                // FIX-07: If local UI baseline was desynced, require a full frame before confirming L3 recovery.
-                if (l3RequiresFullSeed && !fullFrame) {
-                    return;
-                }
-                lastRecoveredSequence = sequence;
-                if (manualActive) {
-                    actions.log(LogLevel.INFO, "FRAME_RECOVERY",
-                            "Frame synchronized epoch=" + epoch + " generation=" + generation + " seq=" + sequence);
-                }
-                completeRecoveryLocked(nowNs, "REMOTE_PIXELS_APPLIED");
+                return;
             }
+            considerRemoteFrame(sequence, fullFrame, actualPixelChangeNs, nowNs);
         }
+    }
+
+    private void considerRemoteFrame(long sequence, boolean fullFrame, long actualPixelChangeNs, long now) {
+        if (actualPixelChangeNs <= Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) return;
+        if (!l3ObservedPixels) {
+            l3ObservedPixels = true;
+            l3VerifyingSinceNs = now;
+            phase = Phase.VERIFYING;
+        }
+        if (l3RequiresFullSeed && !fullFrame) return;
+        lastRecoveredSequence = sequence;
+        if (manualActive) actions.log(LogLevel.INFO, "FRAME_RECOVERY",
+                "Frame synchronized epoch=" + activeEpoch + " generation=" + activeGeneration + " seq=" + sequence);
+        completeRecoveryLocked(now, "REMOTE_PIXELS_APPLIED");
     }
 
     /** Called by SessionService when RemoteFrameView completes drawing (FR-09 §5.31, UT-17/20/21). */
@@ -633,13 +732,15 @@ final class FrameRecoveryController {
             case L1_LOCAL_REDRAW -> {
                 targetDrawSequence = Math.max(1L, progress.appliedSequence());
                 boolean rebind = attempt >= 2;
-                yield () -> actions.triggerLocalRedraw(epoch, gen, outGen, rebind);
+                OperationIdentity local = operation(OperationType.FRAME_RECOVERY_L1, gen, outGen);
+                yield () -> actions.triggerLocalRedraw(local, rebind);
             }
             case L2_LOCAL_SNAPSHOT -> {
                 l2BaselineSequence = progress.appliedSequence();
                 actions.setDeltaSuppression(true, false);
+                OperationIdentity local = operation(OperationType.FRAME_RECOVERY_L2, gen, outGen);
                 yield () -> {
-                    boolean started = actions.triggerLocalSnapshot(epoch, gen, outGen, new FrameSnapshotCoordinator.Callback() {
+                    boolean started = actions.triggerLocalSnapshot(local, new FrameSnapshotCoordinator.Callback() {
                         @Override public void onUnavailable(long e, long g) {
                             handleAsyncSnapshotFailure(token, e, g, "L2_UNAVAILABLE");
                         }
@@ -664,16 +765,18 @@ final class FrameRecoveryController {
                 RefreshReason reason = originState == FrameHealthState.SUSPECTED
                         ? RefreshReason.HEALTH_PROBE : RefreshReason.RENDER_RECOVERY;
                 activeL3Reason = reason;
+                OperationIdentity request = beginRemoteRefresh(gen);
                 yield () -> {
-                    boolean accepted = actions.triggerRemoteRefresh(epoch, gen, reason);
+                    boolean accepted = actions.triggerRemoteRefresh(request, reason);
                     if (!accepted) {
                         handleAsyncRefreshRejected(token, epoch, gen);
                     }
                 };
             }
             case L4_RECONNECT_TRANSPORT -> {
+                OperationIdentity reconnect = operation(OperationType.FRAME_RECOVERY_L4, gen, 0);
                 yield () -> {
-                    boolean reconnecting = actions.triggerTransportReconnect(epoch, "FRAME_RECOVERY_L4");
+                    boolean reconnecting = actions.triggerTransportReconnect(reconnect, "FRAME_RECOVERY_L4");
                     if (!reconnecting) {
                         synchronized (FrameRecoveryController.this) {
                             if (activeToken == token) enterExhaustedLocked(clock.getAsLong(), "RECONNECT_BLOCKED");
@@ -709,7 +812,7 @@ final class FrameRecoveryController {
 
     private void handleAsyncRefreshRejected(long token, long epoch, long gen) {
         synchronized (this) {
-            if (activeToken != token || epoch != activeEpoch) return;
+            if (activeToken != token || epoch != activeEpoch || gen != activeGeneration) return;
             enterExhaustedLocked(clock.getAsLong(), "L3_SEND_REJECTED");
         }
     }
@@ -744,8 +847,9 @@ final class FrameRecoveryController {
                 "level=" + level + " attempt=" + attempt + " epoch=" + epoch + " generation=" + gen
                         + " escalatedFrom=L2_LOCAL_SNAPSHOT");
         publishStatusLocked();
+        OperationIdentity request = beginRemoteRefresh(gen);
         return () -> {
-            boolean accepted = actions.triggerRemoteRefresh(epoch, gen, RefreshReason.RENDER_RECOVERY);
+            boolean accepted = actions.triggerRemoteRefresh(request, RefreshReason.RENDER_RECOVERY);
             if (!accepted) handleAsyncRefreshRejected(token, epoch, gen);
         };
     }
@@ -761,7 +865,7 @@ final class FrameRecoveryController {
                 "level=" + failed + " result=TIMED_OUT reason=" + reason
                         + " epoch=" + activeEpoch + " generation=" + activeGeneration);
         if (failed == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
-            actions.cancelRemoteRefresh();
+            retireRemoteRefresh();
             activeL3Reason = null;
             if (originState == FrameHealthState.SUSPECTED) {
                 // Probe timed out with zero pixel progress -> concrete evidence of remote pixel stall!
@@ -793,6 +897,7 @@ final class FrameRecoveryController {
 
     private void completeRecoveryLocked(long nowNs, String detail) {
         FrameRecoveryLevel completed = activeLevel;
+        retireRemoteRefresh();
         activeToken++;
         phase = Phase.SUCCEEDED;
         lastResult = Result.SUCCEEDED;
@@ -821,6 +926,7 @@ final class FrameRecoveryController {
     }
 
     private void enterExhaustedLocked(long nowNs, String reason) {
+        retireRemoteRefresh();
         activeToken++;
         FrameRecoveryLevel prev = activeLevel;
         if (prev != FrameRecoveryLevel.NONE) lastLevel = prev;
@@ -848,7 +954,7 @@ final class FrameRecoveryController {
         boolean wasActive = phase == Phase.RECOVERING || phase == Phase.VERIFYING;
         activeToken++;
         if (wasActive && activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
-            actions.cancelRemoteRefresh();
+            retireRemoteRefresh();
         }
         if (wasActive) {
             lastLevel = activeLevel;

@@ -1,5 +1,8 @@
 package io.github.externalvnc.service;
 
+import static io.github.externalvnc.EncodingPolicySamples.observation;
+import static io.github.externalvnc.EncodingPolicySamples.samples;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -63,7 +66,7 @@ import org.junit.Test;
 public class AdaptiveTrafficStabilityTest {
     private static final long SEC = TimeUnit.SECONDS.toNanos(1);
 
-    @Test public void rt20AndRt21_policyRejectsUnverifiedMvsAndSelectsOnlyVerifiedCandidates() {
+    @Test public void rt20AndRt21AndRt48AndRt49_policyRequiresDeviceEvidenceAndMeasuredSamples() {
         AdaptiveTrafficPolicy policy = new AdaptiveTrafficPolicy();
         EncodingCapabilities unverified = new EncodingCapabilities(
                 EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE, true, "RGB565",
@@ -77,12 +80,16 @@ public class AdaptiveTrafficStabilityTest {
         TrafficEstimate est = new TrafficEstimate(TrafficEstimate.State.ACTIVE, 10_000L, 4_000_000L, 0L,
                 3.2, 0.0, 24.0, 1440.0, 4_000_000L, 0L);
         TrafficControlPreferences prefs = new TrafficControlPreferences(true, false, 0.0, false, true);
+        var measured = samples(10L,
+                observation(EncodingCapabilities.ENCODING_ZLIB, 2000L, 12L),
+                observation(EncodingCapabilities.ENCODING_ZRLE, 1000L, 14L));
 
         // RT-20: Unverified MVS/ZRLE/Thousands (only IMPLEMENTED, NOT DEVICE_VERIFIED) must NOT be selected!
         var planUnverified = policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
                 new QualitySettings(QualityMode.WEAK_NETWORK, 0, 0, QualitySettings.Color.RGB565, true),
                 prefs, netSevere, est, false, ApplePushStatus.defaultPush(1920, 1080),
-                false, false, DisplayScopeStatus.initial(), null, unverified, null,
+                false, false, DisplayScopeStatus.initial(), null,
+                unverified.withObserved(EncodingCapabilities.ENCODING_ZRLE), measured,
                 EncodingMode.COMPATIBLE, 5, true, true, 1L, 10 * SEC));
         assertEquals("RT-20: Unverified encodings must NOT be auto-selected purely because !failed",
                 TrafficAction.Kind.NONE, planUnverified.action().kind());
@@ -90,10 +97,21 @@ public class AdaptiveTrafficStabilityTest {
         // RT-21: Explicitly DEVICE_VERIFIED ZRLE is cleanly eligible, while unverified MVS is still excluded!
         EncodingCapabilities zrleVerified = unverified.withVerificationLevel(
                 EncodingCapabilities.ENCODING_ZRLE, VerificationLevel.DEVICE_VERIFIED);
-        var planZrle = policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
+        assertEquals(TrafficAction.Kind.NONE, policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
                 new QualitySettings(QualityMode.WEAK_NETWORK, 0, 0, QualitySettings.Color.RGB565, true),
                 prefs, netSevere, est, false, ApplePushStatus.defaultPush(1920, 1080),
                 false, false, DisplayScopeStatus.initial(), null, zrleVerified, null,
+                EncodingMode.COMPATIBLE, 5, true, true, 2L, 10 * SEC)).action().kind());
+        assertEquals(TrafficAction.Kind.NONE, policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
+                new QualitySettings(QualityMode.WEAK_NETWORK, 0, 0, QualitySettings.Color.RGB565, true),
+                prefs, netSevere, est, false, ApplePushStatus.defaultPush(1920, 1080),
+                false, false, DisplayScopeStatus.initial(), null, zrleVerified,
+                samples(-1L, observation(EncodingCapabilities.ENCODING_ZLIB, 1000L, -1L)),
+                EncodingMode.COMPATIBLE, 5, true, true, 2L, 10 * SEC)).action().kind());
+        var planZrle = policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
+                new QualitySettings(QualityMode.WEAK_NETWORK, 0, 0, QualitySettings.Color.RGB565, true),
+                prefs, netSevere, est, false, ApplePushStatus.defaultPush(1920, 1080),
+                false, false, DisplayScopeStatus.initial(), null, zrleVerified, measured,
                 EncodingMode.COMPATIBLE, 5, true, true, 2L, 10 * SEC));
         assertEquals(TrafficAction.Kind.SWITCH_ENCODING, planZrle.action().kind());
         assertEquals(EncodingMode.ZRLE_PREFERRED, planZrle.action().targetEncoding());

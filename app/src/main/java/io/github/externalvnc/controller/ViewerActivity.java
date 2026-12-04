@@ -1138,7 +1138,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void logDrawnFrame(RemoteFrameView view, long sequence) {
-        if (!resumed || activeOutput().frame != view) return;
+        if (!resumed || activeOutput().frame != view || !sessions.attachedTo(this)) return;
         sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence);
         if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
         long now = SystemClock.uptimeMillis();
@@ -1262,6 +1262,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                     getString(QualityControls.encodingLabel(shownMode))));
         }
 
+        if (caps != null && !caps.policyConfirmed()) {
+            text.append('\n').append(getText(R.string.encoding_policy_unconfirmed));
+        }
+
         String observedText = caps != null && !caps.observedNames().isEmpty()
                 ? String.join(" / ", caps.observedNames())
                 : getString(R.string.encoding_unobserved);
@@ -1329,6 +1333,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                     text.append('\n').append(getString(R.string.traffic_sidebar_action_effective, action.kind().name()));
                 } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.ROLLED_BACK) {
                     text.append('\n').append(getString(R.string.traffic_sidebar_action_rolled_back, action.kind().name()));
+                } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.UNCONFIRMED) {
+                    text.append(' ').append(getText(R.string.encoding_policy_unconfirmed));
                 } else if (action.result() == io.github.externalvnc.common.TrafficAction.Result.UNSUPPORTED) {
                     text.append('\n').append(getString(R.string.traffic_sidebar_action_unsupported, action.kind().name()));
                 }

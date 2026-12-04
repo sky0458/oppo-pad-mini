@@ -270,4 +270,26 @@ public class ApplePushControllerTest {
         assertEquals(VerifyOutcome.ROLLED_BACK,
                 ctrl4.evaluateVerification(0L, 0.0, 0, false, false, 47 * SEC));
     }
+
+    @Test public void claimedPushTimeoutSchedulesOneRestoreAndRejectsTheLateOriginalReceipt() throws IOException {
+        var ctrl = new ApplePushController(true, 2 * SEC, 6 * SEC);
+        var payload = new java.io.ByteArrayOutputStream();
+        var out = new java.io.DataOutputStream(payload);
+        assertTrue(ctrl.requestThrottledPush(400, true, 30_000L, 30, 10 * SEC));
+        long claimed = ctrl.activeTransitionToken();
+        assertTrue(ctrl.writeForToken(claimed, out, 1920, 1080));
+        assertEquals(16, payload.size());
+
+        long now = 10 * SEC + ApplePushController.DEFAULT_SEND_TIMEOUT_NS;
+        assertEquals(VerifyOutcome.ROLLED_BACK, ctrl.evaluateVerification(0, 0, false, false, now));
+        long restore = ctrl.activeTransitionToken();
+        assertFalse(ctrl.markSent(claimed, now));
+        assertFalse(ctrl.rollbackToDefault("duplicate recovery notification", now + SEC));
+        assertEquals(restore, ctrl.activeTransitionToken());
+        assertTrue(ctrl.writeForToken(restore, out, 1920, 1080));
+        assertTrue(ctrl.markSent(restore, now + SEC));
+        assertEquals(32, payload.size());
+        assertEquals(PushMode.DEFAULT_PUSH, ctrl.mode());
+        assertEquals(io.github.externalvnc.common.TrafficControlMode.VerificationPhase.FAILED, ctrl.phase());
+    }
 }

@@ -7,6 +7,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.InputResult;
 
 /** One authenticated remote desktop transport. Input submissions are ordered and nonblocking. */
@@ -31,9 +32,13 @@ public interface RemoteConnection extends AutoCloseable {
     boolean requestDesktopResize(int width, int height);
     boolean requestFullRefresh();
     default boolean requestRefresh(RefreshReason reason) { return requestFullRefresh(); }
-    default void cancelPendingRefresh() { }
+    default boolean requestRefresh(RefreshReason reason, OperationIdentity identity) { return requestRefresh(reason); }
+    default void cancelPendingRefresh(OperationIdentity identity) { }
     default boolean requestLocalFrameSnapshot() { return false; }
     default boolean requestLocalFrameSnapshot(long expectedGeneration) { return requestLocalFrameSnapshot(); }
+    default boolean requestLocalFrameSnapshot(OperationIdentity identity) {
+        return requestLocalFrameSnapshot(identity.frame().frameGeneration());
+    }
     void setPointerViewport(int x, int y, int width, int height);
     InputResult sendAbsoluteMove(int x, int y);
     InputResult sendRelativeMove(float dx, float dy);
@@ -62,8 +67,15 @@ public interface RemoteConnection extends AutoCloseable {
     }
     default boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean experimentalAuthorized,
                                                  long switchToken) { return false; }
+    default boolean requestAutomaticEncodingSwitch(EncodingMode target, long switchToken) { return false; }
     default void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) { }
+    default void notifyFrameAppliedForEncodingSwitch(long switchGeneration, long generation, long sequence) {
+        notifyFrameAppliedForEncodingSwitch(generation, sequence);
+    }
     default void cancelRuntimeEncodingSwitch(String reason) { }
+    default void cancelRuntimeEncodingSwitch(long switchToken, String reason) {
+        cancelRuntimeEncodingSwitch(reason);
+    }
     void releaseInput();
     void closeAfterInput();
     @Override void close();

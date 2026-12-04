@@ -38,6 +38,8 @@ import io.github.externalvnc.common.QualityAdjustmentReason;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.RecoveryRefreshEvent;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlMode;
@@ -103,6 +105,7 @@ public final class SessionService {
         public final boolean completeBaseline;
         public final boolean pixelUpdateObserved;
         public final long encodingObservationGeneration;
+        final OperationIdentity snapshotIdentity;
         private final long queuedAt;
         private final int storedPixels;
 
@@ -110,6 +113,14 @@ public final class SessionService {
               int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
               long decodedAtNs, long publishedAtNs, boolean completeBaseline,
               boolean pixelUpdateObserved, long encodingObservationGeneration) {
+            this(epoch, generation, sequence, width, height, pixels, regions, queuedAt, storedPixels, decodedAtNs,
+                    publishedAtNs, completeBaseline, pixelUpdateObserved, encodingObservationGeneration, null);
+        }
+
+        Frame(long epoch, long generation, long sequence, int width, int height,
+              int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
+              long decodedAtNs, long publishedAtNs, boolean completeBaseline,
+              boolean pixelUpdateObserved, long encodingObservationGeneration, OperationIdentity snapshotIdentity) {
             this.epoch = epoch;
             this.generation = generation;
             this.sequence = sequence;
@@ -124,6 +135,7 @@ public final class SessionService {
             this.completeBaseline = completeBaseline;
             this.pixelUpdateObserved = pixelUpdateObserved;
             this.encodingObservationGeneration = encodingObservationGeneration;
+            this.snapshotIdentity = snapshotIdentity;
         }
 
         long queuedAt() { return queuedAt; }
@@ -198,7 +210,9 @@ public final class SessionService {
     private volatile ConnectionHealth health = ConnectionHealth.DISCONNECTED;
     private FrameRefreshState frameRefreshState = FrameRefreshState.CURRENT;
     private FramePipelineProgress.OutputType outputType = FramePipelineProgress.OutputType.PAD;
-    private long outputGeneration;
+    private volatile long outputGeneration;
+    private long nextOutputGeneration;
+    private long viewerOutputGeneration;
     private boolean outputSwitching;
     private volatile FrameRecoveryStatus recoveryStatus = FrameRecoveryStatus.initial();
 
@@ -271,75 +285,43 @@ public final class SessionService {
         mainThreadHeartbeat = new MainThreadHeartbeat(ui, log, clock);
         recoveryController = new FrameRecoveryController(healthMonitor, recoveryPolicy, recoveryBudget,
                 clock, new FrameRecoveryController.Actions() {
-            @Override public void triggerLocalRedraw(long targetEpoch, long targetGen, boolean rebindOutput) {
-                triggerLocalRedraw(targetEpoch, targetGen, 0L, rebindOutput);
-            }
-
-            @Override public void triggerLocalRedraw(long targetEpoch, long targetGen,
-                                                     long targetOutputGen, boolean rebindOutput) {
+            @Override public void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
                 ui.execute(() -> {
-                    Events activeEvents = current;
                     FrameDeliveryCoordinator target = output;
-                    if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
-                            || (targetGen > 0L && activeEvents.generation != targetGen)
-                            || (targetOutputGen > 0L && outputGeneration != targetOutputGen)
-                            || target == null) return;
-                    target.observer.onLocalRedrawRequested(rebindOutput);
+                    if (target != null && liveRecovery(identity)) target.observer.onLocalRedrawRequested(rebind);
                 });
             }
 
-            @Override public boolean triggerLocalSnapshot(long targetEpoch, long targetGen,
-                                                          FrameSnapshotCoordinator.Callback callback) {
-                return triggerLocalSnapshot(targetEpoch, targetGen, 0L, callback);
+            @Override public boolean triggerLocalSnapshot(OperationIdentity identity,
+                                                           FrameSnapshotCoordinator.Callback callback) {
+                if (!liveRecovery(identity)) return false;
+                return snapshotCoordinator.request(identity,
+                        () -> liveRecovery(identity) && session.requestLocalFrameSnapshot(identity), callback);
             }
 
-            @Override public boolean triggerLocalSnapshot(long targetEpoch, long targetGen,
-                                                          long targetOutputGen,
-                                                          FrameSnapshotCoordinator.Callback callback) {
-                Events activeEvents = current;
-                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
-                        || (targetGen > 0L && activeEvents.generation != targetGen)
-                        || (targetOutputGen > 0L && outputGeneration != targetOutputGen)) {
-                    return false;
+            @Override public boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
+                return liveRecovery(identity) && session.redraw(reason, identity);
+            }
+
+            @Override public void cancelRemoteRefresh(OperationIdentity identity) {
+                Events ev = current;
+                if (ev != null && identity.matchesSession(ev.logicalId, ev.epoch)) {
+                    session.cancelPendingRefresh(identity);
                 }
-                return snapshotCoordinator.request(targetEpoch, targetGen, () -> {
-                    Events ev = current;
-                    if (state != State.CONNECTED || ev == null || ev.epoch != targetEpoch
-                            || (targetGen > 0L && ev.generation != targetGen)
-                            || (targetOutputGen > 0L && outputGeneration != targetOutputGen)) {
-                        return false;
-                    }
-                    return session.requestLocalFrameSnapshot(targetGen);
-                }, callback);
             }
 
-            @Override public boolean triggerRemoteRefresh(long targetEpoch, long targetGen, RefreshReason reason) {
-                Events activeEvents = current;
-                if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
-                        || (targetGen > 0L && activeEvents.generation != targetGen)) {
-                    return false;
-                }
-                return session.redraw(reason);
-            }
-
-            @Override public void cancelRemoteRefresh() {
-                session.cancelPendingRefresh();
-            }
-
-            @Override public boolean triggerTransportReconnect(long targetEpoch, String reason) {
+            @Override public boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
                 if (!autoReconnect) return false;
                 ui.execute(() -> {
                     Events activeEvents = current;
-                    if (state != State.CONNECTED || activeEvents == null || activeEvents.epoch != targetEpoch
-                            || !autoReconnect || activeEvents.manualReconnect) return;
+                    if (!liveRecovery(identity) || !autoReconnect || activeEvents.manualReconnect) return;
                     long now = clock.getAsLong();
                     budget.begin(now);
                     if (!budget.canAttempt(now)) {
                         recoveryController.cancel("RECONNECT_BUDGET_EXHAUSTED");
                         return;
                     }
-                    diagnostic(LogLevel.WARN, "FRAME_RECOVERY",
-                            "Escalating to L4 transport reconnect reason=" + reason);
+                    diagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Escalating to L4 transport reconnect reason=" + reason);
                     activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
                     resetOutput(FrameSyncState.WAITING_SEED);
                     session.end(false);
@@ -357,6 +339,7 @@ public final class SessionService {
                 recoveryStatus = status;
                 frameSync.setRecoveryFlags(status.recovering(), status.exhausted());
                 ui.execute(() -> {
+                    if (recoveryStatus != status) return;
                     if (status.recovering()) {
                         preemptAutoTraffic(PreemptionCause.FRAME_RECOVERY,
                                 "FRAME_RECOVERY_" + status.healthState());
@@ -434,7 +417,7 @@ public final class SessionService {
         long now = clock.getAsLong();
         events.pipeline.recordOutputState(outputType, outputGeneration, expectDraws, outputSwitching, now);
         current = events;
-        recoveryController.onTransportStarted(epoch, now);
+        recoveryController.onTransportStarted(id, epoch, now);
         if (retrying) targetFps = sessionSettings.quality.reconnectFps(targetFps);
         resetQuality();
         if (sessionSettings != null
@@ -597,7 +580,7 @@ public final class SessionService {
 
     private static boolean retryable(Code code) {
         return switch (code) {
-            case CONNECTION_FAILED, TRANSPORT_STALLED, INPUT_BACKLOG, RECONNECT_EXHAUSTED,
+            case CONNECTION_FAILED, TRANSPORT_STALLED, INPUT_BACKLOG, RECONNECT_EXHAUSTED, ENCODING_SWITCH_UNCERTAIN,
                     TAILNET_VPN_UNAVAILABLE, TAILNET_DNS_FAILED, TAILNET_ROUTE_UNAVAILABLE,
                     TAILNET_TCP_FAILED -> true;
             default -> false;
@@ -846,6 +829,13 @@ public final class SessionService {
                 session);
     }
 
+    private boolean liveRecovery(OperationIdentity identity) {
+        Events ev = current;
+        return state == State.CONNECTED && ev != null && identity.matchesSession(ev.logicalId, ev.epoch)
+                && identity.frame().frameGeneration() == ev.generation && identity.matchesOutput(outputGeneration)
+                && recoveryController.isCurrentOperation(identity);
+    }
+
     private void diagnostic(LogLevel level, String category, String message) {
         log.accept(level, category, "session=" + id + " epoch=" + epoch + " " + message);
     }
@@ -870,6 +860,7 @@ public final class SessionService {
 
     public void attach(Observer observer) {
         session.focus(false);
+        newOutputBinding(clock.getAsLong());
         frameSync.resetForAttach();
         output = new FrameDeliveryCoordinator(observer, ui, clock, frameSync);
         waitingForFrame(FrameSyncState.WAITING_SEED);
@@ -885,13 +876,13 @@ public final class SessionService {
     public void detach(Observer observer) {
         if (attachedTo(observer)) {
             expectDraws = false;
+            newOutputBinding(clock.getAsLong());
             mainThreadHeartbeat.reset();
             session.focus(false);
             waitingForFrame(FrameSyncState.WAITING_SEED);
             output = null;
             if (current != null) {
                 current.metrics.renderQueue(0, 0);
-                current.pipeline.recordOutputVisible(false, clock.getAsLong());
                 current.pipeline.recordRenderQueueState(0, 0);
             }
         }
@@ -927,7 +918,8 @@ public final class SessionService {
 
     public boolean acceptsFrame(Frame frame) {
         Events events = current;
-        return events != null && frame.epoch == events.epoch && frame.generation == events.generation;
+        return events != null && frame.epoch == events.epoch && frame.generation == events.generation
+                && (frame.snapshotIdentity == null || liveRecovery(frame.snapshotIdentity));
     }
 
     public void frameApplied(Frame frame, long durationNs) {
@@ -938,7 +930,7 @@ public final class SessionService {
         current.pipeline.recordFrameApplied(frame.generation, frame.sequence, now);
         boolean isCompleteBaseline = frame.completeBaseline || frame.pixels != null;
         if (isCompleteBaseline) {
-            snapshotCoordinator.markDelivered(frame.epoch, frame.generation);
+            snapshotCoordinator.markDelivered(frame.epoch, frame.generation, frame.snapshotIdentity);
         }
         if (frameSync.onFrameApplied(frame.generation, frame.sequence, isCompleteBaseline, now)) {
             session.synchronizedFrame(true);
@@ -950,7 +942,7 @@ public final class SessionService {
         long framePixelChangeNs = frame.pixelUpdateObserved ? frame.decodedAtNs : 0L;
         recoveryController.onFrameApplied(frame.epoch, frame.generation, frame.sequence,
                 isCompleteBaseline, framePixelChangeNs, now);
-        session.notifyFrameAppliedForEncodingSwitch(frame.generation, frame.sequence);
+        session.notifyFrameAppliedForEncodingSwitch(frame.encodingObservationGeneration, frame.generation, frame.sequence);
     }
 
     public void frameDrawn(long epoch, long generation, long sequence) {
@@ -996,21 +988,26 @@ public final class SessionService {
                                boolean visible, boolean switching) {
         FramePipelineProgress.OutputType nextType = type == null ? FramePipelineProgress.OutputType.PAD : type;
         long nextGen = Math.max(0L, generation);
-        boolean outputChanged = nextType != outputType || nextGen != outputGeneration;
-        boolean genChanged = nextGen != outputGeneration;
+        boolean outputChanged = nextType != outputType || nextGen != viewerOutputGeneration;
         outputType = nextType;
-        outputGeneration = nextGen;
+        viewerOutputGeneration = nextGen;
         expectDraws = visible;
         outputSwitching = switching;
         if (!visible) mainThreadHeartbeat.reset();
         long now = clock.getAsLong();
         Events events = current;
-        if (events != null) {
-            events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, now);
-        }
-        if (genChanged) recoveryController.onOutputGenerationChanged(outputGeneration, now);
+        if (outputChanged) newOutputBinding(now);
+        else if (events != null) events.pipeline.recordOutputState(outputType, outputGeneration, visible, switching, now);
         if (outputChanged) notifyTransport(false);
     }
+    private void newOutputBinding(long now) {
+        outputGeneration = ++nextOutputGeneration;
+        Events events = current;
+        if (events != null) events.pipeline.recordOutputState(outputType, outputGeneration, expectDraws, outputSwitching, now);
+        snapshotCoordinator.cancel();
+        recoveryController.onOutputGenerationChanged(outputGeneration, now);
+    }
+
     public FramePipelineProgress.Snapshot pipelineSnapshot() {
         Events events = current;
         return events == null ? null : events.pipeline.snapshot();
@@ -1138,7 +1135,7 @@ public final class SessionService {
         int cursorX, cursorY;
         boolean cursorPending, manualReconnect;
         volatile boolean inputCongested, validatedFrame, appleServer;
-        long fallbackSequence;
+        long fallbackSequence, lastCapabilityRevision;
         BusinessException error;
 
         Events(long epoch) {
@@ -1147,6 +1144,9 @@ public final class SessionService {
         }
 
         @Override public SessionMetrics metrics() { return metrics; }
+        @Override public OperationIdentity.SessionIdentity sessionIdentity() {
+            return new OperationIdentity.SessionIdentity(logicalId, epoch);
+        }
         @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
 
         @Override public void onTcpConnected(EndpointFamily family) {
@@ -1169,8 +1169,16 @@ public final class SessionService {
         }
 
         @Override public void onEncodingCapabilities(EncodingCapabilities capabilities) {
+            onEncodingCapabilities(0L, capabilities);
+        }
+
+        @Override public void onEncodingCapabilities(long revision, EncodingCapabilities capabilities) {
             ui.execute(() -> {
                 if (current != this || capabilities == null) return;
+                if (revision > 0L) {
+                    if (revision <= lastCapabilityRevision) return;
+                    lastCapabilityRevision = revision;
+                }
                 encodingCapabilities = capabilities.withSessionFallback(
                         encodingFallback.configuredMode(),
                         encodingFallback.fallbackCount(),
@@ -1234,7 +1242,8 @@ public final class SessionService {
         @Override public void onValidatedFrame(FrameMetadata meta, int w, int h,
                                                List<FrameRegion> regions,
                                                int[] pixels, boolean pixelsOwned) {
-            if (meta == null || meta.framebufferTainted()) return;
+            if (meta == null || meta.framebufferTainted()
+                    || (meta.snapshotIdentity() != null && !liveRecovery(meta.snapshotIdentity()))) return;
             validatedFrame = true;
             pipeline.recordValidatedFramePublished(meta.frameGeneration(), meta.frameSequence(),
                     meta.framebufferCompleteTrusted(), clock.getAsLong());
@@ -1280,26 +1289,11 @@ public final class SessionService {
             });
         }
 
-        @Override public void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) {
-            onRecoveryRefreshSent(generation, reason, flushedAtNs, appleResubscribed);
-        }
-
-        @Override public void onRecoveryRefreshSent(long frameGeneration, RefreshReason reason,
-                                                    long flushedAtNs, boolean appleResubscribed) {
-            if (current != this) return;
-            recoveryController.onRefreshFlushed(epoch, frameGeneration, reason, flushedAtNs, appleResubscribed);
-        }
-
-        @Override public void onRecoveryRefreshTimedOut(RefreshReason reason, long flushedAtNs) {
-            onRecoveryRefreshTimedOut(generation, reason, flushedAtNs);
-        }
-
-        @Override public void onRecoveryRefreshTimedOut(long frameGeneration, RefreshReason reason, long flushedAtNs) {
-            if (current != this) return;
+        @Override public void onRecoveryRefreshEvent(RecoveryRefreshEvent event) {
+            if (current != this || !event.identity().matchesSession(logicalId, epoch)) return;
             long now = clock.getAsLong();
-            boolean reconnectAvail = !budget.running() || budget.canAttempt(now);
-            recoveryController.onRefreshTimedOut(epoch, frameGeneration, reason, flushedAtNs,
-                    pipeline.snapshot(now), autoReconnect, reconnectAvail);
+            recoveryController.onRemoteRefreshEvent(event, pipeline.snapshot(now), autoReconnect,
+                    !budget.running() || budget.canAttempt(now));
         }
 
         @Override public synchronized void onPointerMoved(int x, int y, int w, int h) {
@@ -1330,7 +1324,7 @@ public final class SessionService {
             ui.execute(() -> {
                 if (current != this) return;
                 trafficOrchestrator.onEncodingSwitchEvent(event, logicalId, epoch,
-                        generation, outputGeneration, clock.getAsLong());
+                        generation, clock.getAsLong());
             });
         }
 

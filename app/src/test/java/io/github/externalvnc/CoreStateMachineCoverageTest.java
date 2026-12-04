@@ -1,8 +1,12 @@
 package io.github.externalvnc;
 
+import static io.github.externalvnc.EncodingPolicySamples.observation;
+import static io.github.externalvnc.EncodingPolicySamples.samples;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.DisplayScopeStatus;
@@ -199,12 +203,14 @@ public class CoreStateMachineCoverageTest {
         var downPlan = policy.chooseAdditionalAction(new AdaptiveTrafficPolicy.Input(
                 autoQ, expPrefs, decSevere, TrafficEstimate.paused(0L, 0L), false,
                 ApplePushStatus.defaultPush(1920, 1080), false, false,
-                DisplayScopeStatus.initial(), null, mvsZrleFailed, null,
+                DisplayScopeStatus.initial(), null, mvsZrleFailed,
+                samples(160L, observation(EncodingId.ARD_MVS, 750L, 160L),
+                        observation(EncodingId.ZLIB, 2000L, 12L)),
                 EncodingMode.ARD_MVS_PREFERRED, 10, true, true, 1L, 10 * SEC));
         assertEquals(TrafficAction.Kind.SWITCH_ENCODING, downPlan.action().kind());
         assertEquals(EncodingMode.COMPATIBLE, downPlan.action().targetEncoding());
 
-        // 2. Verified compression upgrade selects ARD_MVS or ARD_THOUSANDS using live observed ratio score
+        // 2. Device-verified Thousands beats Zlib with matching measurements.
         EncodingCapabilities verifiedApple = new EncodingCapabilities(
                 EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE, true, "RGB565_LE",
                 Set.of(EncodingId.ARD_MVS, EncodingId.ARD_THOUSANDS, EncodingId.ZRLE, EncodingId.ZLIB, EncodingId.RAW),
@@ -213,14 +219,10 @@ public class CoreStateMachineCoverageTest {
                 Set.of(EncodingId.ZLIB, EncodingId.ZRLE, EncodingId.ARD_THOUSANDS, EncodingId.ARD_MVS),
                 Set.of(), 0, null);
         assertEquals(VerificationLevel.SESSION_OBSERVED, verifiedApple.verificationLevel(EncodingId.ARD_MVS));
-        EncodingStatistics stats = new EncodingStatistics(
-                List.of(
-                        new EncodingStatistics.Entry(EncodingId.ARD_THOUSANDS, "ARD-1002", 5, 1000,
-                                1000, 12000, 20_000_000L, 10_000_000L, 10, 12, 0, 0.5, 0.5, 0.5),
-                        new EncodingStatistics.Entry(EncodingId.ARD_MVS, "ARD-MVS", 5, 1000,
-                                500, 12000, 15_000_000L, 10_000_000L, 10, 12, 0, 0.5, 0.5, 0.5)),
-                EncodingId.ZLIB, "Zlib", true, true, 10.0, 0.9, 10L, 20L,
-                100_000L, 20_000L, 2.0f, 3.0f, 0, null);
+        verifiedApple = verifiedApple.withVerificationLevel(EncodingId.ARD_THOUSANDS, VerificationLevel.DEVICE_VERIFIED);
+        EncodingStatistics stats = samples(20L, observation(EncodingId.ZLIB, 2000L, 20L),
+                observation(EncodingId.ARD_THOUSANDS, 1000L, 12L),
+                observation(EncodingId.ARD_MVS, 500L, 12L));
         TrafficPressure netSevere = new TrafficPressure(Type.NETWORK_PRESSURE, Level.SEVERE,
                 TrafficPressureReason.SLOW_NETWORK_PROGRESS,
                 true, false, false, false, 2, 0, true, false, 20 * SEC);
@@ -230,7 +232,7 @@ public class CoreStateMachineCoverageTest {
                 DisplayScopeStatus.initial(), null, verifiedApple, stats,
                 EncodingMode.COMPATIBLE, 30, true, true, 2L, 20 * SEC));
         assertEquals(TrafficAction.Kind.SWITCH_ENCODING, upPlan.action().kind());
-        assertEquals(EncodingMode.ARD_MVS_PREFERRED, upPlan.action().targetEncoding());
+        assertEquals(EncodingMode.ARD_THOUSANDS_PREFERRED, upPlan.action().targetEncoding());
 
         // 3. Soft budget with dual-display switch lever
         TrafficEstimate overBudget = new TrafficEstimate(TrafficEstimate.State.ACTIVE,
@@ -298,7 +300,7 @@ public class CoreStateMachineCoverageTest {
         assertTrue(coord.onTargetFramePublished(2L, 7L, 22 * SEC));
         assertTrue(coord.markFlushed(plan2.switchGeneration(), 22 * SEC + MS));
         assertEquals(EncodingSwitchCoordinator.State.WAITING_FRAME_APPLY, coord.snapshot().state());
-        assertFalse(coord.onFrameApplied());
+        assertFalse(coord.onFrameApplied(2L, 6L));
         assertTrue(coord.onFrameApplied(2L, 7L));
 
         // 3. onSendFailed terminates cleanly before wire flush
@@ -307,7 +309,10 @@ public class CoreStateMachineCoverageTest {
         assertNotNull(coord.takeReadyForBoundaryFlush(31 * SEC));
         assertTrue(coord.beginSending(plan3.switchGeneration(), 32 * SEC));
         assertNotNull(coord.onSendFailed(plan3.switchGeneration(), 33 * SEC));
-        assertEquals(EncodingSwitchCoordinator.State.FAILED, coord.snapshot().state());
+        assertEquals(EncodingSwitchCoordinator.State.SEND_OUTCOME_UNKNOWN, coord.snapshot().state());
+        assertNull(coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
+                prior, target, false, true, 4L, 40 * SEC));
+        coord = new EncodingSwitchCoordinator();
 
         // 4. Rollback verification receiving prior pixel encoding
         var plan4 = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
@@ -317,12 +322,17 @@ public class CoreStateMachineCoverageTest {
         assertTrue(coord.markFlushed(plan4.switchGeneration(), 43 * SEC));
         assertEquals(EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_VERIFY_TIMEOUT,
                 coord.checkTimeout(55 * SEC));
-        assertTrue(coord.beginRollbackSend(plan4.switchGeneration()));
-        assertTrue(coord.markRollbackFlushed(plan4.switchGeneration(), 56 * SEC, true));
+        assertNotNull(coord.takeRollbackForBoundaryFlush(56 * SEC));
+        assertTrue(coord.beginRollbackSend(plan4.switchGeneration(), 56 * SEC));
+        assertTrue(coord.markRollbackFlushed(plan4.switchGeneration(), 56 * SEC));
         assertEquals(EncodingSwitchCoordinator.State.ROLLBACK_VERIFYING, coord.snapshot().state());
         assertFalse(coord.onDecodedRectangle(EncodingId.ZRLE, true));
-        assertTrue(coord.onDecodedRectangle(EncodingId.ZLIB, true));
-        assertEquals(EncodingSwitchCoordinator.State.FAILED, coord.snapshot().state());
+        assertFalse(coord.onDecodedRectangle(EncodingId.ZLIB, true));
+        assertTrue(coord.snapshot().rollbackObserved());
+        assertEquals(EncodingSwitchCoordinator.State.ROLLBACK_VERIFYING, coord.snapshot().state());
+        assertEquals(EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_TIMED_OUT, coord.checkTimeout(66 * SEC));
+        assertEquals(EncodingSwitchCoordinator.State.ROLLBACK_UNCONFIRMED, coord.snapshot().state());
+        coord = new EncodingSwitchCoordinator();
 
         // 5. Hard overall ceiling timeout
         var plan5 = coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,

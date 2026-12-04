@@ -42,6 +42,9 @@ public interface DesktopEvents {
     }
     default void onNegotiated(AuthMode mode, boolean fastColor, boolean serverPush) { }
     default void onEncodingCapabilities(EncodingCapabilities capabilities) { }
+    default void onEncodingCapabilities(long revision, EncodingCapabilities capabilities) {
+        onEncodingCapabilities(capabilities);
+    }
     default void onEncodingSwitchEvent(EncodingSwitchEvent event) { }
     default void onEncodingSwitchState(long switchToken, long switchGeneration, String state,
                                        boolean effective, boolean serverIgnored, String reason) { }
@@ -60,6 +63,8 @@ public interface DesktopEvents {
     default void onInputBacklog() { }
     default void onHealthChanged(ConnectionHealth health) { }
     default void onFrameRefreshState(FrameRefreshState state) { }
+    default OperationIdentity.SessionIdentity sessionIdentity() { return null; }
+    default void onRecoveryRefreshEvent(RecoveryRefreshEvent event) { }
     default void onRecoveryRefreshSent(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) { }
     default void onRecoveryRefreshSent(long frameGeneration, RefreshReason reason, long flushedAtNs,
                                        boolean appleResubscribed) {

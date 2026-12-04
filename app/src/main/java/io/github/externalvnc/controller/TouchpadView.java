@@ -37,6 +37,7 @@ final class TouchpadView extends View {
         };
         setFocusable(true);
         setFocusableInTouchMode(true);
+        setClickable(true);
     }
 
     void setMode(boolean pad, boolean direct) {
@@ -80,6 +81,12 @@ final class TouchpadView extends View {
         canvas.drawText(getResources().getString(R.string.touchpad_hint), 24, getHeight() / 2f, paint);
     }
 
+    @Override public boolean performClick() {
+        super.performClick();
+        input.click(1);
+        return true;
+    }
+
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(event);
         float x = event.getX(), y = event.getY();
@@ -106,7 +113,7 @@ final class TouchpadView extends View {
                 break;
             case MotionEvent.ACTION_UP:
                 removeCallbacks(longPress);
-                gesture.up(x, y, event.getEventTime() - event.getDownTime());
+                if (gesture.finish(x, y, event.getEventTime() - event.getDownTime())) performClick();
                 break;
             case MotionEvent.ACTION_CANCEL:
                 cancelInput();

@@ -15,10 +15,12 @@ import io.github.externalvnc.common.FrameRecoveryLevel;
 import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.RecoveryRefreshEvent;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
@@ -63,7 +65,19 @@ public class OperationIdentityFencingTest {
                 new QualitySettings(QualityMode.AUTO, 0, 0, QualitySettings.Color.RGB565, true),
                 EncodingMode.COMPATIBLE, TrafficControlPreferences.defaults(), 1f, 2f, 2.5f, 4f, .5f);
         SessionService svc = new SessionService(
-                new RemoteSession((prof, u, pw, m, ev) -> { evRef.set(ev); return new StubConn(); }),
+                new RemoteSession((prof, u, pw, m, ev) -> {
+                    evRef.set(ev);
+                    return new StubConn() {
+                        @Override public boolean requestRefresh(RefreshReason reason, OperationIdentity identity) {
+                            long now = clock.get();
+                            ev.onRecoveryRefreshEvent(new RecoveryRefreshEvent(
+                                    identity, reason, RecoveryRefreshEvent.Phase.SENDING, now, false));
+                            ev.onRecoveryRefreshEvent(new RecoveryRefreshEvent(
+                                    identity, reason, RecoveryRefreshEvent.Phase.FLUSHED, now, false));
+                            return true;
+                        }
+                    };
+                }),
                 singleProfile(p), emptyPasswords(), fixedPrefs(vs),
                 task -> {}, ui::add, (l, c, m) -> {}, e -> {}, clock::get, () -> 0.5, (d, t) -> () -> {});
 
@@ -164,6 +178,55 @@ public class OperationIdentityFencingTest {
         assertEquals(FrameRecoveryStatus.Phase.FAILED, ctrl.status().phase());
     }
 
+    @Test public void rt42_retiredTimeoutCannotCompleteOrExhaustNewSameGenerationRecovery() {
+        AtomicLong time = new AtomicLong(10 * SEC);
+        AtomicReference<OperationIdentity> sent = new AtomicReference<>();
+        List<OperationIdentity> retired = new ArrayList<>();
+        FrameRecoveryController ctrl = new FrameRecoveryController(
+                new FrameHealthMonitor(), new FrameRecoveryPolicy(), new FrameRecoveryBudget(),
+                time::get, new FrameRecoveryController.Actions() {
+            @Override public void triggerLocalRedraw(long e, long g, boolean r) { }
+            @Override public boolean triggerLocalSnapshot(long e, long g, FrameSnapshotCoordinator.Callback c) { return false; }
+            @Override public boolean triggerRemoteRefresh(long e, long g, RefreshReason r) { return false; }
+            @Override public boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
+                sent.set(identity);
+                return true;
+            }
+            @Override public void cancelRemoteRefresh() { }
+            @Override public void cancelRemoteRefresh(OperationIdentity identity) { retired.add(identity); }
+            @Override public boolean triggerTransportReconnect(long e, String r) { return false; }
+            @Override public void setDeltaSuppression(boolean s, boolean ex) { }
+            @Override public void onStatusChanged(FrameRecoveryStatus s) { }
+            @Override public void log(LogLevel l, String c, String m) { }
+        });
+        ctrl.onTransportStarted(7L, 3L, time.get());
+        FramePipelineProgress pipe = new FramePipelineProgress(3L, time::get);
+        pipe.recordGenerationChanged(2L, time.get());
+        assertTrue(ctrl.startManualRefresh(time.get(), pipe.snapshot()));
+        var older = sent.get();
+        deliverRefresh(ctrl, pipe, older, RecoveryRefreshEvent.Phase.FLUSHED, time.get());
+        time.addAndGet(SEC);
+        assertTrue(ctrl.startManualRefresh(time.get(), pipe.snapshot()));
+        var newer = sent.get();
+        assertEquals(older.frame(), newer.frame());
+        assertEquals(List.of(older), retired);
+        deliverRefresh(ctrl, pipe, newer, RecoveryRefreshEvent.Phase.SENDING, time.get());
+        deliverRefresh(ctrl, pipe, newer, RecoveryRefreshEvent.Phase.FLUSHED, time.get());
+
+        deliverRefresh(ctrl, pipe, older, RecoveryRefreshEvent.Phase.TIMED_OUT, time.get());
+        assertTrue(ctrl.isCurrentOperation(newer));
+        assertEquals(FrameRecoveryStatus.Phase.RECOVERING, ctrl.status().phase());
+        ctrl.onFrameApplied(3L, 2L, 1L, true, time.get() + SEC, time.get() + SEC);
+        assertEquals(FrameRecoveryStatus.Phase.SUCCEEDED, ctrl.status().phase());
+        assertEquals(List.of(older, newer), retired);
+    }
+
+    private static void deliverRefresh(FrameRecoveryController controller, FramePipelineProgress pipe,
+                                       OperationIdentity identity, RecoveryRefreshEvent.Phase phase, long stamp) {
+        controller.onRemoteRefreshEvent(new RecoveryRefreshEvent(
+                identity, RefreshReason.USER_REFRESH, phase, stamp, false), pipe.snapshot(), false, false);
+    }
+
     @Test public void rt16_staleGenerationSnapshotTaskRejectedBeforeExecutingOnWorker() {
         AtomicLong clock = new AtomicLong(10 * SEC);
         Queue<Runnable> ui = new ArrayDeque<>();
@@ -219,9 +282,10 @@ public class OperationIdentityFencingTest {
         // Server SetDisplay intentionally bumps frameGen 3 -> 4 -> MUST still match!
         assertTrue("RT-29: DisplayScopeSwitch must tolerate its own expected frameGeneration bump",
                 coord.matchesCurrent(displayTok, 1L, 2L, 4L, 4L));
-        // But changing transportEpoch or outputGeneration MUST still be rejected!
+        // A new transport retires the action. A local output rebind leaves it in flight.
         assertFalse("Epoch mismatch must still fail", coord.matchesCurrent(displayTok, 1L, 3L, 4L, 4L));
-        assertFalse("Output generation mismatch must still fail", coord.matchesCurrent(displayTok, 1L, 2L, 4L, 5L));
+        assertTrue("Local output does not own remote display verification",
+                coord.matchesCurrent(displayTok, 1L, 2L, 4L, 5L));
         assertFalse("Logical session mismatch must still fail", coord.matchesCurrent(displayTok, 2L, 2L, 4L, 4L));
 
         // 2. ENCODING_SWITCH started on (session=1, epoch=2, frameGen=4, outGen=4)

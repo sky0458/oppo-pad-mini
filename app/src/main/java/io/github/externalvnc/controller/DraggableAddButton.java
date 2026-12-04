@@ -1,5 +1,6 @@
 package io.github.externalvnc.controller;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.view.MotionEvent;
 import android.view.View;
@@ -35,6 +36,10 @@ final class DraggableAddButton extends FloatingActionButton {
         setY(margin + vertical * travel(parent.getHeight(), getHeight()));
     }
 
+    @Override public boolean performClick() { return !dragging && super.performClick(); }
+
+    // Material's touch handler invokes performClick for taps. Starting a drag cancels that gesture.
+    @SuppressLint("ClickableViewAccessibility")
     @Override public boolean onTouchEvent(MotionEvent event) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:

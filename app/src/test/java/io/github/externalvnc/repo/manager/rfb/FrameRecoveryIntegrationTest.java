@@ -698,8 +698,10 @@ public class FrameRecoveryIntegrationTest {
                 h.runOnUi(() -> h.service.key(0x0062, true));
                 await(() -> keys.get() >= 1 && h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "key");
 
+                long seedFlush = h.service.pipelineSnapshot().lastRefreshSentNs();
                 h.advanceAndTick(6 * SEC);
-                await(() -> appleSubs.get() >= baseSubs + 1, "1st L3 flushed");
+                await(() -> appleSubs.get() >= baseSubs + 1
+                        && h.service.pipelineSnapshot().lastRefreshSentNs() > seedFlush, "1st L3 flushed");
                 long firstFlush = h.service.pipelineSnapshot().lastRefreshSentNs();
 
                 // 11s timeout releases coordinator waitFull and triggers 2nd L3
@@ -1049,6 +1051,8 @@ public class FrameRecoveryIntegrationTest {
                 // Preempt with manual refresh; hold the simulated remote reply until local rebuild
                 // and remote refresh flush have both executed so the segmented lifecycle is deterministic.
                 h.runOnUi(() -> assertTrue(h.service.refreshAndRebuild()));
+                // The cancelled probe still owns its physical response window.
+                h.advanceAndTick(11 * SEC);
                 await(() -> {
                     int req = findLogIndex(h.logs, "Manual refresh requested");
                     return appleSubs.get() >= base + 2

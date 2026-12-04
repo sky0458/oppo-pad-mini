@@ -67,23 +67,24 @@ public class EncodingSwitchCoordinatorTest {
         assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         // 1. Flush alone + UI apply -> NOT effective
-        assertFalse(coord.onFrameApplied());
+        assertFalse(coord.onFrameApplied(1L, 1L));
         assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
 
         // 2. MVS QuantizationUpdate (STATE_UPDATE, updatesPixels=false) -> NEVER confirms!
         coord.onDecodedRectangle(EncodingId.ARD_MVS, false);
-        assertFalse(coord.onFrameApplied());
+        assertFalse(coord.onFrameApplied(1L, 1L));
         assertFalse(coord.snapshot().targetObserved());
 
         // 3. Old encoding pixels (ZRLE) during transition -> NOT effective!
         coord.onDecodedRectangle(EncodingId.ZRLE, true);
-        assertFalse(coord.onFrameApplied());
+        assertFalse(coord.onFrameApplied(1L, 1L));
         assertEquals(State.WAITING_TARGET_PIXELS, coord.snapshot().state());
 
         // 4. Genuine target encoding pixels (ARD_MVS, updatesPixels=true) + UI apply -> EFFECTIVE!
         coord.onDecodedRectangle(EncodingId.ARD_MVS, true);
         assertTrue(coord.snapshot().targetObserved());
-        assertTrue(coord.onFrameApplied());
+        assertTrue(coord.onTargetFramePublished(1L, 1L, 11 * SEC));
+        assertTrue(coord.onFrameApplied(1L, 1L));
         assertEquals(State.EFFECTIVE, coord.snapshot().state());
     }
 
@@ -100,11 +101,14 @@ public class EncodingSwitchCoordinatorTest {
         coord.onDecodedRectangle(EncodingId.ZLIB, true);
         assertEquals(TimeoutOutcome.NONE, coord.checkTimeout(13 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_SERVER_IGNORED, coord.checkTimeout(16 * SEC));
-        assertEquals(State.ROLLING_BACK, coord.snapshot().state());
+        assertEquals(State.ROLLBACK_REQUESTED, coord.snapshot().state());
         assertTrue(coord.isServerUnsupported());
 
-        coord.completeRollback("server_ignored_set_encodings");
-        assertEquals(State.FAILED, coord.snapshot().state());
+        assertNotNull(coord.takeRollbackForBoundaryFlush(16 * SEC));
+        assertTrue(coord.beginRollbackSend(plan.switchGeneration(), 16 * SEC));
+        assertTrue(coord.markRollbackFlushed(plan.switchGeneration(), 16 * SEC));
+        assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, coord.checkTimeout(26 * SEC));
+        assertEquals(State.ROLLBACK_UNCONFIRMED, coord.snapshot().state());
 
         // Further mid-session switches on this transport are refused -> safe fallback to reconnect
         assertNull(coord.requestSwitch(EncodingMode.COMPATIBLE, EncodingMode.ZRLE_PREFERRED,
@@ -158,7 +162,6 @@ public class EncodingSwitchCoordinatorTest {
                 COMPAT_LIST, ZRLE_LIST, false, true, 30L);
         assertNotNull(plan);
         assertNotNull(coord.takeReadyForBoundaryFlush());
-        assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
 
         var cancelled = coord.cancel("FRAME_RECOVERY_PREEMPT");
         assertNotNull(cancelled);

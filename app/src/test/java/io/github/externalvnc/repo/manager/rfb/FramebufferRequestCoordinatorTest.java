@@ -1,7 +1,14 @@
 package io.github.externalvnc.repo.manager.rfb;
 
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.OperationIdentity.OperationType;
+import io.github.externalvnc.common.RecoveryRefreshEvent;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
 import static io.github.externalvnc.common.RefreshReason.*;
@@ -152,6 +159,121 @@ public class FramebufferRequestCoordinatorTest {
             requests.endMessage(true, true);
             assertFalse(requests.intentSnapshot().waitingFull());
             assertEquals(FramebufferRequestCoordinator.IntentState.RESPONSE_OBSERVED, requests.intentSnapshot().state());
+        }
+    }
+
+    @Test public void rt41AndRt43_newerTokenAndCancellationFenceAnAlreadyQueuedWriter() throws Exception {
+        try (OwnedRequests fixture = new OwnedRequests()) {
+            var older = fixture.owner(1);
+            var latest = fixture.owner(2);
+            assertTrue(fixture.requests.offer(RENDER_RECOVERY, 1, older));
+            var staleWriter = fixture.queued();
+            assertTrue(fixture.requests.offer(RENDER_RECOVERY, 1, latest));
+            assertEquals(older, fixture.event(RecoveryRefreshEvent.Phase.SUPERSEDED).identity());
+            assertNull("The old Writer cannot transmit the newer request", fixture.requests.begin(staleWriter, 1));
+
+            var currentWriter = fixture.queued();
+            fixture.requests.cancel(latest);
+            assertEquals(latest, fixture.event(RecoveryRefreshEvent.Phase.CANCELLED).identity());
+            assertNull("Cancelled owner cannot reach a protocol write", fixture.requests.begin(currentWriter, 1));
+            assertFalse(fixture.requests.offer(RENDER_RECOVERY, 1, older));
+            assertFalse(fixture.requests.offer(RENDER_RECOVERY, 1, latest));
+            assertNull(fixture.requests.take());
+        }
+    }
+
+    @Test public void rt44_refreshMergeTransfersOnlySurvivingIntentToWireAndReceipt() throws Exception {
+        try (OwnedRequests fixture = new OwnedRequests()) {
+            var automatic = fixture.owner(1);
+            var manual = fixture.owner(2);
+            fixture.requests.beginMessage(false, fixture.time.get());
+            assertTrue(fixture.requests.offer(RENDER_RECOVERY, 1, automatic));
+            assertTrue(fixture.requests.offer(USER_REFRESH, 1, manual));
+            fixture.requests.endMessage(false, false);
+            var batch = fixture.queued();
+            assertEquals(2, batch.intents().size());
+
+            fixture.requests.cancel(automatic);
+            assertEquals(automatic, fixture.event(RecoveryRefreshEvent.Phase.CANCELLED).identity());
+            var actual = fixture.requests.begin(batch, 1);
+            assertEquals(USER_REFRESH, actual.reason());
+            assertEquals(manual, actual.intents().get(0).owner());
+            assertEquals(List.of(manual), fixture.requests.sent(actual, fixture.time.get()).stream()
+                    .map(FramebufferRequestCoordinator.Intent::owner).toList());
+
+            fixture.time.addAndGet(FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS);
+            assertNull(fixture.requests.expire(fixture.time.get(), true));
+            var expired = fixture.requests.expire(fixture.time.get(), false);
+            assertEquals(manual, expired.request().intents().get(0).owner());
+            assertFalse(fixture.requests.intentSnapshot().waitingFull());
+        }
+    }
+
+    @Test public void repeatedOwnedRequestsRemainBoundedAcrossCancellationAndLateWriters() throws Exception {
+        try (OwnedRequests fixture = new OwnedRequests()) {
+            for (int token = 1; token <= 100; token++) {
+                var identity = fixture.owner(token);
+                assertTrue(fixture.requests.offer(RENDER_RECOVERY, 1, identity));
+                var queued = fixture.queued();
+                fixture.requests.cancel(identity);
+                assertNull(fixture.requests.begin(queued, 1));
+                assertEquals(identity, fixture.event(RecoveryRefreshEvent.Phase.CANCELLED).identity());
+                assertFalse(fixture.requests.offer(RENDER_RECOVERY, 1, identity));
+            }
+            assertTrue(fixture.timer.getQueue().isEmpty());
+            assertTrue(fixture.writer.isEmpty());
+        }
+    }
+
+    @Test public void resizedFramebufferRejectsOldOwnedRequestAtWriterClaim() throws Exception {
+        try (OwnedRequests fixture = new OwnedRequests()) {
+            var old = fixture.owner(1);
+            assertTrue(fixture.requests.offer(RENDER_RECOVERY, 1, old));
+            var queued = fixture.queued();
+            assertNull(fixture.requests.begin(queued, 2));
+            assertEquals(old, fixture.event(RecoveryRefreshEvent.Phase.CANCELLED).identity());
+            assertEquals(FramebufferRequestCoordinator.IntentState.RESPONSE_OBSERVED,
+                    fixture.requests.intentSnapshot().state());
+            assertNull(fixture.requests.take());
+        }
+    }
+
+    private static final class OwnedRequests implements AutoCloseable {
+        final AtomicLong time = new AtomicLong(TimeUnit.SECONDS.toNanos(1));
+        final BlockingQueue<FramebufferRequestCoordinator.Request> writer = new LinkedBlockingQueue<>();
+        final BlockingQueue<RecoveryRefreshEvent> events = new LinkedBlockingQueue<>();
+        final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
+        final FramebufferRequestCoordinator requests =
+                new FramebufferRequestCoordinator(timer, writer::offer, time::get, events::add);
+
+        OwnedRequests() throws InterruptedException {
+            timer.setRemoveOnCancelPolicy(true);
+            requests.start(true);
+            var seed = requests.begin(queued(), 1);
+            requests.sent(seed, time.get());
+            requests.endMessage(true, true);
+        }
+
+        OperationIdentity owner(long token) {
+            return OperationIdentity.of(7, 3, 1, 0, 0, token, OperationType.FRAME_RECOVERY_L3);
+        }
+
+        FramebufferRequestCoordinator.Request queued() throws InterruptedException {
+            var request = writer.poll(3, TimeUnit.SECONDS);
+            assertNotNull(request);
+            return request;
+        }
+
+        RecoveryRefreshEvent event(RecoveryRefreshEvent.Phase phase) throws InterruptedException {
+            var event = events.poll(3, TimeUnit.SECONDS);
+            assertNotNull(event);
+            assertEquals(phase, event.phase());
+            return event;
+        }
+
+        @Override public void close() {
+            requests.stop();
+            timer.shutdownNow();
         }
     }
 

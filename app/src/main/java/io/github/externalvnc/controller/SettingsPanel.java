@@ -115,9 +115,11 @@ final class SettingsPanel extends ScrollView {
         slider.setValue(value);
         slider.setContentDescription(context.getText(label));
         slider.setLabelFormatter(formatter);
-        title.setText(context.getText(label) + " · " + formatter.getFormattedValue(value));
+        title.setText(context.getString(R.string.settings_slider_value, context.getText(label),
+                formatter.getFormattedValue(value)));
         slider.addOnChangeListener((view, next, fromUser) -> {
-            title.setText(context.getText(label) + " · " + formatter.getFormattedValue(next));
+            title.setText(context.getString(R.string.settings_slider_value, context.getText(label),
+                    formatter.getFormattedValue(next)));
             if (fromUser) publish();
         });
         settings.addView(title);

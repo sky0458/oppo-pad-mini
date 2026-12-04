@@ -65,9 +65,7 @@ public final class TrafficEstimator {
         while (committedEpochOrder.size() > MAX_TRACKED_EPOCHS) {
             long evicted = committedEpochOrder.removeFirst();
             committedEpochs.remove(evicted);
-            if (evicted > evictedEpochCeiling) {
-                evictedEpochCeiling = evicted;
-            }
+            evictedEpochCeiling = Math.max(evictedEpochCeiling, evicted);
         }
         committedRxBytes += Math.max(0L, transportRxBytes);
         committedTxBytes += Math.max(0L, transportTxBytes);
@@ -94,18 +92,17 @@ public final class TrafficEstimator {
         if (!connected) {
             return TrafficEstimate.paused(totalSessionRx, totalSessionTx);
         }
-        if (windowSample == null || windowSample.elapsedNs() < MIN_SAMPLE_WINDOW_NS) {
-            long winMs = windowSample == null ? 0L
-                    : TimeUnit.NANOSECONDS.toMillis(Math.max(0L, windowSample.elapsedNs()));
-            long winRx = windowSample == null ? 0L : Math.max(0L, windowSample.rxBytes());
-            long winTx = windowSample == null ? 0L : Math.max(0L, windowSample.txBytes());
-            return TrafficEstimate.collecting(winMs, winRx, winTx, totalSessionRx, totalSessionTx);
+        if (windowSample == null) {
+            return TrafficEstimate.collecting(0L, 0L, 0L, totalSessionRx, totalSessionTx);
         }
-
         long winRx = Math.max(0L, windowSample.rxBytes());
         long winTx = Math.max(0L, windowSample.txBytes());
-        long totalWindowBytes = winRx + winTx;
         long elapsedNs = windowSample.elapsedNs();
+        if (elapsedNs < MIN_SAMPLE_WINDOW_NS) {
+            return TrafficEstimate.collecting(TimeUnit.NANOSECONDS.toMillis(Math.max(0L, elapsedNs)),
+                    winRx, winTx, totalSessionRx, totalSessionTx);
+        }
+        long totalWindowBytes = winRx + winTx;
         double elapsedSec = elapsedNs / 1_000_000_000.0;
 
         // Decimal SI units: 1 MB = 1,000,000 bytes; 1 Mbps = 1,000,000 bits/s = 125,000 B/s = 7.5 MB/min.

@@ -75,13 +75,13 @@ final class FrameDeliveryCoordinator {
             frames.add(new SessionService.Frame(epoch, gen, sequence, w, h, seed, null,
                     now, seed.length,
                     meta.decodedAtNs(), meta.publishedAtNs(), true,
-                    meta.pixelUpdateObserved(), meta.encodingObservationGeneration()));
+                    meta.pixelUpdateObserved(), meta.encodingObservationGeneration(), meta.snapshotIdentity()));
             storedPixels = seed.length;
         } else {
             frames.add(new SessionService.Frame(epoch, gen, sequence, w, h, null, regions,
                     now, dirty,
                     meta.decodedAtNs(), meta.publishedAtNs(), false,
-                    meta.pixelUpdateObserved(), meta.encodingObservationGeneration()));
+                    meta.pixelUpdateObserved(), meta.encodingObservationGeneration(), meta.snapshotIdentity()));
             storedPixels += dirty;
         }
         generation = gen;

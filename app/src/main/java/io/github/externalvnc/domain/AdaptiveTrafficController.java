@@ -50,8 +50,8 @@ public final class AdaptiveTrafficController {
             TrafficAction additionalAction,
             TrafficControlStatus status) { }
 
-    private final QualitySettings qualitySettings;
-    private final AdaptiveQualityController fpsController;
+    private QualitySettings qualitySettings;
+    private AdaptiveQualityController fpsController;
     private final TrafficPressureEvaluator pressureEvaluator;
     private final TrafficAdjustmentBudget budget;
     private final AdaptiveTrafficPolicy policy;
@@ -102,6 +102,12 @@ public final class AdaptiveTrafficController {
             softBudgetUnreachable = false;
             clearSoftBudgetCap();
         }
+    }
+
+    public synchronized void reconfigureQuality(QualitySettings quality, int targetFps) {
+        qualitySettings = quality;
+        fpsController = new AdaptiveQualityController(quality, targetFps);
+        if (!verifyingAction) state = State.WARMING_UP;
     }
 
     private void clearSoftBudgetCap() {

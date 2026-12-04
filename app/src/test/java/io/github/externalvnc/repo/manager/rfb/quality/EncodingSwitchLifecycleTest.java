@@ -3,15 +3,18 @@ package io.github.externalvnc.repo.manager.rfb.quality;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingSwitchEvent;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.State;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator.TimeoutOutcome;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
@@ -51,8 +54,8 @@ public class EncodingSwitchLifecycleTest {
         assertNotNull(c3.takeReadyForBoundaryFlush(11 * SEC));
         assertTrue(c3.beginSending(p3.switchGeneration(), 12 * SEC));
         assertEquals(TimeoutOutcome.NONE, c3.checkTimeout(26 * SEC));
-        assertEquals(TimeoutOutcome.FAILED_BEFORE_WIRE, c3.checkTimeout(27 * SEC));
-        assertEquals(State.FAILED, c3.snapshot().state());
+        assertEquals(TimeoutOutcome.SEND_UNKNOWN, c3.checkTimeout(27 * SEC));
+        assertEquals(State.SEND_OUTCOME_UNKNOWN, c3.snapshot().state());
         assertEquals(EncodingSwitchEvent.Reason.SEND_TIMEOUT, c3.snapshot().reasonCode());
 
         // 4. WAITING_FRAME_APPLY timeout (5s) -> enters ROLLING_BACK -> ROLLING_BACK timeout (10s) -> FAILED
@@ -67,10 +70,10 @@ public class EncodingSwitchLifecycleTest {
         assertEquals(State.WAITING_FRAME_APPLY, c4.snapshot().state());
         assertEquals(TimeoutOutcome.NONE, c4.checkTimeout(16 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_APPLY_TIMEOUT, c4.checkTimeout(17 * SEC));
-        assertEquals(State.ROLLING_BACK, c4.snapshot().state());
+        assertEquals(State.ROLLBACK_REQUESTED, c4.snapshot().state());
         assertEquals(TimeoutOutcome.NONE, c4.checkTimeout(26 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, c4.checkTimeout(27 * SEC));
-        assertEquals(State.FAILED, c4.snapshot().state());
+        assertEquals(State.ROLLBACK_UNCONFIRMED, c4.snapshot().state());
 
         // 5. ROLLBACK_VERIFYING timeout (10s) -> FAILED
         EncodingSwitchCoordinator c5 = new EncodingSwitchCoordinator();
@@ -80,11 +83,13 @@ public class EncodingSwitchLifecycleTest {
         assertTrue(c5.beginSending(p5.switchGeneration(), 10 * SEC));
         assertTrue(c5.markFlushed(p5.switchGeneration(), 10 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_VERIFY_TIMEOUT, c5.checkTimeout(21 * SEC));
-        assertTrue(c5.markRollbackFlushed(p5.switchGeneration(), 22 * SEC, true));
+        assertNotNull(c5.takeRollbackForBoundaryFlush(22 * SEC));
+        assertTrue(c5.beginRollbackSend(p5.switchGeneration(), 22 * SEC));
+        assertTrue(c5.markRollbackFlushed(p5.switchGeneration(), 22 * SEC));
         assertEquals(State.ROLLBACK_VERIFYING, c5.snapshot().state());
         assertEquals(TimeoutOutcome.NONE, c5.checkTimeout(31 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, c5.checkTimeout(32 * SEC));
-        assertEquals(State.FAILED, c5.snapshot().state());
+        assertEquals(State.ROLLBACK_UNCONFIRMED, c5.snapshot().state());
 
         // 6. Hard 60s overall transaction ceiling overrides everything
         EncodingSwitchCoordinator c6 = new EncodingSwitchCoordinator();
@@ -96,10 +101,12 @@ public class EncodingSwitchLifecycleTest {
         assertTrue(c6.onDecodedRectangle(EncodingId.ZRLE, true));
         assertTrue(c6.onTargetFramePublished(1L, 10L, 50 * SEC));
         assertEquals(TimeoutOutcome.ROLLBACK_APPLY_TIMEOUT, c6.checkTimeout(56 * SEC));
-        assertTrue(c6.markRollbackFlushed(p6.switchGeneration(), 65 * SEC, true));
+        assertNotNull(c6.takeRollbackForBoundaryFlush(65 * SEC));
+        assertTrue(c6.beginRollbackSend(p6.switchGeneration(), 65 * SEC));
+        assertTrue(c6.markRollbackFlushed(p6.switchGeneration(), 65 * SEC));
         // At 70s (= 10s start + 60s ceiling), even though ROLLBACK_VERIFYING only elapsed 5s -> HARD CEILING!
         assertEquals(TimeoutOutcome.ROLLBACK_TIMED_OUT, c6.checkTimeout(70 * SEC));
-        assertEquals(State.FAILED, c6.snapshot().state());
+        assertEquals(State.ROLLBACK_UNCONFIRMED, c6.snapshot().state());
         assertEquals(EncodingSwitchEvent.Reason.TOTAL_CEILING_TIMEOUT, c6.snapshot().reasonCode());
     }
 
@@ -116,6 +123,31 @@ public class EncodingSwitchLifecycleTest {
         assertEquals(EncodingSwitchEvent.Reason.SEND_REJECTED, ev.reason());
         assertFalse(ev.effective());
         assertTrue(ev.isTerminal());
+    }
+
+    @Test public void rt37_rejectedRollbackPreservesLastFlushedEncodingsAndFreezesSwitches() {
+        EncodingSwitchCoordinator coord = new EncodingSwitchCoordinator();
+        var caps = new EncodingCapabilities(EncodingMode.COMPATIBLE, EncodingMode.COMPATIBLE,
+                false, "RGB565", Set.of(0, 1, 6, 16), COMPAT, Set.of(), Set.of(0, 1, 6), Set.of(), 0, null);
+        coord.initialize(caps);
+        assertNull(coord.requestAutomaticSwitch(EncodingMode.ZRLE_PREFERRED, ZRLE, 1L, 10 * SEC));
+        coord.initialize(caps.withVerificationLevel(EncodingId.ZRLE, EncodingCapabilities.VerificationLevel.DEVICE_VERIFIED));
+        var plan = coord.requestAutomaticSwitch(EncodingMode.ZRLE_PREFERRED,
+                List.of(16, 1002, 6, 1, 0, -223, -308), 2L, 10 * SEC);
+        assertEquals(ZRLE, plan.targetAdvertised());
+        assertNotNull(coord.takeReadyForBoundaryFlush(10 * SEC));
+        assertTrue(coord.beginSending(plan.switchGeneration(), 10 * SEC));
+        assertNull(coord.cancelOwned(1L, EncodingSwitchEvent.Reason.CANCELLED_USER, 10 * SEC));
+        assertTrue(coord.markFlushed(plan.switchGeneration(), 10 * SEC));
+        assertNotNull(coord.cancelOwned(2L, EncodingSwitchEvent.Reason.CANCELLED_USER, 11 * SEC));
+        assertNotNull(coord.takeRollbackForBoundaryFlush(11 * SEC));
+        assertNotNull(coord.onEnqueueFailed(plan.switchGeneration(), 11 * SEC));
+        assertEquals(ZRLE, coord.capabilities().advertised());
+        assertEquals(State.ROLLBACK_FAILED, coord.snapshot().state());
+        assertEquals(EncodingSwitchEvent.Reason.ROLLBACK_REJECTED, coord.toEvent().reason());
+        assertFalse(coord.capabilities().policyConfirmed());
+        assertTrue(coord.capabilities().isAllowedEncoding(EncodingId.ZRLE));
+        assertNull(coord.requestAutomaticSwitch(EncodingMode.ZRLE_PREFERRED, ZRLE, 3L, 12 * SEC));
     }
 
     @Test public void rt08_cancelledQueuedTaskRefusesBeginSendingSoWriterNeverWritesStaleSetEncodings() {

@@ -16,7 +16,11 @@ import io.github.externalvnc.common.DesktopViewport;
 final class RemoteFrameView extends View {
     interface DrawListener { void drawn(RemoteFrameView view, long sequence); }
 
-    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private static final int[] PATTERN_COLORS = {0xffff3030, 0xff30ff30, 0xff3030ff, 0xffffffff};
+    private final android.text.TextPaint paint = new android.text.TextPaint(
+            Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final Rect bitmapSource = new Rect();
+    private final RectF bitmapDestination = new RectF();
     private final DesktopImage image;
     private final Consumer<BusinessException> errors;
     private final RemoteFrameView.DrawListener drawn;
@@ -50,9 +54,8 @@ final class RemoteFrameView extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (diagnosticPattern) {
-            int[] colors = {0xffff3030, 0xff30ff30, 0xff3030ff, 0xffffffff};
-            for (int i = 0; i < colors.length; i++) {
-                paint.setColor(colors[i]);
+            for (int i = 0; i < PATTERN_COLORS.length; i++) {
+                paint.setColor(PATTERN_COLORS[i]);
                 canvas.drawRect(i * getWidth() / 4f, 0, (i + 1) * getWidth() / 4f, getHeight(), paint);
             }
             return;
@@ -61,15 +64,13 @@ final class RemoteFrameView extends View {
             DesktopViewport v = image.viewport(getWidth(), getHeight());
             paint.setColor(Color.WHITE);
             try {
-                canvas.drawBitmap(image.bitmap, new Rect(v.x, v.y, v.x + v.width, v.y + v.height),
-                        new RectF(v.left, v.top, v.right, v.bottom), paint);
+                bitmapSource.set(v.x, v.y, v.x + v.width, v.y + v.height);
+                bitmapDestination.set(v.left, v.top, v.right, v.bottom);
+                canvas.drawBitmap(image.bitmap, bitmapSource, bitmapDestination, paint);
                 failedImage = null;
             } catch (RuntimeException error) {
                 failedImage = image.bitmap;
-                post(() -> {
-                    if (isShown() && drawFailed())
-                        errors.accept(new BusinessException(BusinessException.Code.RENDER_FAILED, error));
-                });
+                post(() -> reportDrawFailure(error));
             }
             if (!drawFailed()) {
                 if (lastDrawnFrame != image.frameSequence || lastDrawnEpoch != image.frameEpoch
@@ -95,13 +96,19 @@ final class RemoteFrameView extends View {
         }
     }
 
+    private void reportDrawFailure(RuntimeException error) {
+        if (isShown() && drawFailed()) {
+            errors.accept(new BusinessException(BusinessException.Code.RENDER_FAILED, error));
+        }
+    }
+
     private void drawStallMessage(Canvas canvas) {
         String message = image.overlay == null ? getResources().getString(R.string.session_frame_stalled) : image.overlay;
         int margin = Ui.dp(getContext(), 12);
         int padding = Ui.dp(getContext(), 10);
         paint.setTextSize(Ui.dp(getContext(), 14));
         if (getWidth() > 0) {
-            message = android.text.TextUtils.ellipsize(message, new android.text.TextPaint(paint),
+            message = android.text.TextUtils.ellipsize(message, paint,
                     Math.max(0, getWidth() - 2f * (padding + margin)),
                     android.text.TextUtils.TruncateAt.END).toString();
         }

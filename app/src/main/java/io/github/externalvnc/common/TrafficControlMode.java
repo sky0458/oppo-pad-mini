@@ -92,9 +92,9 @@ public final class TrafficControlMode {
 
         public ApplePushStatus {
             mode = mode == null ? PushMode.STANDARD_RFB : mode;
-            capabilities = capabilities == null || capabilities.isEmpty()
-                    ? Collections.emptySet()
-                    : Collections.unmodifiableSet(EnumSet.copyOf(capabilities));
+            EnumSet<ApplePushCapability> snapshot = EnumSet.noneOf(ApplePushCapability.class);
+            if (capabilities != null) snapshot.addAll(capabilities);
+            capabilities = Collections.unmodifiableSet(snapshot);
             detail = detail == null ? "" : detail;
             phase = phase == null ? VerificationPhase.IDLE : phase;
         }

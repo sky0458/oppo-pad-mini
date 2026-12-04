@@ -16,6 +16,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class FramebufferState {
     public static final int MAX_PIXELS = 16_777_216;
 
+    /** Isolated copy owned by frame delivery. Recipients can adopt it for read-only rendering. */
     public record FullSnapshot(long generation, long sequence, int width, int height, int[] pixels) { }
 
     private final ReentrantLock lock = new ReentrantLock();
@@ -39,6 +40,11 @@ public final class FramebufferState {
     public long generation() { return generation; }
     public long sequence() { return sequence; }
     public long nextSequence() { return ++sequence; }
+    /**
+     * Borrowed mutable array for the reader and its decoders while holding the framebuffer lock.
+     * Callers may write their rectangle only. Publish regions or snapshots across threads and
+     * discard this reference before releasing the lock.
+     */
     public int[] pixels() { return pixels; }
     public boolean isTainted() { return tainted; }
 

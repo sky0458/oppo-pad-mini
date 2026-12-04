@@ -9,14 +9,15 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.repo.RemoteConnection;
 
 /** The foreground control area is the only owner of permission to forward interactive input.
  * Commands and lifecycle transitions are serialized by the service's UI dispatcher. */
 public final class RemoteSession {
     private final RemoteConnection.Factory connections;
-    private RemoteConnection transport;
-    private boolean ready;
+    private volatile RemoteConnection transport;
+    private volatile boolean ready;
     private boolean controlFocused, synchronizedFrame;
 
     public RemoteSession(RemoteConnection.Factory connections) { this.connections = connections; }
@@ -79,10 +80,21 @@ public final class RemoteSession {
         if (ready) transport.setPointerViewport(x, y, w, h);
     }
     public boolean redraw(RefreshReason reason) { return ready && transport.requestRefresh(reason); }
-    public void cancelPendingRefresh() { if (ready) transport.cancelPendingRefresh(); }
+    public boolean redraw(RefreshReason reason, OperationIdentity identity) {
+        RemoteConnection connection = transport;
+        return ready && connection != null && connection.requestRefresh(reason, identity);
+    }
+    public void cancelPendingRefresh(OperationIdentity identity) {
+        RemoteConnection connection = transport;
+        if (ready && connection != null) connection.cancelPendingRefresh(identity);
+    }
     public boolean requestLocalFrameSnapshot() { return ready && transport.requestLocalFrameSnapshot(); }
     public boolean requestLocalFrameSnapshot(long expectedGeneration) {
         return ready && transport.requestLocalFrameSnapshot(expectedGeneration);
+    }
+    public boolean requestLocalFrameSnapshot(OperationIdentity identity) {
+        RemoteConnection connection = transport;
+        return ready && connection != null && connection.requestLocalFrameSnapshot(identity);
     }
     public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
     public boolean canResize() { return ready && transport.supportsRemoteResize(); }
@@ -120,12 +132,14 @@ public final class RemoteSession {
         return ready ? transport.applePushStatus()
                 : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }
-    public boolean requestRuntimeEncodingSwitch(EncodingMode target, boolean experimentalAuthorized,
-                                                long switchToken) {
-        return ready && transport.requestRuntimeEncodingSwitch(target, experimentalAuthorized, switchToken);
+    public boolean requestAutomaticEncodingSwitch(EncodingMode target, long switchToken) {
+        return ready && transport.requestAutomaticEncodingSwitch(target, switchToken);
     }
-    public void notifyFrameAppliedForEncodingSwitch(long generation, long sequence) {
-        if (ready) transport.notifyFrameAppliedForEncodingSwitch(generation, sequence);
+    public void notifyFrameAppliedForEncodingSwitch(long switchGeneration, long generation, long sequence) {
+        if (ready) transport.notifyFrameAppliedForEncodingSwitch(switchGeneration, generation, sequence);
+    }
+    public void cancelRuntimeEncodingSwitch(long switchToken, String reason) {
+        if (ready) transport.cancelRuntimeEncodingSwitch(switchToken, reason);
     }
     public void cancelRuntimeEncodingSwitch(String reason) {
         if (ready) transport.cancelRuntimeEncodingSwitch(reason);

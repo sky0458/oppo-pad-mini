@@ -45,9 +45,6 @@ public final class EncodingCapabilities {
     public static final int ENCODING_ARD_THOUSANDS = 1002;
     public static final int ENCODING_ARD_MVS = 1011;
 
-    private static final Set<Integer> BASELINE_DEVICE_VERIFIED = Set.of(
-            ENCODING_RAW, ENCODING_COPY_RECT, ENCODING_ZLIB);
-
     private final EncodingMode configuredMode;
     private final EncodingMode effectiveMode;
     private final EncodingMode pendingTargetMode;
@@ -64,6 +61,7 @@ public final class EncodingCapabilities {
     private final Map<Integer, VerificationLevel> verificationLevels;
     private final int fallbackCount;
     private final FallbackReason fallbackReason;
+    private final boolean policyConfirmed;
 
     public EncodingCapabilities(EncodingMode configuredMode, EncodingMode effectiveMode,
                                 boolean appleServer, String basePixelFormat,
@@ -72,7 +70,7 @@ public final class EncodingCapabilities {
                                 int fallbackCount, FallbackReason fallbackReason) {
         this(configuredMode, effectiveMode, null, appleServer, basePixelFormat, clientSupported,
                 advertised, advertised, null, Collections.emptySet(), observed, verified, failed,
-                null, fallbackCount, fallbackReason);
+                null, fallbackCount, fallbackReason, true);
     }
 
     public EncodingCapabilities(EncodingMode configuredMode, EncodingMode effectiveMode,
@@ -85,7 +83,7 @@ public final class EncodingCapabilities {
                                 int fallbackCount, FallbackReason fallbackReason) {
         this(configuredMode, effectiveMode, null, appleServer, basePixelFormat, clientSupported,
                 initialAdvertised, advertised, null, transitionAllowed, observed, verified, failed,
-                null, fallbackCount, fallbackReason);
+                null, fallbackCount, fallbackReason, true);
     }
 
     private EncodingCapabilities(EncodingMode configuredMode, EncodingMode effectiveMode,
@@ -98,7 +96,7 @@ public final class EncodingCapabilities {
                                  Set<Integer> transitionAllowed,
                                  Set<Integer> observed, Set<Integer> verified, Set<Integer> failed,
                                  Map<Integer, VerificationLevel> verificationLevels,
-                                 int fallbackCount, FallbackReason fallbackReason) {
+                                 int fallbackCount, FallbackReason fallbackReason, boolean policyConfirmed) {
         this.configuredMode = configuredMode == null ? EncodingMode.AUTO : configuredMode;
         this.effectiveMode = effectiveMode == null ? EncodingMode.COMPATIBLE : effectiveMode;
         this.pendingTargetMode = pendingTargetMode;
@@ -126,11 +124,12 @@ public final class EncodingCapabilities {
                 if (isPixelEncoding(id) && !this.failed.contains(id)) trans.add(id);
             }
         }
-        this.transitionAllowed = trans.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(trans);
+        this.transitionAllowed = Collections.unmodifiableSet(trans);
 
         this.verificationLevels = Collections.unmodifiableMap(
                 buildVerificationLevels(verificationLevels, this.clientSupported, this.observed,
                         this.verified, this.failed));
+        this.policyConfirmed = policyConfirmed;
         this.fallbackCount = Math.max(0, fallbackCount);
         this.fallbackReason = fallbackReason == null ? FallbackReason.NONE : fallbackReason;
     }
@@ -150,34 +149,31 @@ public final class EncodingCapabilities {
         Map<Integer, VerificationLevel> levels = new LinkedHashMap<>();
         if (existing != null) levels.putAll(existing);
         for (int id : supported) {
-            if (isPixelEncoding(id) && !levels.containsKey(id)) {
-                levels.put(id, VerificationLevel.IMPLEMENTED);
-            }
+            if (isPixelEncoding(id)) levels.putIfAbsent(id, VerificationLevel.IMPLEMENTED);
         }
         for (int id : verifiedSet) {
-            if (!isPixelEncoding(id)) continue;
-            VerificationLevel current = levels.get(id);
-            if (BASELINE_DEVICE_VERIFIED.contains(id)) {
+            if (isCompatibilityBaseline(id) && levels.get(id) != VerificationLevel.UNSUPPORTED) {
                 levels.put(id, VerificationLevel.DEVICE_VERIFIED);
-            } else if (current == null || current == VerificationLevel.UNKNOWN
-                    || current == VerificationLevel.IMPLEMENTED
-                    || current == VerificationLevel.AUTOMATION_VERIFIED) {
-                levels.put(id, VerificationLevel.SESSION_OBSERVED);
+            } else {
+                recordSessionObservation(levels, id);
             }
         }
-        for (int id : observedSet) {
-            if (!isPixelEncoding(id)) continue;
-            VerificationLevel current = levels.get(id);
-            if (current == null || current == VerificationLevel.UNKNOWN
-                    || current == VerificationLevel.IMPLEMENTED
-                    || current == VerificationLevel.AUTOMATION_VERIFIED) {
-                levels.put(id, VerificationLevel.SESSION_OBSERVED);
-            }
-        }
+        for (int id : observedSet) recordSessionObservation(levels, id);
         for (int id : failedSet) {
             levels.put(id, VerificationLevel.FAILED);
         }
         return levels;
+    }
+
+    private static void recordSessionObservation(Map<Integer, VerificationLevel> levels, int id) {
+        if (!isPixelEncoding(id)) return;
+        levels.compute(id, (encoding, level) -> {
+            if (level == null) return VerificationLevel.SESSION_OBSERVED;
+            return switch (level) {
+                case UNKNOWN, IMPLEMENTED, AUTOMATION_VERIFIED -> VerificationLevel.SESSION_OBSERVED;
+                default -> level;
+            };
+        });
     }
 
     public EncodingMode configuredMode() { return configuredMode; }
@@ -199,6 +195,24 @@ public final class EncodingCapabilities {
     public Map<Integer, VerificationLevel> verificationLevels() { return verificationLevels; }
     public int fallbackCount() { return fallbackCount; }
     public FallbackReason fallbackReason() { return fallbackReason; }
+    public boolean policyConfirmed() { return policyConfirmed; }
+
+    /** A Writer owns a send. Its potential encodings are decodable while advertised stays truthful. */
+    public EncodingCapabilities withRuntimeSendStarted(List<Integer> possible) {
+        Set<Integer> eligible = new LinkedHashSet<>(transitionAllowed);
+        eligible.addAll(possible);
+        return new EncodingCapabilities(configuredMode, effectiveMode, pendingTargetMode, appleServer,
+                basePixelFormat, clientSupported, initialAdvertised, advertised, historicallyAdvertised,
+                eligible, observed, verified, failed, verificationLevels, fallbackCount, fallbackReason,
+                policyConfirmed);
+    }
+
+    /** The last complete declaration is known locally. The server's effective policy is uncertain. */
+    public EncodingCapabilities withUnconfirmedPolicy(List<Integer> lastFlushed) {
+        return new EncodingCapabilities(configuredMode, effectiveMode, null, appleServer, basePixelFormat,
+                clientSupported, initialAdvertised, lastFlushed, historicallyAdvertised, transitionAllowed,
+                observed, verified, failed, verificationLevels, fallbackCount, fallbackReason, false);
+    }
 
     public VerificationLevel verificationLevel(int encodingId) {
         if (failed.contains(encodingId)) return VerificationLevel.FAILED;
@@ -248,7 +262,7 @@ public final class EncodingCapabilities {
                 configuredMode, effectiveMode, targetMode, appleServer, basePixelFormat,
                 clientSupported, initialAdvertised, advertised, historicallyAdvertised,
                 transitionAllowed, observed, verified, failed, verificationLevels,
-                fallbackCount, fallbackReason);
+                fallbackCount, fallbackReason, policyConfirmed);
     }
 
     /**
@@ -275,7 +289,7 @@ public final class EncodingCapabilities {
                 targetMode == null ? pendingTargetMode : targetMode,
                 appleServer, basePixelFormat, clientSupported,
                 initialAdvertised, nextAdvertised, nextHistorical, transition,
-                observed, verified, failed, verificationLevels, fallbackCount, fallbackReason);
+                observed, verified, failed, verificationLevels, fallbackCount, fallbackReason, policyConfirmed);
     }
 
     /** Compatibility alias delegating to {@link #withRuntimeSwitchFlushed(EncodingMode, List)}. */
@@ -291,18 +305,14 @@ public final class EncodingCapabilities {
      */
     public EncodingCapabilities withRuntimeSwitchCommitted(int verifiedEncodingId) {
         Set<Integer> nextVerified = new LinkedHashSet<>(verified);
-        Map<Integer, VerificationLevel> nextLevels = new LinkedHashMap<>(verificationLevels);
         if (isPixelEncoding(verifiedEncodingId) && !failed.contains(verifiedEncodingId)) {
             nextVerified.add(verifiedEncodingId);
-            if (nextLevels.get(verifiedEncodingId) != VerificationLevel.DEVICE_VERIFIED) {
-                nextLevels.put(verifiedEncodingId, VerificationLevel.SESSION_OBSERVED);
-            }
         }
         EncodingMode nextEffective = pendingTargetMode != null ? pendingTargetMode : effectiveMode;
         return new EncodingCapabilities(
                 configuredMode, nextEffective, null, appleServer, basePixelFormat, clientSupported,
                 initialAdvertised, advertised, historicallyAdvertised, Collections.emptySet(),
-                observed, nextVerified, failed, nextLevels, fallbackCount, fallbackReason);
+                observed, nextVerified, failed, verificationLevels, fallbackCount, fallbackReason, policyConfirmed);
     }
 
     /**
@@ -319,7 +329,7 @@ public final class EncodingCapabilities {
                 null,
                 appleServer, basePixelFormat, clientSupported,
                 initialAdvertised, restored, historicallyAdvertised, Collections.emptySet(),
-                observed, verified, failed, verificationLevels, fallbackCount, fallbackReason);
+                observed, verified, failed, verificationLevels, fallbackCount, fallbackReason, policyConfirmed);
     }
 
     public EncodingCapabilities withVerificationLevel(int encodingId, VerificationLevel level) {
@@ -332,27 +342,17 @@ public final class EncodingCapabilities {
                 configuredMode, effectiveMode, pendingTargetMode, appleServer, basePixelFormat,
                 clientSupported, initialAdvertised, advertised, historicallyAdvertised,
                 transitionAllowed, observed, verified, nextFailed, nextLevels,
-                fallbackCount, fallbackReason);
+                fallbackCount, fallbackReason, policyConfirmed);
     }
 
     public EncodingCapabilities withObserved(int encodingId) {
-        if (observed.contains(encodingId)
-                && verificationLevel(encodingId) != VerificationLevel.UNKNOWN
-                && verificationLevel(encodingId) != VerificationLevel.IMPLEMENTED
-                && verificationLevel(encodingId) != VerificationLevel.AUTOMATION_VERIFIED) {
-            return this;
-        }
+        if (observed.contains(encodingId)) return this;
         Set<Integer> next = new LinkedHashSet<>(observed);
         next.add(encodingId);
-        Map<Integer, VerificationLevel> nextLevels = new LinkedHashMap<>(verificationLevels);
-        if (isPixelEncoding(encodingId) && !failed.contains(encodingId)
-                && nextLevels.get(encodingId) != VerificationLevel.DEVICE_VERIFIED) {
-            nextLevels.put(encodingId, VerificationLevel.SESSION_OBSERVED);
-        }
         return new EncodingCapabilities(configuredMode, effectiveMode, pendingTargetMode,
                 appleServer, basePixelFormat, clientSupported, initialAdvertised, advertised,
-                historicallyAdvertised, transitionAllowed, next, verified, failed, nextLevels,
-                fallbackCount, fallbackReason);
+                historicallyAdvertised, transitionAllowed, next, verified, failed, verificationLevels,
+                fallbackCount, fallbackReason, policyConfirmed);
     }
 
     public EncodingCapabilities withSessionFallback(EncodingMode userConfiguredMode,
@@ -373,7 +373,7 @@ public final class EncodingCapabilities {
                 pendingTargetMode,
                 appleServer, basePixelFormat, clientSupported,
                 initialAdvertised, advertised, historicallyAdvertised, transitionAllowed,
-                observed, verified, mergedFailed, verificationLevels, count, reason);
+                observed, verified, mergedFailed, verificationLevels, count, reason, policyConfirmed);
     }
 
     public List<String> observedNames() {
@@ -386,6 +386,10 @@ public final class EncodingCapabilities {
         return id == ENCODING_RAW || id == ENCODING_COPY_RECT || id == ENCODING_ZLIB
                 || id == ENCODING_ZRLE || id == 1000 || id == 1001
                 || id == ENCODING_ARD_THOUSANDS || id == ENCODING_ARD_MVS;
+    }
+
+    public static boolean isCompatibilityBaseline(int id) {
+        return id == ENCODING_RAW || id == ENCODING_COPY_RECT || id == ENCODING_ZLIB;
     }
 
     public static String encodingName(int id) {

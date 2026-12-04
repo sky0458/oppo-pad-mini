@@ -93,25 +93,27 @@ final class TrafficActionCoordinator {
     }
 
     /**
-     * Validates identity match across all dimensions. {@link OperationType#DISPLAY_SCOPE_SWITCH}
-     * allows {@code frameGeneration >= token.frameGeneration()} because {@code SetDisplay}
-     * intentionally triggers a server resize/generation advance; all other operation types require
-     * exact {@code frameGeneration} equality (FR-05, RT-29).
+     * Validates the relevant dimensions for each operation. SetDisplay may advance remote geometry.
+     * Apple Push is scoped to the transport. Encoding verifies pixels from the same remote layout.
+     * Other operations include the local output binding.
      */
     synchronized boolean matchesCurrent(TaskToken token,
                                         long sessionId,
                                         long transportEpoch,
                                         long frameGeneration,
                                         long outputGeneration) {
-        if (token == null || activeToken == null) return false;
-        if (!token.equals(activeToken) || token.encodingSwitchGeneration() != encodingSwitchGeneration) {
-            return false;
-        }
-        OperationIdentity id = token.toOperationIdentity();
-        if (token.operationType() == OperationType.DISPLAY_SCOPE_SWITCH) {
-            return id.matchesAllowingGenerationAdvance(sessionId, transportEpoch, frameGeneration, outputGeneration);
-        }
-        return id.matchesFull(sessionId, transportEpoch, frameGeneration, outputGeneration);
+        if (!owns(token, sessionId, transportEpoch)) return false;
+        return switch (token.operationType()) {
+            case ENCODING_SWITCH -> token.frameGeneration() == frameGeneration;
+            case APPLE_PUSH_CHANGE -> true;
+            case DISPLAY_SCOPE_SWITCH -> frameGeneration >= token.frameGeneration();
+            default -> token.toOperationIdentity().matchesFull(sessionId, transportEpoch, frameGeneration, outputGeneration);
+        };
+    }
+
+    synchronized boolean owns(TaskToken token, long sessionId, long transportEpoch) {
+        return token != null && token.equals(activeToken) && token.sessionId() == sessionId
+                && token.transportEpoch() == transportEpoch;
     }
 
     synchronized TaskToken activeToken() {

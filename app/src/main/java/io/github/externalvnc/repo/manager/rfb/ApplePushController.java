@@ -154,30 +154,34 @@ public final class ApplePushController {
      * Writes the exact 16-byte Apple {@code AutoFBUpdate (0x09)} wire message matching the
      * wire-confirmed {@code sentMode} (used by ordinary full refreshes / APPLE_REARM).
      */
-    public synchronized void writeSubscription(DataOutputStream output, int fbWidth, int fbHeight)
-            throws IOException {
-        if (!appleServer) return;
-        writePacket(output, fbWidth, fbHeight, sentMode, sentIntervalMs,
-                sentRegionRestricted, sentRegionX, sentRegionY, sentRegionWidth, sentRegionHeight);
+    public void writeSubscription(DataOutputStream output, int fbWidth, int fbHeight) throws IOException {
+        Subscription subscription;
+        synchronized (this) {
+            if (!appleServer) return;
+            subscription = new Subscription(sentMode, sentIntervalMs, sentRegionRestricted, sentRegionX,
+                    sentRegionY, sentRegionWidth, sentRegionHeight);
+        }
+        subscription.write(output, fbWidth, fbHeight);
     }
 
-    /**
-     * Called on the Writer thread inside {@code writeLock} for a specific queued transition token.
-     * Validates that {@code token} is still the active {@link VerificationPhase#WAITING_SEND} or
-     * {@link VerificationPhase#ROLLING_BACK} transition before emitting the 16-byte {@code 0x09}
-     * packet so cancelled/superseded tasks NEVER touch the wire (RT-17, RT-19).
-     */
-    public synchronized boolean writeForToken(long token, DataOutputStream output,
-                                              int fbWidth, int fbHeight) throws IOException {
-        if (!appleServer || token <= 0L || token != activeTransitionToken) return false;
-        if (phase != VerificationPhase.WAITING_SEND && phase != VerificationPhase.ROLLING_BACK) {
-            return false;
+    /** Snapshot the owned command under the state lock. The Writer does I/O after releasing it. */
+    public boolean writeForToken(long token, DataOutputStream output, int fbWidth, int fbHeight) throws IOException {
+        Subscription subscription;
+        synchronized (this) {
+            if (!appleServer || token <= 0L || token != activeTransitionToken) return false;
+            if (phase != VerificationPhase.WAITING_SEND && phase != VerificationPhase.ROLLING_BACK) return false;
+            wireWriteStartedToken = token;
+            subscription = new Subscription(pendingMode, pendingIntervalMs, pendingRegionRestricted,
+                    pendingRegionX, pendingRegionY, pendingRegionWidth, pendingRegionHeight);
         }
-        wireWriteStartedToken = token;
-        writePacket(output, fbWidth, fbHeight, pendingMode, pendingIntervalMs,
-                pendingRegionRestricted, pendingRegionX, pendingRegionY,
-                pendingRegionWidth, pendingRegionHeight);
+        subscription.write(output, fbWidth, fbHeight);
         return true;
+    }
+
+    private record Subscription(PushMode mode, int interval, boolean region, int x, int y, int width, int height) {
+        void write(DataOutputStream output, int fbWidth, int fbHeight) throws IOException {
+            writePacket(output, fbWidth, fbHeight, mode, interval, region, x, y, width, height);
+        }
     }
 
     private static void writePacket(DataOutputStream output, int fbWidth, int fbHeight,
@@ -416,7 +420,11 @@ public final class ApplePushController {
                                                            long nowNs) {
         if (phase == VerificationPhase.WAITING_SEND) {
             if (requestedAtNs > 0L && nowNs - requestedAtNs >= DEFAULT_SEND_TIMEOUT_NS) {
-                onEnqueueFailed(activeTransitionToken, "send_timeout");
+                if (wireWriteStartedToken == activeTransitionToken) {
+                    stageRollbackLocked(VerificationPhase.FAILED, "claimed_send_timeout", nowNs);
+                } else {
+                    onEnqueueFailed(activeTransitionToken, "send_timeout");
+                }
                 return VerifyOutcome.ROLLED_BACK;
             }
             return VerifyOutcome.PENDING;
@@ -500,15 +508,14 @@ public final class ApplePushController {
     }
 
     public synchronized boolean rollbackToDefault(String reason, long nowNs) {
-        if (!appleServer) return false;
+        if (!appleServer || phase == VerificationPhase.ROLLING_BACK) return false;
         boolean wireAlreadyWritten = wireWriteStartedToken == activeTransitionToken
                 && (pendingMode != PushMode.DEFAULT_PUSH || pendingRegionRestricted);
         boolean needsWireRestore = sentMode != PushMode.DEFAULT_PUSH
                 || sentRegionRestricted
                 || wireAlreadyWritten;
         boolean hadPending = phase == VerificationPhase.WAITING_SEND
-                || phase == VerificationPhase.WAITING_VERIFY
-                || phase == VerificationPhase.ROLLING_BACK;
+                || phase == VerificationPhase.WAITING_VERIFY;
         if (!needsWireRestore && !hadPending) return false;
 
         if (!needsWireRestore) {

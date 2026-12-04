@@ -148,17 +148,26 @@ public class LongSessionSoakAndMultiResTest {
                 now += 16 * SEC;
                 assertEquals(EncodingSwitchCoordinator.TimeoutOutcome.FAILED_BEFORE_WIRE, coord.checkTimeout(now));
             } else {
-                // Flushed switch preempted mid-verify -> cancelDetailed confirms wireWasSent and terminates cleanly
+                // The prior encoding is useful evidence while the rollback remains unconfirmed.
                 assertNotNull(coord.takeReadyForBoundaryFlush(now));
                 assertTrue(coord.beginSending(plan.switchGeneration(), now));
                 assertTrue(coord.markFlushed(plan.switchGeneration(), now + SEC));
                 EncodingSwitchCoordinator.CancelResult cr = coord.cancelDetailed(
                         "PREEMPTED", io.github.externalvnc.common.EncodingSwitchEvent.Reason.CANCELLED_PREEMPT);
                 assertTrue(cr.wireWasSent());
+                assertNotNull(coord.takeRollbackForBoundaryFlush(now + 2 * SEC));
+                assertTrue(coord.beginRollbackSend(plan.switchGeneration(), now + 2 * SEC));
+                assertTrue(coord.markRollbackFlushed(plan.switchGeneration(), now + 2 * SEC));
+                coord.onDecodedRectangle(EncodingId.ZLIB, true);
+                assertTrue(coord.snapshot().rollbackObserved());
+                assertEquals(EncodingSwitchCoordinator.TimeoutOutcome.ROLLBACK_TIMED_OUT,
+                        coord.checkTimeout(now + 13 * SEC));
+                assertEquals(EncodingSwitchCoordinator.State.ROLLBACK_UNCONFIRMED, coord.snapshot().state());
             }
             assertFalse("Cycle " + cycle + " must terminate cleanly with zero hung switch", coord.isInFlight());
             assertTrue("Historical encoding set must stay strictly bounded <= 16",
                     caps.historicallyAdvertised().size() <= EncodingCapabilities.MAX_HISTORICAL_ENCODINGS);
+            if (mode == 3) coord = new EncodingSwitchCoordinator();
         }
 
         // 4) 100 reconnect cycles across 2 logical sessions: bounded epoch ring & zero cross-session leak
