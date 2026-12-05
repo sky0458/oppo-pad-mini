@@ -522,7 +522,14 @@ public class FaultInjectionCombinationTest {
         h.conn = new StubConn() {
             @Override public List<RemoteDisplay> getRemoteDisplays() { return screens; }
             @Override public boolean supportsDisplaySwitch() { return true; }
-            @Override public boolean selectAppleDisplay(Long id) { wireSelections.add(id); return true; }
+            @Override public boolean submitDisplaySwitch(io.github.externalvnc.common.DisplaySwitchCommand command) {
+                var identity = command.identity();
+                long now = command.wire().sinceNs();
+                if (!command.claim(identity.session(), identity.frame().frameGeneration(),
+                        identity.output().outputGeneration(), now)) return false;
+                wireSelections.add(command.displayId());
+                return command.flushed(now);
+            }
         };
         h.connectAndSeed(96, 64, true);
         h.events.onRemoteDisplaysChanged(screens, true);

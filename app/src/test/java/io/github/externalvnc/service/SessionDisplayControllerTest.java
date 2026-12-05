@@ -8,7 +8,9 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DisplaySelection;
 import io.github.externalvnc.common.DisplaySelection.Crop;
 import io.github.externalvnc.common.DisplaySelection.Target;
+import io.github.externalvnc.common.DisplaySwitchCommand;
 import io.github.externalvnc.common.InputResult;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.domain.RemoteSession;
@@ -28,10 +30,10 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
     private final List<Long> durations = new ArrayList<>();
     private final SessionDisplayController controller;
     private boolean connected = true, synced = true, push, automatic;
-    private long generation = 1;
+    private long generation = 1, nowNs;
     private Crop viewport;
     private DisplaySelection displayed;
-    private int failures;
+    private int failures, recoveries;
     private int manualPreparations;
 
     public SessionDisplayControllerTest() {
@@ -43,7 +45,7 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
             timers.add(work);
             durations.add(delay);
             return () -> { };
-        });
+        }, () -> nowNs);
         controller.newSession();
         controller.newTransport();
     }
@@ -131,14 +133,90 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         timers.get(2).run();
         assertEquals(1, failures);
         assertTrue(displayed.unconfirmed());
-        assertFalse(controller.pending());
+        assertTrue(controller.pending());
+        assertNull(displayed.pending());
 
         automatic = true;
+        assertFalse(controller.request(SECOND, true));
+        generation = 3;
+        controller.observe(generation, 3L);
+        controller.baselineApplied(generation);
+        assertEquals(THIRD, displayed.selected());
+        assertFalse(controller.pending());
         assertTrue(controller.request(SECOND, true));
         controller.layouts(List.of(ONE, THREE), true);
         assertEquals(2, failures);
-        assertFalse(controller.pending());
+        assertTrue(controller.pending());
         assertEquals(2, manualPreparations);
+    }
+
+    @Test public void expiredOrReboundQueueCannotWriteAndLeavesPreviousSelectionUsable() {
+        server.apple = true;
+        server.delayWrite = true;
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(controller.request(FIRST, false));
+        assertEquals(List.of(2_000L), durations);
+        DisplaySwitchCommand expired = server.command;
+        timers.get(0).run();
+        assertFalse(server.claim(expired));
+        assertFalse(controller.pending());
+        assertFalse(displayed.unconfirmed());
+
+        assertTrue(controller.request(SECOND, false));
+        DisplaySwitchCommand rebound = server.command;
+        controller.outputChanged();
+        assertFalse(server.claim(rebound));
+        assertFalse(controller.pending());
+        assertTrue(server.writes.isEmpty());
+    }
+
+    @Test public void claimedWriteFinishesAcrossOutputChangeAndDuplicateLayoutsDoNotExtendDeadline() {
+        server.apple = true;
+        server.delayWrite = true;
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(controller.request(SECOND, false));
+        assertTrue(server.claim(server.command));
+        controller.outputChanged();
+        assertTrue(controller.pending());
+        nowNs = 2_000_000_000L;
+        timers.get(0).run();
+        assertEquals(3_000L, (long) durations.get(1));
+        assertTrue(server.command.flushed(nowNs));
+        nowNs = 5_000_000_000L;
+        timers.get(1).run();
+        assertEquals(5_000L, (long) durations.get(2));
+        controller.observe(++generation, 2L);
+        controller.observe(generation, 2L);
+        controller.observe(++generation, 2L);
+        assertEquals(List.of(2_000L, 3_000L, 5_000L, 60_000L), durations);
+        timers.get(3).run();
+        assertTrue(displayed.unconfirmed());
+        timers.get(4).run();
+        assertEquals(1, recoveries);
+        controller.baselineApplied(generation);
+        assertEquals(SECOND, displayed.selected());
+        assertFalse(controller.pending());
+    }
+
+    @Test public void uncertainSendRetainsInputFenceUntilActualPixelsArrive() {
+        server.apple = true;
+        server.delayWrite = true;
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(controller.request(SECOND, false));
+        assertTrue(server.claim(server.command));
+        timers.get(0).run();
+        assertTrue(server.command.sendUncertain());
+        timers.get(1).run();
+        assertTrue(controller.pending());
+        assertFalse(controller.crop(new Crop(0, 0, 10, 10)));
+        controller.observe(generation, 1L);
+        controller.baselineApplied(generation);
+        assertTrue(controller.pending());
+
+        controller.observe(++generation, 1L);
+        controller.baselineApplied(generation);
+        assertEquals(FIRST, displayed.selected());
+        assertFalse(controller.pending());
     }
 
     @Test public void respectsReadinessAndRevalidatesCropWhenFramebufferChanges() {
@@ -207,15 +285,20 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
     @Override public boolean serverPush() { return push; }
     @Override public boolean automaticAllowed() { return automatic; }
     @Override public long generation() { return generation; }
+    @Override public OperationIdentity identity(long token) {
+        return OperationIdentity.of(1, 1, generation, 0, 1, token, OperationIdentity.OperationType.DISPLAY_SCOPE_SWITCH);
+    }
     @Override public void prepareManualSelection() { manualPreparations++; }
     @Override public void selectionStarted(Long id, boolean fromAutomation) { }
     @Override public void viewport(Crop crop) { viewport = crop; }
     @Override public void publish(DisplaySelection selection) { displayed = selection; }
-    @Override public void unconfirmed() { failures++; }
+    @Override public void unconfirmed(boolean mayHaveChanged) { failures++; }
+    @Override public void recoverUnconfirmed() { recoveries++; }
 
     private static final class Desktop implements RemoteConnection {
         final List<Long> writes = new ArrayList<>();
-        boolean apple, acceptSelection = true;
+        boolean apple, acceptSelection = true, delayWrite;
+        DisplaySwitchCommand command;
         int width = 800;
         RemoteResolution resize = RemoteResolution.unavailable();
 
@@ -231,9 +314,18 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         @Override public boolean supportsRemoteResize() { return false; }
         @Override public RemoteResolution resolution() { return resize; }
         @Override public boolean selectAppleDisplay(Long id) {
-            if (!acceptSelection) return false;
             writes.add(id);
             return true;
+        }
+        @Override public boolean submitDisplaySwitch(DisplaySwitchCommand next) {
+            if (!acceptSelection) return false;
+            command = next;
+            return delayWrite || (claim(next) && next.flushed(next.wire().sinceNs()));
+        }
+        private boolean claim(DisplaySwitchCommand next) {
+            var identity = next.identity();
+            return next.claim(identity.session(), identity.frame().frameGeneration(), identity.output().outputGeneration(),
+                    next.wire().sinceNs()) && selectAppleDisplay(next.displayId());
         }
         @Override public boolean requestDesktopResize(int w, int h) { return false; }
         @Override public boolean requestFullRefresh() { return false; }

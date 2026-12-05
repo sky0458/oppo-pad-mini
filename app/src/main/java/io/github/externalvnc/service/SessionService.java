@@ -49,6 +49,7 @@ import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.TrafficExperiment;
+import io.github.externalvnc.common.TransportCloseReason;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
@@ -143,6 +144,7 @@ public final class SessionService {
     private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
     private final TrafficEstimator trafficEstimator = new TrafficEstimator();
     private final DisplayScopeController displayScope = new DisplayScopeController();
+    private final SessionPointerInput pointerInput;
     private final SessionDisplayController displays;
     private final FrameSyncCoordinator frameSync = new FrameSyncCoordinator();
     private final SessionTrafficOrchestrator trafficOrchestrator;
@@ -221,7 +223,8 @@ public final class SessionService {
         this.logFailure = logFailure;
         this.clock = clock;
         this.delays = delays;
-        displays = new SessionDisplayController(session, new DisplayActions(), delays);
+        displays = new SessionDisplayController(session, new DisplayActions(), delays, clock);
+        pointerInput = new SessionPointerInput(session, displayScope, this::acceptsInput, () -> current.cursor.position());
         statusPulse = new SessionPulse(1000, delays, this::active, this::tick);
         recoveryPulse = new SessionPulse(TimeUnit.NANOSECONDS.toMillis(healthMonitor.config().checkIntervalNs()),
                 backgroundDelays, this::active, this::evaluateFrameHealthBackground);
@@ -294,7 +297,7 @@ public final class SessionService {
                 diagnostic(LogLevel.WARN, "FRAME_RECOVERY", "Escalating to L4 transport reconnect reason=" + reason);
                 activeEvents.error = new BusinessException(Code.TRANSPORT_STALLED);
                 resetOutput(FrameSyncState.WAITING_SEED);
-                session.end(false);
+                session.end(false, TransportCloseReason.WATCHDOG);
                 notifyTransport(false);
             });
             return true;
@@ -518,7 +521,7 @@ public final class SessionService {
         } else if (state == State.CONNECTED) {
             current.manualReconnect = true;
             resetOutput(FrameSyncState.WAITING_SEED);
-            session.end(true);
+            session.end(true, TransportCloseReason.MANUAL_RECONNECT);
             notifyTransport(false);
         } else {
             try {
@@ -553,15 +556,15 @@ public final class SessionService {
     }
 
     private void fail(BusinessException error, DiagnosticContext context) {
-        endSession(false);
+        endSession(false, TransportCloseReason.UNKNOWN);
         failure = error;
         logFailure.accept(context, error);
         publish(State.FAILED);
     }
 
-    private void endSession(boolean graceful) {
+    private void endSession(boolean graceful, TransportCloseReason reason) {
         retireTransport();
-        session.end(graceful);
+        session.end(graceful, reason);
         clearRecovery();
         health = ConnectionHealth.DISCONNECTED;
         resetOutput(FrameSyncState.WAITING_SEED);
@@ -650,7 +653,7 @@ public final class SessionService {
         boolean paused = TrafficActionCoordinator.shouldPauseAutoTraffic(
                 state == State.CONNECTED && activeEvents != null,
                 activeEvents != null && activeEvents.manualReconnect,
-                outputState.switching(), frameSync.sync(), recoveryStatus);
+                outputState.switching() || displays.pending(), frameSync.sync(), recoveryStatus);
         return trafficOrchestrator.status(paused);
     }
 
@@ -742,7 +745,10 @@ public final class SessionService {
 
     public void defaultNetworkChanged() {
         // Default Android network changes also occur while a VPN socket remains healthy.
-        if (state == State.CONNECTED) resetQuality(true);
+        if (state == State.CONNECTED) {
+            diagnostic(LogLevel.INFO, "CONNECT", "event=DEFAULT_NETWORK_CHANGED");
+            resetQuality(true);
+        }
     }
 
     private void preemptAutoTraffic(PreemptionCause cause, String detail) {
@@ -753,7 +759,8 @@ public final class SessionService {
         Events activeEvents = current;
         if (activeEvents == null) return;
         trafficOrchestrator.evaluateWindow(now, id, activeEvents.epoch, activeEvents.generation,
-                outputState.revision(), state == State.CONNECTED, activeEvents.manualReconnect, outputState.switching(),
+                outputState.revision(), state == State.CONNECTED, activeEvents.manualReconnect,
+                outputState.switching() || displays.pending(),
                 frameSync.sync(), recoveryStatus, activeEvents.metrics, activeEvents.pipeline,
                 activeEvents.progress, trafficEstimator, displayScope, encoding.capabilities(),
                 currentRuntimeEncodingMode(), requestFps,
@@ -802,10 +809,12 @@ public final class SessionService {
         return hasSessionSettings() ? diagnosticContext() : DiagnosticContext.APP;
     }
 
-    public void disconnect() {
+    public void disconnect() { disconnectWithReason(TransportCloseReason.USER_DISCONNECT); }
+
+    public void disconnectWithReason(TransportCloseReason reason) {
         if (!hasSessionSettings()) return;
         session.focus(false);
-        endSession(true);
+        endSession(true, reason);
         fallbackRetryAvailable = false;
         profileSnapshot = null;
         publish(State.DISCONNECTED);
@@ -969,6 +978,7 @@ public final class SessionService {
     }
 
     private void outputBindingChanged(long now) {
+        displays.outputChanged();
         updateOutputProgress(current, now, true);
         snapshotCoordinator.cancel();
         recoveryController.onOutputGenerationChanged(outputState.revision(), now);
@@ -997,45 +1007,12 @@ public final class SessionService {
 
     public void releaseInput() { session.releaseInput(); }
     public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
-    public void move(int x, int y) {
-        if (acceptsInput()) {
-            displayScope.recordInteractionCoordinate(x, y);
-            session.move(x, y);
-        }
-    }
+    public void move(int x, int y) { pointerInput.move(x, y); }
     public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
-    public void setButtons(int mask) {
-        if (acceptsInput()) {
-            recordCurrentCursorInteraction();
-            session.buttons(mask);
-        }
-    }
-    public void click(int button) {
-        if (acceptsInput()) {
-            recordCurrentCursorInteraction();
-            session.click(button);
-        }
-    }
-    public void scrollSteps(boolean up, int steps) {
-        if (acceptsInput()) {
-            recordCurrentCursorInteraction();
-            session.scroll(up, steps);
-        }
-    }
-
-    public void touchpadScroll(boolean up, int steps) {
-        if (acceptsInput()) {
-            recordCurrentCursorInteraction();
-            session.scrollTouchpad(up, steps);
-        }
-    }
-    private void recordCurrentCursorInteraction() {
-        Events activeEvents = current;
-        if (activeEvents != null) {
-            var position = activeEvents.cursor.position();
-            displayScope.recordInteractionCoordinate(position.x(), position.y());
-        }
-    }
+    public void setButtons(int mask) { pointerInput.buttons(mask); }
+    public void click(int button) { pointerInput.click(button); }
+    public void scrollSteps(boolean up, int steps) { pointerInput.scroll(up, steps); }
+    public void touchpadScroll(boolean up, int steps) { pointerInput.scrollTouchpad(up, steps); }
     public int getFramebufferWidth() { return session.frameWidth(); }
     public int getFramebufferHeight() { return session.frameHeight(); }
     public int getInteractionWidth() { return session.interactionWidth(); }
@@ -1094,6 +1071,10 @@ public final class SessionService {
 
         @Override public boolean serverPush() { return serverPush; }
         @Override public long generation() { return current.generation; }
+        @Override public OperationIdentity identity(long token) {
+            return OperationIdentity.of(id, current.epoch, current.generation, frameSync.appliedSequence(),
+                    outputState.revision(), token, OperationIdentity.OperationType.DISPLAY_SCOPE_SWITCH);
+        }
         @Override public boolean automaticAllowed() {
             return trafficOrchestrator.experimentAvailable(TrafficExperiment.AUTOMATIC_DISPLAY);
         }
@@ -1120,8 +1101,17 @@ public final class SessionService {
             if (output != null) output.observer.onDisplaySelectionChanged(selection);
         }
 
-        @Override public void unconfirmed() {
-            diagnostic(LogLevel.WARN, "DISPLAY_SCOPE", "action=DISPLAY_SWITCH_UNCONFIRMED");
+        @Override public void unconfirmed(boolean mayHaveChanged) {
+            diagnostic(LogLevel.WARN, "DISPLAY_SCOPE", "action="
+                    + (mayHaveChanged ? "DISPLAY_SWITCH_UNCONFIRMED" : "DISPLAY_SWITCH_CANCELLED_BEFORE_SEND"));
+            if (!mayHaveChanged && current != null) current.presentation.request(true);
+        }
+
+        @Override public void recoverUnconfirmed() {
+            if (liveConnection() && autoReconnect) {
+                current.error = new BusinessException(Code.TRANSPORT_STALLED);
+                session.end(false, TransportCloseReason.WATCHDOG);
+            }
         }
     }
 

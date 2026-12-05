@@ -33,6 +33,7 @@ public interface RemoteConnection extends AutoCloseable {
     boolean supportsDisplaySwitch();
     boolean supportsRemoteResize();
     boolean selectAppleDisplay(Long id);
+    default boolean submitDisplaySwitch(io.github.externalvnc.common.DisplaySwitchCommand command) { return false; }
     boolean requestDesktopResize(int width, int height);
     default RemoteResolution resolution() { return RemoteResolution.unavailable(); }
     default ResolutionEvidence resolutionEvidence() { return ResolutionEvidence.disconnected(); }
@@ -94,5 +95,9 @@ public interface RemoteConnection extends AutoCloseable {
     }
     void releaseInput();
     void closeAfterInput();
+    default void closeWithReason(io.github.externalvnc.common.TransportCloseReason reason, boolean graceful) {
+        if (graceful) closeAfterInput();
+        else close();
+    }
     @Override void close();
 }

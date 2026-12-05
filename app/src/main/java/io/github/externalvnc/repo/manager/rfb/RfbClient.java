@@ -5,6 +5,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.DisplaySwitchCommand;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingSwitchEvent;
@@ -28,6 +29,7 @@ import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
 import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
 import io.github.externalvnc.common.TrafficExperiment;
+import io.github.externalvnc.common.TransportCloseReason;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.repo.RemoteConnection;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
@@ -112,6 +114,7 @@ public final class RfbClient implements RemoteConnection {
     private volatile ScheduledFuture<?> closeDeadline;
     private volatile BusinessException requestedFailure;
     private volatile BusinessException failure;
+    private volatile TransportCloseReason closeRequested = TransportCloseReason.UNKNOWN;
     private volatile DataOutputStream output;
     private volatile int width, height, cursorX, cursorY;
     private volatile FrameSize frameSize;
@@ -122,6 +125,7 @@ public final class RfbClient implements RemoteConnection {
     private volatile EncodingMode encodingMode = EncodingMode.AUTO;
     private final RfbResolution resolutions;
     private final RfbResizeRequests resizeRequests;
+    private final RfbDisplayRequests displayRequests;
     private volatile boolean appleServer;
     private volatile boolean appleDisplayInfo2Seen;
     private volatile boolean appleDisplayList;
@@ -182,6 +186,9 @@ public final class RfbClient implements RemoteConnection {
         metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
         FramePipelineProgress providedPipeline = listener.pipelineProgress();
         pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
+        displayRequests = new RfbDisplayRequests(sessionIdentity, pipeline, framebuffer::generation, writeLock,
+                () -> output, this::displayAllowed, task -> enqueueOutbound(task, false), timers,
+                error -> finish(error, TransportCloseReason.WATCHDOG), requests);
         presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
                 () -> ready.get() && !closing);
         progress = new SocketProgress(metrics, System::nanoTime);
@@ -210,7 +217,7 @@ public final class RfbClient implements RemoteConnection {
                 if (closed.get()) return;
                 authDeadline = timers.schedule(() -> {
                     if (!ready.get()) finish(new BusinessException(Code.CONNECTION_FAILED,
-                            new java.net.SocketTimeoutException("Authentication deadline")));
+                            new java.net.SocketTimeoutException("Authentication deadline")), TransportCloseReason.AUTHENTICATION);
                 }, 15, TimeUnit.SECONDS);
             }
             negotiate(in);
@@ -292,9 +299,9 @@ public final class RfbClient implements RemoteConnection {
                 queueEncodingAtBoundary();
             }
         } catch (BusinessException error) {
-            finish(error);
+            finish(error, TransportCloseDiagnostics.protocolFailure(error));
         } catch (IOException error) {
-            finish(new BusinessException(Code.CONNECTION_FAILED, error));
+            finish(new BusinessException(Code.CONNECTION_FAILED, error), TransportCloseReason.READER_IO);
         } catch (Exception error) {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
@@ -706,7 +713,7 @@ public final class RfbClient implements RemoteConnection {
         }
         if (next.health() == ConnectionHealth.STALLED) {
             setRefreshState(FrameRefreshState.STALLED);
-            finish(new BusinessException(Code.TRANSPORT_STALLED));
+            finish(new BusinessException(Code.TRANSPORT_STALLED), TransportCloseReason.WATCHDOG);
         }
     }
 
@@ -718,7 +725,7 @@ public final class RfbClient implements RemoteConnection {
         applyApplePushReceipt(applePush.checkDeadline(now), null);
         switch (requests.checkAppleFallback(now)) {
             case REQUEST_FULL -> requests.offer(RefreshReason.SUBSCRIPTION_REBIND, framebuffer.generation());
-            case EXPIRED -> finish(new BusinessException(Code.TRANSPORT_STALLED));
+            case EXPIRED -> finish(new BusinessException(Code.TRANSPORT_STALLED), TransportCloseReason.WATCHDOG);
             default -> { }
         }
     }
@@ -778,23 +785,16 @@ public final class RfbClient implements RemoteConnection {
 
     /** Apple Screen Sharing's SetDisplay message; null requests all displays combined. */
     @Override public boolean selectAppleDisplay(Long id) {
-        if (!appleDisplayList || !applePush.allowsPrivateControl() || !knownAppleDisplay(id)) return false;
-        return enqueueOutbound(() -> sendAppleDisplaySelection(id));
+        return displayRequests.submitDirect(id);
     }
 
-    private boolean knownAppleDisplay(Long id) {
-        return id == null || remoteDisplays.stream().anyMatch(display -> display.id == id);
+    @Override public boolean submitDisplaySwitch(DisplaySwitchCommand command) {
+        return displayRequests.submit(command);
     }
 
-    private void sendAppleDisplaySelection(Long id) throws IOException {
-        long previousGeneration = framebuffer.generation();
-        synchronized (writeLock) {
-            if (!applePush.allowsPrivateControl()) return;
-            AppleDisplayProtocol.writeSetDisplay(output, id);
-        }
-        listener.onDiagnostic(LogLevel.DEBUG, "Apple SetDisplay " + (id == null ? "all" : Long.toString(id)));
-        if (previousGeneration == framebuffer.generation())
-            requests.offer(RefreshReason.DISPLAY_SELECTION, previousGeneration);
+    private boolean displayAllowed(Long id) {
+        return ready.get() && !closing && appleDisplayList && applePush.allowsPrivateControl()
+                && (id == null || remoteDisplays.stream().anyMatch(display -> display.id == id));
     }
 
     @Override public boolean requestDesktopResize(int width, int height) {
@@ -1169,8 +1169,6 @@ public final class RfbClient implements RemoteConnection {
         void run() throws IOException;
     }
 
-    private boolean enqueueOutbound(OutboundTask task) { return enqueueOutbound(task, true); }
-
     private boolean enqueueOutbound(OutboundTask task, boolean fatalOnRejection) {
         if (!ready.get() || closing) return false;
         InputResult result = outbound.offer(new Work(Kind.CONTROL, 0, 0, 0, 0, 1,
@@ -1196,7 +1194,7 @@ public final class RfbClient implements RemoteConnection {
                         && lastInteraction <= readBefore) lastInteraction = sentAt;
             }
         } catch (IOException error) {
-            finish(new BusinessException(Code.CONNECTION_FAILED, error));
+            finish(new BusinessException(Code.CONNECTION_FAILED, error), TransportCloseReason.WRITER_IO);
         } catch (RuntimeException error) {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
@@ -1377,8 +1375,16 @@ public final class RfbClient implements RemoteConnection {
 
     @Override public void close() { finish(null); }
 
+    @Override public void closeWithReason(TransportCloseReason reason, boolean graceful) {
+        closeRequested = reason;
+        if (graceful) closeAfterInput();
+        else close();
+    }
+
+    private void finish(BusinessException error) { finish(error, closeRequested); }
+
     // Never hold a writer or input lock while cancelling a blocked socket.
-    private void finish(BusinessException error) {
+    private void finish(BusinessException error, TransportCloseReason reason) {
         synchronized (terminationLock) {
             if (!closed.compareAndSet(false, true)) return;
             failure = requestedFailure == null ? error : requestedFailure;
@@ -1395,6 +1401,7 @@ public final class RfbClient implements RemoteConnection {
         requests.stop();
         outbound.stop();
         writer.shutdownNow();
+        TransportCloseDiagnostics.record(listener, progress, failure, reason, closeRequested);
         if (wireHeld || writingInput)
             listener.onDiagnostic(LogLevel.WARN, "INPUT_QUEUE", "Remote input release could not be confirmed");
     }

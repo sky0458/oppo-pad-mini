@@ -14,6 +14,7 @@ import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.TrafficExperiment;
+import io.github.externalvnc.common.TransportCloseReason;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.repo.RemoteConnection;
 
@@ -45,11 +46,10 @@ public final class RemoteSession {
     }
 
     public void connected() { ready = true; }
-    public void end(boolean graceful) {
-        if (transport != null) {
-            if (graceful) transport.closeAfterInput();
-            else transport.close();
-        }
+    public void end(boolean graceful) { end(graceful, TransportCloseReason.UNKNOWN); }
+
+    public void end(boolean graceful, TransportCloseReason reason) {
+        if (transport != null) transport.closeWithReason(reason, graceful);
         ready = false;
         transport = null;
         synchronizedFrame = false;
@@ -131,7 +131,9 @@ public final class RemoteSession {
         forReady(connection -> connection.resolutionFrameApplied(generation, width, height));
     }
     public boolean canSwitch() { return whenReady(RemoteConnection::supportsDisplaySwitch, false); }
-    public boolean selectDisplay(Long id) { return whenReady(connection -> connection.selectAppleDisplay(id), false); }
+    public boolean submitDisplaySwitch(io.github.externalvnc.common.DisplaySwitchCommand command) {
+        return whenReady(connection -> connection.submitDisplaySwitch(command), false);
+    }
     public List<RemoteDisplay> displays() {
         return whenReady(RemoteConnection::getRemoteDisplays, Collections.emptyList());
     }

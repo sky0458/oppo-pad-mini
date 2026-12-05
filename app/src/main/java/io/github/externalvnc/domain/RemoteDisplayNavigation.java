@@ -18,7 +18,7 @@ public final class RemoteDisplayNavigation {
     private Target preferred, selected = Target.ALL, pending, queued, observed;
     private Crop crop;
     private boolean serverSelection, unconfirmed;
-    private long submittedGeneration, evidenceGeneration, observedGeneration;
+    private long submittedGeneration, evidenceGeneration, observedGeneration, uncertainGeneration;
 
     public DisplaySelection snapshot() {
         return new DisplaySelection(screens, serverSelection, selected, crop, pending, unconfirmed,
@@ -90,6 +90,7 @@ public final class RemoteDisplayNavigation {
     }
 
     public boolean pending() { return pending != null; }
+    public boolean unconfirmed() { return unconfirmed; }
 
     public boolean observed(Target target, long generation) {
         return target.equals(observed) && generation == observedGeneration;
@@ -136,8 +137,18 @@ public final class RemoteDisplayNavigation {
     }
 
     public void fail() {
-        clearPending();
+        uncertainGeneration = submittedGeneration;
+        cancel();
         unconfirmed = true;
+    }
+
+    public void cancel() { clearPending(); }
+
+    public boolean reconcile(long generation) {
+        if (!unconfirmed || observed == null || generation <= uncertainGeneration
+                || generation != observedGeneration || !valid(observed)) return false;
+        select(observed, null, false);
+        return true;
     }
 
     private void clearPending() {

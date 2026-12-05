@@ -3,38 +3,47 @@ package io.github.externalvnc.service;
 import io.github.externalvnc.common.DisplaySelection;
 import io.github.externalvnc.common.DisplaySelection.Crop;
 import io.github.externalvnc.common.DisplaySelection.Target;
+import io.github.externalvnc.common.DisplaySwitchCommand;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.domain.RemoteDisplayNavigation;
 import io.github.externalvnc.domain.RemoteSession;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 /** Serializes remote selection on the owning session's UI dispatcher. */
 final class SessionDisplayController {
+    private static final long BASELINE_TIMEOUT_MS = 60_000;
+
     interface Host {
         boolean connected();
         boolean synchronizedOutput();
         boolean serverPush();
         boolean automaticAllowed();
         long generation();
+        OperationIdentity identity(long token);
         void prepareManualSelection();
         void selectionStarted(Long id, boolean automatic);
         void viewport(Crop crop);
         void publish(DisplaySelection selection);
-        void unconfirmed();
+        void unconfirmed(boolean mayHaveChanged);
+        void recoverUnconfirmed();
     }
 
     private final RemoteDisplayNavigation navigation = new RemoteDisplayNavigation();
     private final RemoteSession session;
     private final Host host;
-    private final SessionService.DelayScheduler delays;
-    private Runnable cancelDeadline;
-    private long deadlineToken;
-    private boolean initialPending, initialize;
+    private final DisplaySwitchDeadline deadline;
+    private final LongSupplier clock;
+    private DisplaySwitchCommand command;
+    private long nextCommand, lastApplied;
+    private boolean initialPending, initialize, waitingForBaseline;
 
-    SessionDisplayController(RemoteSession session, Host host, SessionService.DelayScheduler delays) {
+    SessionDisplayController(RemoteSession session, Host host, SessionService.DelayScheduler delays, LongSupplier clock) {
         this.session = session;
         this.host = host;
-        this.delays = delays;
+        deadline = new DisplaySwitchDeadline(delays, clock);
+        this.clock = clock;
     }
 
     void initialize(boolean enabled) {
@@ -42,12 +51,14 @@ final class SessionDisplayController {
         selectInitial();
     }
     void newSession() { navigation.newSession(); }
-    boolean pending() { return navigation.pending(); }
+    boolean pending() { return navigation.pending() || navigation.unconfirmed(); }
     DisplaySelection snapshot() { return navigation.snapshot(); }
 
     void newTransport() {
-        stopDeadline();
+        if (command != null) command.cancelQueued();
+        retireCommand();
         navigation.newTransport();
+        lastApplied = 0;
         initialPending = true;
     }
 
@@ -64,7 +75,7 @@ final class SessionDisplayController {
 
     boolean request(Target target, boolean automatic) {
         if (!admitted(target)) return false;
-        if (pending()) {
+        if (navigation.pending()) {
             if (!automatic) navigation.queue(target);
             return !automatic;
         }
@@ -77,7 +88,8 @@ final class SessionDisplayController {
     }
 
     private boolean admitted(Target target) {
-        return host.connected() && navigation.valid(target) && !session.resolution().phase().pending();
+        return host.connected() && navigation.valid(target) && !navigation.unconfirmed()
+                && !session.resolution().phase().pending();
     }
 
     private boolean canSwitchOnServer() {
@@ -96,13 +108,14 @@ final class SessionDisplayController {
     private boolean startSwitch(Target target, boolean automatic) {
         if (automatic && !host.automaticAllowed()) return false;
         if (!automatic) host.prepareManualSelection();
-        long generation = host.generation();
+        var next = new DisplaySwitchCommand(host.identity(++nextCommand), target.displayId(), clock.getAsLong());
         session.releaseInput();
-        if (!session.selectDisplay(target.displayId())) return false;
-        navigation.begin(target, generation);
+        if (!session.submitDisplaySwitch(next)) return false;
+        command = next;
+        navigation.begin(target, next.identity().frame().frameGeneration());
         initialPending = false;
-        armDeadline(8_000);
         host.selectionStarted(target.displayId(), automatic);
+        deadline.watch(next, this::failSwitch);
         publish();
         return true;
     }
@@ -110,27 +123,35 @@ final class SessionDisplayController {
     void layouts(List<RemoteDisplay> displays, boolean canSwitch) {
         navigation.layout(displays, canSwitch);
         var selection = snapshot();
-        if (selection.pending() != null && !navigation.valid(selection.pending())) failSwitch();
-        if (!navigation.valid(selection.selected())) select(Target.ALL, null, false);
+        if (selection.pending() != null && !navigation.valid(selection.pending())) abandonTarget();
+        if (!pending() && !navigation.valid(selection.selected())) select(Target.ALL, null, false);
         selectInitial();
         publish();
     }
 
     void observe(long generation, Long active) {
-        if (navigation.observe(new Target(active), generation)) armDeadline(60_000);
+        if (navigation.observe(new Target(active), generation) && mayHaveSent() && !waitingForBaseline) {
+            waitingForBaseline = true;
+            deadline.arm(BASELINE_TIMEOUT_MS, () -> failSwitch(true));
+        }
     }
 
     void baselineApplied(long generation) {
-        if (navigation.confirmedBy(generation)) {
+        lastApplied = generation;
+        if (navigation.confirmedBy(generation) && mayHaveSent()) {
             Target queued = navigation.complete(generation);
-            stopDeadline();
+            retireCommand();
             apply();
             if (queued != null && !queued.equals(snapshot().selected())) request(queued, false);
+        } else if (navigation.reconcile(generation)) {
+            deadline.stop();
+            apply();
         } else {
             selectInitial();
         }
         Crop crop = navigation.crop();
-        if (crop != null && !crop.fits(session.frameWidth(), session.frameHeight())) select(Target.ALL, null, false);
+        if (!pending() && crop != null && !crop.fits(session.frameWidth(), session.frameHeight()))
+            select(Target.ALL, null, false);
     }
 
     private void selectInitial() {
@@ -161,24 +182,40 @@ final class SessionDisplayController {
 
     private void publish() { host.publish(snapshot()); }
 
-    private void failSwitch() {
-        stopDeadline();
-        navigation.fail();
-        host.unconfirmed();
+    void outputChanged() {
+        if (command != null && command.cancelQueued()) failSwitch(false);
+    }
+
+    private void abandonTarget() {
+        command.cancelQueued();
+        failSwitch(mayHaveSent());
+    }
+
+    private boolean mayHaveSent() {
+        if (command == null) return false;
+        return switch (command.wire().phase()) {
+            case SENDING, SENT, SEND_UNCERTAIN -> true;
+            default -> false;
+        };
+    }
+
+    private void failSwitch(boolean mayHaveChanged) {
+        retireCommand();
+        if (mayHaveChanged) {
+            navigation.fail();
+            if (host.synchronizedOutput() && navigation.reconcile(lastApplied)) apply();
+            else deadline.arm(BASELINE_TIMEOUT_MS, host::recoverUnconfirmed);
+        } else {
+            navigation.cancel();
+        }
+        host.unconfirmed(mayHaveChanged);
         publish();
     }
 
-    private void armDeadline(long delayMillis) {
-        stopDeadline();
-        long token = deadlineToken;
-        cancelDeadline = delays.schedule(delayMillis, () -> {
-            if (token == deadlineToken && pending()) failSwitch();
-        });
+    private void retireCommand() {
+        deadline.stop();
+        command = null;
+        waitingForBaseline = false;
     }
 
-    private void stopDeadline() {
-        ++deadlineToken;
-        if (cancelDeadline != null) cancelDeadline.run();
-        cancelDeadline = null;
-    }
 }

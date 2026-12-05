@@ -35,6 +35,7 @@ abstract class SessionTransportEvents implements DesktopEvents {
     boolean manualReconnect;
     BusinessException error;
     private long fallbackSequence;
+    private volatile boolean closeRecorded;
     private final Executor ui;
     private final SessionService.DiagnosticLog log;
     private final LongSupplier clock;
@@ -214,6 +215,14 @@ abstract class SessionTransportEvents implements DesktopEvents {
     }
 
     @Override public void onError(BusinessException problem) { error = problem; }
+    @Override public void onTransportClose(io.github.externalvnc.common.TransportClose close) {
+        closeRecorded = true;
+        log.accept(LogLevel.INFO, "CONNECT", diagnosticContext(), true,
+                "event=TRANSPORT_END result=" + (close.code() == null ? "CLOSED" : close.code())
+                        + " reason=" + close.reason() + " requested=" + close.requested()
+                        + " exception=" + close.exceptionType() + " detail=" + close.detail()
+                        + " rxAgeMs=" + close.rxAgeMs() + " txAgeMs=" + close.txAgeMs());
+    }
     @Override public void onDisconnected() { } // The reader wrapper publishes termination after runBlocking returns.
     @Override public void onDiagnostic(LogLevel level, String message) { onDiagnostic(level, "RFB", message); }
     @Override public void onDiagnostic(LogLevel level, String category, String message) {
@@ -221,6 +230,7 @@ abstract class SessionTransportEvents implements DesktopEvents {
     }
 
     void recordClosed(BusinessException failure) {
+        if (closeRecorded) return;
         log.accept(LogLevel.INFO, "CONNECT", diagnosticContext(), true,
                 "event=TRANSPORT_END result=" + (failure == null ? "CLOSED" : failure.code()));
     }

@@ -455,7 +455,8 @@ public class ConnectionsActivity extends AppCompatActivity {
     }
 
     @Override protected void onDestroy() {
-        if (isFinishing() && pendingAttempt != 0 && sessions.id() == pendingAttempt) sessions.disconnect();
+        if (isFinishing() && pendingAttempt != 0 && sessions.id() == pendingAttempt)
+            sessions.disconnectWithReason(io.github.externalvnc.common.TransportCloseReason.LIFECYCLE);
         dismissConnectionDialog();
         if (profileDialog != null) profileDialog.dismiss();
         super.onDestroy();

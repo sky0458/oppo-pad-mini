@@ -17,6 +17,10 @@ public final class AdaptiveFrameRate {
     public enum Effect { NONE, IMPROVED, UNCHANGED, INSUFFICIENT_EVIDENCE, PROBE_ACCEPTED, PROBE_REVERTED }
     public record Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms,
                          long queueP95Ms, long inputP95Ms, boolean pressured) {
+        boolean severe() {
+            return pressured && (timeP95Ms >= 150 || queueP95Ms >= 180 || inputP95Ms >= 80);
+        }
+
         boolean comparable(Window other) {
             if (workPerUpdate <= 0 || other.workPerUpdate <= 0) return false;
             double ratio = workPerUpdate / (double) other.workPerUpdate;
@@ -38,7 +42,7 @@ public final class AdaptiveFrameRate {
     private final QualitySettings settings;
     private final Reason pressureReason;
     private int pressureWindows, from, expectedFps;
-    private long stableSince, blockedUntil, changedAt;
+    private long stableSince, retryAfter, changedAt;
     private Window before;
 
     public AdaptiveFrameRate(QualitySettings settings, Reason pressureReason) {
@@ -47,15 +51,16 @@ public final class AdaptiveFrameRate {
     }
 
     public Adjustment evaluate(int fps, int externalCap, Window sample, long now) {
-        if (settings.fixedFps() != 0 || now < blockedUntil) return hold(fps, Effect.NONE);
+        if (settings.fixedFps() != 0) return hold(fps, Effect.NONE);
         if (before != null) {
             if (fps == expectedFps) return verify(fps, sample, now);
             before = null; // The traffic budget or the user superseded this change.
         }
         if (sample.pressured()) {
             stableSince = 0;
-            pressureWindows++;
-            if (pressureWindows >= 3 && fps > settings.mode().minimumFps && now - changedAt >= COOL_DOWN_NS) {
+            if (now >= retryAfter) pressureWindows++;
+            if ((pressureWindows >= 3 || sample.severe()) && fps > settings.mode().minimumFps
+                    && now - changedAt >= COOL_DOWN_NS) {
                 return change(fps, step(fps, -1), sample, now, pressureReason);
             }
             return hold(fps, Effect.NONE);
@@ -72,7 +77,7 @@ public final class AdaptiveFrameRate {
             stableSince = 0;
         } else if (stableSince == 0) {
             stableSince = now;
-        } else if (now - stableSince >= STABLE_NS && fps < cap) {
+        } else if (now >= retryAfter && now - stableSince >= STABLE_NS && fps < cap) {
             return change(fps, Math.min(step(fps, 1), cap), sample, now, Reason.RECOVERY_PROBE);
         }
         return hold(fps, Effect.NONE);
@@ -98,7 +103,7 @@ public final class AdaptiveFrameRate {
     private Adjustment finish(int fps, long now, Effect effect, boolean improved) {
         before = null;
         stableSince = 0;
-        if (!improved) blockedUntil = now + RETRY_NS;
+        if (!improved) retryAfter = now + RETRY_NS;
         return hold(fps, effect);
     }
 

@@ -53,6 +53,15 @@ public class AdaptiveFrameRateTest {
         assertFalse(policy.verifying());
     }
 
+    @Test public void severePressureCanReduceOneStepDuringRetryLimitAndNeverOverridesFixedFps() {
+        Window severe = new Window(60, 20, 50, 160, 190, 90, true);
+        var policy = startReduction();
+        assertEquals(Effect.UNCHANGED, evaluate(policy, 20, STRESSED, 16).effect());
+        assertEquals(15, evaluate(policy, 20, severe, 18).fps());
+        assertEquals(15, evaluate(policy, 15, severe, 20).fps());
+        assertEquals(30, evaluate(policy(30), 30, severe, 24).fps());
+    }
+
     @Test public void stableProbeMustIncreaseMeasuredWorkWithoutInputRegression() {
         var accepted = startProbe();
         assertEquals(Effect.PROBE_ACCEPTED, evaluate(accepted, 30,

@@ -32,10 +32,12 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     private int[] image;
     private long binding;
     private Measurement measurement;
+    private final java.util.concurrent.atomic.AtomicInteger recoveryAttempts = new java.util.concurrent.atomic.AtomicInteger();
 
     static final class Measurement {
         private long startedAt = System.nanoTime(), firstApply, lastApply;
         private final List<Long> times = new ArrayList<>();
+        private final List<Long> dispatchTimes = new ArrayList<>();
         private long bytes;
         private int fullCopies;
 
@@ -55,11 +57,15 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             double elapsed = (finalPacketNs - startedAt) / 1e9;
             int frames = times.size();
             double activeFps = frames < 2 ? 0 : (frames - 1) * 1e9 / (lastApply - firstApply);
-            times.sort(Long::compare);
-            long p95 = times.isEmpty() ? 0 : times.get((int) Math.ceil(times.size() * .95) - 1);
+            long p95 = p95(times);
             double tailMs = Math.max(0, lastApply - finalPacketNs) / 1e6;
             return String.format(java.util.Locale.ROOT, "%.3f,%d,%.3f,%d,%d,%.3f,%.3f",
                     elapsed, frames, activeFps, fullCopies, bytes, p95 / 1e6, tailMs);
+        }
+
+        private static long p95(List<Long> durations) {
+            durations.sort(Long::compare);
+            return durations.isEmpty() ? -1 : durations.get((int) Math.ceil(durations.size() * .95) - 1);
         }
     }
 
@@ -102,8 +108,18 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                 readerFinished.countDown();
             }
         });
-        service = new SessionService(remote, profiles, passwords, preferences, trackedReader, ui,
-                (level, category, message) -> { }, failure);
+        Executor trackedUi = task -> {
+            long queuedAt = System.nanoTime();
+            ui.execute(() -> {
+                if (measurement != null) measurement.dispatchTimes.add(System.nanoTime() - queuedAt);
+                task.run();
+            });
+        };
+        service = new SessionService(remote, profiles, passwords, preferences, trackedReader, trackedUi,
+                (level, category, message) -> {
+                    if (category.equals("FRAME_RECOVERY") && message.contains(" attempt="))
+                        recoveryAttempts.incrementAndGet();
+                }, failure);
         ui.submit(() -> {
             service.attach(new SessionService.Observer() {
                 @Override public void onState(SessionService.State state) { }
@@ -149,6 +165,27 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             measurement = null;
             return result;
         }).get(4, TimeUnit.SECONDS);
+    }
+
+    void reportTelemetry(Measurement sampled) throws Exception {
+        String report = ui.submit(() -> {
+            var status = service.transportStatus();
+            var rates = status.sample();
+            var performance = service.framePerformance();
+            var timing = performance.stages();
+            return String.format(java.util.Locale.ROOT,
+                    "receiveFps=%.2f applyFps=%.2f drawFps=%.2f presentationCap=%d requestTarget=%d"
+                    + " requests=%d sampleSec=%.3f decodeP95Ms=%d applyP95Ms=%d drawP95Ms=%d"
+                    + " uiDispatchP95Ms=%.3f copyBytes=%d fullCopies=%d mbPerMin=%.4f inputQueueP95Ms=%d"
+                    + " decodeToDrawP95Ms=%d recoveries=%d reconnects=%d",
+                    rates.receiveFps(), rates.applyFps(), rates.drawFps(), service.presentationLimit(),
+                    service.requestFps(), rates.requests(), rates.elapsedNs() / 1e9,
+                    timing.decodeP95Ms(), rates.applyP95Ms(), timing.drawP95Ms(),
+                    Measurement.p95(sampled.dispatchTimes) / 1e6, timing.copyBytes(), timing.fullCopies(),
+                    status.traffic().estimatedMbPerMin(), rates.inputWaitP95Ms(), timing.decodeToDrawP95Ms(),
+                    recoveryAttempts.get(), status.epoch() - 1);
+        }).get(4, TimeUnit.SECONDS);
+        System.err.println(report);
     }
 
     int pixel(int index) throws Exception {

@@ -1579,7 +1579,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         cancelInput();
         if (sessions != null && sessions.attachedTo(this)) {
             sessions.detach(this);
-            if (!isChangingConfigurations()) sessions.disconnect();
+            if (!isChangingConfigurations())
+                sessions.disconnectWithReason(io.github.externalvnc.common.TransportCloseReason.LIFECYCLE);
         }
         closeInputTest();
         closePresentation();

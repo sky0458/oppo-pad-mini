@@ -81,6 +81,7 @@ public interface DesktopEvents {
         onRecoveryRefreshTimedOut(reason, flushedAtNs);
     }
     void onError(BusinessException error);
+    default void onTransportClose(TransportClose close) { }
     void onDisconnected();
     void onDiagnostic(LogLevel level, String message);
 }

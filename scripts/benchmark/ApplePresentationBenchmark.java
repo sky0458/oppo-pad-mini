@@ -70,6 +70,7 @@ public final class ApplePresentationBenchmark {
                 check(actual == expected.getValue(), "Final pixels differ: expected " + expected.getValue() + " actual " + actual);
                 System.out.printf("%d,%d,%d,%d,%d,%s,%d,PASS%n", width, height, fps, count, pauseMs,
                         measured.csv(lastPacketAt), actual);
+                if (Boolean.getBoolean("externalvnc.benchmark.telemetry")) viewer.reportTelemetry(measured);
             }
             accepted.get(5, TimeUnit.SECONDS);
         } finally {
