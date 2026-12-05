@@ -25,6 +25,10 @@ public final class AdaptivePressurePolicy {
             return evidence.contains(Bottleneck.NETWORK_WAIT) || evidence.contains(Bottleneck.DECODER_PRESSURE)
                     || (evidence.contains(Bottleneck.INPUT_PRESSURE) && !local());
         }
+        public int nextNetworkCount(int previous, boolean paused) {
+            return !paused && level.atLeast(Level.MODERATE) && evidence.contains(Bottleneck.NETWORK_WAIT)
+                    ? Math.min(previous + 1, 3) : 0;
+        }
     }
 
     public static Assessment assess(SessionMetrics.Sample rates, SessionMetrics.Performance times,

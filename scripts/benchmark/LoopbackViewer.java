@@ -29,6 +29,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     private final ExecutorService ui = Executors.newSingleThreadExecutor();
     private final SessionService service;
     private final CountDownLatch readerFinished = new CountDownLatch(1);
+    private final long applyDelayNs;
     private int[] image;
     private long binding;
     private Measurement measurement;
@@ -77,6 +78,12 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
 
     LoopbackViewer(String host, int port, QualitySettings quality, Executor reader,
                    Runnable onFrame, Consumer<BusinessException> failure) throws Exception {
+        this(host, port, quality, reader, onFrame, failure, 0);
+    }
+
+    LoopbackViewer(String host, int port, QualitySettings quality, Executor reader,
+                   Runnable onFrame, Consumer<BusinessException> failure, long applyDelayNs) throws Exception {
+        this.applyDelayNs = applyDelayNs;
         var profile = new ConnectionProfile("bench", "bench", host, port, "", AuthMode.AUTO,
                 ConnectionMode.DIRECT, 0, 0);
         var profiles = new SavedProfiles(new ProfileStore() {
@@ -127,6 +134,9 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                 @Override public void onDisplaysChanged() { }
                 @Override public void onFrame(SessionService.Frame frame) {
                     long started = System.nanoTime();
+                    if (LoopbackViewer.this.applyDelayNs > 0) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(LoopbackViewer.this.applyDelayNs);
+                    }
                     apply(frame);
                     long elapsed = System.nanoTime() - started;
                     if (measurement != null) measurement.add(frame, elapsed);
@@ -177,15 +187,20 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                     "receiveFps=%.2f applyFps=%.2f drawFps=%.2f presentationCap=%d requestTarget=%d"
                     + " requests=%d sampleSec=%.3f decodeP95Ms=%d applyP95Ms=%d drawP95Ms=%d"
                     + " uiDispatchP95Ms=%.3f copyBytes=%d fullCopies=%d mbPerMin=%.4f inputQueueP95Ms=%d"
-                    + " decodeToDrawP95Ms=%d recoveries=%d reconnects=%d",
+                    + " decodeToDrawP95Ms=%d recoveries=%d reconnects=%d applyWorkMs=%.3f wireBytes=%d",
                     rates.receiveFps(), rates.applyFps(), rates.drawFps(), service.presentationLimit(),
                     service.requestFps(), rates.requests(), rates.elapsedNs() / 1e9,
                     timing.decodeP95Ms(), rates.applyP95Ms(), timing.drawP95Ms(),
                     Measurement.p95(sampled.dispatchTimes) / 1e6, timing.copyBytes(), timing.fullCopies(),
                     status.traffic().estimatedMbPerMin(), rates.inputWaitP95Ms(), timing.decodeToDrawP95Ms(),
-                    recoveryAttempts.get(), status.epoch() - 1);
+                    recoveryAttempts.get(), status.epoch() - 1,
+                    sampled.times.stream().mapToLong(Long::longValue).sum() / 1e6, status.traffic().sessionTotalBytes());
         }).get(4, TimeUnit.SECONDS);
         System.err.println(report);
+    }
+
+    int presentationLimit() throws Exception {
+        return ui.submit(service::presentationLimit).get(4, TimeUnit.SECONDS);
     }
 
     int pixel(int index) throws Exception {

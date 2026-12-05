@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.DisplayScopeStatus;
+import io.github.externalvnc.common.AdaptiveRateDecision;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
@@ -77,6 +78,7 @@ final class SessionTrafficOrchestrator {
     private long sampledWindow;
     private boolean measuredRates;
     private Assessment assessment = new Assessment(List.of(Bottleneck.UNKNOWN), io.github.externalvnc.common.TrafficPressure.Level.NORMAL);
+    private int networkWindows;
 
     SessionTrafficOrchestrator(Host host, Predicate<TrafficExperiment> experiments) {
         this.host = host;
@@ -94,22 +96,15 @@ final class SessionTrafficOrchestrator {
     boolean canAdjustRates(long now) { return controller != null && controller.canAdjustMeasuredFps(now); }
 
     private TrafficControlPreferences availablePreferences(TrafficControlPreferences prefs) {
-        var chosen = prefs == null ? TrafficControlPreferences.defaults() : prefs;
-        boolean runtimeEncoding = chosen.experimentalRuntimeEncodingSwitch()
-                && experimentAvailable(TrafficExperiment.RUNTIME_ENCODING);
-        boolean push = chosen.experimentalApplePushControl()
-                && (experimentAvailable(TrafficExperiment.APPLE_INTERVAL)
-                || experimentAvailable(TrafficExperiment.APPLE_REQUEST_PACING));
-        return new TrafficControlPreferences(
-                chosen.autoEncoding() && runtimeEncoding && experimentAvailable(TrafficExperiment.AUTOMATIC_ENCODING),
-                chosen.weakNetSingleDisplay() && experimentAvailable(TrafficExperiment.AUTOMATIC_DISPLAY),
-                chosen.softBudgetMbPerMin(), push, runtimeEncoding);
+        return TrafficExperiment.admit(prefs, experiments);
     }
 
     Stage qualityStage() { return qualityStage; }
     Reason lastAdjustment() { return lastAdjustment; }
     int previousFps() { return previousFps; }
     Assessment pressure() { return assessment; }
+    boolean persistentNetworkPressure() { return networkWindows >= 3; }
+    AdaptiveRateDecision rateDecision() { return frameRates.decision(); }
     TrafficControlMode.ApplePushStatus applePushStatus() { return applePushStatus; }
 
     TrafficControlStatus status(boolean pausedByRecovery) {
@@ -150,6 +145,7 @@ final class SessionTrafficOrchestrator {
         lastAdjustment = Reason.NONE;
         previousFps = targetFps;
         sampledWindow = skipNextWindow ? completedWindows + 1L : completedWindows;
+        networkWindows = 0;
         assessment = new Assessment(List.of(Bottleneck.UNKNOWN), io.github.externalvnc.common.TrafficPressure.Level.NORMAL);
     }
 
@@ -199,6 +195,9 @@ final class SessionTrafficOrchestrator {
 
     void preempt(PreemptionCause cause, String detail, long nowNs,
                  boolean connected, boolean serverPush, RemoteSession session) {
+        AdaptiveRateDecision previous = frameRates.decision();
+        frameRates.cancel();
+        recordRateDecision(previous, nowNs);
         var activeToken = coordinator.activeToken();
         OperationType activeType = activeToken == null ? null : activeToken.operationType();
         boolean retained = connected && (activeType == OperationType.ENCODING_SWITCH
@@ -342,15 +341,31 @@ final class SessionTrafficOrchestrator {
 
         var decision = eval.fpsDecision();
         assessment = AdaptivePressurePolicy.assess(pressureSample, window.stages(), pipeSnap, eval.status().pressure());
+        networkWindows = assessment.nextNetworkCount(networkWindows, pausedByRecovery);
         qualityStage = decision.stage();
         applyFpsIfChanged(targetFps, decision.fps(), decision.reason());
-        if (eval.additionalAction().isActionable() && coordinator.canBegin(pausedByRecovery)) {
-            executeTrafficAction(eval.additionalAction(), pressureSample, nowNs,
+        TrafficAction action = eval.additionalAction();
+        var previousRate = frameRates.decision();
+        if (measuredRates && action.kind() == TrafficAction.Kind.ADJUST_FPS) {
+            var limits = host.measuredLimits(requestBudgetCap());
+            if (!frameRates.applyBudget(logicalId, window, pipeSnap, nowNs, action, limits, host::applyMeasuredRate))
+                controller.recordActionOutcome(action.token(), TrafficAction.Result.CANCELLED, "rate_control_held", nowNs);
+        } else if (action.isActionable() && coordinator.canBegin(pausedByRecovery)) {
+            executeTrafficAction(action, pressureSample, nowNs,
                     logicalId, epoch, frameGeneration, outputGeneration, targetFps, availablePreferences(prefs), session);
         } else {
-            frameRates.afterTraffic(window, pipeSnap, assessment, nowNs, pausedByRecovery, canAdjustRates(nowNs),
+            frameRates.afterTraffic(logicalId, window, pipeSnap, assessment, nowNs, pausedByRecovery, canAdjustRates(nowNs),
                     host.measuredLimits(requestBudgetCap()), host::applyMeasuredRate);
         }
+        recordRateDecision(previousRate, nowNs);
+    }
+
+    private void recordRateDecision(AdaptiveRateDecision previous, long now) {
+        frameRates.reportChange(previous, decision -> {
+            SessionTelemetry.logAdaptiveRate(host::log, decision);
+            controller.recordActionOutcome(decision.budgetToken(), decision.result().trafficResult(),
+                    decision.result().name(), now);
+        });
     }
 
     private void verifyInFlightTransitions(long nowNs, SessionMetrics.Sample sample,
@@ -389,7 +404,8 @@ final class SessionTrafficOrchestrator {
                         action.detail(), nowNs);
             }
             case ADJUST_APPLE_PUSH -> {
-                boolean started = requestApplePush(action, sample, prefs, session);
+                boolean started = TrafficActionCoordinator.requestApplePush(action, sample,
+                        prefs.experimentalApplePushControl(), experiments, session);
                 if (started) {
                     coordinator.beginAction(logicalId, epoch,
                             frameGeneration, outputGeneration, action.token(),
@@ -432,20 +448,6 @@ final class SessionTrafficOrchestrator {
 
     private static long receivedBytesPerSecond(SessionMetrics.Sample sample) {
         return sample.elapsedNs() > 0L ? (long) (sample.rxBytes() * 1_000_000_000.0 / sample.elapsedNs()) : 0L;
-    }
-
-    private boolean requestApplePush(TrafficAction action, SessionMetrics.Sample sample,
-                                     TrafficControlPreferences prefs, RemoteSession session) {
-        long baselineBps = receivedBytesPerSecond(sample);
-        boolean authorized = prefs.experimentalApplePushControl();
-        return switch (action.applePushCommand()) {
-            case THROTTLED_PUSH -> experimentAvailable(TrafficExperiment.APPLE_INTERVAL)
-                    && session.requestApplePushThrottle(action.applePushIntervalMs(), authorized,
-                            baselineBps, sample.receiveFps());
-            case REQUEST_PACED -> experimentAvailable(TrafficExperiment.APPLE_REQUEST_PACING)
-                    && session.requestAppleRequestPaced(authorized, baselineBps, sample.receiveFps());
-            case REGION, NONE -> false;
-        };
     }
 
     private boolean startRuntimeEncodingSwitch(EncodingMode target, long actionToken, long nowNs,

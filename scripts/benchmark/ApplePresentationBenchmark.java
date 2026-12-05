@@ -48,18 +48,22 @@ public final class ApplePresentationBenchmark {
         var peer = Executors.newSingleThreadExecutor();
         var pauses = Executors.newSingleThreadScheduledExecutor();
         var failure = new AtomicReference<BusinessException>();
+        boolean adaptive = Boolean.getBoolean("externalvnc.benchmark.adaptive");
+        int delay = Integer.getInteger("externalvnc.benchmark.applyDelayMs", 0);
+        var quality = new io.github.externalvnc.common.QualitySettings(io.github.externalvnc.common.QualityMode.AUTO,
+                adaptive ? 0 : fps, fps, io.github.externalvnc.common.QualitySettings.Color.RGB565, false);
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             var accepted = peer.submit(() -> {
                 serve(server);
                 return null;
             });
-            try (LoopbackViewer viewer = new LoopbackViewer("127.0.0.1", server.getLocalPort(), fps, reader,
-                    firstFrame::countDown, failure::set)) {
+            try (LoopbackViewer viewer = new LoopbackViewer("127.0.0.1", server.getLocalPort(), quality, reader,
+                    firstFrame::countDown, failure::set, TimeUnit.MILLISECONDS.toNanos(delay))) {
                 check(firstFrame.await(8, TimeUnit.SECONDS), "Initial baseline timed out " + failure.get());
                 viewer.startMeasurement();
                 if (pauseMs > 0) pauses.schedule(() -> viewer.blockOutputFor(pauseMs), 1000, TimeUnit.MILLISECONDS);
                 start.countDown();
-                check(lastPacket.await(8, TimeUnit.SECONDS), "Peer failed to finish offering updates");
+                check(lastPacket.await(5L + count / 60, TimeUnit.SECONDS), "Peer failed to finish offering updates");
                 long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
                 while (viewer.pixel(0) != argb(FINAL_COLOR) && failure.get() == null && System.nanoTime() < limit)
                     TimeUnit.MILLISECONDS.sleep(5);
@@ -68,6 +72,7 @@ public final class ApplePresentationBenchmark {
                 var measured = viewer.stopMeasurement();
                 long actual = viewer.checksum();
                 check(actual == expected.getValue(), "Final pixels differ: expected " + expected.getValue() + " actual " + actual);
+                if (adaptive && delay > 0) check(viewer.presentationLimit() < fps, "Presentation did not adapt to UI pressure");
                 System.out.printf("%d,%d,%d,%d,%d,%s,%d,PASS%n", width, height, fps, count, pauseMs,
                         measured.csv(lastPacketAt), actual);
                 if (Boolean.getBoolean("externalvnc.benchmark.telemetry")) viewer.reportTelemetry(measured);

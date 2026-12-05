@@ -1,17 +1,27 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.AdaptiveRateDecision;
+import io.github.externalvnc.common.AdaptiveRateDecision.Axis;
+import io.github.externalvnc.common.AdaptiveRateDecision.Result;
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.QualityAdjustmentReason;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficPressure;
+import io.github.externalvnc.common.TrafficAction;
 import io.github.externalvnc.domain.AdaptiveFrameRate;
+import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
+import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
 import io.github.externalvnc.domain.AdaptivePressurePolicy;
 import io.github.externalvnc.domain.AdaptivePressurePolicy.Assessment;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 
 /** Evaluates independent presentation and standard-RFB request budgets from the last complete window. */
 final class SessionFrameRates {
-    record Limits(int presentation, int request, int requestBudget) { }
+    record Limits(int presentation, int request, int requestBudget, int outputCap) {
+        Limits(int presentation, int request, int requestBudget) { this(presentation, request, requestBudget, 0); }
+    }
 
     @FunctionalInterface interface AdjustmentConsumer {
         boolean apply(boolean presentation, AdaptiveFrameRate.Adjustment change);
@@ -32,12 +42,20 @@ final class SessionFrameRates {
     }
 
     private AdaptiveFrameRate presentation, request;
-    private long lastWindow;
+    private long lastWindow, nextToken;
+    private AdaptiveRateDecision decision;
+
+    AdaptiveRateDecision decision() { return decision; }
+
+    void reportChange(AdaptiveRateDecision previous, java.util.function.Consumer<AdaptiveRateDecision> listener) {
+        if (decision != null && decision != previous) listener.accept(decision);
+    }
 
     void reset(QualitySettings quality, long lastWindow) {
         presentation = new AdaptiveFrameRate(quality, Reason.LOCAL_RENDER_PRESSURE);
         request = new AdaptiveFrameRate(quality.requestPolicy(), Reason.RECEIVE_DECODE_PRESSURE);
         this.lastWindow = lastWindow;
+        decision = null;
     }
 
     void evaluate(SessionMetrics metrics, FramePipelineProgress pipeline, long now, boolean enabled,
@@ -45,44 +63,101 @@ final class SessionFrameRates {
         var window = metrics.controlWindowAfter(lastWindow);
         if (window == null) return;
         var snapshot = pipeline.snapshot(now);
-        evaluate(window, snapshot, AdaptivePressurePolicy.assess(window.rates(), window.stages(),
+        evaluate(0, window, snapshot, AdaptivePressurePolicy.assess(window.rates(), window.stages(),
                 snapshot, TrafficPressure.initial()), now, enabled, limits, changes);
     }
 
     boolean verifying() { return presentation != null && (presentation.verifying() || request.verifying()); }
 
-    void afterTraffic(SessionMetrics.ControlWindow window, FramePipelineProgress.Snapshot pipeline, Assessment pressure,
+    void afterTraffic(long logicalId, SessionMetrics.ControlWindow window,
+                      FramePipelineProgress.Snapshot pipeline, Assessment pressure,
                       long now, boolean paused, boolean canStart, Limits limits, AdjustmentConsumer changes) {
+        if (paused || !matchesScope(logicalId, pipeline)) cancel();
         if (limits == null) return;
-        long settledAt = Math.max(pipeline.lastCompleteSeedNs(), pipeline.outputChangedNs());
-        evaluate(window, pipeline, pressure, now,
-                !paused && (verifying() || canStart) && window.startedAtNs() >= settledAt, limits, changes);
+        evaluate(logicalId, window, pipeline, pressure, now,
+                !paused && (verifying() || canStart) && settled(window, pipeline), limits, changes);
     }
 
-    void evaluate(SessionMetrics.ControlWindow window, FramePipelineProgress.Snapshot pipeline, Assessment pressure, long now,
+    boolean applyBudget(long logicalId, SessionMetrics.ControlWindow window, FramePipelineProgress.Snapshot pipeline,
+                        long now, TrafficAction action, Limits limits, AdjustmentConsumer changes) {
+        if (limits == null || limits.request() <= 0 || verifying() || !settled(window, pipeline)) return false;
+        var next = request.limitForBudget(limits.request(), action.toFps(), requestObservation(window, true), now);
+        return apply(logicalId, pipeline, Axis.REQUEST, limits.request(), next, action.token(), changes);
+    }
+
+    void cancel() {
+        if (presentation == null) return;
+        presentation.cancelObservation();
+        request.cancelObservation();
+        if (decision != null && decision.result() == Result.VERIFYING) decision = decision.withResult(Result.CANCELLED);
+    }
+
+    private boolean matchesScope(long logicalId, FramePipelineProgress.Snapshot pipeline) {
+        return !verifying() || decision == null || decision.identity().matchesFull(logicalId, pipeline.epoch(),
+                pipeline.generation(), pipeline.outputGeneration());
+    }
+
+    private static boolean settled(SessionMetrics.ControlWindow window, FramePipelineProgress.Snapshot pipeline) {
+        return window.startedAtNs() >= Math.max(pipeline.lastCompleteSeedNs(), pipeline.outputChangedNs());
+    }
+
+    private void evaluate(long logicalId, SessionMetrics.ControlWindow window,
+                  FramePipelineProgress.Snapshot pipeline, Assessment pressure, long now,
                   boolean enabled, Limits limits, AdjustmentConsumer changes) {
         lastWindow = window.number();
         if (!enabled) return;
-        SessionMetrics.Sample sample = window.rates();
-        SessionMetrics.Performance performance = window.stages();
-        long workPerUpdate = sample.received() == 0 ? 0 : performance.decodedPixels() / sample.received();
+        boolean allowProbe = pressure.level() == TrafficPressure.Level.NORMAL;
         if (limits.request() > 0 && request.verifying()) {
-            evaluateRequest(now, limits, changes, sample, performance, workPerUpdate, pressure.request());
+            evaluateRequest(logicalId, pipeline, now, limits, changes, window, pressure.request(), allowProbe);
             return;
         }
+        var sample = window.rates();
+        var performance = window.stages();
         long drawing = Math.max(Math.max(sample.applyP95Ms(), performance.drawP95Ms()), performance.copyP95Ms());
         long pending = AdaptivePressurePolicy.presentationOverdueMs(pipeline);
-        var local = new AdaptiveFrameRate.Window(sample.receiveFps(), sample.applyFps(), workPerUpdate,
-                drawing, Math.max(performance.uiQueueP95Ms(), pending), sample.inputWaitP95Ms(), pressure.local());
-        boolean adjusted = changes.apply(true, presentation.evaluate(limits.presentation(), 0, local, now));
+        var local = new AdaptiveFrameRate.Window(sample.receiveFps(), sample.applyFps(), workPerUpdate(window),
+                drawing, Math.max(performance.uiQueueP95Ms(), pending),
+                sample.inputWaitP95Ms(), pressure.local(),
+                new AdaptiveFrameRate.Load(performance.copyBytes(), -1, -1, performance.applyWorkNs()));
+        var adjustment = presentation.evaluate(limits.presentation(), limits.outputCap(), local, now, allowProbe);
+        boolean adjusted = apply(logicalId, pipeline, Axis.PRESENTATION, limits.presentation(), adjustment, 0, changes);
         if (limits.request() > 0 && !adjusted && !presentation.verifying())
-            evaluateRequest(now, limits, changes, sample, performance, workPerUpdate, pressure.request());
+            evaluateRequest(logicalId, pipeline, now, limits, changes, window, pressure.request(), allowProbe);
     }
 
-    private void evaluateRequest(long now, Limits limits, AdjustmentConsumer changes, SessionMetrics.Sample sample,
-                                 SessionMetrics.Performance performance, long workPerUpdate, boolean receivePressure) {
-        var network = new AdaptiveFrameRate.Window(sample.receiveFps(), sample.receiveFps(), workPerUpdate,
-                performance.decodeP95Ms(), performance.payloadP95Ms(), sample.inputWaitP95Ms(), receivePressure);
-        changes.apply(false, request.evaluate(limits.request(), limits.requestBudget(), network, now));
+    private void evaluateRequest(long logicalId, FramePipelineProgress.Snapshot pipeline, long now, Limits limits,
+                                 AdjustmentConsumer changes, SessionMetrics.ControlWindow window, boolean pressured,
+                                 boolean allowProbe) {
+        var observation = requestObservation(window, pressured);
+        var adjustment = request.evaluate(limits.request(), limits.requestBudget(), observation, now, allowProbe);
+        apply(logicalId, pipeline, Axis.REQUEST, limits.request(), adjustment, 0, changes);
+    }
+
+    private static AdaptiveFrameRate.Window requestObservation(SessionMetrics.ControlWindow window, boolean pressured) {
+        var rates = window.rates();
+        var timing = window.stages();
+        float requested = rates.requests() * 1e9f / rates.elapsedNs();
+        return new AdaptiveFrameRate.Window(rates.receiveFps(), rates.receiveFps(), workPerUpdate(window),
+                timing.decodeP95Ms(), timing.payloadP95Ms(), rates.inputWaitP95Ms(), pressured,
+                new AdaptiveFrameRate.Load(-1, rates.rxBytes(), requested));
+    }
+
+    private static long workPerUpdate(SessionMetrics.ControlWindow window) {
+        return window.rates().received() == 0 ? 0 : window.stages().decodedPixels() / window.rates().received();
+    }
+
+    private boolean apply(long logicalId, FramePipelineProgress.Snapshot pipeline, Axis axis, int previous,
+                          Adjustment adjustment, long budgetToken, AdjustmentConsumer changes) {
+        boolean sent = changes.apply(axis == Axis.PRESENTATION, adjustment);
+        if (adjustment.effect() != Effect.NONE && decision != null && decision.axis() == axis) {
+            decision = decision.withResult(Result.valueOf(adjustment.effect().name()));
+        } else if (sent) {
+            var identity = OperationIdentity.of(logicalId, pipeline.epoch(), pipeline.generation(),
+                    pipeline.latestValidFrameSequence(), pipeline.outputGeneration(), ++nextToken,
+                    OperationIdentity.OperationType.ADAPTIVE_FPS);
+            decision = new AdaptiveRateDecision(identity, axis, previous, adjustment.fps(),
+                    QualityAdjustmentReason.valueOf(adjustment.reason().name()), Result.VERIFYING, budgetToken);
+        }
+        return sent;
     }
 }

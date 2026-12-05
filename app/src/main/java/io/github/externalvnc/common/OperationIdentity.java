@@ -32,6 +32,7 @@ public record OperationIdentity(
         DISPLAY_SCOPE_SWITCH,
         ENCODING_SWITCH,
         REMOTE_RESOLUTION,
+        ADAPTIVE_FPS,
         TRAFFIC_ACTION
     }
 

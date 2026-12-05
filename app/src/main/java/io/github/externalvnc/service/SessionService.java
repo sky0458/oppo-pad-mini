@@ -53,7 +53,6 @@ import io.github.externalvnc.common.TransportCloseReason;
 import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
-import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 import io.github.externalvnc.domain.AdaptiveQualityController.Stage;
 import io.github.externalvnc.domain.DisplayScopeController;
@@ -242,7 +241,8 @@ public final class SessionService {
             }
 
             @Override public SessionFrameRates.Limits measuredLimits(int requestBudget) {
-                return outputState.visible() ? new SessionFrameRates.Limits(targetFps, requestFps(), requestBudget) : null;
+                return outputState.visible()
+                        ? new SessionFrameRates.Limits(targetFps, requestFps(), requestBudget, outputState.limit(90)) : null;
             }
 
             @Override public boolean applyMeasuredRate(boolean local, Adjustment change) {
@@ -665,6 +665,14 @@ public final class SessionService {
         return trafficOrchestrator.status(paused);
     }
 
+    public record AdaptiveStatus(FramePerformance.Bottleneck primary, FramePerformance.Bottleneck secondary,
+                                 io.github.externalvnc.common.TrafficPressure.Level level,
+                                 io.github.externalvnc.common.AdaptiveRateDecision latest) { }
+
+    public AdaptiveStatus adaptiveStatus() {
+        return SessionTelemetry.adaptiveStatus(trafficOrchestrator.pressure(), trafficOrchestrator.rateDecision());
+    }
+
     private void notifyTransport(boolean periodic) {
         FrameDeliveryCoordinator target = output;
         if (target == null) return;
@@ -776,10 +784,6 @@ public final class SessionService {
     }
 
     private boolean applyMeasuredRate(boolean local, Adjustment change) {
-        if (change.effect() != Effect.NONE) {
-            diagnostic(LogLevel.INFO, "QUALITY", "axis=" + (local ? "presentation" : "request")
-                    + " effect=" + change.effect().name());
-        }
         int old = local ? targetFps : requestFps;
         if (old == change.fps()) return false;
         if (local) setTargetFps(change.fps());

@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.AdaptiveRateDecision;
 import io.github.externalvnc.common.EncodingStatistics;
 import io.github.externalvnc.common.FramePerformance;
 import io.github.externalvnc.common.FrameSyncState;
@@ -12,6 +13,7 @@ import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.ConnectionHealth;
 import io.github.externalvnc.common.TransportProgress;
+import io.github.externalvnc.domain.AdaptivePressurePolicy.Assessment;
 import io.github.externalvnc.domain.DisplayScopeController;
 import io.github.externalvnc.domain.TrafficEstimator;
 import java.util.Locale;
@@ -29,6 +31,25 @@ final class SessionTelemetry {
     }
 
     private SessionTelemetry() { }
+
+    static SessionService.AdaptiveStatus adaptiveStatus(Assessment pressure, AdaptiveRateDecision decision) {
+        return new SessionService.AdaptiveStatus(pressure.primary(), pressure.secondary(), pressure.level(), decision);
+    }
+
+    static void logAdaptiveRate(Logger log, AdaptiveRateDecision decision) {
+        String event = switch (decision.result()) {
+            case VERIFYING -> "ADAPTIVE_ACTION";
+            case PROBE_REVERTED -> "ADAPTIVE_ROLLBACK";
+            case CANCELLED -> "ADAPTIVE_HOLD";
+            default -> "ADAPTIVE_VERIFY";
+        };
+        log.log(decision.result() == AdaptiveRateDecision.Result.REGRESSED ? LogLevel.WARN : LogLevel.INFO, event,
+                "axis=" + decision.axis() + " before=" + decision.before() + " target=" + decision.target()
+                        + " reason=" + decision.reason() + " result=" + decision.result()
+                        + " token=" + decision.identity().operationToken()
+                        + " frameGeneration=" + decision.identity().frame().frameGeneration()
+                        + " outputGeneration=" + decision.identity().output().outputGeneration());
+    }
 
     record TransportSample(long epoch, SessionMetrics.Sample sample, TransportProgress progress,
                            EncodingStatistics encoding, FramePipelineProgress.Snapshot pipeline,

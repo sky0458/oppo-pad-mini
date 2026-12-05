@@ -45,6 +45,21 @@ final class TrafficActionCoordinator {
 
     boolean canBegin(boolean paused) { return !paused && !hasActiveAction(); }
 
+    static boolean requestApplePush(io.github.externalvnc.common.TrafficAction action,
+                                    io.github.externalvnc.common.SessionMetrics.Sample sample, boolean authorized,
+                                    java.util.function.Predicate<io.github.externalvnc.common.TrafficExperiment> verified,
+                                    io.github.externalvnc.domain.RemoteSession session) {
+        long baseline = sample.elapsedNs() > 0 ? (long) (sample.rxBytes() * 1e9 / sample.elapsedNs()) : 0;
+        return switch (action.applePushCommand()) {
+            case THROTTLED_PUSH -> verified.test(io.github.externalvnc.common.TrafficExperiment.APPLE_INTERVAL)
+                    && session.requestApplePushThrottle(action.applePushIntervalMs(), authorized,
+                            baseline, sample.receiveFps());
+            case REQUEST_PACED -> verified.test(io.github.externalvnc.common.TrafficExperiment.APPLE_REQUEST_PACING)
+                    && session.requestAppleRequestPaced(authorized, baseline, sample.receiveFps());
+            case REGION, NONE -> false;
+        };
+    }
+
     /**
      * Returns true whenever automatic traffic adjustments MUST pause to avoid conflicting with
      * frame sync, recovery probing/execution, reconnection, or Pad/HDMI output transitions.

@@ -4,10 +4,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import io.github.externalvnc.common.AdaptiveRateDecision.Result;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.SessionMetrics;
+import io.github.externalvnc.common.TrafficAction;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
@@ -84,7 +86,7 @@ public class SessionFrameRatesTest {
         assertTrue(both.any());
     }
 
-    @Test public void oneMeasurementSurvivesVerificationButIgnoresOutputTransitionWindows() {
+    @Test public void outputTransitionCancelsAnActiveMeasurementAndIgnoresItsOldWindow() {
         assertFalse(new SessionFrameRates().verifying());
         var h = new Harness(30);
         for (int i = 0; i < 4; i++) h.window(true, 125, 0, 3, 0);
@@ -94,10 +96,45 @@ public class SessionFrameRatesTest {
         var pipeline = h.pipeline.snapshot();
         var assessment = io.github.externalvnc.domain.AdaptivePressurePolicy.assess(window.rates(), window.stages(),
                 pipeline, io.github.externalvnc.common.TrafficPressure.initial());
-        h.rates.afterTraffic(window, pipeline, assessment, h.now.get(), false, false,
+        h.rates.afterTraffic(0, window, pipeline, assessment, h.now.get(), false, false,
                 new SessionFrameRates.Limits(h.presentationFps, h.requestFps, 0), h::adjust);
-        assertTrue(h.rates.verifying());
+        assertFalse(h.rates.verifying());
         assertEquals(1, h.adjustments.size());
+    }
+
+    @Test public void recoveryCancelsTheInFlightRateMeasurementWithNoVisibleOutput() {
+        var h = new Harness(30);
+        for (int i = 0; i < 4; i++) h.window(true, 125, 0, 3, 0);
+        assertEquals(Result.VERIFYING, h.rates.decision().result());
+        h.rates.afterTraffic(0, h.metrics.controlWindowAfter(0), h.pipeline.snapshot(), null, h.now.get(),
+                true, false, null, h::adjust);
+        assertEquals(Result.CANCELLED, h.rates.decision().result());
+        assertFalse(h.rates.verifying());
+        assertEquals(1, h.adjustments.size());
+    }
+
+    @Test public void softBudgetWaitsForVisibleSettledStandardOutputAndAnUnoccupiedController() {
+        var h = new Harness(30);
+        h.window(false, 2, 0, 3, 0);
+        var window = h.metrics.controlWindowAfter(0);
+        var pipeline = h.pipeline.snapshot();
+        var action = new TrafficAction(1, TrafficAction.Kind.ADJUST_FPS, TrafficAction.Result.PENDING, "soft_budget",
+                30, 20, null, null, h.now.get());
+        var apple = new SessionFrameRates.Limits(30, 0, 20);
+        var standard = new SessionFrameRates.Limits(30, 30, 20);
+        assertFalse(h.rates.applyBudget(1, window, pipeline, h.now.get(), action, null, h::adjust));
+        assertFalse(h.rates.applyBudget(1, window, pipeline, h.now.get(), action, apple, h::adjust));
+
+        h.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, h.now.get());
+        assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        assertTrue(h.adjustments.isEmpty());
+        h.window(false, 2, 0, 3, 0);
+
+        window = h.metrics.controlWindowAfter(window.number());
+        assertTrue(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        assertEquals(20, h.requestFps);
+        assertEquals(1, h.rates.decision().budgetToken());
     }
 
     private static final class Harness {
@@ -120,6 +157,10 @@ public class SessionFrameRatesTest {
             if (decode >= 0) {
                 for (int i = 0; i < 80; i++) {
                     metrics.received(2 * MS, 2 * MS, 20);
+                    if (requestFps > 0) {
+                        metrics.requested(false);
+                        metrics.read(200);
+                    }
                     metrics.decodedRectangle(0, 100, 200, 200, payload * MS, decode * MS);
                     if (apply >= 0 && i < presentationFps * 2) {
                         metrics.applied(apply * MS);

@@ -31,7 +31,7 @@ public final class SessionMetrics {
                               long decodeP99Ms, long lockWaitP95Ms, long lockHeldP95Ms, long copyP95Ms,
                               long uiQueueP95Ms, long drawP95Ms, long decodeToDrawP95Ms, long copyBytes,
                               long copyNs, int fullCopies, int baselineCopies, int committed, int published,
-                              long protocolUpdates, long decodedPixels) { }
+                              long protocolUpdates, long decodedPixels, long applyWorkNs) { }
 
     public record ControlWindow(long number, long startedAtNs, Sample rates, Performance stages) { }
 
@@ -81,7 +81,7 @@ public final class SessionMetrics {
                 apply = firstByte.clone(), wait = firstByte.clone(), send = firstByte.clone();
         final EncodingSlot[] encodings = new EncodingSlot[TRACKED_ENCODINGS.length];
         final int[][] stages = new int[Stage.values().length][LATENCY_MS.length];
-        long copyBytes, copyNs, protocolUpdates, decodedPixels;
+        long copyBytes, copyNs, protocolUpdates, decodedPixels, applyWorkNs;
         int fullCopies, baselineCopies, committed, published;
 
         Bucket() {
@@ -93,7 +93,7 @@ public final class SessionMetrics {
             rx = tx = dirty = oldestRenderMs = 0;
             received = applied = drawn = requests = full = collapsed = input = inputPeak = renderPeak = 0;
             fullCopies = baselineCopies = committed = published = 0;
-            copyBytes = copyNs = protocolUpdates = decodedPixels = 0;
+            copyBytes = copyNs = protocolUpdates = decodedPixels = applyWorkNs = 0;
             for (int[] histogram : new int[][]{firstByte, decode, apply, wait, send})
                 Arrays.fill(histogram, 0);
             for (int[] histogram : stages) Arrays.fill(histogram, 0);
@@ -121,6 +121,7 @@ public final class SessionMetrics {
             published += source.published;
             protocolUpdates += source.protocolUpdates;
             decodedPixels += source.decodedPixels;
+            applyWorkNs += source.applyWorkNs;
             oldestRenderMs = Math.max(oldestRenderMs, source.oldestRenderMs);
             for (int i = 0; i < LATENCY_MS.length; i++) {
                 firstByte[i] += source.firstByte[i];
@@ -275,7 +276,7 @@ public final class SessionMetrics {
                     stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
                     stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
                     total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
-                    total.published, total.protocolUpdates, total.decodedPixels);
+                    total.published, total.protocolUpdates, total.decodedPixels, total.applyWorkNs);
         }
 
         private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {
@@ -298,6 +299,7 @@ public final class SessionMetrics {
     public synchronized void applied(long durationNs) {
         Bucket bucket = current();
         bucket.applied++;
+        bucket.applyWorkNs += Math.max(0, durationNs);
         record(bucket.apply, durationNs);
     }
 

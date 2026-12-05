@@ -238,6 +238,7 @@ def coreModules = [
         'io.github.externalvnc.common.DisplaySwitchCommand',
         'io.github.externalvnc.service.DisplaySwitchDeadline',
         'io.github.externalvnc.domain.AdaptivePressurePolicy',
+        'io.github.externalvnc.common.TrafficExperiment',
 ]
 def jacocoCoreStateMachineClasses = fileTree(
         dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
