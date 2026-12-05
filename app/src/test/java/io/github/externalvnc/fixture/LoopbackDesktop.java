@@ -47,6 +47,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     private final boolean appleServer;
     private volatile Layout layout = Layout.NONE;
     private volatile boolean partialCombinedFrames;
+    private volatile boolean combinedDisplayEntries;
     private volatile PixelCodec pixelCodec = PixelCodec.RAW;
     private volatile int pixelOffset;
     private volatile boolean holdGreeting;
@@ -98,6 +99,7 @@ public final class LoopbackDesktop implements AutoCloseable {
 
     public void advertiseExtendedLayout() { layout = Layout.EXTENDED; }
     public void advertiseAppleLayout() { layout = Layout.APPLE; }
+    public void advertiseCombinedDisplayEntries() { combinedDisplayEntries = true; }
     public void sendPartialCombinedFrames() { partialCombinedFrames = true; }
     public void usePixelCodec(PixelCodec codec) { pixelCodec = codec; }
     public void changePixels() { pixelOffset = 1; }
@@ -232,17 +234,22 @@ public final class LoopbackDesktop implements AutoCloseable {
             extendedScreen(out, FIRST_DISPLAY, 4);
             extendedScreen(out, SECOND_DISPLAY, 0);
         } else if (current == Layout.APPLE) {
+            int count = combinedDisplayEntries ? 4 : 2;
             rectangle(out, width, 1105);
-            out.writeShort(20 + 2 * 56);
+            out.writeShort(20 + count * 56);
             out.writeShort(1);
             out.writeInt(0);
             out.writeShort(width);
             out.writeShort(4);
             out.writeInt(selectedDisplay == 0 ? -1 : selectedDisplay);
             out.writeInt(0);
-            out.writeShort(2);
-            appleScreen(out, FIRST_DISPLAY, 4, false);
-            appleScreen(out, SECOND_DISPLAY, 0, true);
+            out.writeShort(count);
+            if (count == 4) {
+                appleScreen(out, -1, 0, 8, false);
+                appleScreen(out, 0, 0, 8, false);
+            }
+            appleScreen(out, FIRST_DISPLAY, 4, 4, false);
+            appleScreen(out, SECOND_DISPLAY, 0, 4, true);
             if (selectedDisplay == 0 && partialCombinedFrames) width = 4;
         }
         int offset = pixelOffset;
@@ -325,7 +332,7 @@ public final class LoopbackDesktop implements AutoCloseable {
         out.writeInt(0);
     }
 
-    private static void appleScreen(DataOutputStream out, int id, int x, boolean primary) throws IOException {
+    private static void appleScreen(DataOutputStream out, int id, int x, int width, boolean primary) throws IOException {
         out.writeDouble(1);
         out.writeDouble(1);
         out.writeInt(id);
@@ -333,7 +340,7 @@ public final class LoopbackDesktop implements AutoCloseable {
             out.writeShort(0);
             out.writeShort(x);
             out.writeShort(4);
-            out.writeShort(x + 4);
+            out.writeShort(x + width);
         }
         out.writeInt(primary ? 1 : 0);
         out.write(new byte[16]);

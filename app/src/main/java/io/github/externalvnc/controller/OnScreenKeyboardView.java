@@ -7,6 +7,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
+import io.github.externalvnc.R;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -100,10 +101,9 @@ final class OnScreenKeyboardView extends View {
 
     OnScreenKeyboardView(Context context) {
         super(context);
-        setBackgroundColor(0xeb15202e);
         setClickable(true);
         setFocusable(false);
-        setContentDescription("87 键远程键盘，点击功能键或组合键可输入到 Mac");
+        setContentDescription(context.getText(R.string.tools_keyboard_keys));
     }
 
     void setKeyListener(BiConsumer<Integer, Boolean> next) {

@@ -1,6 +1,7 @@
 package io.github.externalvnc.domain;
 
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.KeyboardAppearance;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
@@ -28,7 +29,9 @@ public final class ViewerPreferences {
                 bounded(value.touchScrollSpeed, ViewerSettings.MIN_TOUCH_SCROLL_SPEED,
                         ViewerSettings.MAX_TOUCH_SCROLL_SPEED, DEFAULTS.touchScrollSpeed),
                 bounded(value.buttonOpacity, ViewerSettings.MIN_BUTTON_OPACITY, 1f, DEFAULTS.buttonOpacity),
-                value.touchScrollDirection);
+                value.touchScrollDirection, new KeyboardAppearance(
+                        bounded(value.keyboard.opacity(), KeyboardAppearance.MIN_OPACITY, 1f, DEFAULTS.keyboard.opacity()),
+                        bounded(value.keyboard.scale(), KeyboardAppearance.MIN_SCALE, 1f, DEFAULTS.keyboard.scale())));
     }
 
     private static float bounded(float value, float min, float max, float fallback) {

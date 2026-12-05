@@ -1,6 +1,7 @@
 package io.github.externalvnc.controller;
 
 import android.app.Presentation;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
@@ -19,6 +20,7 @@ import android.widget.Spinner;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -271,32 +273,51 @@ public class LocalOutputTest {
         }
     }
 
-    @Test public void swipingToolRailSwitchesSameSizeRemoteScreensWithoutChangingLocalOutput() throws Exception {
+    @Test public void swipingToolRailWrapsInBothDirectionsWithoutSelectingCombinedDesktop() throws Exception {
         VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
         try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {
             server.advertiseAppleLayout();
+            server.advertiseCombinedDisplayEntries();
             try (ActivityController<ViewerActivity> window = showViewer(connect(server))) {
                 ViewerActivity activity = window.get();
                 var sessions = app.sessions();
-                idleUntil(() -> sessions.displaySelection().selectedOnServer()
-                        && Long.valueOf(LoopbackDesktop.FIRST_DISPLAY).equals(sessions.displaySelection().selected().displayId()));
+                waitForSelectedScreen(sessions, (long) LoopbackDesktop.FIRST_DISPLAY);
                 long firstGeneration = sessions.pipelineSnapshot().generation();
                 long output = sessions.pipelineSnapshot().outputGeneration();
                 var root = (SessionSurfaceLayout) activity.findViewById(R.id.pad_desktop).getParent();
                 openControls(activity);
                 shadowOf(Looper.getMainLooper()).idleFor(220, TimeUnit.MILLISECONDS);
-                layoutSurface(root);
-                touch(root, root.getWidth() - 20, 380, 255);
-                idleUntil(() -> sessions.displaySelection().selectedOnServer()
-                        && Long.valueOf(LoopbackDesktop.SECOND_DISPLAY).equals(sessions.displaySelection().selected().displayId()));
+                swipeRail(root, 380, 255);
+                waitForSelectedScreen(sessions, (long) LoopbackDesktop.SECOND_DISPLAY);
+                swipeRail(root, 380, 255);
+                waitForSelectedScreen(sessions, (long) LoopbackDesktop.FIRST_DISPLAY);
+                swipeRail(root, 255, 380);
+                waitForSelectedScreen(sessions, (long) LoopbackDesktop.SECOND_DISPLAY);
+                swipeRail(root, 255, 380);
+                waitForSelectedScreen(sessions, (long) LoopbackDesktop.FIRST_DISPLAY);
+                assertTrue(activity.findViewById(R.id.tools_operate).isSelected());
+
+                chooseRemoteDisplay(activity, 2, 0);
+                waitForSelectedScreen(sessions, null);
+                swipeRail(root, 255, 380);
+                waitForSelectedScreen(sessions, (long) LoopbackDesktop.SECOND_DISPLAY);
                 assertTrue(sessions.pipelineSnapshot().generation() > firstGeneration);
                 assertEquals(output, sessions.pipelineSnapshot().outputGeneration());
                 assertEquals(4, image(activity).bitmap.getWidth());
-                assertEquals(List.of(LoopbackDesktop.FIRST_DISPLAY, LoopbackDesktop.SECOND_DISPLAY),
-                        server.displaySelections);
-                assertTrue(activity.findViewById(R.id.tools_operate).isSelected());
+                int first = LoopbackDesktop.FIRST_DISPLAY, second = LoopbackDesktop.SECOND_DISPLAY;
+                assertEquals(List.of(first, second, first, second, first, 0, second), server.displaySelections);
             }
         }
+    }
+
+    private static void swipeRail(View root, int startY, int endY) {
+        layoutSurface(root);
+        touch(root, root.getWidth() - 20, startY, endY);
+    }
+
+    private static void waitForSelectedScreen(SessionService sessions, Long id) throws Exception {
+        idleUntil(() -> sessions.displaySelection().selectedOnServer()
+                && Objects.equals(id, sessions.displaySelection().selected().displayId()));
     }
 
     private static void layoutSurface(View root) {
@@ -322,16 +343,22 @@ public class LocalOutputTest {
     }
 
     @Test public void openingSessionControlsReleasesKeysAndBlocksForwarding() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        app.getSharedPreferences("app.MainActivity", Context.MODE_PRIVATE).edit().putBoolean("directTouch", true).apply();
         try (LoopbackDesktop server = new LoopbackDesktop();
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
             ViewerActivity activity = window.get();
             idleUntil(() -> image(activity).bitmap != null);
             assertEquals(.5f, activity.findViewById(R.id.session_tools).getAlpha(), 0);
             assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
+            assertNotNull(button(activity.getWindow().getDecorView(), activity.getString(R.string.relative_touch)));
             selectTool(activity, R.id.session_keyboard);
             View keyboard = activity.findViewById(R.id.tools_onscreen_keyboard);
             tap(activity, R.string.tools_keyboard_open);
             assertEquals(View.VISIBLE, keyboard.getVisibility());
+            assertEquals(.7f, keyboard.getAlpha(), 0);
+            shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS);
+            selectTool(activity, R.id.session_keyboard);
             tap(activity, R.string.tools_keyboard_close);
             assertEquals(View.GONE, keyboard.getVisibility());
             assertTrue(activity.findViewById(R.id.tools_close).performClick());
@@ -343,6 +370,59 @@ public class LocalOutputTest {
             assertFalse(sessions.key(112, true));
             idleUntil(() -> server.input.size() >= 2);
             assertEquals(Arrays.asList("key 65505 1", "key 65505 0"), server.input);
+        }
+    }
+
+    @Test public void floatingKeyboardLoadsAppearanceAndKeepsItsDraggedPositionThroughRotation() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        app.getSharedPreferences("app.MainActivity", Context.MODE_PRIVATE).edit()
+                .putFloat("keyboardOpacity", .64f).putFloat("keyboardScale", .68f).apply();
+        try (LoopbackDesktop server = new LoopbackDesktop();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null);
+            selectTool(activity, R.id.session_keyboard);
+            tap(activity, R.string.tools_keyboard_open);
+            shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS);
+            View keyboard = activity.findViewById(R.id.tools_onscreen_keyboard);
+            View root = (View) keyboard.getParent();
+            layoutSurface(root);
+            assertEquals(.64f, keyboard.getAlpha(), 0f);
+            assertTrue(keyboard.getWidth() > 0 && keyboard.getWidth() < root.getWidth() * .7f);
+            View handle = keyboard.findViewById(R.id.tools_keyboard_drag);
+            float startX = keyboard.getX(), startY = keyboard.getY();
+            float x = startX + handle.getX() + handle.getWidth() / 2f;
+            float y = startY + handle.getY() + handle.getHeight() / 2f;
+            assertEquals(startX + keyboard.getWidth() / 2f, x, 1f);
+            long time = SystemClock.uptimeMillis();
+            dispatchTouch(root, time, MotionEvent.ACTION_DOWN, x, y);
+            dispatchTouch(root, time, MotionEvent.ACTION_MOVE, x - 100, y - 180);
+            dispatchTouch(root, time, MotionEvent.ACTION_UP, x - 100, y - 180);
+            assertTrue(keyboard.getX() < startX && keyboard.getY() < startY);
+            assertTrue(server.input.isEmpty());
+
+            View grid = ((ViewGroup) keyboard).getChildAt(1);
+            var preview = android.graphics.Bitmap.createBitmap(keyboard.getWidth(), keyboard.getHeight(),
+                    android.graphics.Bitmap.Config.ARGB_8888);
+            try {
+                keyboard.draw(new android.graphics.Canvas(preview));
+            } finally {
+                preview.recycle();
+            }
+            float escapeX = keyboard.getX() + grid.getX() + grid.getWidth() * .035f;
+            float escapeY = keyboard.getY() + grid.getY() + grid.getHeight() / 12f;
+            touch(root, escapeX, escapeY, escapeY);
+            idleUntil(() -> server.input.size() == 2);
+            assertEquals(List.of("key 65307 1", "key 65307 0"), server.input);
+
+            layoutSurface(root);
+            float horizontal = keyboard.getX(), vertical = keyboard.getY();
+            rotate(window);
+            View restored = window.get().findViewById(R.id.tools_onscreen_keyboard);
+            layoutSurface((View) restored.getParent());
+            assertEquals(View.VISIBLE, restored.getVisibility());
+            assertEquals(horizontal, restored.getX(), 1f);
+            assertEquals(vertical, restored.getY(), 1f);
         }
     }
 

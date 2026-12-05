@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import java.util.Map;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameRate;
+import io.github.externalvnc.common.KeyboardAppearance;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.TrafficControlPreferences;
@@ -47,13 +48,16 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 value(values, "trafficSoftBudgetMbPerMin", (float) defTc.softBudgetMbPerMin()),
                 value(values, "trafficExperimentalApplePush", defTc.experimentalApplePushControl()),
                 value(values, "trafficExperimentalEncodingSwitch", defTc.experimentalRuntimeEncodingSwitch()));
-        return new ViewerSettings(value(values, "directTouch", defaults.directTouch),
+        // Older settings saved direct touch even when it was only the factory default.
+        return new ViewerSettings(value(values, "defaultDirectTouch", defaults.directTouch),
                 value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode, trafficControl,
                 value(values, "cursorScale", defaults.cursorScale), value(values, "mouseSpeed", defaults.mouseSpeed),
                 value(values, "scrollSpeed", defaults.mouseWheelSpeed),
                 value(values, "touchScrollSpeed", defaults.touchScrollSpeed),
                 value(values, "buttonOpacity", defaults.buttonOpacity),
-                option(values, "touchScrollDirection", defaults.touchScrollDirection));
+                option(values, "touchScrollDirection", defaults.touchScrollDirection), new KeyboardAppearance(
+                        value(values, "keyboardOpacity", defaults.keyboard.opacity()),
+                        value(values, "keyboardScale", defaults.keyboard.scale())));
     }
 
     @Override public void save(ViewerSettings settings) {
@@ -66,10 +70,11 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 .putFloat("trafficSoftBudgetMbPerMin", (float) tc.softBudgetMbPerMin())
                 .putBoolean("trafficExperimentalApplePush", tc.experimentalApplePushControl())
                 .putBoolean("trafficExperimentalEncodingSwitch", tc.experimentalRuntimeEncodingSwitch())
-                .putBoolean("directTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
+                .putBoolean("defaultDirectTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
                 .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
                 .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)
                 .putString("touchScrollDirection", settings.touchScrollDirection.name())
+                .putFloat("keyboardOpacity", settings.keyboard.opacity()).putFloat("keyboardScale", settings.keyboard.scale())
                 .putFloat("buttonOpacity", settings.buttonOpacity).apply();
     }
 

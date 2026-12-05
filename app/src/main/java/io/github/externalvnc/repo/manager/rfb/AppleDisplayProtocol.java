@@ -80,7 +80,9 @@ final class AppleDisplayProtocol {
             int w = in.readUnsignedShort();
             int h = in.readUnsignedShort();
             skip(in, 20); // magic (4) and pixel format (16)
-            if (w > 0 && h > 0) screens.add(new RemoteDisplay(id, 0, 0, w, h, n == 0));
+            if (!isCombinedDisplayId(id) && w > 0 && h > 0) {
+                screens.add(new RemoteDisplay(id, 0, 0, w, h, screens.isEmpty()));
+            }
         }
         return new DisplayInfoPayload(fbWidth, fbHeight, screens);
     }
@@ -115,12 +117,14 @@ final class AppleDisplayProtocol {
             int bottom = buf.getShort(at + 32);
             int right = buf.getShort(at + 34);
             boolean primary = (buf.getInt(at + 36) & 1) != 0;
-            if (right > left && bottom > top) {
+            if (!isCombinedDisplayId(id) && right > left && bottom > top) {
                 screens.add(new RemoteDisplay(id, left, top, right - left, bottom - top, primary));
             }
         }
         return new DisplayInfo2Payload(fbWidth, fbHeight, activeDisplay, screens);
     }
+
+    static boolean isCombinedDisplayId(long id) { return id == 0 || id == 0xffffffffL; }
 
     static boolean equalDisplays(List<RemoteDisplay> oldList, List<RemoteDisplay> nextList) {
         if (oldList.size() != nextList.size()) return false;

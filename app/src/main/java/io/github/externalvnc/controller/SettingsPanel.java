@@ -13,6 +13,7 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.KeyboardAppearance;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.QualitySettings;
@@ -23,6 +24,7 @@ final class SettingsPanel extends ScrollView {
     private final Consumer<ViewerSettings> onChanged;
     private final MaterialSwitch directTouch, immersiveMouse;
     private final Slider mouseSpeed, mouseWheelSpeed, touchScrollSpeed, cursorScale, buttonOpacity;
+    private final Slider keyboardOpacity, keyboardScale;
     private final MaterialButton accessibilityButton;
     private QualitySettings quality;
     private EncodingMode encodingMode;
@@ -59,9 +61,8 @@ final class SettingsPanel extends ScrollView {
                 },
                 null));
         section(R.string.settings_display);
-        buttonOpacity = slider(R.string.settings_button_opacity, Math.round(initial.buttonOpacity * 100),
-                Math.round(ViewerSettings.MIN_BUTTON_OPACITY * 100), 100, this::percent);
-        buttonOpacity.setStepSize(1f);
+        buttonOpacity = percentSlider(R.string.settings_button_opacity, initial.buttonOpacity,
+                ViewerSettings.MIN_BUTTON_OPACITY);
 
         section(R.string.settings_input);
         directTouch = toggle(R.string.settings_direct_touch, initial.directTouch);
@@ -76,6 +77,10 @@ final class SettingsPanel extends ScrollView {
             publish();
         }));
         cursorScale = slider(R.string.settings_cursor_scale, initial.cursorScale, 2f);
+        keyboardOpacity = percentSlider(R.string.settings_keyboard_opacity, initial.keyboard.opacity(),
+                KeyboardAppearance.MIN_OPACITY);
+        keyboardScale = percentSlider(R.string.settings_keyboard_size, initial.keyboard.scale(),
+                KeyboardAppearance.MIN_SCALE);
         accessibilityButton = action(R.string.settings_accessibility);
         accessibilityButton.setOnClickListener(view -> accessibility.run());
 
@@ -114,6 +119,12 @@ final class SettingsPanel extends ScrollView {
         return slider(label, value, .5f, max, v -> percent(v * 100));
     }
 
+    private Slider percentSlider(int label, float value, float min) {
+        Slider control = slider(label, Math.round(value * 100), Math.round(min * 100), 100, this::percent);
+        control.setStepSize(1f);
+        return control;
+    }
+
     private Slider slider(int label, float value, float min, float max, LabelFormatter formatter) {
         Context context = getContext();
         android.widget.TextView title = Ui.text(context, "", com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
@@ -150,6 +161,7 @@ final class SettingsPanel extends ScrollView {
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
                 quality, encodingMode, trafficControl, cursorScale.getValue(), mouseSpeed.getValue(),
-                mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f, scrollDirection));
+                mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f, scrollDirection,
+                new KeyboardAppearance(keyboardOpacity.getValue() / 100f, keyboardScale.getValue() / 100f)));
     }
 }

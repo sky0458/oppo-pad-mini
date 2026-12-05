@@ -14,6 +14,7 @@ public final class ViewerSettings {
     public final EncodingMode encodingMode;
     public final TrafficControlPreferences trafficControl;
     public final TouchScrollDirection touchScrollDirection;
+    public final KeyboardAppearance keyboard;
     public final float cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity;
 
     public ViewerSettings(boolean directTouch, boolean immersiveMouse, boolean fastColor, int targetFps,
@@ -51,6 +52,14 @@ public final class ViewerSettings {
                           EncodingMode encodingMode, TrafficControlPreferences trafficControl,
                           float cursorScale, float mouseSpeed, float mouseWheelSpeed, float touchScrollSpeed,
                           float buttonOpacity, TouchScrollDirection touchScrollDirection) {
+        this(directTouch, immersiveMouse, quality, encodingMode, trafficControl, cursorScale, mouseSpeed,
+                mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection, KeyboardAppearance.DEFAULT);
+    }
+
+    public ViewerSettings(boolean directTouch, boolean immersiveMouse, QualitySettings quality,
+                          EncodingMode encodingMode, TrafficControlPreferences trafficControl,
+                          float cursorScale, float mouseSpeed, float mouseWheelSpeed, float touchScrollSpeed,
+                          float buttonOpacity, TouchScrollDirection touchScrollDirection, KeyboardAppearance keyboard) {
         this.directTouch = directTouch;
         this.immersiveMouse = immersiveMouse;
         this.quality = quality;
@@ -64,25 +73,26 @@ public final class ViewerSettings {
         this.touchScrollSpeed = touchScrollSpeed;
         this.buttonOpacity = buttonOpacity;
         this.touchScrollDirection = touchScrollDirection == null ? TouchScrollDirection.NATURAL : touchScrollDirection;
+        this.keyboard = keyboard;
     }
 
     public ViewerSettings withQuality(QualitySettings value) {
         return new ViewerSettings(directTouch, immersiveMouse, value, encodingMode, trafficControl,
-                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection);
+                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection, keyboard);
     }
 
     public ViewerSettings withEncodingMode(EncodingMode value) {
         return new ViewerSettings(directTouch, immersiveMouse, quality, value, trafficControl,
-                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection);
+                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection, keyboard);
     }
 
     public ViewerSettings withTrafficControl(TrafficControlPreferences value) {
         return new ViewerSettings(directTouch, immersiveMouse, quality, encodingMode, value,
-                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection);
+                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, touchScrollDirection, keyboard);
     }
 
     public ViewerSettings withTouchScrollDirection(TouchScrollDirection value) {
         return new ViewerSettings(directTouch, immersiveMouse, quality, encodingMode, trafficControl,
-                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, value);
+                cursorScale, mouseSpeed, mouseWheelSpeed, touchScrollSpeed, buttonOpacity, value, keyboard);
     }
 }

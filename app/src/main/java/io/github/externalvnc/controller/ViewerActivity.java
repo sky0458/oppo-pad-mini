@@ -94,7 +94,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private SessionSurfaceLayout surface;
     private SessionControlOverlay controlOverlay;
     private FeedbackDialog feedback;
-    private OnScreenKeyboardView onscreenKeyboard;
+    private FloatingKeyboardView onscreenKeyboard;
     private AppLog diagnostics;
     private TextView statusLabel;
     private Button scaleButton, captureButton;
@@ -156,6 +156,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         touchpad.setScrollDirection(options.touchScrollDirection);
         updateCaptureButton();
         if (restoring) {
+            onscreenKeyboard.restorePosition(savedInstanceState);
             setScaleMode(savedInstanceState.getInt("scale"));
             int displayId = savedInstanceState.getInt("output", PAD);
             if (displayId != PAD) selectOutput(displayId);
@@ -196,6 +197,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         out.putInt("output", outputId());
         out.putInt("scale", scaleMode);
         if (feedback != null) feedback.save(out);
+        if (onscreenKeyboard != null) onscreenKeyboard.savePosition(out);
         out.putBoolean("keyboard", keyboardVisible);
         out.putBoolean("directTouch", directTouch);
         out.putBoolean("immersiveMouse", immersiveMouse);
@@ -215,7 +217,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             updateInputFocus();
         });
         surface.addView(touchpad, new FrameLayout.LayoutParams(-1, -1));
-        addKeyboard();
+        addKeyboard(options);
 
         switchNotice = label("", 14);
         switchNotice.setId(R.id.tools_status);
@@ -242,20 +244,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         configureCapture();
     }
 
-    private void addKeyboard() {
-        onscreenKeyboard = new OnScreenKeyboardView(this);
+    private void addKeyboard(ViewerSettings options) {
+        onscreenKeyboard = new FloatingKeyboardView(this, options.keyboard, sessions::key);
         onscreenKeyboard.setId(R.id.tools_onscreen_keyboard);
-        onscreenKeyboard.setKeyListener(sessions::key);
         onscreenKeyboard.setVisibility(View.GONE);
-        surface.addView(onscreenKeyboard, new FrameLayout.LayoutParams(-1, dp(185), Gravity.BOTTOM));
-        surface.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            int half = Math.max(dp(185), (bottom - top) / 2);
-            var params = (FrameLayout.LayoutParams) onscreenKeyboard.getLayoutParams();
-            if (params.height != half) {
-                params.height = half;
-                onscreenKeyboard.setLayoutParams(params);
-            }
-        });
+        surface.addView(onscreenKeyboard, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT));
     }
 
     private void buildOperationPanel(LinearLayout layout) {
@@ -575,6 +568,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         keyboardVisible = true;
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
         onscreenKeyboard.setVisibility(View.VISIBLE);
+        controlOverlay.close();
         if (touchpad != null) touchpad.requestFocus();
         updateInputFocus();
         controlOverlay.keyboardVisible(true);

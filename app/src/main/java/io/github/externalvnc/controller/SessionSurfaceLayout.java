@@ -3,7 +3,6 @@ package io.github.externalvnc.controller;
 import android.content.Context;
 import android.view.InputDevice;
 import android.view.MotionEvent;
-import android.view.View;
 import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 
@@ -11,7 +10,7 @@ import android.widget.FrameLayout;
 final class SessionSurfaceLayout extends FrameLayout {
     private final int slop;
     private SessionControlOverlay controls;
-    private View keyboard;
+    private FloatingKeyboardView keyboard;
     private MotionEvent outsideDown;
     private final Runnable forwardDown = this::forwardPending;
 
@@ -20,9 +19,14 @@ final class SessionSurfaceLayout extends FrameLayout {
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
     }
 
-    void installControls(SessionControlOverlay overlay, View onscreenKeyboard) {
+    void installControls(SessionControlOverlay overlay, FloatingKeyboardView onscreenKeyboard) {
         controls = overlay;
         keyboard = onscreenKeyboard;
+    }
+
+    @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (keyboard != null && keyboard.getVisibility() == VISIBLE) keyboard.position(this);
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {

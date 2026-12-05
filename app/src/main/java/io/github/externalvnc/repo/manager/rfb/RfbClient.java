@@ -938,7 +938,7 @@ public final class RfbClient implements RemoteConnection {
         appleDisplayInfo2Seen = true;
         long id = payload.activeDisplayId();
         // The display list can trigger selection, so report the active display first.
-        listener.onAppleDisplayLayout(framebuffer.generation(), id == 0 || id == 0xffffffffL ? null : id);
+        listener.onAppleDisplayLayout(framebuffer.generation(), AppleDisplayProtocol.isCombinedDisplayId(id) ? null : id);
         publishDisplays(payload.displays(), true);
         listener.onFramebufferGeometryChanged(width, height, payload.activeDisplayId());
         if (switched || resized) {

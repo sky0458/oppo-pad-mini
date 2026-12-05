@@ -24,7 +24,7 @@ final class TouchpadView extends View {
     private final TouchGesture gesture;
     private final Runnable longPress;
     private Consumer<Boolean> captureListener;
-    private boolean padOutput = true, directTouch = true;
+    private boolean padOutput = true, directTouch;
     private boolean hoverKnown, ignoringMouseDown;
     private int mouseMask;
     private float hoverX, hoverY, mouseWheelSpeed;

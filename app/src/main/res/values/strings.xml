@@ -130,6 +130,8 @@
     <string name="settings_fps">帧率上限</string>
     <string name="settings_fps_value">%1$d FPS</string>
     <string name="settings_button_opacity">右上角按钮不透明度</string>
+    <string name="settings_keyboard_opacity">浮动键盘不透明度</string>
+    <string name="settings_keyboard_size">浮动键盘大小</string>
     <string name="settings_direct_touch">使用直接触控</string>
     <string name="settings_capture">自动抓取实体鼠标</string>
     <string name="settings_mouse_speed">鼠标速度</string>
@@ -398,7 +400,9 @@
     <string name="tools_more">更多</string>
     <string name="tools_keyboard_open">打开浮动键盘</string>
     <string name="tools_keyboard_close">关闭浮动键盘</string>
-    <string name="tools_keyboard_help">支持实体键盘快捷键及系统无障碍按键转发。可在应用全局设置启用按键映射。</string>
+    <string name="tools_keyboard_help">拖动键盘顶部的把手可移动键盘。在「设置 → 输入」调整大小和不透明度。</string>
+    <string name="tools_keyboard_drag">拖动键盘</string>
+    <string name="tools_keyboard_keys">87 键远程键盘</string>
     <string name="tools_display_changing">正在切换至%1$s</string>
     <string name="tools_display_selected">当前%1$s · %2$d×%3$d</string>
     <string name="tools_display_failed">未能确认远端屏幕切换</string>

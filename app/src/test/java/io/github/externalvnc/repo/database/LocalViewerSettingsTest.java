@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.database;
 import android.content.Context;
 import android.content.SharedPreferences;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.KeyboardAppearance;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.TouchScrollDirection;
@@ -74,6 +75,8 @@ public class LocalViewerSettingsTest {
         assertFalse(settings.read().directTouch);
         assertEquals(TouchScrollDirection.NATURAL, settings.read().touchScrollDirection);
         saved.edit().putBoolean("directTouch", true).commit();
+        assertFalse(settings.read().directTouch);
+        saved.edit().putBoolean("defaultDirectTouch", true).commit();
         var selected = settings.read().withTouchScrollDirection(TouchScrollDirection.TRADITIONAL);
         settings.save(selected.withQuality(QualitySettings.DEFAULT).withEncodingMode(EncodingMode.ZRLE_PREFERRED)
                 .withTrafficControl(selected.trafficControl));
@@ -81,6 +84,19 @@ public class LocalViewerSettingsTest {
         assertEquals(TouchScrollDirection.TRADITIONAL, settings.read().touchScrollDirection);
         saved.edit().putString("touchScrollDirection", "LEGACY_UNKNOWN").commit();
         assertEquals(TouchScrollDirection.NATURAL, settings.read().touchScrollDirection);
+    }
+
+    @Test public void keyboardAppearanceDefaultsAndSurvivesOtherSettingsChanges() {
+        assertEquals(KeyboardAppearance.DEFAULT, settings.read().keyboard);
+        saved.edit().putFloat("keyboardOpacity", .56f).putFloat("keyboardScale", .74f).commit();
+        var chosen = settings.read().withQuality(QualitySettings.DEFAULT).withEncodingMode(EncodingMode.ZRLE_PREFERRED)
+                .withTouchScrollDirection(TouchScrollDirection.TRADITIONAL);
+
+        saved.edit().remove("keyboardOpacity").remove("keyboardScale").commit();
+        settings.save(chosen);
+        assertEquals(new KeyboardAppearance(.56f, .74f), settings.read().keyboard);
+        saved.edit().putFloat("keyboardOpacity", Float.NaN).putFloat("keyboardScale", 2f).commit();
+        assertEquals(new KeyboardAppearance(.7f, 1f), settings.read().keyboard);
     }
 
     @Test public void independentRequestRateMigratesLegacyChoicesAndPreservesExplicitAuto() {
