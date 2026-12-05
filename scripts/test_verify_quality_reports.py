@@ -58,6 +58,21 @@ class VerifyQualityReportsTest(unittest.TestCase):
         self.assertEqual(collections.Counter([current, different, worse]),
                          quality.regressions(collections.Counter([current, current, different, worse]), allowed))
 
+    def test_workflow_summary_includes_early_gradle_failure_when_junit_is_absent(self):
+        log = self.root / "quality.log"
+        log.write_text(
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Could not resolve platform from https://user:secret@example.test/repo?token=secret\n"
+            "* Try:\nRun with --info.\n",
+            encoding="utf-8",
+        )
+        summary = self.root / "summary"
+        self.assertEqual(0, quality.workflow_summary(log, self.root, summary))
+        result = summary.read_text(encoding="utf-8")
+        self.assertIn("https://[redacted]@example.test/repo", result)
+        self.assertNotIn("secret", result)
+        self.assertNotIn("--info", result)
+
     def test_required_reports_and_artifact_provenance(self):
         for name in quality.REQUIRED:
             path = self.root / name

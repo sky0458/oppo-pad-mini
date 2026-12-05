@@ -213,11 +213,29 @@ def verify_build(build, expected_sha, expected_run=None):
     return 0
 
 
+def gradle_failure_details(log):
+    """Extract the bounded Gradle cause when a build ends before test reports exist."""
+    sections = log.split("* What went wrong:")[1:]
+    details = []
+    for section in sections:
+        for line in section.split("* Try:", 1)[0].splitlines():
+            if not line.strip():
+                continue
+            # Keep URL hosts and paths while dropping potential user-info and signed queries.
+            line = re.sub(r"(https?://)[^/@\s]+@", r"\1[redacted]@", line)
+            line = re.sub(r"(https?://[^?\s]+)\?[^\s]+", r"\1", line)
+            details.append(line.strip()[:240])
+            if len(details) >= 6:
+                return details
+    return details
+
+
 def workflow_summary(log, build, destination):
     lines = ["## Android quality checks", ""]
     if log.is_file():
+        log_text = log.read_text(errors="replace")
         failures = [line.removeprefix("> Task ").removesuffix(" FAILED")
-                    for line in log.read_text(errors="replace").splitlines()
+                    for line in log_text.splitlines()
                     if line.startswith("> Task ") and line.endswith(" FAILED")]
         if failures:
             lines.append("Failed Gradle tasks · " + ", ".join(failures))
@@ -233,6 +251,8 @@ def workflow_summary(log, build, destination):
                     lines.append(f"Failed test · {case.get('classname')}.{case.get('name')}")
     else:
         lines.append("JUnit XML unavailable")
+        if log.is_file():
+            lines.extend(gradle_failure_details(log_text))
     table = build / "reports/quality/core-coverage-summary.md"
     lines.extend(["", table.read_text(encoding="utf-8").strip() if table.is_file()
                   else "JaCoCo core coverage summary unavailable"])
