@@ -338,6 +338,21 @@ public class FrameRecoveryRefreshIdentityTest {
         assertTrue(fixture.recovery.isCurrentOperation(fixture.refresh));
     }
 
+    @Test public void rejectedAutomaticRefreshTerminatesWithoutRetryingTheRetiredRequest() {
+        var fixture = new Fixture();
+        fixture.acceptRefresh = false;
+        fixture.now += 6 * SEC;
+        fixture.recovery.evaluate(fixture.now, fixture.progress.snapshot(fixture.now), true, true, true, false, false);
+        var rejected = fixture.refresh;
+        assertEquals(EXHAUSTED, fixture.recovery.status().phase());
+        assertFalse(fixture.recovery.isCurrentOperation(rejected));
+        assertEquals(List.of(rejected), fixture.cancelled);
+        fixture.event(rejected, Phase.FLUSHED, fixture.now);
+        fixture.event(rejected, Phase.TIMED_OUT, fixture.now);
+        assertEquals(List.of(rejected), fixture.cancelled);
+        assertEquals(0, fixture.reconnects);
+    }
+
     @Test public void noPipelineOrStaleEpochCannotAffectOwnedLocalSnapshot() {
         var fixture = new Fixture();
         fixture.manual();

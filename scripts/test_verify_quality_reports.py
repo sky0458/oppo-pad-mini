@@ -1,6 +1,8 @@
 """Negative cases for the Android release evidence checks."""
 import collections
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -67,7 +69,8 @@ class VerifyQualityReportsTest(unittest.TestCase):
             encoding="utf-8",
         )
         summary = self.root / "summary"
-        self.assertEqual(0, quality.workflow_summary(log, self.root, summary))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(0, quality.workflow_summary(log, self.root, summary))
         result = summary.read_text(encoding="utf-8")
         self.assertIn("https://[redacted]@example.test/repo", result)
         self.assertNotIn("secret", result)
