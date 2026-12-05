@@ -57,7 +57,7 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 「画面」可选适应、裁切铺满和拉伸。适应模式可能留有黑边。画面、光标和直接触控使用同一套视口坐标，选中远端组合桌面的子区域时也会带上区域偏移。「远端分辨率」需要服务端支持 `SetDesktopSize`，macOS 内置屏幕共享可在 Mac 系统设置中调整分辨率。
 
-远程页右上角的齿轮默认使用 50% 不透明度。「设置 → 画面 → 右上角按钮不透明度」可设为 20%–100%，下次连接生效。齿轮打开右侧浮动工具，面板覆盖在桌面上方，空闲 5 秒后收起。右侧工具栏上滑选下一屏，下滑选上一屏，首尾循环。「显示 → 全部显示器」可手动打开合并桌面。
+远程页右上角的齿轮默认使用 50% 不透明度。「设置 → 画面 → 右上角按钮不透明度」可设为 20%–100%，下次连接生效。齿轮打开右侧浮动工具，面板覆盖在桌面上方，空闲 5 秒后收起。右侧工具栏上滑选下一块独立显示器，下滑选上一块，首尾循环。Mac 端切屏后，以同步完成的屏幕为起点继续切换。「显示 → 全部显示器」可手动打开合并桌面。
 
 ## 触摸、实体键鼠与快捷键
 
@@ -120,6 +120,8 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 「设置 → 传输质量」和会话控制弹窗的「高级流量控制」提供可选的软流量目标，支持「不限制 / 5 / 10 / 20 / 自定义 MB/分钟」。样本充分后，普通 RFB 会在用户允许的范围内调整增量请求帧率。达到服务端能力上限时，侧栏会提示预算不可达。
 
+会话侧栏的「传输质量」显示当前瓶颈、最近一次调档及验证结果。在已确认的 Apple 独立屏幕上，持续网络压力可能触发更小屏幕的建议。确认对话框列出切换前后的像素及面积降幅。网络恢复后可确认切回原屏幕。建议可在「高级流量控制」关闭。 [自适应设计](docs/v0.17.0-adaptive-design.md) · [协议能力](docs/v0.17.0-capability-matrix.md)
+
 v0.15.2 停用待实机验证的 Apple Push 间隔、Request-Paced、区域订阅、弱网自动单屏、运行时编码切换及自动编码策略。已有偏好随覆盖安装保留，设置会显示停用原因。连接时可继续选择编码，也可在会话中手动选择远端显示器。Apple Screen Sharing 继续使用默认订阅。
 
 「应用反馈」可以查看、复制和导出轮转日志。默认 WARN，排查流量、编码、冻结或重连时可临时切到 DEBUG，查看 `TRAFFIC`、`TRAFFIC_PRESSURE`、`TRAFFIC_CONTROL`、`DISPLAY_SCOPE`、`ENCODING_SWITCH`、`FRAME_HEALTH`、`FRAME_RECOVERY`、`APPLE_PUSH`、`FRAME_SYNC`、`RENDER`（含前台主线程无响应心跳）、`MVS`、`CODEC`、`QUALITY`、`HEALTH` 与 `INPUT_QUEUE` 受控诊断日志。主页的「设置 → 外屏诊断」可独立运行 HDMI 彩条和键鼠测试。
@@ -135,6 +137,7 @@ gradle --no-daemon :app:qualityGate :app:assembleDebug
 开发包位于 `app/build/outputs/apk/debug/app-debug.apk`。质量门禁涵盖单元、协议回环、Robolectric 窗口、架构检查、静态分析和核心模块覆盖率。测试 APK 的固定签名流程和实机检查见对应版本验收指南。
 
 - v0.16.1 交互与诊断 · [会话设计](docs/v0.16.1-interaction-design.md) · [分辨率验证](docs/v0.16.1-resolution-validation.md) · [验收](docs/v0.16.1-validation.md)
+- v0.17.0 自适应引擎 · [基准](docs/v0.17.0-benchmark.md) · [验证](docs/v0.17.0-validation.md) · [实机验收](docs/v0.17.0-device-acceptance.md)
 
 - v0.16.0 呈现与分辨率 · [设计与恢复](docs/v0.16.0-rendering.md) · [分辨率调研](docs/v0.16.0-resolution-research.md) · [性能基准](docs/v0.16.0-benchmark.md) · [验收记录](docs/v0.16.0-validation.md) · [实机验收指南](docs/v0.16.0-device-acceptance.md)
 
