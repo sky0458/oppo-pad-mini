@@ -24,6 +24,13 @@ public final class DisplaySwitchCommand {
     public Long displayId() { return displayId; }
     public synchronized WireState wire() { return wire; }
 
+    public synchronized boolean mayHaveReachedServer() {
+        return switch (wire.phase()) {
+            case SENDING, SENT, SEND_UNCERTAIN -> true;
+            case QUEUED, CANCELLED -> false;
+        };
+    }
+
     public synchronized boolean claim(OperationIdentity.SessionIdentity session, long generation,
                                       long output, long nowNs) {
         if (wire.phase() != Phase.QUEUED) return false;

@@ -115,6 +115,24 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertTrue(displayed.selectedOnServer());
     }
 
+    @Test public void swipeStartsFromTheScreenInTheLatestAppliedAppleLayout() {
+        server.apple = true;
+        controller.initialize(true);
+        controller.observe(generation, 1L);
+        controller.layouts(List.of(ONE, TWO, THREE), true);
+        assertEquals(FIRST, displayed.selected());
+
+        controller.observe(++generation, 2L);
+        controller.baselineApplied(generation - 1);
+        assertEquals(FIRST, displayed.selected());
+        controller.baselineApplied(generation);
+        assertEquals(SECOND, displayed.selected());
+        assertTrue(displayed.selectedOnServer());
+        assertTrue(controller.step(1));
+        assertEquals(THIRD, displayed.pending());
+        assertEquals(List.of(3L), server.writes);
+    }
+
     @Test public void newestTargetWaitsForTrustedFrameAndStaleDeadlineIsHarmless() {
         server.apple = true;
         controller.layouts(List.of(ONE, TWO, THREE), true);

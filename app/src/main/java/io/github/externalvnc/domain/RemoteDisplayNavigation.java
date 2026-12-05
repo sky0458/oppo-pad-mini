@@ -144,9 +144,12 @@ public final class RemoteDisplayNavigation {
 
     public void cancel() { clearPending(); }
 
-    public boolean reconcile(long generation) {
-        if (!unconfirmed || observed == null || generation <= uncertainGeneration
-                || generation != observedGeneration || !valid(observed)) return false;
+    public boolean reconcile(long generation, boolean followServer) {
+        if (observed == null || generation != observedGeneration || !valid(observed)) return false;
+        if (unconfirmed ? generation <= uncertainGeneration
+                : !followServer || !serverSelection || pending != null || crop != null || selected.equals(observed)) {
+            return false;
+        }
         select(observed, null, false);
         return true;
     }

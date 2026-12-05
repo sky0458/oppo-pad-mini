@@ -143,7 +143,7 @@ final class SessionDisplayController {
             retireCommand();
             apply();
             if (queued != null && !queued.equals(snapshot().selected())) request(queued, false);
-        } else if (navigation.reconcile(generation)) {
+        } else if (navigation.reconcile(generation, !initialPending)) {
             deadline.stop();
             apply();
         } else {
@@ -192,18 +192,14 @@ final class SessionDisplayController {
     }
 
     private boolean mayHaveSent() {
-        if (command == null) return false;
-        return switch (command.wire().phase()) {
-            case SENDING, SENT, SEND_UNCERTAIN -> true;
-            default -> false;
-        };
+        return command != null && command.mayHaveReachedServer();
     }
 
     private void failSwitch(boolean mayHaveChanged) {
         retireCommand();
         if (mayHaveChanged) {
             navigation.fail();
-            if (host.synchronizedOutput() && navigation.reconcile(lastApplied)) apply();
+            if (host.synchronizedOutput() && navigation.reconcile(lastApplied, false)) apply();
             else deadline.arm(BASELINE_TIMEOUT_MS, host::recoverUnconfirmed);
         } else {
             navigation.cancel();
