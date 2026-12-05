@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.os.Bundle;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -14,10 +15,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.ListView;
 import android.widget.Spinner;
-
-import androidx.appcompat.app.AlertDialog;
 
 import java.util.Arrays;
 import java.util.List;
@@ -65,6 +63,10 @@ public class LocalOutputTest {
     }
 
     private static void tap(ViewerActivity activity, int label) {
+        if (label == R.string.apply_output) selectTool(activity, R.id.tools_display);
+        else if (label == R.string.quality_show_diagnostics) selectTool(activity, R.id.tools_quality);
+        else if (label == R.string.session_redraw || label == R.string.direct_touch || label == R.string.relative_touch)
+            selectTool(activity, R.id.tools_operate);
         Button target = button(activity.getWindow().getDecorView(), activity.getString(label));
         assertNotNull(activity.getString(label), target);
         assertTrue(target.performClick());
@@ -111,16 +113,18 @@ public class LocalOutputTest {
         shadowOf(Looper.getMainLooper()).idle();
     }
 
+    private static void selectTool(ViewerActivity activity, int resource) {
+        if (activity.findViewById(R.id.connection_menu).getVisibility() != View.VISIBLE) openControls(activity);
+        assertTrue(activity.findViewById(resource).performClick());
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
     private static void chooseRemoteDisplay(ViewerActivity activity, int count, int choice) {
-        openControls(activity);
-        String label = count == 0 ? activity.getString(R.string.remote_displays)
-                : activity.getString(R.string.remote_display_count, count);
-        Button displays = button(activity.getWindow().getDecorView(), label);
-        assertNotNull(displays);
-        assertTrue(displays.performClick());
-        AlertDialog picker = (AlertDialog) ShadowDialog.getLatestDialog();
-        ListView list = picker.getListView();
-        assertTrue(list.performItemClick(null, choice, list.getItemIdAtPosition(choice)));
+        selectTool(activity, R.id.tools_display);
+        ViewGroup displays = activity.findViewById(R.id.tools_remote_display_list);
+        assertEquals(count, displays.getChildCount());
+        if (choice == 0) tap(activity, R.string.tools_display_combined);
+        else assertTrue(displays.getChildAt(choice - 1).performClick());
         shadowOf(Looper.getMainLooper()).idle();
     }
 
@@ -183,18 +187,129 @@ public class LocalOutputTest {
         }
     }
 
+    @Test public void oneHundredProductionOverlayCyclesPreserveFrameAndSession() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer();
+             ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+            ViewerActivity activity = window.get();
+            idleUntil(() -> image(activity).bitmap != null && server.subscriptions.get() > 0);
+            var root = (SessionSurfaceLayout) activity.findViewById(R.id.pad_desktop).getParent();
+            layoutSurface(root);
+            var frame = ((DesktopOutput) activity.findViewById(R.id.pad_desktop)).frame;
+            var initialImage = image(activity).bitmap;
+            var initialPipeline = app.sessions().pipelineSnapshot();
+            int subscriptions = server.subscriptions.get(), repaints = server.repaints.get();
+            int width = frame.getWidth(), height = frame.getHeight();
+            var viewport = image(activity).viewport(width, height);
+
+            for (int cycle = 0; cycle < 100; cycle++) {
+                openControls(activity);
+                selectTool(activity, R.id.tools_quality);
+                selectTool(activity, R.id.tools_display);
+                selectTool(activity, R.id.tools_more);
+                assertTrue(activity.findViewById(R.id.tools_close).performClick());
+                shadowOf(Looper.getMainLooper()).idleFor(220, TimeUnit.MILLISECONDS);
+            }
+            layoutSurface(root);
+            var current = app.sessions().pipelineSnapshot();
+            var after = image(activity).viewport(frame.getWidth(), frame.getHeight());
+            assertEquals(width, frame.getWidth());
+            assertEquals(height, frame.getHeight());
+            assertEquals(viewport.remoteX(width / 3f), after.remoteX(width / 3f));
+            assertEquals(viewport.remoteY(height / 3f), after.remoteY(height / 3f));
+            assertSame(initialImage, image(activity).bitmap);
+            assertEquals(initialPipeline.generation(), current.generation());
+            assertEquals(initialPipeline.appliedSequence(), current.appliedSequence());
+            assertEquals(initialPipeline.epoch(), current.epoch());
+            assertEquals(initialPipeline.outputGeneration(), current.outputGeneration());
+            assertEquals(initialPipeline.lastRefreshSentNs(), current.lastRefreshSentNs());
+            assertEquals(initialPipeline.lastAppleSubscribeSentNs(), current.lastAppleSubscribeSentNs());
+            assertEquals(subscriptions, server.subscriptions.get());
+            assertEquals(repaints, server.repaints.get());
+            assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
+
+            openControls(activity);
+            shadowOf(Looper.getMainLooper()).idleFor(220, TimeUnit.MILLISECONDS);
+            layoutSurface(root);
+            touch(root, 80, 240, 240);
+            shadowOf(Looper.getMainLooper()).idleFor(220, TimeUnit.MILLISECONDS);
+            assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
+            assertTrue(app.sessions().key(97, true));
+            assertTrue(app.sessions().key(97, false));
+            idleUntil(() -> server.input.contains("key 97 0"));
+            assertEquals(List.of("key 97 1", "key 97 0"), server.input);
+
+            openControls(activity);
+            shadowOf(Looper.getMainLooper()).idleFor(5_500, TimeUnit.MILLISECONDS);
+            assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
+        }
+    }
+
+    @Test public void swipingToolRailSwitchesSameSizeRemoteScreensWithoutChangingLocalOutput() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {
+            server.advertiseAppleLayout();
+            try (ActivityController<ViewerActivity> window = showViewer(connect(server))) {
+                ViewerActivity activity = window.get();
+                var sessions = app.sessions();
+                idleUntil(() -> sessions.displaySelection().selectedOnServer()
+                        && Long.valueOf(LoopbackDesktop.FIRST_DISPLAY).equals(sessions.displaySelection().selected().displayId()));
+                long firstGeneration = sessions.pipelineSnapshot().generation();
+                long output = sessions.pipelineSnapshot().outputGeneration();
+                var root = (SessionSurfaceLayout) activity.findViewById(R.id.pad_desktop).getParent();
+                openControls(activity);
+                shadowOf(Looper.getMainLooper()).idleFor(220, TimeUnit.MILLISECONDS);
+                layoutSurface(root);
+                touch(root, root.getWidth() - 20, 380, 255);
+                idleUntil(() -> sessions.displaySelection().selectedOnServer()
+                        && Long.valueOf(LoopbackDesktop.SECOND_DISPLAY).equals(sessions.displaySelection().selected().displayId()));
+                assertTrue(sessions.pipelineSnapshot().generation() > firstGeneration);
+                assertEquals(output, sessions.pipelineSnapshot().outputGeneration());
+                assertEquals(4, image(activity).bitmap.getWidth());
+                assertEquals(List.of(LoopbackDesktop.FIRST_DISPLAY, LoopbackDesktop.SECOND_DISPLAY),
+                        server.displaySelections);
+                assertTrue(activity.findViewById(R.id.tools_operate).isSelected());
+            }
+        }
+    }
+
+    private static void layoutSurface(View root) {
+        root.measure(View.MeasureSpec.makeMeasureSpec(850, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY));
+        root.layout(0, 0, 850, 600);
+    }
+
+    private static void touch(View root, float x, float start, float end) {
+        long time = SystemClock.uptimeMillis();
+        dispatchTouch(root, time, MotionEvent.ACTION_DOWN, x, start);
+        if (start != end) dispatchTouch(root, time, MotionEvent.ACTION_MOVE, x, end);
+        dispatchTouch(root, time, MotionEvent.ACTION_UP, x, end);
+    }
+
+    private static void dispatchTouch(View root, long time, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(time, time, action, x, y, 0);
+        try {
+            root.dispatchTouchEvent(event);
+        } finally {
+            event.recycle();
+        }
+    }
+
     @Test public void openingSessionControlsReleasesKeysAndBlocksForwarding() throws Exception {
         try (LoopbackDesktop server = new LoopbackDesktop();
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
             ViewerActivity activity = window.get();
             idleUntil(() -> image(activity).bitmap != null);
             assertEquals(.5f, activity.findViewById(R.id.session_tools).getAlpha(), 0);
-            View keyboard = activity.findViewById(R.id.session_keyboard);
-            assertEquals(.5f, keyboard.getAlpha(), 0);
-            assertTrue(keyboard.performClick());
-            assertTrue(keyboard.isSelected());
-            assertTrue(keyboard.performClick());
-            assertFalse(keyboard.isSelected());
+            assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
+            selectTool(activity, R.id.session_keyboard);
+            View keyboard = activity.findViewById(R.id.tools_onscreen_keyboard);
+            tap(activity, R.string.tools_keyboard_open);
+            assertEquals(View.VISIBLE, keyboard.getVisibility());
+            tap(activity, R.string.tools_keyboard_close);
+            assertEquals(View.GONE, keyboard.getVisibility());
+            assertTrue(activity.findViewById(R.id.tools_close).performClick());
+            shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS);
             SessionService sessions = ((VncApplication) activity.getApplication()).sessions();
             activity.findViewById(R.id.control_surface).requestFocus();
             assertTrue(activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT)));
@@ -345,8 +460,8 @@ public class LocalOutputTest {
                 chooseRemoteDisplay(activity, 0, 0);
                 server.advertiseAppleLayout();
                 assertTrue(app.sessions().requestFullRefresh());
-                idleUntil(() -> button(activity.getWindow().getDecorView(),
-                        activity.getString(R.string.remote_display_count, 2)) != null);
+                idleUntil(() -> ((ViewGroup) activity.findViewById(R.id.tools_remote_display_list))
+                        .getChildCount() == 2);
                 assertEquals(8, app.sessions().getInteractionWidth());
                 assertEquals(0, image(activity).cropWidth);
             }
@@ -364,7 +479,7 @@ public class LocalOutputTest {
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
             ViewerActivity activity = window.get();
             assertEquals(.75f, activity.findViewById(R.id.session_tools).getAlpha(), 0);
-            assertEquals(.75f, activity.findViewById(R.id.session_keyboard).getAlpha(), 0);
+            assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
             idleUntil(() -> image(activity).bitmap != null);
             View surface = activity.findViewById(R.id.control_surface);
             surface.layout(0, 0, 320, 160);
@@ -407,6 +522,7 @@ public class LocalOutputTest {
                 Spinner outputs = first.findViewById(R.id.local_display);
                 idleUntil(() -> outputs.getCount() == 2);
                 openControls(first);
+                tap(first, R.string.relative_touch);
                 tap(first, R.string.direct_touch);
                 outputs.setSelection(1);
                 tap(first, R.string.apply_output);
@@ -450,6 +566,7 @@ public class LocalOutputTest {
                 idleUntil(() -> outputs.getCount() == 2);
                 assertEquals(0, outputs.getSelectedItemPosition());
                 openControls(activity);
+                tap(activity, R.string.relative_touch);
                 tap(activity, R.string.direct_touch);
                 outputs.setSelection(1);
                 tap(activity, R.string.apply_output);
@@ -489,7 +606,7 @@ public class LocalOutputTest {
             idleUntil(() -> image(activity).bitmap != null
                     && app.sessions().transportStatus().encoding() != null
                     && !app.sessions().transportStatus().encoding().observed().isEmpty());
-            openControls(activity);
+            selectTool(activity, R.id.tools_quality);
             android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
             String summary = fpsStatus.getText().toString();
             assertTrue(summary, summary.contains(activity.getString(R.string.encoding_auto)));
@@ -565,7 +682,7 @@ public class LocalOutputTest {
                 assertEquals(0xff949494, image(activity).bitmap.getPixel(7, 3));
 
                 // Open sidebar and expanded diagnostics: verify truthful ARD MVS (1011) display
-                openControls(activity);
+                selectTool(activity, R.id.tools_quality);
                 android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
                 assertTrue(fpsStatus.getText().toString().contains("ARD MVS (1011)"));
                 tap(activity, R.string.quality_show_diagnostics);
@@ -603,7 +720,7 @@ public class LocalOutputTest {
                     && app.sessions().frameSync() == io.github.externalvnc.common.FrameSyncState.SYNCED);
 
             // Verify sidebar shows frame health and expanded diagnostics shows pipeline section on PAD.
-            openControls(activity);
+            selectTool(activity, R.id.tools_quality);
             android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
             assertTrue(fpsStatus.getText().toString(),
                     fpsStatus.getText().toString().contains("画面状态："));
@@ -631,6 +748,7 @@ public class LocalOutputTest {
                 long hdmiGen = app.sessions().pipelineSnapshot().outputGeneration();
                 assertNotNull(image(activity).bitmap);
                 assertEquals(1, server.authentications.get());
+                selectTool(activity, R.id.tools_quality);
                 assertTrue(advStats.getText().toString(), advStats.getText().toString().contains("HDMI #"));
 
                 // Unplug HDMI -> falls back cleanly to Pad with new outputGeneration and intact session.
@@ -657,7 +775,7 @@ public class LocalOutputTest {
                     && app.sessions().frameSync() == io.github.externalvnc.common.FrameSyncState.SYNCED);
 
             // Sidebar always displays traffic consumption estimate & truthful Apple Push default status
-            openControls(activity);
+            selectTool(activity, R.id.tools_quality);
             android.widget.TextView fpsStatus = ReflectionHelpers.getField(activity, "fpsStatus");
             String sidebar = fpsStatus.getText().toString();
             assertTrue(sidebar, sidebar.contains("预计消耗："));

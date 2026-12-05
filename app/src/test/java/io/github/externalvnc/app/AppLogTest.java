@@ -2,6 +2,9 @@ package io.github.externalvnc.app;
 
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.DiagnosticContext;
+import io.github.externalvnc.app.AppLog.Scope;
+import io.github.externalvnc.app.AppLog.Selection;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.LogLevel;
@@ -23,7 +26,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -54,8 +56,8 @@ public class AppLogTest {
 
         String snapshot = snapshotAfterWrites(log);
         assertFalse(snapshot.contains("hidden-"));
-        assertTrue(snapshot.contains("[WARN] [APP] default-warning"));
-        assertTrue(snapshot.contains("[ERROR] [APP] default-error"));
+        assertTrue(hasRecord(snapshot, "[WARN] [APP]", "default-warning"));
+        assertTrue(hasRecord(snapshot, "[ERROR] [APP]", "default-error"));
         for (LogLevel threshold : LogLevel.values()) {
             for (LogLevel event : LogLevel.values()) {
                 assertEquals(event.ordinal() >= threshold.ordinal(),
@@ -94,7 +96,7 @@ public class AppLogTest {
         String snapshot = snapshotAfterWrites(log);
         assertTrue(snapshot.contains("2025-01-02T03:04:05.000Z [UI]"));
         assertTrue(snapshot.contains("[IP] [[IP]]:5900 [IP] [IP]"));
-        assertTrue(snapshot.contains("[ERROR] [CRASH] INTERNAL_ERROR cause=java.io.IOException"));
+        assertTrue(hasRecord(snapshot, "[ERROR] [CRASH]", "INTERNAL_ERROR cause=java.io.IOException"));
         assertFalse(snapshot.contains("legacy-host.local"));
         assertFalse(snapshot.contains("unstructured legacy"));
         String file = new String(Files.readAllBytes(current.toPath()), StandardCharsets.UTF_8);
@@ -157,7 +159,7 @@ public class AppLogTest {
         assertEquals(List.of(BusinessException.Code.AUTH_REJECTED), failures);
         String snapshot = snapshotAfterWrites(log);
         assertEquals(1L, snapshot.lines().count());
-        assertTrue(snapshot.contains("[WARN] [RFB] AUTH_REJECTED"));
+        assertTrue(hasRecord(snapshot, "[WARN] [RFB]", "AUTH_REJECTED"));
         assertFalse(snapshot.contains("private.example"));
         assertFalse(snapshot.contains("fixture-password"));
     }
@@ -174,28 +176,100 @@ public class AppLogTest {
         log.log(LogLevel.DEBUG, "MVS2", "quant=1");
 
         String snapshot = snapshotAfterWrites(log);
-        assertTrue(snapshot.contains("[INFO] [FRAME_SYNC] Synchronized generation=1 sequence=7"));
-        assertTrue(snapshot.contains("[WARN] [INPUT_QUEUE] Capacity reached peer=[IP]"));
-        assertTrue(snapshot.contains("[INFO] [FRAME_HEALTH] state=SUSPECTED reason=PIXEL_PROGRESS_MISSING"));
-        assertTrue(snapshot.contains("[INFO] [FRAME_RECOVERY] level=L3 epoch=2 generation=1"));
-        assertTrue(snapshot.contains("[DEBUG] [APPLE_PUSH] action=RESUBSCRIBE_SENT"));
-        assertTrue(snapshot.contains("[DEBUG] [MVS2] quant=1"));
+        assertTrue(hasRecord(snapshot, "[INFO] [FRAME_SYNC]", "Synchronized generation=1 sequence=7"));
+        assertTrue(hasRecord(snapshot, "[WARN] [INPUT_QUEUE]", "Capacity reached peer=[IP]"));
+        assertTrue(hasRecord(snapshot, "[INFO] [FRAME_HEALTH]", "state=SUSPECTED reason=PIXEL_PROGRESS_MISSING"));
+        assertTrue(hasRecord(snapshot, "[INFO] [FRAME_RECOVERY]", "level=L3 epoch=2 generation=1"));
+        assertTrue(hasRecord(snapshot, "[DEBUG] [APPLE_PUSH]", "action=RESUBSCRIBE_SENT"));
+        assertTrue(hasRecord(snapshot, "[DEBUG] [MVS2]", "quant=1"));
         assertFalse(snapshot.contains("192.168.1.10"));
     }
 
+
+    @Test public void isolatesBuildsRunsAndSessionsAfterUpgrade() throws Exception {
+        File directory = files.newFolder();
+        var legacy = directory.toPath().resolve("external-vnc.log");
+        Files.write(legacy, "2026-12-01T00:00:00.000Z [WARN] [APP] preceding-run\n".getBytes(StandardCharsets.UTF_8));
+        AppLog previous = new AppLog(directory, LogLevel.WARN, build("0.16.0", 22), AppLogTest::unexpected);
+        previous.log(LogLevel.WARN, "APP", "earlier-build");
+        snapshotAfterWrites(previous);
+
+        AppLog log = newLog(directory, LogLevel.ERROR);
+        assertNotEquals(previous.runId(), log.runId());
+        DiagnosticContext first = new DiagnosticContext(1, 4, 2);
+        DiagnosticContext reconnected = new DiagnosticContext(1, 5, 3);
+        log.log(LogLevel.INFO, "APP", DiagnosticContext.APP, true, "event=APP_START");
+        log.log(LogLevel.INFO, "CONNECT", first, true, "event=TRANSPORT_START");
+        log.log(LogLevel.DEBUG, "FRAME", first, false, "hidden-frame");
+        log.log(LogLevel.ERROR, "FRAME", reconnected, false, "after-reconnect");
+        log.log(LogLevel.ERROR, "CONNECT", new DiagnosticContext(2, 6, 1), false, "independent-session");
+
+        String current = log.snapshot(new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP), true);
+        assertTrue(current.contains("event=APP_START"));
+        assertTrue(current.contains("event=EXPORT scope=CURRENT_RUN"));
+        assertTrue(current.contains("independent-session"));
+        assertFalse(current.contains("earlier-build"));
+        assertFalse(current.contains("preceding-run"));
+        assertFalse(current.contains("hidden-frame"));
+
+        String session = log.snapshot(new Selection(Scope.CURRENT_SESSION, reconnected), true);
+        assertTrue(session.contains("session=1 epoch=4 generation=2 | event=TRANSPORT_START"));
+        assertTrue(session.contains("session=1 epoch=5 generation=3 | after-reconnect"));
+        assertFalse(session.contains("independent-session"));
+        assertFalse(session.contains("event=APP_START"));
+
+        String history = log.snapshot(new Selection(Scope.ALL_HISTORY, DiagnosticContext.APP), true);
+        assertTrue(history.contains("Mixed Builds: true"));
+        assertTrue(history.contains("Legacy Records: true"));
+        assertTrue(history.contains("[LEGACY]"));
+        assertTrue(history.contains("earlier-build"));
+        assertTrue(history.contains("preceding-run"));
+
+        log.clear();
+        String cleared = snapshotAfterWrites(log);
+        assertTrue(cleared.contains("event=LOGS_CLEARED"));
+        assertFalse(cleared.contains("earlier-build"));
+        assertFalse(cleared.contains("after-reconnect"));
+    }
+
+    @Test public void concurrentExportsUseSeparateOrderedSnapshotsAroundRotation() throws Exception {
+        AppLog log = newLog(files.newFolder(), LogLevel.WARN);
+        DiagnosticContext current = new DiagnosticContext(1, 2, 3);
+        String payload = "z".repeat(280 * 1024);
+        log.log(LogLevel.WARN, "FRAME", current, false, "first " + payload);
+        log.log(LogLevel.WARN, "FRAME", current, false, "second " + payload);
+        log.log(LogLevel.WARN, "FRAME", current, false, "third " + payload);
+        ExecutorService exporters = Executors.newFixedThreadPool(2);
+        try {
+            var run = exporters.submit(() -> log.snapshot(new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP), true));
+            var session = exporters.submit(() -> log.snapshot(new Selection(Scope.CURRENT_SESSION, current), true));
+            log.log(LogLevel.WARN, "FRAME", current, false, "fourth " + payload);
+            assertTrue(run.get(6, TimeUnit.SECONDS).contains("event=EXPORT scope=CURRENT_RUN"));
+            assertTrue(session.get(6, TimeUnit.SECONDS).contains("event=EXPORT scope=CURRENT_SESSION"));
+            String remaining = snapshotAfterWrites(log);
+            assertFalse(remaining.contains(" | first "));
+            assertTrue(remaining.contains(" | fourth "));
+        } finally {
+            exporters.shutdownNow();
+        }
+    }
+
+    private static boolean hasRecord(String snapshot, String label, String message) {
+        return snapshot.lines().anyMatch(line -> line.contains(label) && line.contains(" | " + message));
+    }
+
+    private static AppBuildInfo build(String version, int code) {
+        return new AppBuildInfo("External VNC", "io.github.externalvnc", version, code, "0123456789abcdef",
+                "2026-12-05T00:00:00Z", "debug", "CLEAN", "15", 35);
+    }
+
+    private static void unexpected(IOException error) { throw new AssertionError(error); }
+
     private AppLog newLog(File directory, LogLevel level) {
-        return new AppLog(directory, level, error -> { throw new AssertionError(error); });
+        return new AppLog(directory, level, build("0.16.1", 23), AppLogTest::unexpected);
     }
 
     private String snapshotAfterWrites(AppLog log) throws Exception {
-        CompletableFuture<String> snapshot = new CompletableFuture<>();
-        log.runInBackground(() -> {
-            try {
-                snapshot.complete(log.snapshot());
-            } catch (IOException error) {
-                snapshot.completeExceptionally(error);
-            }
-        });
-        return snapshot.get(5, TimeUnit.SECONDS);
+        return log.snapshot(new Selection(Scope.ALL_HISTORY, DiagnosticContext.APP), false);
     }
 }

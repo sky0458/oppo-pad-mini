@@ -2,7 +2,6 @@ package io.github.externalvnc.controller;
 
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Insets;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.text.InputType;
@@ -20,18 +19,15 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.EditText;
 
 import androidx.activity.OnBackPressedCallback;
-import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
-import com.google.android.material.floatingactionbutton.FloatingActionButton;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -57,6 +53,10 @@ import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.DisplaySelection;
+import io.github.externalvnc.common.DisplaySelection.Crop;
+import io.github.externalvnc.common.DisplaySelection.Target;
+import io.github.externalvnc.controller.SessionControlOverlay.Category;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.service.SessionService;
 
@@ -66,10 +66,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     static final String EXTRA_SESSION_ID = "sessionId";
     static final int RESULT_CONNECTION_LOST = RESULT_FIRST_USER;
     private static final String EXTRA_DIAGNOSTICS = "externalDiagnostics";
-    private static final String INITIAL_REMOTE_DISPLAY = "initialRemoteDisplay";
-
-    // A local crop can be replaced by Apple switching when that layout arrives later.
-    private enum InitialRemoteDisplay { WAITING, CROPPED, DONE }
 
     static Intent sessionIntent(Context context, long id) {
         return new Intent(context, ViewerActivity.class).putExtra(EXTRA_SESSION_ID, id);
@@ -85,33 +81,32 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<Display> displays = new ArrayList<>();
     private final DesktopImage image = new DesktopImage();
-    private InitialRemoteDisplay initialRemoteDisplay = InitialRemoteDisplay.WAITING;
     private SessionService sessions;
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
     private boolean directTouch, resumed, restoring, serverPush;
-    private long lastDrawLogMs, activeEpoch, outputGeneration;
+    private long lastDrawLogMs, outputGeneration;
     private boolean outputSwitching;
-    private boolean restoreRemoteSelection, selectedAppleDisplay;
-    private Long remoteDisplayId;
 
     private DisplayManager displayManager;
     private Spinner displaySelector;
-    private boolean drawerOpen;
     private boolean keyboardVisible;
-    private FrameLayout drawerOverlay;
-    private ScrollView drawerPanel;
-    private FloatingActionButton floatingMenuButton;
-    private FloatingActionButton floatingKeyboardButton;
+    private SessionSurfaceLayout surface;
+    private SessionControlOverlay controlOverlay;
+    private FeedbackDialog feedback;
     private OnScreenKeyboardView onscreenKeyboard;
     private AppLog diagnostics;
     private TextView statusLabel;
     private Button scaleButton, captureButton;
-    private Button fpsButton, refreshButton, retryButton, statsButton, exitButton;
+    private Button refreshButton, retryButton, statsButton, exitButton, keyboardButton;
     private TextView advancedStats, endpoint;
     private boolean expandedStats;
-    private Button remoteDisplaysButton;
-    private Button restoreAllDisplaysButton;
+    private LinearLayout remoteDisplayList;
+    private TextView remoteDisplaySummary, switchNotice;
+    private ResolutionPanel resolutionPanel;
+    private final Runnable hideSwitchNotice = () -> switchNotice.setVisibility(View.GONE);
+    private List<RemoteDisplay> renderedDisplays = null;
+    private DisplaySelection lastDisplaySelection;
     private TextView fpsStatus;
     private TouchpadView touchpad;
     private ExternalPresentation presentation;
@@ -149,28 +144,19 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (restoring) {
             directTouch = savedInstanceState.getBoolean("directTouch", directTouch);
             immersiveMouse = savedInstanceState.getBoolean("immersiveMouse", immersiveMouse);
-            initialRemoteDisplay = InitialRemoteDisplay.valueOf(
-                    savedInstanceState.getString(INITIAL_REMOTE_DISPLAY, InitialRemoteDisplay.WAITING.name()));
         }
-        if (restoring) {
-            selectedAppleDisplay = savedInstanceState.getBoolean("appleDisplaySelected");
-            if (savedInstanceState.containsKey("appleDisplayId"))
-                remoteDisplayId = savedInstanceState.getLong("appleDisplayId");
-            activeEpoch = savedInstanceState.getLong("transportEpoch");
-            restoreRemoteSelection = savedInstanceState.getBoolean("restoreRemoteSelection");
-        }
+        feedback = new FeedbackDialog(this, savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         displayManager = (DisplayManager) getSystemService(DISPLAY_SERVICE);
         displayManager.registerDisplayListener(this, ui);
-        buildInterface(diagnosticMode ? 1f : options.buttonOpacity);
+        buildInterface(options);
         refreshDisplays();
         image.cursorScale = cursorScale;
         touchpad.setScrollSpeeds(options.touchScrollSpeed, mouseWheelSpeed);
+        touchpad.setScrollDirection(options.touchScrollDirection);
         updateCaptureButton();
         if (restoring) {
             setScaleMode(savedInstanceState.getInt("scale"));
-            applyRemoteViewport(savedInstanceState.getInt("cropX"), savedInstanceState.getInt("cropY"),
-                    savedInstanceState.getInt("cropWidth"), savedInstanceState.getInt("cropHeight"));
             int displayId = savedInstanceState.getInt("output", PAD);
             if (displayId != PAD) selectOutput(displayId);
         }
@@ -178,23 +164,20 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (diagnosticMode) {
             image.message = getString(R.string.external_test_help);
             status(image.message);
-            openDrawer();
+            controlOverlay.open();
         } else {
-            sessions.attach(this);
-            if (restoring && savedInstanceState.getBoolean("drawer")) openDrawer();
-            else {
-                touchpad.requestFocus();
-                if (restoring && savedInstanceState.getBoolean("keyboard")) toggleOnscreenKeyboard();
-            }
+            sessions.attach(this, true);
+            touchpad.requestFocus();
+            if (restoring && savedInstanceState.getBoolean("keyboard")) toggleOnscreenKeyboard();
         }
         restoring = false;
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (keyboardVisible) {
+                if (controlOverlay.openOrOpening()) controlOverlay.close();
+                else if (keyboardVisible) {
                     hideOnscreenKeyboard();
                     requestImmersiveCapture();
-                } else if (drawerOpen) closeDrawer();
-                else leaveViewer();
+                } else leaveViewer();
             }
         });
     }
@@ -212,225 +195,175 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         out.putLong("session", sessionId);
         out.putInt("output", outputId());
         out.putInt("scale", scaleMode);
-        out.putInt("cropX", image.cropX);
-        out.putInt("cropY", image.cropY);
-        out.putInt("cropWidth", image.cropWidth);
-        out.putInt("cropHeight", image.cropHeight);
-        out.putString(INITIAL_REMOTE_DISPLAY, initialRemoteDisplay.name());
-        out.putBoolean("drawer", drawerOpen);
+        if (feedback != null) feedback.save(out);
         out.putBoolean("keyboard", keyboardVisible);
         out.putBoolean("directTouch", directTouch);
-        out.putLong("transportEpoch", activeEpoch);
-        out.putBoolean("restoreRemoteSelection", restoreRemoteSelection);
-        out.putBoolean("appleDisplaySelected", selectedAppleDisplay);
-        if (remoteDisplayId != null) out.putLong("appleDisplayId", remoteDisplayId);
         out.putBoolean("immersiveMouse", immersiveMouse);
     }
 
-    private void buildInterface(float buttonOpacity) {
-        FrameLayout screen = new FrameLayout(this);
-        screen.setBackgroundColor(0xff1f2b38);
-        setContentView(screen);
-
+    private void buildInterface(ViewerSettings options) {
+        surface = new SessionSurfaceLayout(this);
+        surface.setBackgroundColor(0xff1f2b38);
+        setContentView(surface);
         padOutput = new DesktopOutput(this, image, this::showDrawingFailure, this::logDrawnFrame);
         padOutput.setId(R.id.pad_desktop);
-        screen.addView(padOutput, new FrameLayout.LayoutParams(-1, -1));
+        surface.addView(padOutput, new FrameLayout.LayoutParams(-1, -1));
         touchpad = new TouchpadView(this, image, this);
         touchpad.setId(R.id.control_surface);
         touchpad.setOnFocusChangeListener((view, focused) -> {
             if (!focused) cancelInput();
             updateInputFocus();
         });
-        screen.addView(touchpad, new FrameLayout.LayoutParams(-1, -1));
+        surface.addView(touchpad, new FrameLayout.LayoutParams(-1, -1));
+        addKeyboard();
 
+        switchNotice = label("", 14);
+        switchNotice.setId(R.id.tools_status);
+        switchNotice.setBackgroundColor(Ui.color(this, com.google.android.material.R.attr.colorSurface));
+        switchNotice.setTextColor(Ui.color(this, com.google.android.material.R.attr.colorOnSurface));
+        switchNotice.setPadding(dp(12), dp(8), dp(12), dp(8));
+        switchNotice.setVisibility(View.GONE);
+        var noticePosition = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        noticePosition.bottomMargin = dp(24);
+        surface.addView(switchNotice, noticePosition);
+        controlOverlay = new SessionControlOverlay(this, diagnosticMode ? 1f : options.buttonOpacity, diagnosticMode,
+                this::controlsOpened, this::controlsClosed, this::renderControlPanel,
+                direction -> sessions.stepRemoteDisplay(direction));
+        surface.addView(controlOverlay, new FrameLayout.LayoutParams(-1, -1));
+        surface.installControls(controlOverlay, onscreenKeyboard);
+
+        buildDisplayPanel(controlOverlay.panel(Category.DISPLAY));
+        if (!diagnosticMode) {
+            buildOperationPanel(controlOverlay.panel(Category.OPERATE));
+            buildKeyboardPanel(controlOverlay.panel(Category.KEYBOARD));
+            buildQualityPanel(controlOverlay.panel(Category.QUALITY), options);
+            buildMorePanel(controlOverlay.panel(Category.MORE), options);
+        }
+        configureCapture();
+    }
+
+    private void addKeyboard() {
         onscreenKeyboard = new OnScreenKeyboardView(this);
+        onscreenKeyboard.setId(R.id.tools_onscreen_keyboard);
         onscreenKeyboard.setKeyListener(sessions::key);
         onscreenKeyboard.setVisibility(View.GONE);
-        screen.addView(onscreenKeyboard, new FrameLayout.LayoutParams(-1,
-                Math.max(dp(185), getResources().getDisplayMetrics().heightPixels / 2),
-                Gravity.BOTTOM));
-        screen.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop,
-                                          oldRight, oldBottom) -> {
+        surface.addView(onscreenKeyboard, new FrameLayout.LayoutParams(-1, dp(185), Gravity.BOTTOM));
+        surface.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             int half = Math.max(dp(185), (bottom - top) / 2);
-            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams)
-                    onscreenKeyboard.getLayoutParams();
+            var params = (FrameLayout.LayoutParams) onscreenKeyboard.getLayoutParams();
             if (params.height != half) {
                 params.height = half;
                 onscreenKeyboard.setLayoutParams(params);
             }
         });
+    }
 
-        floatingMenuButton = new FloatingActionButton(this);
-        floatingMenuButton.setId(R.id.session_tools);
-        floatingMenuButton.setAlpha(buttonOpacity);
-        floatingMenuButton.setImageResource(R.drawable.ic_settings);
-        floatingMenuButton.setContentDescription(getText(R.string.session_controls));
-        floatingMenuButton.setOnClickListener(view -> openDrawer());
-        FrameLayout.LayoutParams fabParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        fabParams.topMargin = dp(28);
-        fabParams.rightMargin = dp(14);
-        screen.addView(floatingMenuButton, fabParams);
-
-        floatingKeyboardButton = new FloatingActionButton(this);
-        floatingKeyboardButton.setId(R.id.session_keyboard);
-        floatingKeyboardButton.setAlpha(buttonOpacity);
-        floatingKeyboardButton.setImageResource(R.drawable.ic_keyboard);
-        floatingKeyboardButton.setContentDescription(getText(R.string.session_keyboard));
-        floatingKeyboardButton.setOnClickListener(view -> toggleOnscreenKeyboard());
-        FrameLayout.LayoutParams keyboardFab = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        keyboardFab.topMargin = dp(95);
-        keyboardFab.rightMargin = dp(14);
-        screen.addView(floatingKeyboardButton, keyboardFab);
-        if (diagnosticMode) floatingKeyboardButton.setVisibility(View.GONE);
-
-        drawerOverlay = new FrameLayout(this);
-        drawerOverlay.setId(R.id.connection_menu);
-        drawerOverlay.setBackgroundColor(0xb9000000);
-        drawerOverlay.setClickable(true);
-        drawerOverlay.setVisibility(View.GONE);
-        drawerOverlay.setOnClickListener(v -> closeDrawer());
-        screen.addView(drawerOverlay, new FrameLayout.LayoutParams(-1, -1));
-
-        ScrollView drawerScroll = new ScrollView(this);
-        drawerPanel = drawerScroll;
-        drawerScroll.setBackgroundColor(Ui.color(this, com.google.android.material.R.attr.colorSurface));
-        drawerScroll.setFillViewport(false);
-        drawerScroll.setClickable(true);
-        int drawerWidth = Math.min(dp(460),
-                Math.round(getResources().getDisplayMetrics().widthPixels * .92f));
-        FrameLayout.LayoutParams drawerParams = new FrameLayout.LayoutParams(drawerWidth,
-                -1, Gravity.END);
-        drawerOverlay.addView(drawerScroll, drawerParams);
-
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(dp(12), dp(16), dp(12), dp(26));
-
-        drawerScroll.addView(layout, new ScrollView.LayoutParams(-1, -2));
-
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            screen.setOnApplyWindowInsetsListener((view, insets) -> {
-                Insets safe = insets.getInsets(WindowInsets.Type.displayCutout()
-                        | WindowInsets.Type.systemBars());
-                FrameLayout.LayoutParams position = (FrameLayout.LayoutParams)
-                        floatingMenuButton.getLayoutParams();
-                position.topMargin = Math.max(dp(14), safe.top + dp(10));
-                position.rightMargin = Math.max(dp(14), safe.right + dp(10));
-                floatingMenuButton.setLayoutParams(position);
-                FrameLayout.LayoutParams keyboardPosition = (FrameLayout.LayoutParams)
-                        floatingKeyboardButton.getLayoutParams();
-                keyboardPosition.topMargin = position.topMargin + dp(66);
-                keyboardPosition.rightMargin = position.rightMargin;
-                floatingKeyboardButton.setLayoutParams(keyboardPosition);
-                layout.setPadding(dp(12) + safe.left, Math.max(dp(16), safe.top + dp(8)),
-                        dp(12) + safe.right, Math.max(dp(26), safe.bottom + dp(12)));
-                return insets;
-            });
-        }
-
-        LinearLayout titleRow = row(layout);
-        TextView heading = Ui.text(this, getText(diagnosticMode ? R.string.settings_external_test : R.string.session_controls),
-                com.google.android.material.R.style.TextAppearance_Material3_TitleLarge);
-        titleRow.addView(heading, new LinearLayout.LayoutParams(0, -2, 2));
-        Button close = button(titleRow, getString(R.string.session_close_controls), 1);
-        close.setOnClickListener(view -> closeDrawer());
+    private void buildOperationPanel(LinearLayout layout) {
         statusLabel = label("", 14);
-        statusLabel.setTextColor(Ui.color(this, com.google.android.material.R.attr.colorOnSurfaceVariant));
         layout.addView(statusLabel);
+        endpoint = label("", 14);
+        layout.addView(endpoint);
+        refreshButton = panelAction(layout, R.string.session_redraw, () -> {
+            prepareImageRecovery();
+            if (!sessions.refreshAndRebuild()) status(getString(R.string.session_disconnected));
+        });
+        retryButton = panelAction(layout, R.string.session_retry_now, sessions::retryNow);
+        touchModeButton = panelAction(layout, R.string.relative_touch, () -> {
+            directTouch = !directTouch;
+            updateOutput();
+        });
+        captureButton = panelAction(layout, R.string.enable_capture, this::toggleCapture);
+        exitButton = panelAction(layout, R.string.disconnect, this::leaveViewer);
+    }
+
+    private void buildKeyboardPanel(LinearLayout layout) {
+        keyboardButton = panelAction(layout, R.string.tools_keyboard_open, this::toggleOnscreenKeyboard);
+        layout.addView(label(getString(R.string.tools_keyboard_help), 14));
+    }
+
+    private void buildDisplayPanel(LinearLayout layout) {
         if (!diagnosticMode) {
-            endpoint = label("", 14);
-            endpoint.setTextColor(statusLabel.getCurrentTextColor());
-            layout.addView(endpoint);
-
-            section(layout, R.string.quality_title);
-            fpsButton = button(row(layout), getString(R.string.quality_title), 1);
-            fpsButton.setOnClickListener(view -> showQualitySettings());
-            fpsStatus = label("", 14);
-            layout.addView(fpsStatus);
-            LinearLayout actions = row(layout);
-            refreshButton = button(actions, getString(R.string.session_redraw), 1);
-            refreshButton.setOnClickListener(view -> {
-                prepareImageRecovery();
-                if (!sessions.refreshAndRebuild()) status(getString(R.string.session_disconnected));
-            });
-            retryButton = button(actions, getString(R.string.session_retry_now), 1);
-            retryButton.setOnClickListener(view -> sessions.retryNow());
-            statsButton = button(row(layout), getString(R.string.quality_show_diagnostics), 1);
-            advancedStats = label("", 13);
-            advancedStats.setVisibility(View.GONE);
-            statsButton.setOnClickListener(view -> {
-                expandedStats = !expandedStats;
-                advancedStats.setVisibility(expandedStats ? View.VISIBLE : View.GONE);
-                statsButton.setText(expandedStats ? R.string.quality_hide_diagnostics
-                        : R.string.quality_show_diagnostics);
-                if (expandedStats) onTransportStatus(sessions.transportStatus());
-            });
-            layout.addView(advancedStats);
+            section(layout, R.string.session_displays_section);
+            remoteDisplaySummary = label("", 14);
+            layout.addView(remoteDisplaySummary);
+            panelAction(layout, R.string.tools_display_combined, () -> sessions.selectRemoteDisplay(null));
+            remoteDisplayList = Ui.column(this);
+            remoteDisplayList.setId(R.id.tools_remote_display_list);
+            layout.addView(remoteDisplayList);
+            panelAction(layout, R.string.tools_crop_custom, this::showCustomRemoteViewport);
+            LinearLayout halves = row(layout);
+            button(halves, getString(R.string.tools_crop_left), 1).setOnClickListener(view -> cropHalf(false));
+            button(halves, getString(R.string.tools_crop_right), 1).setOnClickListener(view -> cropHalf(true));
+        } else {
+            statusLabel = label("", 14);
+            layout.addView(statusLabel);
         }
-
         section(layout, R.string.local_display);
         LinearLayout monitors = row(layout);
         displaySelector = new Spinner(this);
         displaySelector.setId(R.id.local_display);
         monitors.addView(displaySelector, new LinearLayout.LayoutParams(0, dp(48), 2));
-        Button applyOutput = button(monitors, getString(R.string.apply_output), 1);
-        applyOutput.setOnClickListener(view -> {
+        button(monitors, getString(R.string.apply_output), 1).setOnClickListener(view -> {
             selectOutput(selectedOutputId());
             refreshDisplays();
         });
-
         if (diagnosticMode) {
-            LinearLayout diagnosticsRow = row(layout);
-            patternButton = button(diagnosticsRow, getString(R.string.hdmi_pattern), 1);
-            patternButton.setOnClickListener(view -> togglePattern());
-            inputTestButton = button(diagnosticsRow, getString(R.string.input_test), 1);
-            inputTestButton.setOnClickListener(view -> {
+            patternButton = panelAction(layout, R.string.hdmi_pattern, this::togglePattern);
+            inputTestButton = panelAction(layout, R.string.input_test, () -> {
                 if (inputTestPresentation != null) closeInputTest();
                 else openInputTest();
             });
+            captureButton = panelAction(layout, R.string.enable_capture, this::toggleCapture);
+            panelAction(layout, R.string.diagnostic_exit, this::leaveViewer);
         } else {
-            section(layout, R.string.session_displays_section);
-            LinearLayout remote = row(layout);
-            remoteDisplaysButton = button(remote, getString(R.string.remote_displays), 1);
-            remoteDisplaysButton.setOnClickListener(view -> showRemoteDisplays());
-            Button resolution = button(remote, getString(R.string.session_resolution), 1);
-            resolution.setOnClickListener(view -> showResolutionOptions());
-            restoreAllDisplaysButton = button(row(layout), getString(R.string.display_restore_all), 1);
-            restoreAllDisplaysButton.setVisibility(View.GONE);
-            restoreAllDisplaysButton.setOnClickListener(view -> {
-                cancelInput();
-                if (sessions.restoreAllDisplays()) {
-                    selectedAppleDisplay = true;
-                    remoteDisplayId = null;
-                    setRemoteViewport(0, 0, 0, 0);
-                }
-            });
-            LinearLayout imageRow = row(layout);
-            scaleButton = button(imageRow, getResources().getStringArray(R.array.scale_modes)[0], 1);
-            scaleButton.setOnClickListener(view -> setScaleMode((scaleMode + 1) % 3));
-            section(layout, R.string.session_input_section);
+            scaleButton = panelAction(layout, R.string.settings_display, () -> setScaleMode((scaleMode + 1) % 3));
+            scaleButton.setText(getResources().getStringArray(R.array.scale_modes)[scaleMode]);
+            section(layout, R.string.remote_resolution_title);
+            resolutionPanel = new ResolutionPanel(this, sessions::requestResolutionProbe, sessions::restoreResolutionProbe);
+            layout.addView(resolutionPanel);
         }
+    }
 
-        LinearLayout input = row(layout);
-        if (!diagnosticMode) {
-            touchModeButton = button(input, "", 1);
-            touchModeButton.setOnClickListener(view -> {
-                directTouch = !directTouch;
-                updateOutput();
-            });
-        }
-        captureButton = button(input, "", 1);
-        captureButton.setOnClickListener(view -> toggleCapture());
-        exitButton = button(row(layout), getString(diagnosticMode ? R.string.diagnostic_exit : R.string.disconnect), 1);
-        exitButton.setOnClickListener(view -> {
-            if (sessions.state() == SessionService.State.RECONNECT_WAIT
-                    || sessions.state() == SessionService.State.RECONNECTING) sessions.disconnect();
-            else leaveViewer();
+    private void buildQualityPanel(LinearLayout layout, ViewerSettings options) {
+        fpsStatus = label("", 14);
+        layout.addView(fpsStatus);
+        statsButton = panelAction(layout, R.string.quality_show_diagnostics, () -> {
+            expandedStats = !expandedStats;
+            advancedStats.setVisibility(expandedStats ? View.VISIBLE : View.GONE);
+            statsButton.setText(expandedStats ? R.string.quality_hide_diagnostics : R.string.quality_show_diagnostics);
+            renderControlPanel();
         });
+        advancedStats = label("", 13);
+        advancedStats.setVisibility(View.GONE);
+        layout.addView(advancedStats);
+        layout.addView(new QualityControls(this, options.quality, options.encodingMode, options.trafficControl,
+                sessions::changeQuality, sessions::changeEncodingMode, sessions::changeTrafficPreferences, null));
+    }
 
+    private void buildMorePanel(LinearLayout layout, ViewerSettings options) {
+        section(layout, R.string.settings_touch_scroll_direction);
+        layout.addView(new ScrollDirectionControl(this, options.touchScrollDirection, direction -> {
+            touchpad.setScrollDirection(direction);
+            sessions.changeTouchScrollDirection(direction);
+        }));
+        section(layout, R.string.settings_diagnostics);
+        panelAction(layout, R.string.feedback_title, feedback::show);
+    }
+
+    private Button panelAction(LinearLayout layout, int title, Runnable action) {
+        Button control = new com.google.android.material.button.MaterialButton(this, null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        control.setText(title);
+        control.setAllCaps(false);
+        control.setMinHeight(dp(48));
+        control.setOnClickListener(view -> action.run());
+        layout.addView(control);
+        return control;
+    }
+
+    private void configureCapture() {
         touchpad.setCaptureListener(hasCapture -> {
-
-            diagnostics.log(LogLevel.DEBUG, "INPUT", "Pointer capture=" + hasCapture);
+            logDiagnostic(LogLevel.DEBUG, "INPUT", "Pointer capture=" + hasCapture);
             updateCaptureButton();
             if (!hasCapture) {
                 pressedButtons = 0;
@@ -438,8 +371,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             }
             if (inputTestPresentation != null) {
                 inputTestPresentation.captured(hasCapture);
-                status(hasCapture ? "鼠标已捕获：移动鼠标，观察 HDMI 绿色虚拟光标。"
-                        : "鼠标未捕获：在 Pad 触控板区域仍可以测试移动。");
+                status(getString(hasCapture ? R.string.tools_input_captured : R.string.tools_input_uncaptured));
             }
         });
         touchpad.setOnCapturedPointerListener(this::handleCapturedPointer);
@@ -449,24 +381,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         TextView heading = Ui.text(this, getText(title), com.google.android.material.R.style.TextAppearance_Material3_TitleMedium);
         heading.setPadding(0, dp(12), 0, dp(4));
         layout.addView(heading);
-    }
-
-    private void showQualitySettings() {
-        ScrollView scroll = new ScrollView(this);
-        ViewerSettings currentSettings = sessions.viewerSettings();
-        AlertDialog[] holder = new AlertDialog[1];
-        Runnable reconnectNow = sessions.canRetry() ? () -> {
-            if (holder[0] != null) holder[0].dismiss();
-            sessions.retryNow();
-        } : null;
-        QualityControls controls = new QualityControls(this, currentSettings.quality, currentSettings.encodingMode,
-                currentSettings.trafficControl,
-                sessions::changeQuality, sessions::changeEncodingMode, sessions::changeTrafficPreferences, reconnectNow);
-        int padding = dp(20);
-        controls.setPadding(padding, dp(6), padding, dp(12));
-        scroll.addView(controls);
-        holder[0] = new MaterialAlertDialogBuilder(this).setTitle(R.string.quality_title).setView(scroll)
-                .setPositiveButton(android.R.string.ok, null).show();
     }
 
     private void togglePattern() {
@@ -480,92 +394,14 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         status(getString(show ? R.string.hdmi_pattern : R.string.external_test_help));
     }
 
-    private void showResolutionOptions() {
-        if (sessions.state() != SessionService.State.CONNECTED || !sessions.supportsRemoteResize()) {
-            showResolutionHelp();
-            return;
-        }
-        var resolution = sessions.remoteResolution();
-        var modes = resolution.verifiedModes();
-        if (modes.isEmpty() && !resolution.canRestore()) {
-            showResolutionHelp();
-            return;
-        }
-        var dialog = new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
-                .setNegativeButton(android.R.string.cancel, null);
-        if (!modes.isEmpty()) {
-            String[] options = modes.stream().map(size -> size.width() + " × " + size.height())
-                    .toArray(String[]::new);
-            dialog.setItems(options, (ignored, index) -> {
-                var size = modes.get(index);
-                requestRemoteResolution(size.width(), size.height());
-            });
-        }
-        if (resolution.canRestore())
-            dialog.setNeutralButton(R.string.remote_resolution_restore, (ignored, which) -> confirmResolutionRestore());
-        dialog.show();
+    private void cropHalf(boolean right) {
+        int width = sessions.getFramebufferWidth(), height = sessions.getFramebufferHeight();
+        int half = width / 2;
+        selectCrop(new Crop(right ? half : 0, 0, right ? width - half : half, height));
     }
 
-    private void showRemoteDisplays() {
-        if (!sessions.active()) { status("请先连接 VNC，再选择 Mac 的显示器。"); return; }
-        List<RemoteDisplay> remote = sessions.getRemoteDisplays();
-        boolean appleSwitch = sessions.supportsDisplaySwitch();
-        List<String> choices = new ArrayList<>();
-        choices.add("完整远端桌面 / 所有显示器");
-        for (int n = 0; n < remote.size(); n++) {
-            RemoteDisplay display = remote.get(n);
-            choices.add("显示器 " + (n + 1) + (display.primary ? "（主屏）" : "")
-                    + " · " + display.width + "×" + display.height
-                    + (appleSwitch ? " · 服务端切换" : " · 本地裁切"));
-        }
-        choices.add("手动区域（X、Y、宽、高）…");
-        choices.add("左右双屏：左半幅");
-        choices.add("左右双屏：右半幅");
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("Mac 远端显示器")
-                .setItems(choices.toArray(new String[0]), (dialog, selected) -> {
-                    if (selected == 0) {
-                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
-                        if (!sessions.supportsDisplaySwitch() || !requestRemoteDisplay(null)) {
-                            applyRemoteViewport(0, 0, 0, 0);
-                            sessions.requestFullRefresh();
-                        }
-                        status("显示完整远端桌面。" );
-                    } else if (selected <= remote.size()) {
-                        RemoteDisplay d = remote.get(selected - 1);
-                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
-                        if (appleSwitch) {
-                            if (!requestRemoteDisplay(d.id))
-                                status("Mac 不接受显示器切换请求，请查看日志。");
-                            else
-                                status("已请求切换到 Mac 显示器 " + selected + "，等待服务器更新。" );
-                        } else {
-                            applyRemoteViewport(d.x, d.y, d.width, d.height);
-                            status("已裁切远端显示器 " + selected
-                                    + "；服务端未提供主动切换接口。" );
-                        }
-                    } else if (selected == remote.size() + 1) showCustomRemoteViewport();
-                    else {
-                        int w = sessions.getFramebufferWidth(), h = sessions.getFramebufferHeight();
-                        if (w <= 1 || h <= 0) { status("远端尺寸尚不可用。" ); return; }
-                        int half = w / 2;
-                        boolean right = selected == remote.size() + 3;
-                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
-                        applyRemoteViewport(right ? half : 0, 0,
-                                right ? w - half : half, h);
-                        status("已按左右两半裁切；仅适用于远端正在输出组合画面的情况。" );
-                    }
-                })
-                .setNeutralButton("能力说明", (dialog, which) -> new MaterialAlertDialogBuilder(this)
-                        .setTitle("为什么可能看不到第二屏？")
-                        .setMessage("优先使用 Apple DisplayInfo / SetDisplay 扩展让 Mac 切换真实显示器；"
-                                + "其他 VNC 服务端如果报告了 ExtendedDesktopSize 多屏布局，"
-                                + "则在接收到的组合桌面里裁切显示。\n\n"
-                                + "若 Mac 只传送单个显示器的画面、也不返回任何显示器列表，"
-                                + "普通 VNC 客户端无法凭空获取另一块屏幕。"
-                                + "手动区域与左右半幅仅用于服务器已经发送组合桌面的情况。")
-                        .setPositiveButton("知道了", null).show())
-                .setNegativeButton("取消", null).show();
+    private void selectCrop(Crop crop) {
+        if (!sessions.cropRemoteDisplay(crop)) showSwitchNotice(getString(R.string.tools_crop_invalid), true);
     }
 
     private void showCustomRemoteViewport() {
@@ -591,62 +427,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                         int y = Integer.parseInt(fields[1].getText().toString());
                         int w = Integer.parseInt(fields[2].getText().toString());
                         int h = Integer.parseInt(fields[3].getText().toString());
-                        if (x < 0 || y < 0 || w < 64 || h < 64
-                                || (long) x + w > sessions.getFramebufferWidth()
-                                || (long) y + h > sessions.getFramebufferHeight())
-                            throw new NumberFormatException();
-                        initialRemoteDisplay = InitialRemoteDisplay.DONE;
-                        applyRemoteViewport(x, y, w, h);
-                        status("已显示远端区域 (" + x + "," + y + ") " + w + "×" + h);
+                        selectCrop(new Crop(x, y, w, h));
                     } catch (NumberFormatException error) {
-                        status("区域无效：请输入远端帧缓冲内的 X、Y、宽度、高度。");
+                        showSwitchNotice(getString(R.string.tools_crop_invalid), true);
                     }
                 }).setNegativeButton("取消", null).show();
     }
 
-    private void applyRemoteViewport(int x, int y, int w, int h) {
-        cancelInput();
-        setRemoteViewport(x, y, w, h);
-    }
-
-    private void setRemoteViewport(int x, int y, int w, int h) {
-        image.cropX = x;
-        image.cropY = y;
-        image.cropWidth = w;
-        image.cropHeight = h;
-        sessions.setPointerViewport(x, y, w, h);
-        activeOutput().redraw();
-    }
-
-    private boolean requestRemoteDisplay(Long id) {
-        cancelInput();
-        if (!sessions.selectAppleDisplay(id)) return false;
-        selectedAppleDisplay = true;
-        remoteDisplayId = id;
-        setRemoteViewport(0, 0, 0, 0);
-        return true;
-    }
-
-    private void selectDefaultRemoteDisplay() {
-        if (initialRemoteDisplay == InitialRemoteDisplay.DONE) return;
-        boolean canSwitch = sessions.supportsDisplaySwitch();
-        List<RemoteDisplay> remote = sessions.getRemoteDisplays();
-        if (remote.size() < 2) return;
-        RemoteDisplay first = remote.get(0);
-        if (canSwitch) {
-            initialRemoteDisplay = InitialRemoteDisplay.DONE;
-            requestRemoteDisplay(first.id);
-        } else if (initialRemoteDisplay == InitialRemoteDisplay.WAITING && image.bitmap != null
-                && first.x >= 0 && first.y >= 0
-                && (long) first.x + first.width <= image.bitmap.getWidth()
-                && (long) first.y + first.height <= image.bitmap.getHeight()) {
-            initialRemoteDisplay = InitialRemoteDisplay.CROPPED;
-            applyRemoteViewport(first.x, first.y, first.width, first.height);
-        }
-    }
-
     private boolean controlsFocused() {
-        return resumed && !drawerOpen && hasWindowFocus() && touchpad != null && touchpad.isFocused();
+        return resumed && hasWindowFocus() && touchpad != null && touchpad.isFocused();
     }
 
     private void updateInputFocus() {
@@ -663,9 +452,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void requestImmersiveCapture() {
-        if (touchpad == null || !immersiveMouse || keyboardVisible || !controlsFocused()) return;
+        if (touchpad == null || !immersiveMouse || keyboardVisible || controlOverlay.openOrOpening()
+                || !controlsFocused()) return;
         touchpad.post(() -> {
-            if (immersiveMouse && !keyboardVisible && controlsFocused()
+            if (immersiveMouse && !keyboardVisible && !controlOverlay.openOrOpening() && controlsFocused()
                     && (sessions.state() == SessionService.State.CONNECTED || inputTestPresentation != null)
                     && !touchpad.hasPointerCapture()) touchpad.requestPointerCapture();
         });
@@ -682,12 +472,17 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (touchpad != null && !controlOverlay.openOrOpening()) touchpad.requestFocus();
         updateInputFocus();
         requestImmersiveCapture();
     }
 
     @Override protected void onPause() {
         resumed = false;
+        if (controlOverlay != null) controlOverlay.reset();
+        if (surface != null) surface.cancelPending();
+        ui.removeCallbacks(hideSwitchNotice);
+        if (switchNotice != null) switchNotice.setVisibility(View.GONE);
         if (sessions != null && sessions.attachedTo(this)) {
             FramePipelineProgress.OutputType type = presentation == null
                     ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
@@ -701,6 +496,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (controlOverlay != null) controlOverlay.windowFocused(hasFocus);
         if (hasFocus) {
             applyPadImmersive();
             updateInputFocus();
@@ -742,33 +538,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 }).show();
     }
 
-    private void requestRemoteResolution(int width, int height) {
-        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
-                .setMessage(getString(R.string.remote_resolution_confirm, width, height))
-                .setPositiveButton(android.R.string.ok, (dialog, which) ->
-                        showResolutionSubmission(sessions.requestDesktopResize(width, height)))
-                .setNegativeButton(android.R.string.cancel, null).show();
-    }
-
-    private void confirmResolutionRestore() {
-        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_restore)
-                .setMessage(R.string.remote_resolution_restore_confirm)
-                .setPositiveButton(android.R.string.ok, (dialog, which) ->
-                        showResolutionSubmission(sessions.restoreDesktopResolution()))
-                .setNegativeButton(android.R.string.cancel, null).show();
-    }
-
-    private void showResolutionSubmission(boolean accepted) {
-        status(getString(accepted ? R.string.remote_resolution_pending : R.string.remote_resolution_rejected));
-    }
-
-    private void showResolutionHelp() {
-        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
-                .setMessage(sessions.remoteResolution().phase() == io.github.externalvnc.common.RemoteResolution.Phase.UNAVAILABLE
-                        ? R.string.remote_resolution_unavailable : R.string.remote_resolution_unverified)
-                .setPositiveButton("知道了", null).show();
-    }
-
     private TextView label(String text, int sp) {
         TextView label = new TextView(this);
         label.setText(text);
@@ -777,35 +546,22 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         return label;
     }
 
-    private void openDrawer() {
-        if (drawerOpen) return;
-        drawerOpen = true;
-        hideOnscreenKeyboard();
-        if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
+    private void controlsOpened() {
+        if (touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
         cancelInput();
         updateInputFocus();
-        if (drawerOverlay != null) drawerOverlay.setVisibility(View.VISIBLE);
-        if (drawerPanel != null) {
-            drawerPanel.animate().cancel();
-            drawerPanel.setTranslationX(drawerPanel.getLayoutParams().width);
-            drawerPanel.animate().translationX(0f).setDuration(200).start();
-        }
     }
 
-    private void closeDrawer() {
-        if (!drawerOpen) return;
-        drawerOpen = false;
-        if (drawerPanel != null) {
-            drawerPanel.animate().cancel();
-            drawerPanel.animate().translationX(drawerPanel.getLayoutParams().width)
-                    .setDuration(180).withEndAction(() -> {
-                        if (!drawerOpen && drawerOverlay != null)
-                            drawerOverlay.setVisibility(View.GONE);
-                    }).start();
-        } else if (drawerOverlay != null) drawerOverlay.setVisibility(View.GONE);
-        if (touchpad != null) touchpad.requestFocus();
+    private void controlsClosed() {
+        touchpad.requestFocus();
         updateInputFocus();
         requestImmersiveCapture();
+    }
+
+    private void renderControlPanel() {
+        if (diagnosticMode) return;
+        if (controlOverlay.shows(Category.DISPLAY)) renderDisplaySelection(sessions.displaySelection());
+        onTransportStatus(sessions.transportStatus());
     }
 
     private void toggleOnscreenKeyboard() {
@@ -817,13 +573,13 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (!hasCurrentSession()) return;
         cancelInput();
         keyboardVisible = true;
-        if (drawerOpen) closeDrawer();
         if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
         onscreenKeyboard.setVisibility(View.VISIBLE);
         if (touchpad != null) touchpad.requestFocus();
         updateInputFocus();
-        floatingKeyboardButton.setSelected(true);
-        diagnostics.log(LogLevel.DEBUG, "INPUT", "87-key onscreen keyboard opened");
+        controlOverlay.keyboardVisible(true);
+        keyboardButton.setText(R.string.tools_keyboard_close);
+        logDiagnostic(LogLevel.DEBUG, "INPUT", "87-key onscreen keyboard opened");
     }
 
     private void hideOnscreenKeyboard() {
@@ -831,8 +587,9 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         keyboardVisible = false;
         onscreenKeyboard.releaseModifiers();
         onscreenKeyboard.setVisibility(View.GONE);
-        floatingKeyboardButton.setSelected(false);
-        diagnostics.log(LogLevel.DEBUG, "INPUT", "87-key onscreen keyboard closed");
+        controlOverlay.keyboardVisible(false);
+        keyboardButton.setText(R.string.tools_keyboard_open);
+        logDiagnostic(LogLevel.DEBUG, "INPUT", "87-key onscreen keyboard closed");
     }
 
     private LinearLayout row(LinearLayout parent) {
@@ -859,12 +616,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         statusLabel.setText(message);
     }
 
+    private void logDiagnostic(LogLevel level, String category, String message) {
+        var context = sessions.diagnosticContext();
+        diagnostics.log(level, category, sessionId == context.sessionId()
+                ? context : io.github.externalvnc.common.DiagnosticContext.APP, false, message);
+    }
+
     private void reportFailure(String category, BusinessException failure) {
         LogLevel level = switch (failure.code()) {
             case INTERNAL_ERROR, RENDER_FAILED -> LogLevel.ERROR;
             default -> LogLevel.WARN;
         };
-        diagnostics.log(level, category, AppLog.safeFailure(failure));
+        logDiagnostic(level, category, AppLog.safeFailure(failure));
         status(getString(Ui.failureLabel(failure)));
     }
 
@@ -941,7 +704,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         updateOutput();
         finishOutputSwitch(outputGeneration);
         refreshDisplays();
-        diagnostics.log(LogLevel.INFO, "DISPLAY", "Selected external display #" + id);
+        logDiagnostic(LogLevel.INFO, "DISPLAY", "Selected external display #" + id);
         return true;
     }
 
@@ -955,7 +718,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void showDrawingFailure(BusinessException error) {
         if (presentation != null) returnToPad();
-        openDrawer();
+        controlOverlay.open();
         reportFailure("RENDER", error);
         prepareImageRecovery();
         if (!sessions.recoverFrame()) status(getString(R.string.session_local_recovery_limit));
@@ -1013,7 +776,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 }
             });
             updateOutput();
-            closeDrawer();
+            controlOverlay.close();
             inputTestButton.setText(R.string.input_test_exit);
             status(getString(R.string.input_test_active));
             // Keep keyboard focus in the primary Activity, not on the Presentation.
@@ -1036,9 +799,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override public void onState(SessionService.State state) {
         if (state == SessionService.State.CONNECTED && hasCurrentSession()) {
-            long nextEpoch = sessions.transportStatus().epoch();
-            if (activeEpoch != 0 && nextEpoch != activeEpoch) restoreRemoteSelection = selectedAppleDisplay;
-            activeEpoch = nextEpoch;
             image.message = getString(restoring ? R.string.session_recovering : R.string.session_waiting);
             activeOutput().redraw();
             onDisplaysChanged();
@@ -1048,6 +808,9 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             return;
         }
         cancelInput();
+        ui.removeCallbacks(hideSwitchNotice);
+        switchNotice.setVisibility(View.GONE);
+        lastDisplaySelection = sessions.displaySelection();
         if (hasCurrentSession()) {
             updateInputFocus();
             return;
@@ -1074,12 +837,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         }
         image.frameStalled = false;
         long applyNs = System.nanoTime() - started;
-        if (resized && (image.cropWidth > 0 || image.cropHeight > 0)) {
-            var valid = image.viewport(frame.width, frame.height);
-            setRemoteViewport(valid.x, valid.y, valid.width, valid.height);
-        }
         sessions.frameApplied(frame, applyNs);
-        if (initialRemoteDisplay == InitialRemoteDisplay.WAITING) selectDefaultRemoteDisplay();
         activeOutput().frame.postInvalidateOnAnimation();
         if (resized) updateInputFocus();
     }
@@ -1117,7 +875,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         long now = SystemClock.uptimeMillis();
         if (lastDrawLogMs != 0 && now - lastDrawLogMs < 2000) return;
         lastDrawLogMs = now;
-        diagnostics.log(LogLevel.DEBUG, "RENDER", "Frame drawn=" + sequence);
+        logDiagnostic(LogLevel.DEBUG, "RENDER", "Frame drawn=" + sequence);
     }
 
     @Override public void onFrameRefreshState(FrameRefreshState state) {
@@ -1170,28 +928,32 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         }
     }
 
-    @Override public void onTransportStatus(SessionService.TransportStatus info) {
-        if (diagnosticMode || fpsButton == null || !sessions.attachedTo(this)) return;
-        serverPush = info.serverPush();
-        if (info.targetFps() > 0) targetFps = info.targetFps();
-        refreshButton.setEnabled(sessions.state() == SessionService.State.CONNECTED);
-        boolean retrying = sessions.state() == SessionService.State.RECONNECT_WAIT
-                || sessions.state() == SessionService.State.RECONNECTING;
+    private void renderOperationStatus() {
+        var state = sessions.state();
+        boolean retrying = state == SessionService.State.RECONNECT_WAIT || state == SessionService.State.RECONNECTING;
+        refreshButton.setEnabled(state == SessionService.State.CONNECTED);
         exitButton.setText(retrying ? R.string.session_cancel_retry : R.string.disconnect);
         retryButton.setEnabled(sessions.canRetry());
-        updateOverlay(info);
-        if (sessions.state() == SessionService.State.RECONNECT_WAIT || sessions.state() == SessionService.State.RECONNECTING
-                || sessions.state() == SessionService.State.FAILED) {
+        if (retrying || state == SessionService.State.FAILED) {
             String message = image.overlay;
-            if (sessions.failure() != null && sessions.state() != SessionService.State.FAILED) {
-                if (message == null) message = "";
-                message = getString(R.string.session_retry_reason, message, getString(Ui.failureLabel(sessions.failure())));
+            if (sessions.failure() != null && retrying) {
+                message = getString(R.string.session_retry_reason, message == null ? "" : message,
+                        getString(Ui.failureLabel(sessions.failure())));
             }
             status(message);
         }
-        if (endpoint != null) endpoint.setText(sessions.endpointFamily() == null ? ""
-                : getString(R.string.session_endpoint, getString(Ui.connectionLabel(sessions.connectionMode())),
-                        getString(Ui.endpointLabel(sessions.endpointFamily()))));
+        endpoint.setText(sessions.endpointFamily() == null ? "" : getString(R.string.session_endpoint,
+                getString(Ui.connectionLabel(sessions.connectionMode())), getString(Ui.endpointLabel(sessions.endpointFamily()))));
+    }
+
+    @Override public void onTransportStatus(SessionService.TransportStatus info) {
+        if (diagnosticMode || controlOverlay == null || !sessions.attachedTo(this)) return;
+        serverPush = info.serverPush();
+        if (info.targetFps() > 0) targetFps = info.targetFps();
+        updateOverlay(info);
+        if (controlOverlay.shows(Category.OPERATE)) renderOperationStatus();
+        if (controlOverlay.shows(Category.DISPLAY)) resolutionPanel.render(sessions.resolutionEvidence());
+        if (!controlOverlay.shows(Category.QUALITY)) return;
         ViewerSettings currentSettings = sessions.viewerSettings();
         QualitySettings configured = currentSettings.quality;
         EncodingMode configuredEncoding = currentSettings.encodingMode;
@@ -1199,7 +961,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         EncodingStatistics encStats = info.encodingStats();
         FrameRecoveryStatus recovery = info.recovery();
         FramePipelineProgress.Snapshot pipeline = info.pipeline();
-        fpsButton.setText(QualityControls.modeLabel(configured.mode()));
         StringBuilder text = new StringBuilder(getString(R.string.quality_presentation_limit, sessions.presentationLimit()));
         text.append('\n').append(serverPush ? getText(R.string.quality_server_push)
                 : getString(R.string.quality_request_fps_value, sessions.requestFps()));
@@ -1250,10 +1011,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         SessionMetrics.Sample sample = info.sample();
         io.github.externalvnc.common.TrafficEstimate traffic = info.traffic();
         io.github.externalvnc.common.TrafficControlStatus tc = info.trafficControl();
-        if (restoreAllDisplaysButton != null) {
-            boolean showRestoreAll = tc != null && tc.displayScope().canRestoreAllDisplays();
-            restoreAllDisplaysButton.setVisibility(showRestoreAll ? View.VISIBLE : View.GONE);
-        }
         text.append('\n').append(getString(R.string.quality_metrics_fps, number(sample == null ? -1 : sample.receiveFps()),
                 number(sample == null ? -1 : sample.applyFps()), number(sample == null ? -1 : sample.drawFps())));
         text.append('\n').append(getString(R.string.quality_metrics_mbps, number(sample == null ? -1 : sample.rxMbps()),
@@ -1621,18 +1378,90 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onDisplaysChanged() {
-        int count = sessions.getRemoteDisplays().size();
-        remoteDisplaysButton.setText(count == 0 ? getString(R.string.remote_displays)
-                : getString(R.string.remote_display_count, count));
-        if (restoreRemoteSelection && count > 0 && sessions.supportsDisplaySwitch()) {
-            restoreRemoteSelection = false;
-            if (requestRemoteDisplay(remoteDisplayId)) return;
-            selectedAppleDisplay = false;
-            remoteDisplayId = null;
-            initialRemoteDisplay = InitialRemoteDisplay.WAITING;
-            status(getString(R.string.session_display_fallback));
+        if (controlOverlay.shows(Category.DISPLAY)) renderDisplaySelection(sessions.displaySelection());
+    }
+
+    @Override public void onDisplaySelectionChanged(DisplaySelection selection) {
+        DisplaySelection previous = lastDisplaySelection;
+        lastDisplaySelection = selection;
+        applyDisplayCrop(selection.crop());
+        if (controlOverlay.shows(Category.DISPLAY)) renderDisplaySelection(selection);
+        if (previous != null) announceDisplaySelection(previous, selection);
+    }
+
+    private void applyDisplayCrop(Crop crop) {
+        int x = crop == null ? 0 : crop.x(), y = crop == null ? 0 : crop.y();
+        int w = crop == null ? 0 : crop.width(), h = crop == null ? 0 : crop.height();
+        if (image.cropX != x || image.cropY != y || image.cropWidth != w || image.cropHeight != h) {
+            cancelInput();
+            image.cropX = x;
+            image.cropY = y;
+            image.cropWidth = w;
+            image.cropHeight = h;
+            activeOutput().redraw();
         }
-        selectDefaultRemoteDisplay();
+    }
+
+    private void renderDisplaySelection(DisplaySelection selection) {
+        remoteDisplaySummary.setText(displaySummary(selection));
+        if (Objects.equals(renderedDisplays, selection.screens()) && remoteDisplayList.getTag() instanceof Boolean mode
+                && mode == selection.serverSelection()) return;
+        renderedDisplays = selection.screens();
+        remoteDisplayList.setTag(selection.serverSelection());
+        remoteDisplayList.removeAllViews();
+        for (RemoteDisplay display : selection.screens()) {
+            String unit = getString(R.string.tools_display_selected,
+                    displayName(selection, new Target(display.id)), display.width, display.height);
+            String label = getString(selection.serverSelection()
+                    ? R.string.tools_display_confirmed : R.string.tools_display_crop, unit);
+            Button choice = panelAction(remoteDisplayList, R.string.remote_displays, () -> {
+                if (!sessions.selectRemoteDisplay(display.id)) showSwitchNotice(getString(R.string.tools_display_failed), true);
+            });
+            choice.setText(label);
+        }
+    }
+
+    private void announceDisplaySelection(DisplaySelection previous, DisplaySelection current) {
+        Target pending = current.pending();
+        if (pending != null && !pending.equals(previous.pending())) {
+            showSwitchNotice(getString(R.string.tools_display_changing, displayName(current, pending)), false);
+        } else if (current.unconfirmed() && !previous.unconfirmed()) {
+            showSwitchNotice(getString(R.string.tools_display_failed), true);
+        } else if (pending == null && (previous.pending() != null || !current.selected().equals(previous.selected())
+                || !Objects.equals(current.crop(), previous.crop()))) {
+            showSwitchNotice(displaySummary(current), true);
+        }
+    }
+
+    private String displaySummary(DisplaySelection selection) {
+        if (selection.unconfirmed()) return getString(R.string.tools_display_failed);
+        if (selection.pending() != null)
+            return getString(R.string.tools_display_changing, displayName(selection, selection.pending()));
+        Crop crop = selection.crop();
+        String name = displayName(selection, selection.selected());
+        if (crop != null) name = getString(R.string.tools_display_crop,
+                selection.selected().displayId() == null ? getString(R.string.tools_crop_custom) : name);
+        else if (selection.selectedOnServer() && selection.selected().displayId() != null)
+            name = getString(R.string.tools_display_confirmed, name);
+        int width = crop == null ? sessions.getFramebufferWidth() : crop.width();
+        int height = crop == null ? sessions.getFramebufferHeight() : crop.height();
+        return getString(R.string.tools_display_selected, name, width, height);
+    }
+
+    private String displayName(DisplaySelection selection, Target target) {
+        if (target.displayId() == null) return getString(R.string.tools_display_combined);
+        List<RemoteDisplay> screens = selection.screens();
+        for (int index = 0; index < screens.size(); index++) {
+            if (screens.get(index).id == target.displayId()) return getString(R.string.tools_display_number, index + 1);
+        }
+        return getString(R.string.tools_display_unknown);
+    }
+
+    private void showSwitchNotice(String message, boolean dismiss) {
+        ui.removeCallbacks(hideSwitchNotice);
+        switchNotice.setText(message);
+        switchNotice.setVisibility(View.VISIBLE);
+        if (dismiss) ui.postDelayed(hideSwitchNotice, 3_000);
     }
 
     private void closePresentation() {
@@ -1650,7 +1479,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         updateCaptureButton();
         cancelInput();
         if (immersiveMouse && (sessions.active() || inputTestPresentation != null)) {
-            closeDrawer();
+            controlOverlay.close();
             requestImmersiveCapture();
         } else if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
     }
@@ -1680,6 +1509,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (inputTestPresentation != null) {
             for (int i = 0; i < steps; i++) inputTestPresentation.scroll(up);
         } else sessions.scrollSteps(up, steps);
+    }
+
+    @Override public void scrollTouchpad(boolean up, int steps) {
+        if (inputTestPresentation != null) scroll(up, steps);
+        else sessions.touchpadScroll(up, steps);
     }
 
     private boolean handleCapturedPointer(View view, MotionEvent event) {
@@ -1746,6 +1580,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override protected void onDestroy() {
         if (displayManager != null) displayManager.unregisterDisplayListener(this);
+        if (controlOverlay != null) controlOverlay.reset();
+        ui.removeCallbacks(hideSwitchNotice);
         cancelInput();
         if (sessions != null && sessions.attachedTo(this)) {
             sessions.detach(this);

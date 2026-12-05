@@ -23,4 +23,14 @@
     <item name="remember_password" type="id"/>
     <item name="session_tools" type="id"/>
     <item name="session_keyboard" type="id"/>
+    <item type="id" name="touch_scroll_natural"/>
+    <item type="id" name="touch_scroll_traditional"/>
+    <item type="id" name="tools_operate"/>
+    <item type="id" name="tools_display"/>
+    <item type="id" name="tools_quality"/>
+    <item type="id" name="tools_more"/>
+    <item type="id" name="tools_close"/>
+    <item type="id" name="tools_status"/>
+    <item type="id" name="tools_onscreen_keyboard"/>
+    <item type="id" name="tools_remote_display_list"/>
 </resources>

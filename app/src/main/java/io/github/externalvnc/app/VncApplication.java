@@ -7,6 +7,7 @@ import android.net.Network;
 import android.util.Log;
 import android.os.Handler;
 import android.os.Looper;
+import io.github.externalvnc.BuildConfig;
 import java.util.concurrent.Executors;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.SavedProfiles;
@@ -19,6 +20,7 @@ import io.github.externalvnc.service.ProfileService;
 import io.github.externalvnc.repo.manager.rfb.RfbConnections;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.DiagnosticContext;
 
 import io.github.externalvnc.common.LogLevel;
 
@@ -27,6 +29,7 @@ import java.io.File;
 public final class VncApplication extends Application {
     private static final String LOG_LEVEL = "log_level";
     private SharedPreferences settings;
+    private AppBuildInfo buildInfo;
     private AppLog diagnostics;
     private SessionService sessions;
     private ProfileService profiles;
@@ -34,21 +37,34 @@ public final class VncApplication extends Application {
     @Override public void onCreate() {
         super.onCreate();
         settings = getSharedPreferences("diagnostics", MODE_PRIVATE);
+        buildInfo = AppBuildInfo.read(this);
         diagnostics = new AppLog(new File(getFilesDir(), "diagnostics"),
                 LogLevel.fromPreference(settings.getAll().get(LOG_LEVEL)),
+                buildInfo,
                 error -> Log.e("ExternalVNC", "Could not write app diagnostics"));
+        diagnostics.log(LogLevel.INFO, "APP", DiagnosticContext.APP, true,
+                "event=APP_START androidApi=" + buildInfo.androidApi() + " android=" + buildInfo.androidVersion());
         SavedProfiles savedProfiles = new SavedProfiles(new ProfileRepository(this));
         SavedPasswords savedPasswords = new SavedPasswords(new CredentialVault(this));
         ViewerPreferences preferences = new ViewerPreferences(new LocalViewerSettings(this));
         profiles = new ProfileService(savedProfiles, savedPasswords, preferences);
         Handler main = new Handler(Looper.getMainLooper());
         ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
-        RemoteSession session = new RemoteSession(new RfbConnections(connectivity));
+        RemoteSession session = new RemoteSession(new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
-                diagnostics::log,
-                error -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
-                        ? LogLevel.ERROR : LogLevel.WARN, "RFB", AppLog.safeFailure(error)));
+                new SessionService.DiagnosticLog() {
+                    @Override public void accept(LogLevel level, String category, String message) {
+                        diagnostics.log(level, category, message);
+                    }
+
+                    @Override public void accept(LogLevel level, String category, DiagnosticContext context,
+                                                  boolean essential, String message) {
+                        diagnostics.log(level, category, context, essential, message);
+                    }
+                },
+                (context, error) -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
+                        ? LogLevel.ERROR : LogLevel.WARN, "RFB", context, false, AppLog.safeFailure(error)));
         if (connectivity != null) {
             try {
                 connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
@@ -67,8 +83,9 @@ public final class VncApplication extends Application {
                 if (previous != null) previous.uncaughtException(thread, error);
             }
         });
-        diagnostics.log(LogLevel.INFO, "APP", "Application started");
     }
+
+    public AppBuildInfo buildInfo() { return buildInfo; }
 
     public ProfileService profiles() { return profiles; }
 

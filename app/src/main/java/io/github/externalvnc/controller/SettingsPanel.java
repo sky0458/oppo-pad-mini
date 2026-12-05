@@ -16,6 +16,7 @@ import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.TouchScrollDirection;
 
 final class SettingsPanel extends ScrollView {
     private final LinearLayout settings;
@@ -26,9 +27,10 @@ final class SettingsPanel extends ScrollView {
     private QualitySettings quality;
     private EncodingMode encodingMode;
     private TrafficControlPreferences trafficControl;
+    private TouchScrollDirection scrollDirection;
 
     SettingsPanel(Context context, ViewerSettings initial, Consumer<ViewerSettings> changed,
-                  Runnable accessibility, Runnable externalTest, Runnable feedback) {
+                  Runnable accessibility, Runnable externalTest, Runnable feedback, Runnable about) {
         super(context);
         onChanged = changed;
         settings = Ui.column(context);
@@ -40,6 +42,7 @@ final class SettingsPanel extends ScrollView {
         encodingMode = initial.encodingMode;
         trafficControl = initial.trafficControl == null
                 ? TrafficControlPreferences.defaults() : initial.trafficControl;
+        scrollDirection = initial.touchScrollDirection;
         section(R.string.quality_title);
         settings.addView(new QualityControls(context, quality, encodingMode, trafficControl,
                 value -> {
@@ -68,6 +71,10 @@ final class SettingsPanel extends ScrollView {
         touchScrollSpeed = slider(R.string.settings_touch_scroll_speed, initial.touchScrollSpeed,
                 ViewerSettings.MIN_TOUCH_SCROLL_SPEED, ViewerSettings.MAX_TOUCH_SCROLL_SPEED,
                 v -> context.getString(R.string.settings_multiplier, v));
+        settings.addView(new ScrollDirectionControl(context, scrollDirection, value -> {
+            scrollDirection = value;
+            publish();
+        }));
         cursorScale = slider(R.string.settings_cursor_scale, initial.cursorScale, 2f);
         accessibilityButton = action(R.string.settings_accessibility);
         accessibilityButton.setOnClickListener(view -> accessibility.run());
@@ -75,6 +82,7 @@ final class SettingsPanel extends ScrollView {
         section(R.string.settings_diagnostics);
         action(R.string.settings_external_test).setOnClickListener(view -> externalTest.run());
         action(R.string.feedback_title).setOnClickListener(view -> feedback.run());
+        action(R.string.about_app).setOnClickListener(view -> about.run());
     }
 
     void setAccessibilityStatus(boolean enabled) {
@@ -142,6 +150,6 @@ final class SettingsPanel extends ScrollView {
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
                 quality, encodingMode, trafficControl, cursorScale.getValue(), mouseSpeed.getValue(),
-                mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f));
+                mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f, scrollDirection));
     }
 }

@@ -93,6 +93,7 @@ final class Ui {
             case LOG_READ -> R.string.error_log_read;
             case LOG_COPY -> R.string.error_log_copy;
             case LOG_EXPORT -> R.string.error_log_export;
+            case LOG_CLEAR -> R.string.error_log_clear;
             case INTERNAL_ERROR -> R.string.error_internal;
         };
     }

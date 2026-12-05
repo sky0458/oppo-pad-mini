@@ -52,7 +52,8 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 value(values, "cursorScale", defaults.cursorScale), value(values, "mouseSpeed", defaults.mouseSpeed),
                 value(values, "scrollSpeed", defaults.mouseWheelSpeed),
                 value(values, "touchScrollSpeed", defaults.touchScrollSpeed),
-                value(values, "buttonOpacity", defaults.buttonOpacity));
+                value(values, "buttonOpacity", defaults.buttonOpacity),
+                option(values, "touchScrollDirection", defaults.touchScrollDirection));
     }
 
     @Override public void save(ViewerSettings settings) {
@@ -68,6 +69,7 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 .putBoolean("directTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
                 .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
                 .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)
+                .putString("touchScrollDirection", settings.touchScrollDirection.name())
                 .putFloat("buttonOpacity", settings.buttonOpacity).apply();
     }
 

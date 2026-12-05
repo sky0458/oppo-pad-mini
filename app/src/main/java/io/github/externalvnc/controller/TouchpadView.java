@@ -3,6 +3,7 @@ package io.github.externalvnc.controller;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
@@ -13,6 +14,7 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.TouchScrollDirection;
 
 /** Input overlay on the Pad. An external output leaves the whole surface available for relative input. */
 final class TouchpadView extends View {
@@ -52,6 +54,8 @@ final class TouchpadView extends View {
         mouseWheelSpeed = wheelSpeed;
     }
     void setCaptureListener(Consumer<Boolean> listener) { captureListener = listener; }
+
+    void setScrollDirection(TouchScrollDirection direction) { gesture.setScrollDirection(direction); }
 
     void cancelInput() {
         removeCallbacks(longPress);
@@ -94,8 +98,10 @@ final class TouchpadView extends View {
             case MotionEvent.ACTION_DOWN:
                 requestFocus();
                 removeCallbacks(longPress);
-                if (gesture.down(x, y, padOutput && directTouch, image.viewport(getWidth(), getHeight())))
-                    postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
+                if (gesture.down(x, y, padOutput && directTouch, image.viewport(getWidth(), getHeight()))) {
+                    long elapsed = Math.max(0L, SystemClock.uptimeMillis() - event.getDownTime());
+                    postDelayed(longPress, Math.max(0L, ViewConfiguration.getLongPressTimeout() - elapsed));
+                }
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
                 removeCallbacks(longPress);

@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.List;
 import org.junit.Test;
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.TouchScrollDirection;
 import static org.junit.Assert.*;
 
 public class TouchGestureTest implements TouchGesture.Input {
@@ -89,7 +90,20 @@ public class TouchGestureTest implements TouchGesture.Input {
         gesture.scrollTo(50, 2);
         gesture.fingerLifted();
         gesture.up(50, 2, 100);
-        assertEquals(Arrays.asList("scroll true 4", "scroll true 1", "scroll true 2", "scroll true 1"), events);
+        assertEquals(Arrays.asList("scroll false 4", "scroll false 1", "scroll false 2", "scroll false 1"), events);
+    }
+
+    @Test public void changingDirectionClearsResidualScrollAndWorksInBothDirections() {
+        gesture.down(50, 30, false, viewport);
+        gesture.secondFinger(50, 40);
+        gesture.scrollTo(50, 27);
+        gesture.setScrollDirection(TouchScrollDirection.TRADITIONAL);
+        gesture.scrollTo(50, 22);
+        gesture.scrollTo(50, 18);
+        gesture.scrollTo(50, 28);
+        gesture.fingerLifted();
+        gesture.up(50, 28, 100);
+        assertEquals(List.of("scroll false 1", "scroll true 1", "scroll false 1"), events);
     }
 
     @Test public void touchSlopPreservesTwoFingerRightClickAtMaximumSpeed() {

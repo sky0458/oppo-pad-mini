@@ -54,6 +54,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     private final List<Socket> clients = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> error = new AtomicReference<>();
     public final AtomicInteger authentications = new AtomicInteger(), repaints = new AtomicInteger();
+    public final AtomicInteger subscriptions = new AtomicInteger();
     public final List<String> input = new CopyOnWriteArrayList<>();
     public final List<Integer> displaySelections = new CopyOnWriteArrayList<>();
     public final List<int[]> advertisedEncodings = new CopyOnWriteArrayList<>();
@@ -172,6 +173,7 @@ public final class LoopbackDesktop implements AutoCloseable {
                             input.add("pointer " + buttons + " " + in.readUnsignedShort() + " " + in.readUnsignedShort());
                             break;
                         case 0x09:
+                            subscriptions.incrementAndGet();
                             assertTrue(appleServer);
                             assertEquals(0, in.readUnsignedByte());
                             assertEquals(1, in.readUnsignedShort());

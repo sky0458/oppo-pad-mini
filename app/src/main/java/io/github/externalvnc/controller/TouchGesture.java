@@ -1,6 +1,7 @@
 package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.TouchScrollDirection;
 import io.github.externalvnc.common.ViewerSettings;
 
 /** One touchscreen gesture. Local coordinates are converted against the image visible at touch-down. */
@@ -11,6 +12,7 @@ public final class TouchGesture {
         void buttons(int mask);
         void click(int button);
         void scroll(boolean up, int steps);
+        default void scrollTouchpad(boolean up, int steps) { scroll(up, steps); }
     }
 
     private enum Phase { IDLE, TAP, MOVE, DRAG, HELD, TWO_FINGERS, SCROLLING, FINISHING }
@@ -21,6 +23,7 @@ public final class TouchGesture {
     private boolean direct, twoFingerTap;
     private float startX, startY, lastX, lastY, wheel;
     private float scrollSpeed = ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED;
+    private TouchScrollDirection scrollDirection = TouchScrollDirection.NATURAL;
 
     public TouchGesture(Input input, float slop) {
         this.input = input;
@@ -28,6 +31,13 @@ public final class TouchGesture {
     }
 
     public void setScrollSpeed(float speed) { scrollSpeed = speed; }
+
+    void setScrollDirection(TouchScrollDirection direction) {
+        if (direction == scrollDirection) return;
+        scrollDirection = direction;
+        wheel = 0;
+        if (phase == Phase.TWO_FINGERS) startY = lastY;
+    }
 
     public boolean down(float x, float y, boolean direct, DesktopViewport viewport) {
         cancel();
@@ -96,7 +106,9 @@ public final class TouchGesture {
         float threshold = 30f / scrollSpeed;
         int steps = Math.min(8, (int) (Math.abs(wheel) / threshold));
         if (steps > 0) {
-            input.scroll(wheel < 0, steps);
+            boolean up = wheel < 0;
+            if (direct) input.scroll(up, steps);
+            else input.scrollTouchpad(scrollDirection == TouchScrollDirection.NATURAL ? !up : up, steps);
             wheel -= Math.copySign(steps * threshold, wheel);
         }
     }

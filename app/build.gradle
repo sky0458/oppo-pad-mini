@@ -6,6 +6,25 @@ plugins {
     id 'com.github.spotbugs'
 }
 
+abstract class GenerateBuildIdentity extends DefaultTask {
+    @Input abstract Property<String> getCommitSha()
+    @Input abstract Property<String> getWorktree()
+    @Input abstract Property<String> getApplicationId()
+    @Input abstract Property<String> getVersionName()
+    @Input abstract Property<Integer> getVersionCode()
+    @Input abstract Property<String> getBuildType()
+    @OutputDirectory abstract DirectoryProperty getDestination()
+
+    @TaskAction void generate() {
+        def identity = [applicationId: applicationId.get(), versionName: versionName.get(),
+                        versionCode: versionCode.get(), commitSha: commitSha.get(), worktree: worktree.get(),
+                        buildType: buildType.get(), buildTime: java.time.Instant.now().toString()]
+        def asset = destination.file('external-vnc-build.json').get().asFile
+        asset.parentFile.mkdirs()
+        asset.setText(groovy.json.JsonOutput.toJson(identity), 'UTF-8')
+    }
+}
+
 configurations { robolectricSdk }
 
 android {
@@ -16,8 +35,22 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 22
-        versionName '0.16.0'
+        versionCode 23
+        versionName '0.16.1'
+        buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'false'
+        manifestPlaceholders.appLabel = '@string/app_name'
+    }
+
+    buildFeatures { buildConfig true }
+
+    buildTypes {
+        resolutionDiagnostic {
+            initWith debug
+            applicationIdSuffix '.diagnostic'
+            matchingFallbacks = ['debug']
+            buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'true'
+            manifestPlaceholders.appLabel = '@string/diagnostic_app_name'
+        }
     }
 
     testOptions.unitTests {
@@ -47,6 +80,44 @@ android {
         xmlReport true
         disable 'GradleDependency', 'AndroidGradlePluginVersion', 'NewerVersionAvailable'
     }
+}
+
+def gitOutput = { List<String> arguments ->
+    providers.exec {
+        workingDir rootProject.projectDir
+        commandLine(['git', '--no-optional-locks'] + arguments)
+        ignoreExitValue = true
+    }
+}
+def readGit = { List<String> arguments, Closure decode ->
+    def command = gitOutput(arguments)
+    providers.provider {
+        try {
+            command.result.get().exitValue == 0 ? decode(command.standardOutput.asText.get().trim()) : 'UNKNOWN'
+        } catch (GradleException unavailable) {
+            'UNKNOWN'
+        }
+    }
+}
+def checkoutSha = readGit(['rev-parse', 'HEAD']) { sha -> sha ==~ /[0-9a-f]{40}/ ? sha : 'UNKNOWN' }
+def worktreeStatus = readGit(['status', '--porcelain']) { status -> status.isEmpty() ? 'CLEAN' : 'DIRTY' }
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def version = variant.outputs.first()
+    def task = tasks.register("generate${variant.name.capitalize()}BuildIdentity", GenerateBuildIdentity) {
+        outputs.upToDateWhen { false }
+        def ciSha = providers.environmentVariable('GITHUB_SHA').orElse('')
+        commitSha.set(checkoutSha.zip(ciSha) { checkout, ci ->
+            if (ci && ci != checkout) throw new GradleException('CI SHA differs from the checked out commit')
+            ci ?: checkout
+        })
+        worktree.set(worktreeStatus)
+        applicationId.set(variant.applicationId)
+        versionName.set(version.versionName)
+        versionCode.set(version.versionCode)
+        buildType.set(variant.buildType)
+        destination.set(layout.buildDirectory.dir("generated/buildIdentity/${variant.name}"))
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(task, { it.destination })
 }
 
 dependencies {
@@ -160,6 +231,10 @@ def coreModules = [
         'io.github.externalvnc.repo.manager.rfb.RfbResolution',
         'io.github.externalvnc.repo.manager.rfb.FramebufferPresentation',
         'io.github.externalvnc.service.SessionFrameRates',
+        'io.github.externalvnc.controller.OverlayVisibilityController',
+        'io.github.externalvnc.controller.DisplayRailGesture',
+        'io.github.externalvnc.domain.RemoteDisplayNavigation',
+        'io.github.externalvnc.service.SessionDisplayController',
 ]
 def jacocoCoreStateMachineClasses = fileTree(
         dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),

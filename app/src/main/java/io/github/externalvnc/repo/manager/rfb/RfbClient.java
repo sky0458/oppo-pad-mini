@@ -23,6 +23,7 @@ import io.github.externalvnc.common.RecoveryRefreshEvent.Phase;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RemoteResolution;
+import io.github.externalvnc.common.ResolutionEvidence;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
 import io.github.externalvnc.common.TrafficControlMode.VerificationPhase;
@@ -120,6 +121,7 @@ public final class RfbClient implements RemoteConnection {
     private volatile boolean fastColor = true;
     private volatile EncodingMode encodingMode = EncodingMode.AUTO;
     private final RfbResolution resolutions;
+    private final RfbResizeRequests resizeRequests;
     private volatile boolean appleServer;
     private volatile boolean appleDisplayInfo2Seen;
     private volatile boolean appleDisplayList;
@@ -140,7 +142,7 @@ public final class RfbClient implements RemoteConnection {
     private final AtomicBoolean rectOutsideRegionSincePushSwitch = new AtomicBoolean();
     private final EncodingSwitchCoordinator encodingSwitch = new EncodingSwitchCoordinator();
 
-    private record FrameSize(int width, int height, long generation) { }
+    record FrameSize(int width, int height, long generation) { }
 
     public RfbClient(String host, int port, String username, String password,
                      AuthMode authMode, DesktopEvents listener) {
@@ -154,6 +156,12 @@ public final class RfbClient implements RemoteConnection {
 
     RfbClient(String host, int port, String username, String password,
               AuthMode authMode, DesktopEvents listener, TcpDialer dialer, Predicate<TrafficExperiment> experiments) {
+        this(host, port, username, password, authMode, listener, dialer, experiments, false);
+    }
+
+    RfbClient(String host, int port, String username, String password, AuthMode authMode,
+              DesktopEvents listener, TcpDialer dialer, Predicate<TrafficExperiment> experiments,
+              boolean resolutionDiagnostic) {
         this.host = host;
         this.experiments = experiments;
         this.port = port;
@@ -164,6 +172,8 @@ public final class RfbClient implements RemoteConnection {
         sessionIdentity = listener.sessionIdentity();
         resolutions = new RfbResolution(sessionIdentity, listener,
                 () -> !appleServer && allowsTrafficExperiment(TrafficExperiment.REMOTE_RESOLUTION));
+        resizeRequests = new RfbResizeRequests(resolutions, sessionIdentity, resolutionDiagnostic, this::resizeState,
+                task -> enqueueOutbound(task, false), writeLock, () -> output, framebuffer::generation, this::finish);
         requests = new FramebufferRequestCoordinator(timers,
                 request -> enqueueOutbound(() -> sendNextRequest(request), false), System::nanoTime,
                 listener::onRecoveryRefreshEvent);
@@ -701,7 +711,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     void checkResolutionTimeout(long now) {
-        if (resolutions.expire(now)) finish(new BusinessException(Code.TRANSPORT_STALLED));
+        resizeRequests.expire(now);
     }
 
     void checkApplePushDeadline(long now) {
@@ -787,31 +797,27 @@ public final class RfbClient implements RemoteConnection {
             requests.offer(RefreshReason.DISPLAY_SELECTION, previousGeneration);
     }
 
-    @Override public boolean requestDesktopResize(int requestedWidth, int requestedHeight) {
-        if (!ready.get() || closing || encodingSwitch.isInFlight()) return false;
-        FrameSize current = frameSize;
-        var command = resolutions.queue(current.generation, current.width, current.height,
-                requestedWidth, requestedHeight, System.nanoTime());
-        if (command == null) return false;
-        boolean queued = enqueueOutbound(() -> sendResolution(command), false);
-        resolutions.onEnqueued(command, queued);
-        return queued;
+    @Override public boolean requestDesktopResize(int width, int height) {
+        return resizeRequests.requestDesktopResize(width, height);
     }
 
-    private void sendResolution(ResolutionController.Command command) throws IOException {
-        synchronized (writeLock) {
-            if (!resolutions.claim(command, framebuffer.generation(), System.nanoTime())) return;
-            AppleDisplayProtocol.writeSetDesktopSize(output, command.size().width(), command.size().height(),
-                    command.screen(), command.flags());
-        }
-        if (resolutions.flushed(command, System.nanoTime())) finish(new BusinessException(Code.TRANSPORT_STALLED));
+    @Override public RemoteResolution resolution() { return resizeRequests.resolution(); }
+
+    @Override public ResolutionEvidence resolutionEvidence() { return resizeRequests.resolutionEvidence(); }
+
+    @Override public boolean requestResolutionProbe(ResolutionEvidence consent, RemoteResolution.Size size) {
+        return resizeRequests.requestProbe(consent, size);
     }
 
-    @Override public RemoteResolution resolution() { return resolutions.status(); }
+    @Override public boolean restoreResolutionProbe(ResolutionEvidence consent) {
+        return resizeRequests.restoreProbe(consent);
+    }
 
-    @Override public boolean restoreDesktopResolution() {
-        var original = resolutions.restorable(framebuffer.generation());
-        return original != null && requestDesktopResize(original.width(), original.height());
+    @Override public boolean restoreDesktopResolution() { return resizeRequests.restoreDesktopResolution(); }
+
+    private RfbResizeRequests.State resizeState() {
+        return RfbResizeRequests.State.from(frameSize, ready.get() && !closing, appleServer,
+                encodingSwitch.isInFlight() || (appleServer && !applePush.allowsPrivateControl()));
     }
 
     @Override public void resolutionFrameApplied(long generation, int w, int h) {
@@ -932,6 +938,8 @@ public final class RfbClient implements RemoteConnection {
         appleDisplayInfo2Seen = true;
         publishDisplays(payload.displays(), true);
         listener.onFramebufferGeometryChanged(width, height, payload.activeDisplayId());
+        long id = payload.activeDisplayId();
+        listener.onAppleDisplayLayout(framebuffer.generation(), id == 0 || id == 0xffffffffL ? null : id);
         if (switched || resized) {
             listener.onDiagnostic(LogLevel.DEBUG, "Apple framebuffer changed activeDisplay="
                     + payload.activeDisplayId() + " size=" + width + "x" + height);
@@ -1156,7 +1164,7 @@ public final class RfbClient implements RemoteConnection {
         return RfbHandshake.encryptChallenge(challenge, password);
     }
 
-    @FunctionalInterface private interface OutboundTask {
+    @FunctionalInterface interface OutboundTask {
         void run() throws IOException;
     }
 
@@ -1284,9 +1292,19 @@ public final class RfbClient implements RemoteConnection {
     public void scroll(boolean up) { scrollSteps(up, 1); }
 
     @Override public synchronized InputResult scrollSteps(boolean up, int count) {
+        return scrollSteps(Kind.WHEEL, up, count);
+    }
+
+    @Override public synchronized InputResult touchpadScrollSteps(boolean up, int count) {
+        return scrollSteps(Kind.TOUCHPAD_WHEEL, up, count);
+    }
+
+    @Override public void discardTouchpadScroll() { outbound.discardTouchpadScroll(); }
+
+    private InputResult scrollSteps(Kind kind, boolean up, int count) {
         int steps = Math.max(1, Math.min(8, count));
         int atX = cursorX, atY = cursorY, previous = buttonMask, wheel = up ? 8 : 16;
-        return submit(new Work(Kind.WHEEL, atX, atY, previous, wheel, steps, true, InputKind.WHEEL, merged -> {
+        return submit(new Work(kind, atX, atY, previous, wheel, steps, true, InputKind.WHEEL, merged -> {
             for (int i = 0; i < merged; i++) {
                 pointerPacket(atX, atY, previous | wheel);
                 pointerPacket(atX, atY, previous);

@@ -8,6 +8,7 @@ import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RemoteResolution;
+import io.github.externalvnc.common.ResolutionEvidence;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.OperationIdentity;
@@ -34,6 +35,9 @@ public interface RemoteConnection extends AutoCloseable {
     boolean selectAppleDisplay(Long id);
     boolean requestDesktopResize(int width, int height);
     default RemoteResolution resolution() { return RemoteResolution.unavailable(); }
+    default ResolutionEvidence resolutionEvidence() { return ResolutionEvidence.disconnected(); }
+    default boolean requestResolutionProbe(ResolutionEvidence consent, RemoteResolution.Size size) { return false; }
+    default boolean restoreResolutionProbe(ResolutionEvidence consent) { return false; }
     default boolean restoreDesktopResolution() { return false; }
     default void resolutionFrameApplied(long generation, int width, int height) { }
     boolean requestFullRefresh();
@@ -54,6 +58,8 @@ public interface RemoteConnection extends AutoCloseable {
     InputResult setButtons(int mask);
     InputResult click(int button);
     InputResult scrollSteps(boolean up, int count);
+    default InputResult touchpadScrollSteps(boolean up, int count) { return scrollSteps(up, count); }
+    default void discardTouchpadScroll() { }
     InputResult sendKey(int keysym, boolean pressed);
     default boolean allowsTrafficExperiment(TrafficExperiment experiment) { return false; }
     default boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,

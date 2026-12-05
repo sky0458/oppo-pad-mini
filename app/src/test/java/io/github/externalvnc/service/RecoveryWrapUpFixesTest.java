@@ -261,14 +261,14 @@ public class RecoveryWrapUpFixesTest {
 
     @Test public void fix03And08_multiRectFullCoveragePromotesToFullSeedAndOwnedPixelsAvoidSecondClone() {
         // Direct unit check on multi-rect full-screen sweep-line coverage (FIX-03)
-        assertTrue(SessionService.isFullScreenRegions(List.of(
+        assertTrue(FrameDeliveryCoordinator.isFullScreenRegions(List.of(
                 new FrameRegion(0, 0, 4, 2, new int[8]),
                 new FrameRegion(0, 2, 4, 2, new int[8])), 4, 4));
-        assertTrue(SessionService.isFullScreenRegions(List.of(
+        assertTrue(FrameDeliveryCoordinator.isFullScreenRegions(List.of(
                 new FrameRegion(0, 0, 2, 4, new int[8]),
                 new FrameRegion(2, 0, 2, 4, new int[8])), 4, 4));
         assertFalse("Missing corner must NOT be treated as full screen",
-                SessionService.isFullScreenRegions(List.of(
+                FrameDeliveryCoordinator.isFullScreenRegions(List.of(
                         new FrameRegion(0, 0, 4, 2, new int[8]),
                         new FrameRegion(0, 2, 3, 2, new int[6])), 4, 4));
 

@@ -2,6 +2,7 @@ package io.github.externalvnc.domain;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
@@ -20,6 +21,7 @@ import io.github.externalvnc.repo.RemoteConnection;
  * Commands and lifecycle transitions are serialized by the service's UI dispatcher. */
 public final class RemoteSession {
     private final RemoteConnection.Factory connections;
+    private final RemoteResolutionControl resize = new RemoteResolutionControl(this::readyTransport);
     private volatile RemoteConnection transport;
     private volatile boolean ready;
     private boolean controlFocused, synchronizedFrame;
@@ -63,7 +65,7 @@ public final class RemoteSession {
         controlFocused = focused;
     }
 
-    public void releaseInput() { if (ready) transport.releaseInput(); }
+    public void releaseInput() { forReady(RemoteConnection::releaseInput); }
     public boolean acceptsInput() { return ready && synchronizedFrame && controlFocused; }
 
     public boolean key(int sym, boolean down) {
@@ -75,21 +77,22 @@ public final class RemoteSession {
     public void buttons(int mask) { if (acceptsInput()) transport.setButtons(mask); }
     public void click(int button) { if (acceptsInput()) transport.click(button); }
     public void scroll(boolean up, int steps) { if (acceptsInput()) transport.scrollSteps(up, steps); }
+    public void scrollTouchpad(boolean up, int steps) { if (acceptsInput()) transport.touchpadScrollSteps(up, steps); }
+    public void discardTouchpadScroll() { forReady(RemoteConnection::discardTouchpadScroll); }
 
     public int frameWidth() { return whenReady(RemoteConnection::getFramebufferWidth, 0); }
     public int frameHeight() { return whenReady(RemoteConnection::getFramebufferHeight, 0); }
     public int interactionWidth() { return whenReady(RemoteConnection::getInteractionWidth, 0); }
     public int interactionHeight() { return whenReady(RemoteConnection::getInteractionHeight, 0); }
     public void viewport(int x, int y, int w, int h) {
-        if (ready) transport.setPointerViewport(x, y, w, h);
+        forReady(connection -> connection.setPointerViewport(x, y, w, h));
     }
     public boolean redraw(RefreshReason reason) { return whenReady(connection -> connection.requestRefresh(reason), false); }
     public boolean redraw(RefreshReason reason, OperationIdentity identity) {
         return whenReady(connection -> connection.requestRefresh(reason, identity), false);
     }
     public void cancelPendingRefresh(OperationIdentity identity) {
-        RemoteConnection connection = readyTransport();
-        if (connection != null) connection.cancelPendingRefresh(identity);
+        forReady(connection -> connection.cancelPendingRefresh(identity));
     }
     public boolean requestLocalFrameSnapshot() { return whenReady(RemoteConnection::requestLocalFrameSnapshot, false); }
     public boolean requestLocalFrameSnapshot(long expectedGeneration) {
@@ -112,14 +115,20 @@ public final class RemoteSession {
         return whenReady(RemoteConnection::resolution, RemoteResolution.unavailable());
     }
 
+    public RemoteResolutionControl resolutionControl() { return resize; }
+
     private <T> T whenReady(Function<RemoteConnection, T> call, T defaultValue) {
         RemoteConnection connection = readyTransport();
         return connection == null ? defaultValue : call.apply(connection);
     }
+    private void forReady(Consumer<RemoteConnection> action) {
+        RemoteConnection connection = readyTransport();
+        if (connection != null) action.accept(connection);
+    }
+
     public boolean restoreResolution() { return whenReady(RemoteConnection::restoreDesktopResolution, false); }
     public void resolutionFrameApplied(long generation, int width, int height) {
-        RemoteConnection connection = readyTransport();
-        if (connection != null) connection.resolutionFrameApplied(generation, width, height);
+        forReady(connection -> connection.resolutionFrameApplied(generation, width, height));
     }
     public boolean canSwitch() { return whenReady(RemoteConnection::supportsDisplaySwitch, false); }
     public boolean selectDisplay(Long id) { return whenReady(connection -> connection.selectAppleDisplay(id), false); }
@@ -133,17 +142,18 @@ public final class RemoteSession {
 
     public boolean requestApplePushThrottle(int intervalMs, boolean authorized,
                                             long baselineBps, double baselineFps) {
-        return ready && transport.requestApplePushThrottle(intervalMs, authorized, baselineBps, baselineFps);
+        return whenReady(connection -> connection.requestApplePushThrottle(
+                intervalMs, authorized, baselineBps, baselineFps), false);
     }
     public boolean requestAppleRequestPaced(boolean authorized, long baselineBps, double baselineFps) {
-        return ready && transport.requestAppleRequestPaced(authorized, baselineBps, baselineFps);
+        return whenReady(connection -> connection.requestAppleRequestPaced(authorized, baselineBps, baselineFps), false);
     }
     public boolean requestAppleRegionSubscription(int x, int y, int w, int h, boolean authorized,
                                                   long baselineBps, double baselineFps) {
         return ready && transport.requestAppleRegionSubscription(x, y, w, h, authorized, baselineBps, baselineFps);
     }
     public boolean rollbackApplePush(String reason) {
-        return ready && transport.rollbackApplePush(reason);
+        return whenReady(connection -> connection.rollbackApplePush(reason), false);
     }
     public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus evaluateApplePushVerification(
             long observedBps, double observedFps) {
@@ -160,15 +170,15 @@ public final class RemoteSession {
                 io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb());
     }
     public boolean requestAutomaticEncodingSwitch(EncodingMode target, long switchToken) {
-        return ready && transport.requestAutomaticEncodingSwitch(target, switchToken);
+        return whenReady(connection -> connection.requestAutomaticEncodingSwitch(target, switchToken), false);
     }
     public void notifyFrameAppliedForEncodingSwitch(long switchGeneration, long generation, long sequence) {
         if (ready) transport.notifyFrameAppliedForEncodingSwitch(switchGeneration, generation, sequence);
     }
     public void cancelRuntimeEncodingSwitch(long switchToken, String reason) {
-        if (ready) transport.cancelRuntimeEncodingSwitch(switchToken, reason);
+        forReady(connection -> connection.cancelRuntimeEncodingSwitch(switchToken, reason));
     }
     public void cancelRuntimeEncodingSwitch(String reason) {
-        if (ready) transport.cancelRuntimeEncodingSwitch(reason);
+        forReady(connection -> connection.cancelRuntimeEncodingSwitch(reason));
     }
 }

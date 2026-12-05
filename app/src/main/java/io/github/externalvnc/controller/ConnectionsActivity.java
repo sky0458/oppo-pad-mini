@@ -83,8 +83,6 @@ public class ConnectionsActivity extends AppCompatActivity {
     private long pendingAttempt, shownFailure;
     private final Consumer<SessionService.Status> stateObserver = this::showAttempt;
 
-    private final ActivityResultLauncher<String> export = registerForActivityResult(
-            new ActivityResultContracts.CreateDocument("text/plain"), uri -> feedback.write(uri));
     private final ActivityResultLauncher<Intent> viewer = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(), result -> {
                 if (result.getResultCode() == ViewerActivity.RESULT_CONNECTION_LOST && result.getData() != null) {
@@ -99,12 +97,7 @@ public class ConnectionsActivity extends AppCompatActivity {
         profiles = app.profiles();
         sessions = app.sessions();
         diagnostics = app.diagnostics();
-        feedback = new FeedbackDialog(this, name -> {
-            try { export.launch(name); }
-            catch (RuntimeException error) {
-                feedback.report(new BusinessException(BusinessException.Code.LOG_EXPORT, error));
-            }
-        });
+        feedback = new FeedbackDialog(this, state);
         buildLayout();
         if (state != null) {
             pendingAttempt = state.getLong(ATTEMPT);
@@ -219,7 +212,8 @@ public class ConnectionsActivity extends AppCompatActivity {
         home.setVisibility(settings ? View.GONE : View.VISIBLE);
         if (settings && settingsPage == null) {
             settingsPage = new SettingsPanel(this, profiles.settings(), profiles::saveSettings, this::openAccessibility,
-                    () -> startActivity(ViewerActivity.diagnosticsIntent(this)), feedback::show);
+                    () -> startActivity(ViewerActivity.diagnosticsIntent(this)), feedback::show,
+                    () -> AboutAppDialog.show(this, ((VncApplication) getApplication()).buildInfo()));
             content.addView(settingsPage, new FrameLayout.LayoutParams(-1, -1));
         }
         if (settings) {
@@ -451,6 +445,7 @@ public class ConnectionsActivity extends AppCompatActivity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        feedback.save(state);
         state.putInt(PAGE, page);
         CharSequence rawQuery = search.getText();
         state.putString(QUERY, rawQuery == null ? "" : rawQuery.toString());

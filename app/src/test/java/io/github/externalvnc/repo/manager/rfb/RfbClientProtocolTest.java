@@ -6,6 +6,7 @@ import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.RemoteResolution;
+import io.github.externalvnc.common.ResolutionEvidence.Admission;
 import java.util.List;
 
 import io.github.externalvnc.common.BusinessException;
@@ -437,9 +438,98 @@ public class RfbClientProtocolTest {
         }
     }
 
+    @Test public void standardResizeProbeRequiresTheDiagnosticBuildEvenWithIdenticalAppleLayout() throws Exception {
+        exerciseDiagnosticResize(false);
+        exerciseDiagnosticResize(true);
+    }
+
+    private static void exerciseDiagnosticResize(boolean diagnostic) throws Exception {
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            BlockingQueue<RemoteResolution.Phase> phases = new LinkedBlockingQueue<>();
+            BlockingQueue<FrameMetadata> frames = new LinkedBlockingQueue<>();
+            var layoutSeen = new CountDownLatch(1);
+            var owner = new AtomicReference<RfbClient>();
+            var failure = new AtomicReference<BusinessException>();
+            Future<?> peer = threads.submit(() -> {
+                try (var socket = server.accept()) {
+                    socket.setSoTimeout(8_000);
+                    var in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+                    var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                    initializeDesktop(in, out, true, 4, 4);
+                    readAppleFullRefresh(in, 4, 4);
+                    out.writeInt(1);
+                    writeExtendedLayout(out, 0, 4, 4);
+                    out.flush();
+                    if (diagnostic) {
+                        readDesktopSizeRequest(in, 8, 6);
+                        sendResizedPixels(out, 8, 6);
+                        readDesktopSizeRequest(in, 4, 4);
+                        sendResizedPixels(out, 4, 4);
+                    }
+                    for (int packet; (packet = in.read()) != -1;) {
+                        assertTrue(packet == 3 || packet == 0x09);
+                        in.skipNBytes(packet == 3 ? 9 : 15);
+                    }
+                }
+                return null;
+            });
+            try (RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO,
+                    new DesktopEvents() {
+                        @Override public void onConnected(String name, int w, int h) { }
+                        @Override public void onFrame(int w, int h, int[] pixels) { }
+                        @Override public void onValidatedFrame(FrameMetadata frame, int w, int h,
+                                                               List<FrameRegion> patches, int[] pixels, boolean owned) {
+                            frames.add(frame);
+                        }
+                        @Override public void onError(BusinessException problem) { failure.set(problem); }
+                        @Override public void onDisconnected() { }
+                        @Override public void onDiagnostic(LogLevel level, String message) { }
+                        @Override public void onResolutionChanged() {
+                            var evidence = owner.get().resolutionEvidence();
+                            if (evidence.extendedObserved()) layoutSeen.countDown();
+                            phases.add(evidence.transaction().phase());
+                        }
+                    }, new TcpDialer(null), experiment -> false, diagnostic)) {
+                owner.set(client);
+                Future<?> running = threads.submit(client::runBlocking);
+                try {
+                    assertTrue(layoutSeen.await(5, TimeUnit.SECONDS));
+                    var evidence = client.resolutionEvidence();
+                    assertTrue(evidence.apple());
+                    assertFalse(client.supportsRemoteResize());
+                    assertFalse(client.requestDesktopResize(8, 6));
+                    assertEquals(diagnostic ? Admission.READY : Admission.RELEASE_UNVERIFIED, evidence.admission());
+                    assertEquals(diagnostic, client.requestResolutionProbe(evidence, new RemoteResolution.Size(8, 6)));
+                    if (diagnostic) {
+                        var resized = frames.poll(5, TimeUnit.SECONDS);
+                        assertNotNull(resized);
+                        assertFalse(client.restoreResolutionProbe(evidence));
+                        client.resolutionFrameApplied(resized.frameGeneration(), 8, 6);
+                        awaitResolution(phases, RemoteResolution.Phase.EFFECTIVE);
+                        assertTrue(client.restoreResolutionProbe(client.resolutionEvidence()));
+                        var restored = frames.poll(5, TimeUnit.SECONDS);
+                        assertNotNull(restored);
+                        client.resolutionFrameApplied(restored.frameGeneration(), 4, 4);
+                        awaitResolution(phases, RemoteResolution.Phase.EFFECTIVE);
+                        assertFalse(client.resolution().canRestore());
+                        assertEquals(4, client.getFramebufferWidth());
+                    }
+                    assertNull(failure.get());
+                } finally {
+                    client.close();
+                    running.get(5, TimeUnit.SECONDS);
+                }
+            }
+            peer.get(5, TimeUnit.SECONDS);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
     private static void readDesktopSizeRequest(DataInputStream in, int width, int height) throws Exception {
         int type;
-        while ((type = in.readUnsignedByte()) == 3) in.skipNBytes(9);
+        while ((type = in.readUnsignedByte()) == 3 || type == 0x09) in.skipNBytes(type == 3 ? 9 : 15);
         assertEquals(251, type);
         assertEquals(0, in.readUnsignedByte());
         assertEquals(width, in.readUnsignedShort());

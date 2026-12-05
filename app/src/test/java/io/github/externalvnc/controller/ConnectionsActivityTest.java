@@ -1,6 +1,7 @@
 package io.github.externalvnc.controller;
 
 import android.content.Context;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Looper;
@@ -228,6 +229,26 @@ public class ConnectionsActivityTest {
             assertEquals(opacity, settingsSlider(activity, R.string.settings_button_opacity).getValue(), 0);
             assertEquals(speed, settingsSlider(activity, R.string.settings_touch_scroll_speed).getValue(), 0);
             assertEquals(2.5f, settingsSlider(activity, R.string.settings_scroll_speed).getValue(), 0);
+        }
+    }
+
+    @Test public void aboutCopiesTheIdentityPackagedInTheApk() {
+        try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = window.get();
+            openSettings(activity);
+            var info = app(activity).buildInfo();
+            assertEquals(io.github.externalvnc.BuildConfig.VERSION_NAME, info.versionName());
+            assertEquals(io.github.externalvnc.BuildConfig.VERSION_CODE, info.versionCode());
+            assertFalse(info.buildTime().equals("UNKNOWN"));
+            var about = findButton(activity.getWindow().getDecorView(), activity.getString(R.string.about_app));
+            assertNotNull(about);
+            assertTrue(about.performClick());
+            var copy = findButton(dialog().getWindow().getDecorView(), activity.getString(R.string.about_copy_diagnostics));
+            assertNotNull(copy);
+            assertTrue(copy.performClick());
+            ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+            assertEquals(info.diagnosticSummary(), clipboard.getPrimaryClip().getItemAt(0).getText());
+            assertTrue(app(activity).diagnostics().exportName().contains(info.shortCommit()));
         }
     }
 

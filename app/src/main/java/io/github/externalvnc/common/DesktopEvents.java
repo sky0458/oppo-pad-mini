@@ -60,6 +60,8 @@ public interface DesktopEvents {
     default void onRemoteDisplaysChanged(List<RemoteDisplay> screens, boolean canSwitch) { }
     /** Called when server framebuffer dimensions or Apple active display ID change. */
     default void onFramebufferGeometryChanged(int width, int height, Long activeDisplayId) { }
+    /** Identity evidence from Apple's DisplayInfo2 layout, including combined display scope. */
+    default void onAppleDisplayLayout(long generation, Long activeDisplayId) { }
     /** Network wait and framebuffer read/decode time, in milliseconds. */
     default void onFrameTiming(long serverWaitMs, long readDecodeMs, int updateRects) { }
     default void onTransportProgress(TransportProgress progress) { }

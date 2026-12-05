@@ -14,7 +14,11 @@ final class OutboundScheduler {
     static final int CAPACITY = 128;
     static final int HIGH_WATER = 64;
     private static final int RESERVED = 16;
-    enum Kind { MOVE, WHEEL, INPUT, CONTROL, CLEANUP }
+    enum Kind {
+        MOVE, WHEEL, TOUCHPAD_WHEEL, INPUT, CONTROL, CLEANUP;
+
+        boolean wheel() { return this == WHEEL || this == TOUCHPAD_WHEEL; }
+    }
 
     @FunctionalInterface interface Write { void run(int count) throws IOException; }
 
@@ -49,7 +53,7 @@ final class OutboundScheduler {
         private boolean merges(Work next) {
             if (kind != next.kind || buttons != next.buttons) return false;
             if (kind == Kind.MOVE) return true;
-            return kind == Kind.WHEEL && direction == next.direction && x == next.x && y == next.y
+            return kind.wheel() && direction == next.direction && x == next.x && y == next.y
                     && count + next.count <= 8;
         }
 
@@ -81,7 +85,7 @@ final class OutboundScheduler {
         if (stopped) return InputResult.CLOSED;
         Work tail = queue.peekLast();
         if (tail != null && tail.merges(next)) {
-            if (next.kind == Kind.WHEEL) tail.count += next.count;
+            if (next.kind.wheel()) tail.count += next.count;
             else {
                 next.queuedAt = tail.queuedAt;
                 queue.removeLast();
@@ -105,6 +109,10 @@ final class OutboundScheduler {
         stopped = true;
         queue.clear();
         recordDepth();
+    }
+
+    synchronized void discardTouchpadScroll() {
+        if (queue.removeIf(work -> work.kind == Kind.TOUCHPAD_WHEEL)) recordDepth();
     }
 
     private void drain() {

@@ -6,7 +6,7 @@ import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 
 public final class ViewerPreferences {
-    private static final ViewerSettings DEFAULTS = new ViewerSettings(true, true, QualitySettings.DEFAULT,
+    private static final ViewerSettings DEFAULTS = new ViewerSettings(false, true, QualitySettings.DEFAULT,
             EncodingMode.AUTO, 1f, 2f, 2.5f,
             ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED, ViewerSettings.DEFAULT_BUTTON_OPACITY);
     private final ViewerSettingsStore store;
@@ -27,7 +27,8 @@ public final class ViewerPreferences {
                 bounded(value.mouseWheelSpeed, .5f, 5f, DEFAULTS.mouseWheelSpeed),
                 bounded(value.touchScrollSpeed, ViewerSettings.MIN_TOUCH_SCROLL_SPEED,
                         ViewerSettings.MAX_TOUCH_SCROLL_SPEED, DEFAULTS.touchScrollSpeed),
-                bounded(value.buttonOpacity, ViewerSettings.MIN_BUTTON_OPACITY, 1f, DEFAULTS.buttonOpacity));
+                bounded(value.buttonOpacity, ViewerSettings.MIN_BUTTON_OPACITY, 1f, DEFAULTS.buttonOpacity),
+                value.touchScrollDirection);
     }
 
     private static float bounded(float value, float min, float max, float fallback) {

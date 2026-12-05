@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.TouchScrollDirection;
 import io.github.externalvnc.domain.ViewerPreferences;
 import org.junit.Before;
 import org.junit.Test;
@@ -50,7 +51,7 @@ public class LocalViewerSettingsTest {
                 .putInt("maxFps", 1234).putFloat("mouseSpeed", Float.NaN).commit();
         assertEquals(QualitySettings.DEFAULT, settings.read().quality);
         assertEquals(EncodingMode.AUTO, settings.read().encodingMode);
-        assertTrue(settings.read().directTouch);
+        assertFalse(settings.read().directTouch);
         assertEquals(2f, settings.read().mouseSpeed, 0);
         var chosen = new QualitySettings(QualityMode.HIGH, 20, 90, QualitySettings.Color.RGB565, false);
         settings.save(settings.read().withQuality(chosen).withEncodingMode(EncodingMode.ZRLE_PREFERRED));
@@ -67,6 +68,19 @@ public class LocalViewerSettingsTest {
         var upgraded = reopened.read();
         assertEquals(QualityMode.WEAK_NETWORK, upgraded.quality.mode());
         assertEquals(EncodingMode.AUTO, upgraded.encodingMode);
+    }
+
+    @Test public void touchpadDefaultsAndSavedDirectionSurviveUnrelatedSettingChanges() {
+        assertFalse(settings.read().directTouch);
+        assertEquals(TouchScrollDirection.NATURAL, settings.read().touchScrollDirection);
+        saved.edit().putBoolean("directTouch", true).commit();
+        var selected = settings.read().withTouchScrollDirection(TouchScrollDirection.TRADITIONAL);
+        settings.save(selected.withQuality(QualitySettings.DEFAULT).withEncodingMode(EncodingMode.ZRLE_PREFERRED)
+                .withTrafficControl(selected.trafficControl));
+        assertTrue(settings.read().directTouch);
+        assertEquals(TouchScrollDirection.TRADITIONAL, settings.read().touchScrollDirection);
+        saved.edit().putString("touchScrollDirection", "LEGACY_UNKNOWN").commit();
+        assertEquals(TouchScrollDirection.NATURAL, settings.read().touchScrollDirection);
     }
 
     @Test public void independentRequestRateMigratesLegacyChoicesAndPreservesExplicitAuto() {

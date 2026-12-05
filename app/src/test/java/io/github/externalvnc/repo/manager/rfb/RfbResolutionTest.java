@@ -11,6 +11,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity.SessionIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.ResolutionEvidence.Admission;
 import io.github.externalvnc.common.RemoteResolution.Phase;
 import io.github.externalvnc.common.RemoteResolution.Size;
 import io.github.externalvnc.repo.manager.rfb.AppleDisplayProtocol.ExtendedDesktopSizePayload;
@@ -104,6 +105,90 @@ public class RfbResolutionTest {
         assertTrue(adapter.expire(TimeUnit.SECONDS.toNanos(6)));
         assertEquals(Phase.UNCONFIRMED, adapter.status().phase());
         assertEquals(changes + 1, events.statusChanges);
+    }
+
+    @Test public void diagnosticPreflightRequiresTheCurrentFullSingleScreenLayout() {
+        verified.set(false);
+        Size target = new Size(NEXT_WIDTH, NEXT_HEIGHT);
+        assertEquals(Admission.EXTENDED_UNOBSERVED, adapter.evidence(1, WIDTH, HEIGHT).layout());
+        assertNull(adapter.queueProbe(0, 1, WIDTH, HEIGHT, target, false, 1));
+        announce(1, WIDTH, HEIGHT);
+        var layout = adapter.evidence(1, WIDTH, HEIGHT);
+        assertEquals(Admission.READY, layout.layout());
+        assertTrue(layout.observed());
+        assertEquals(1, layout.screens());
+        assertEquals(-1, layout.serverStatus());
+        assertEquals(Admission.STALE_LAYOUT, adapter.evidence(2, WIDTH, HEIGHT).layout());
+        assertEquals(Admission.SINGLE_SCREEN_REQUIRED, adapter.evidence(1, WIDTH + 1, HEIGHT).layout());
+        assertEquals(Admission.SINGLE_SCREEN_REQUIRED, adapter.evidence(1, WIDTH, HEIGHT + 1).layout());
+        assertNull(adapter.queueProbe(layout.revision() - 1, 1, WIDTH, HEIGHT, target, false, 1));
+        assertNull(adapter.queueProbe(layout.revision(), 2, WIDTH, HEIGHT, target, false, 1));
+        assertNull(adapter.queueProbe(layout.revision(), 1, WIDTH + 1, HEIGHT, target, false, 1));
+        assertNull(adapter.queueProbe(layout.revision(), 1, WIDTH, HEIGHT, new Size(65536, 1), false, 1));
+        assertNull(adapter.queueProbe(layout.revision(), 1, WIDTH, HEIGHT, target, true, 1));
+
+        adapter.response(0, 0, layout(2, SCREEN, FLAGS, 0, WIDTH, HEIGHT), WIDTH, HEIGHT, 1, 2);
+        assertEquals(Admission.SINGLE_SCREEN_REQUIRED, adapter.evidence(1, WIDTH, HEIGHT).layout());
+        adapter.response(0, 0, layout(1, SCREEN, FLAGS, 1, WIDTH, HEIGHT), WIDTH, HEIGHT, 1, 3);
+        assertEquals(Admission.SINGLE_SCREEN_REQUIRED, adapter.evidence(1, WIDTH, HEIGHT).layout());
+        var vertical = new ExtendedDesktopSizePayload(1, SCREEN, FLAGS,
+                List.of(new RemoteDisplay(SCREEN, 0, 1, WIDTH, HEIGHT, true)));
+        adapter.response(0, 0, vertical, WIDTH, HEIGHT, 1, 4);
+        assertEquals(Admission.SINGLE_SCREEN_REQUIRED, adapter.evidence(1, WIDTH, HEIGHT).layout());
+        adapter.independentGeometry(2);
+        assertEquals(Admission.STALE_LAYOUT, adapter.evidence(2, WIDTH, HEIGHT).layout());
+    }
+
+    @Test public void probeRefusalAndRestoreAreSeparateEvidence() {
+        verified.set(false);
+        announce(1, WIDTH, HEIGHT);
+        long revision = adapter.evidence(1, WIDTH, HEIGHT).revision();
+        Size target = new Size(NEXT_WIDTH, NEXT_HEIGHT);
+        var rejected = adapter.queueProbe(revision, 1, WIDTH, HEIGHT, target, false, 3);
+        assertNotNull(rejected);
+        assertNull(adapter.queueProbe(revision, 1, WIDTH, HEIGHT, target, false, 4));
+        assertTrue(adapter.claim(rejected, 1, 5));
+        adapter.flushed(rejected, 6);
+        adapter.response(1, 1, layout(1, SCREEN, FLAGS, 0, WIDTH, HEIGHT), 0, 0, 1, 7);
+        assertEquals(Phase.REJECTED, adapter.probeStatus().phase());
+        assertEquals(1, adapter.evidence(1, WIDTH, HEIGHT).serverStatus());
+
+        var change = adapter.queueProbe(revision, 1, WIDTH, HEIGHT, target, false, 8);
+        assertTrue(adapter.claim(change, 1, 9));
+        adapter.flushed(change, 10);
+        adapter.response(1, 0, layout(1, SCREEN, FLAGS, 0, NEXT_WIDTH, NEXT_HEIGHT), NEXT_WIDTH, NEXT_HEIGHT, 2, 11);
+        assertEquals(Phase.WAITING_BASELINE, adapter.probeStatus().phase());
+        assertNull(adapter.restorableProbe(2));
+        adapter.applied(2, NEXT_WIDTH, NEXT_HEIGHT);
+        Size original = adapter.restorableProbe(2);
+        assertEquals(new Size(WIDTH, HEIGHT), original);
+        long nextRevision = adapter.evidence(2, NEXT_WIDTH, NEXT_HEIGHT).revision();
+        assertNull(adapter.queueProbe(nextRevision, 2, NEXT_WIDTH, NEXT_HEIGHT, original, false, 12));
+        var restore = adapter.queueProbe(nextRevision, 2, NEXT_WIDTH, NEXT_HEIGHT, original, true, 12);
+        assertNotNull(restore);
+        assertTrue(adapter.claim(restore, 2, 13));
+        adapter.flushed(restore, 14);
+        adapter.response(1, 0, layout(1, SCREEN, FLAGS, 0, WIDTH, HEIGHT), WIDTH, HEIGHT, 3, 15);
+        adapter.applied(3, WIDTH, HEIGHT);
+        assertEquals(Phase.EFFECTIVE, adapter.probeStatus().phase());
+        assertNull(adapter.restorableProbe(3));
+    }
+
+    @Test public void layoutChangeAfterConsentFencesTheQueuedPacket() {
+        announce(1, WIDTH, HEIGHT);
+        Size target = new Size(NEXT_WIDTH, NEXT_HEIGHT);
+        long revision = adapter.evidence(1, WIDTH, HEIGHT).revision();
+        var stale = adapter.queueProbe(revision, 1, WIDTH, HEIGHT, target, false, 2);
+        assertNotNull(stale);
+        adapter.independentGeometry(2);
+        assertFalse(adapter.claim(stale, 2, 3));
+        announce(2, WIDTH, HEIGHT);
+        revision = adapter.evidence(2, WIDTH, HEIGHT).revision();
+        var superseded = adapter.queueProbe(revision, 2, WIDTH, HEIGHT, target, false, 4);
+        assertNotNull(superseded);
+        adapter.response(0, 0, layout(1, SCREEN, FLAGS + 1, 0, WIDTH, HEIGHT), WIDTH, HEIGHT, 2, 5);
+        assertFalse(adapter.claim(superseded, 2, 6));
+        assertEquals(Phase.REJECTED, adapter.probeStatus().phase());
     }
 
     private void announce(long generation, int width, int height) {

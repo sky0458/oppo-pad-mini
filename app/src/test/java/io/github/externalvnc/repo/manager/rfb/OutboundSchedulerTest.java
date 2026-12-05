@@ -47,6 +47,20 @@ public class OutboundSchedulerTest {
         assertEquals(0, metrics.snapshot(false).inputDepth());
     }
 
+    @Test public void discardingOldTouchpadWheelKeepsPhysicalWheelAndInputBarriers() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<OutboundScheduler.Kind> wire = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> wire.add(work.kind), new SessionMetrics(() -> 1), () -> 1);
+        queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 8, 1), false);
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, 1), false));
+        queue.offer(work(INPUT, 0, 0, 0, 1), true);
+        queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 8, 1), false);
+        queue.discardTouchpadScroll();
+        queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 16, 1), false);
+        writer.remove().run();
+        assertEquals(List.of(WHEEL, INPUT, TOUCHPAD_WHEEL), wire);
+    }
+
     private static OutboundScheduler.Work work(OutboundScheduler.Kind kind, int x, int buttons,
                                                  int direction, int count) {
         return new OutboundScheduler.Work(kind, x, 0, buttons, direction, count, false, ignored -> {});

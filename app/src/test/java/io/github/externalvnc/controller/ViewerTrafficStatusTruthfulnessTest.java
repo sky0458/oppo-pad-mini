@@ -95,6 +95,7 @@ public class ViewerTrafficStatusTruthfulnessTest {
 
                 // Open sidebar and expanded diagnostics panel
                 assertTrue(activity.findViewById(R.id.session_tools).performClick());
+                assertTrue(activity.findViewById(R.id.tools_quality).performClick());
                 shadowOf(Looper.getMainLooper()).idle();
                 Button showDiag = findButton(activity.getWindow().getDecorView(),
                         activity.getString(R.string.quality_show_diagnostics));
