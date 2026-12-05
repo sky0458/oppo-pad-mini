@@ -2,10 +2,12 @@
 import collections
 from contextlib import redirect_stdout
 import importlib.util
+import json
 from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 from xml.etree import ElementTree
 
 spec = importlib.util.spec_from_file_location(
@@ -48,6 +50,19 @@ class VerifyQualityReportsTest(unittest.TestCase):
             with self.assertRaises(ElementTree.ParseError):
                 quality.coverage(invalid, self.root / "summary.md", ("example.Core",))
 
+    def test_apk_provenance_matches_version_and_checkout(self):
+        apk = self.root / "candidate.apk"
+        manifest = {"applicationId": "io.github.externalvnc", "versionName": "0.16.1",
+                    "versionCode": 23, "commitSha": "a" * 40, "worktree": "CLEAN",
+                    "buildType": "debug", "buildTime": "2026-12-05T01:00:00Z"}
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("assets/external-vnc-build.json", json.dumps(manifest))
+        self.assertEqual(manifest, quality.apk_identity(apk, manifest))
+        with self.assertRaisesRegex(ValueError, "commitSha"):
+            quality.apk_identity(apk, {**manifest, "commitSha": "b" * 40})
+        with self.assertRaisesRegex(ValueError, "versionCode"):
+            quality.apk_identity(apk, {**manifest, "versionCode": 22})
+
     def test_pmd_lower_metrics_keep_identity_without_increasing_count(self):
         prefix = "example/Core.java\tCyclomaticComplexity\tCore\twork\t"
         current = prefix + "The method 'work()' has a cyclomatic complexity of 12."
@@ -87,10 +102,14 @@ class VerifyQualityReportsTest(unittest.TestCase):
         output.write_text('{"applicationId":"example","elements":[{"versionCode":21,"versionName":"0.15.2"}]}',
                           encoding="utf-8")
         apk = output.with_name("app-debug.apk")
+        identity = {"applicationId": "example", "versionCode": 21, "versionName": "0.15.2",
+                    "commitSha": "a", "buildType": "debug", "worktree": "CLEAN", "buildTime": "2026-12-05T00:00:00Z"}
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("assets/external-vnc-build.json", json.dumps(identity))
         metadata = self.root / "reports/quality/build-metadata.json"
-        metadata.write_text('{"commitSha":"a","workflowRunId":"2","applicationId":"example",'
-                            f'"versionCode":21,"versionName":"0.15.2","apkSize":{apk.stat().st_size},'
-                            f'"apkSha256":"{quality.sha256(apk)}"}}', encoding="utf-8")
+        metadata.write_text(json.dumps({**identity, "workflowRunId": "2", "apkBuildIdentity": identity,
+                                        "apkSize": apk.stat().st_size, "apkSha256": quality.sha256(apk)}),
+                            encoding="utf-8")
         self.assertEqual(0, quality.verify_build(self.root, "a", "2"))
         with self.assertRaisesRegex(ValueError, "different commit"):
             quality.verify_build(self.root, "b", "2")

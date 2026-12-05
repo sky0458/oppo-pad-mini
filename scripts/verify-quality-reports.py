@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from xml.etree import ElementTree
+import zipfile
 
 
 def coverage(report, output, modules):
@@ -131,6 +132,20 @@ def pmd(report, exceptions):
     return int(bool(unexpected))
 
 
+def apk_identity(apk, expected):
+    try:
+        with zipfile.ZipFile(apk) as archive:
+            identity = json.loads(archive.read("assets/external-vnc-build.json"))
+    except (zipfile.BadZipFile, KeyError) as invalid:
+        raise ValueError("APK is missing its build identity asset") from invalid
+    for field in ("applicationId", "versionCode", "versionName", "commitSha"):
+        if identity[field] != expected[field]:
+            raise ValueError(f"APK build identity differs in {field}")
+    if not identity["buildTime"] or not identity["buildType"] or identity["worktree"] not in ("CLEAN", "DIRTY", "UNKNOWN"):
+        raise ValueError("Incomplete APK build identity")
+    return identity
+
+
 def metadata(output, gradle_version, apk_metadata):
     artifact = json.loads(apk_metadata.read_text(encoding="utf-8"))
     version = artifact["elements"][0]
@@ -158,6 +173,7 @@ def metadata(output, gradle_version, apk_metadata):
         "versionCode": version["versionCode"],
         "apkSize": apk.stat().st_size, "apkSha256": sha256(apk),
     }
+    data["apkBuildIdentity"] = apk_identity(apk, data)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return 0
@@ -201,6 +217,9 @@ def verify_build(build, expected_sha, expected_run=None):
     apk = build / "outputs/apk/debug/app-debug.apk"
     if artifact["apkSize"] != apk.stat().st_size or artifact["apkSha256"] != sha256(apk):
         raise ValueError("APK contents differ from build metadata")
+    identity = apk_identity(apk, artifact)
+    if identity != artifact["apkBuildIdentity"] or (expected_run and identity["worktree"] != "CLEAN"):
+        raise ValueError("APK build provenance differs from the expected clean build")
     suites = list((build / "test-results/testDebugUnitTest").glob("TEST-*.xml"))
     total_tests = 0
     for suite in suites:
