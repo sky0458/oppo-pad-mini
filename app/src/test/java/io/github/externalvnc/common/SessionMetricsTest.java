@@ -5,6 +5,27 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class SessionMetricsTest {
+    @Test public void controlWindowKeepsTimingsAndCountersOnTheSameBoundary() {
+        AtomicLong clock = new AtomicLong(100);
+        SessionMetrics metrics = new SessionMetrics(clock::get);
+        assertNull(metrics.controlWindowAfter(0));
+        metrics.read(600);
+        metrics.decodedRectangle(0, 100, 600, 600, 2_000_000, 5_000_000);
+        clock.addAndGet(SessionMetrics.WINDOW_NS);
+        metrics.read(900);
+        metrics.decodedRectangle(0, 200, 900, 900, 4_000_000, 10_000_000);
+        var first = metrics.controlWindowAfter(0);
+        assertEquals(1L, first.number());
+        assertEquals(100L, first.startedAtNs());
+        assertEquals(600, first.rates().rxBytes());
+        assertEquals(100, first.stages().decodedPixels());
+        assertNull(metrics.controlWindowAfter(first.number()));
+        clock.addAndGet(SessionMetrics.WINDOW_NS);
+        var next = metrics.controlWindowAfter(first.number());
+        assertEquals(900, next.rates().rxBytes());
+        assertEquals(200, next.stages().decodedPixels());
+    }
+
     @Test public void separatesWireBytesPixelUpdatesApplicationAndDistinctDraws() {
         AtomicLong clock = new AtomicLong();
         SessionMetrics metrics = new SessionMetrics(clock::get);

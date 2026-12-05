@@ -84,6 +84,22 @@ public class SessionFrameRatesTest {
         assertTrue(both.any());
     }
 
+    @Test public void oneMeasurementSurvivesVerificationButIgnoresOutputTransitionWindows() {
+        assertFalse(new SessionFrameRates().verifying());
+        var h = new Harness(30);
+        for (int i = 0; i < 4; i++) h.window(true, 125, 0, 3, 0);
+        assertTrue(h.rates.verifying());
+        var window = h.metrics.controlWindowAfter(0);
+        h.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, h.now.get());
+        var pipeline = h.pipeline.snapshot();
+        var assessment = io.github.externalvnc.domain.AdaptivePressurePolicy.assess(window.rates(), window.stages(),
+                pipeline, io.github.externalvnc.common.TrafficPressure.initial());
+        h.rates.afterTraffic(window, pipeline, assessment, h.now.get(), false, false,
+                new SessionFrameRates.Limits(h.presentationFps, h.requestFps, 0), h::adjust);
+        assertTrue(h.rates.verifying());
+        assertEquals(1, h.adjustments.size());
+    }
+
     private static final class Harness {
         final AtomicLong now = new AtomicLong(SECOND);
         final SessionMetrics metrics = new SessionMetrics(now::get);
@@ -96,6 +112,7 @@ public class SessionFrameRatesTest {
 
         Harness(int requestFps) {
             this.requestFps = requestFps;
+            pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false, now.get());
             rates.reset(QualitySettings.DEFAULT, 0);
         }
 

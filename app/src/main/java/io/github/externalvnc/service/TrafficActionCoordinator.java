@@ -43,6 +43,8 @@ final class TrafficActionCoordinator {
     private TaskToken activeToken;
     private long encodingSwitchGeneration;
 
+    boolean canBegin(boolean paused) { return !paused && !hasActiveAction(); }
+
     /**
      * Returns true whenever automatic traffic adjustments MUST pause to avoid conflicting with
      * frame sync, recovery probing/execution, reconnection, or Pad/HDMI output transitions.

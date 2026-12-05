@@ -33,6 +33,8 @@ public final class SessionMetrics {
                               long copyNs, int fullCopies, int baselineCopies, int committed, int published,
                               long protocolUpdates, long decodedPixels) { }
 
+    public record ControlWindow(long number, long startedAtNs, Sample rates, Performance stages) { }
+
     public record Sample(long elapsedNs, long rxBytes, long txBytes,
                          int received, int applied, int drawn, int requests, int fullRequests,
                          int collapsedFrames, int dirtyPercent, int inputCount, int inputPeak,
@@ -261,16 +263,19 @@ public final class SessionMetrics {
         public Performance snapshot(boolean latestWindow) {
             synchronized (SessionMetrics.this) {
                 long elapsed = clock.getAsLong() - start, interval = elapsed / WINDOW_NS;
-                Bucket total = aggregate(latestWindow, interval);
-                return new Performance(windowDuration(latestWindow, elapsed, interval),
-                        stagePercentile(total, Stage.PAYLOAD_READ, 95), stagePercentile(total, Stage.DECODE, 50),
-                        stagePercentile(total, Stage.DECODE, 95), stagePercentile(total, Stage.DECODE, 99),
-                        stagePercentile(total, Stage.LOCK_WAIT, 95), stagePercentile(total, Stage.LOCK_HELD, 95),
-                        stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
-                        stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
-                        total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
-                        total.published, total.protocolUpdates, total.decodedPixels);
+                return performance(aggregate(latestWindow, interval), windowDuration(latestWindow, elapsed, interval));
             }
+        }
+
+        private static Performance performance(Bucket total, long duration) {
+            return new Performance(duration,
+                    stagePercentile(total, Stage.PAYLOAD_READ, 95), stagePercentile(total, Stage.DECODE, 50),
+                    stagePercentile(total, Stage.DECODE, 95), stagePercentile(total, Stage.DECODE, 99),
+                    stagePercentile(total, Stage.LOCK_WAIT, 95), stagePercentile(total, Stage.LOCK_HELD, 95),
+                    stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
+                    stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
+                    total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
+                    total.published, total.protocolUpdates, total.decodedPixels);
         }
 
         private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {
@@ -333,8 +338,21 @@ public final class SessionMetrics {
     public synchronized Sample snapshot(boolean latestWindow) {
         long now = clock.getAsLong(), elapsed = now - start, interval = elapsed / WINDOW_NS;
         refreshPeaks(interval);
-        Bucket total = aggregate(latestWindow, interval);
-        long duration = windowDuration(latestWindow, elapsed, interval);
+        return sample(aggregate(latestWindow, interval), now, windowDuration(latestWindow, elapsed, interval));
+    }
+
+    /** Rates and stage timings share one clock read and one completed bucket. */
+    public synchronized ControlWindow controlWindowAfter(long previous) {
+        long now = clock.getAsLong();
+        long interval = (now - start) / WINDOW_NS;
+        if (interval <= previous) return null;
+        refreshPeaks(interval);
+        Bucket total = aggregate(true, interval);
+        return new ControlWindow(interval, start + (interval - 1) * WINDOW_NS,
+                sample(total, now, WINDOW_NS), FrameTimings.performance(total, WINDOW_NS));
+    }
+
+    private Sample sample(Bucket total, long now, long duration) {
         return new Sample(duration, total.rx, total.tx, total.received, total.applied, total.drawn,
                 total.requests, total.full, total.collapsed, total.received == 0 ? -1
                 : (int) (total.dirty / total.received), total.input, Math.max(total.inputPeak, inputDepth),

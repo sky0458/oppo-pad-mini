@@ -162,7 +162,6 @@ public final class SessionService {
     private long id, epoch, connectedAt, retryAt, retryToken;
     private volatile int targetFps;
     private int requestFps;
-    private final SessionFrameRates frameRates = new SessionFrameRates();
     private Runnable cancelRetry;
     private BusinessException failure;
     private ConnectionProfile profileSnapshot;
@@ -240,6 +239,14 @@ public final class SessionService {
 
             @Override public boolean selectAutoAppleDisplay(Long displayId) {
                 return displays.request(new Target(displayId), true);
+            }
+
+            @Override public SessionFrameRates.Limits measuredLimits(int requestBudget) {
+                return outputState.visible() ? new SessionFrameRates.Limits(targetFps, requestFps(), requestBudget) : null;
+            }
+
+            @Override public boolean applyMeasuredRate(boolean local, Adjustment change) {
+                return SessionService.this.applyMeasuredRate(local, change);
             }
 
             @Override public void log(LogLevel level, String category, String message) {
@@ -621,8 +628,9 @@ public final class SessionService {
             budget.reset();
         }
         if (state == State.CONNECTED && current != null) {
-            current.performance.update(now, current.metrics, current.pipeline.snapshot(now), health);
             updateQuality(now);
+            current.performance.update(now, current.metrics, current.pipeline.snapshot(now),
+                    trafficOrchestrator.pressure().summary());
         }
         notifyTransport(true);
     }
@@ -738,8 +746,7 @@ public final class SessionService {
     private void resetQuality(boolean skipNextWindow) {
         long windows = current == null ? 0L : current.metrics.completedWindows();
         QualitySettings quality = sessionSettings.quality;
-        frameRates.reset(quality, skipNextWindow ? windows + 1 : windows);
-        trafficOrchestrator.reset(quality.requestPolicy(), requestFps, sessionSettings.trafficControl,
+        trafficOrchestrator.reset(quality, requestFps, sessionSettings.trafficControl,
                 serverPush, session.frameWidth(), session.frameHeight(), windows, skipNextWindow);
     }
 
@@ -766,10 +773,6 @@ public final class SessionService {
                 currentRuntimeEncodingMode(), requestFps,
                 sessionSettings == null ? TrafficControlPreferences.defaults() : sessionSettings.trafficControl,
                 session);
-        frameRates.evaluate(activeEvents.metrics, activeEvents.pipeline, now,
-                trafficOrchestrator.canAdjustRates(now) && outputState.visible(),
-                new SessionFrameRates.Limits(targetFps, serverPush ? 0 : requestFps,
-                        trafficOrchestrator.requestBudgetCap()), this::applyMeasuredRate);
     }
 
     private boolean applyMeasuredRate(boolean local, Adjustment change) {
