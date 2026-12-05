@@ -156,8 +156,8 @@ public final class RemoteSession {
                 : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
     }
     public io.github.externalvnc.common.TrafficControlMode.ApplePushStatus applePushStatus() {
-        return ready ? transport.applePushStatus()
-                : io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb();
+        return whenReady(RemoteConnection::applePushStatus,
+                io.github.externalvnc.common.TrafficControlMode.ApplePushStatus.standardRfb());
     }
     public boolean requestAutomaticEncodingSwitch(EncodingMode target, long switchToken) {
         return ready && transport.requestAutomaticEncodingSwitch(target, switchToken);

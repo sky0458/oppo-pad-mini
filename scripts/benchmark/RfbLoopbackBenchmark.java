@@ -29,6 +29,9 @@ public final class RfbLoopbackBenchmark {
     private static final int MEASUREMENT_MS = 4000;
     private final AtomicLong bytesToClient = new AtomicLong(), bytesFromClient = new AtomicLong();
     private final AtomicInteger frames = new AtomicInteger(), requests = new AtomicInteger(), full = new AtomicInteger();
+    private final AtomicInteger keyUps = new AtomicInteger(), pointerMoves = new AtomicInteger();
+    private final AtomicInteger pixelMessages = new AtomicInteger();
+    private int previousMessages, previousApplied;
     private final AtomicLongArray submitted = new AtomicLongArray(KEYS);
     private final List<Long> keyDelays = Collections.synchronizedList(new ArrayList<>());
     private final CountDownLatch seed = new CountDownLatch(1);
@@ -154,18 +157,24 @@ public final class RfbLoopbackBenchmark {
                 end = start + TimeUnit.MILLISECONDS.toNanos(durationMs);
                 for (int i = 0; i < keys; i++) {
                     long next = start + i * TimeUnit.MILLISECONDS.toNanos(durationMs / KEYS);
-                    TimeUnit.NANOSECONDS.sleep(Math.max(0, next - System.nanoTime()));
+                    awaitViewerTime(next);
                     submitted.set(i, System.nanoTime());
                     if (!viewer.key(i + 32, true) || !viewer.key(i + 32, false))
                         throw new IllegalStateException("Viewer rejected input during a trusted session");
-                    if (profile.equals("mixed") && i % 20 == 0) viewer.refreshAndSwitchOutput();
+                    if (profile.equals("mixed")) {
+                        viewer.move(i * 3 % WIDTH, i * 7 % HEIGHT);
+                        if (i % 20 == 0) viewer.refreshAndSwitchOutput();
+                    }
                 }
-                TimeUnit.NANOSECONDS.sleep(Math.max(0, end - System.nanoTime()));
+                awaitViewerTime(end);
                 stopped = true;
             }
             peer.get(4, TimeUnit.SECONDS);
             if (error.get() != null) throw new IllegalStateException("RFB peer failed", error.get());
-            if (keyDelays.size() != keys) throw new IllegalStateException("Input delivery mismatch: " + keyDelays.size());
+            if (keyDelays.size() != keys || keyUps.get() != keys)
+                throw new IllegalStateException("Input delivery mismatch: downs=" + keyDelays.size() + " ups=" + keyUps.get());
+            if (profile.equals("mixed") && pointerMoves.get() == 0)
+                throw new IllegalStateException("No pointer moves reached the peer");
             if (keys == 0 && (full.get() != 0 || frames.get() != 0))
                 throw new IllegalStateException("Idle viewer requested or presented another full frame");
             if (!profile.equals("static") && frames.get() == 0) throw new IllegalStateException("No dynamic frames");
@@ -174,9 +183,23 @@ public final class RfbLoopbackBenchmark {
             System.out.printf(java.util.Locale.ROOT, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f%n",
                     fps, delayMs, mbps, frames.get(), requests.get(), full.get(), bytesToClient.get(),
                     bytesFromClient.get(), keyDelays.size(), p95);
+            System.out.printf("verified keyUps=%d pointerMoves=%d pixelUpdates=%d%n",
+                    keyUps.get(), pointerMoves.get(), pixelMessages.get());
         } finally {
             threads.shutdownNow();
             if (!threads.awaitTermination(4, TimeUnit.SECONDS)) throw new IllegalStateException("Peer threads leaked");
+        }
+    }
+
+    private void awaitViewerTime(long deadline) throws InterruptedException {
+        long remaining;
+        while ((remaining = deadline - System.nanoTime()) > 0) {
+            TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.SECONDS.toNanos(5)));
+            int offered = pixelMessages.get(), applied = frames.get();
+            if (offered - previousMessages > 3 && applied == previousApplied)
+                throw new IllegalStateException("Screen stopped updating while new pixel messages arrived");
+            previousMessages = offered;
+            previousApplied = applied;
         }
     }
 
@@ -215,8 +238,15 @@ public final class RfbLoopbackBenchmark {
                         in.readUnsignedShort();
                         int key = in.readInt() - 32;
                         if (measuring()) bytesFromClient.addAndGet(8);
-                        if (pressed && key >= 0 && key < KEYS)
-                            keyDelays.add(System.nanoTime() - submitted.get(key));
+                        if (key >= 0 && key < KEYS) {
+                            if (pressed) keyDelays.add(System.nanoTime() - submitted.get(key));
+                            else keyUps.incrementAndGet();
+                        }
+                    }
+                    case 5 -> {
+                        in.skipNBytes(5);
+                        pointerMoves.incrementAndGet();
+                        if (measuring()) bytesFromClient.addAndGet(6);
                     }
                     default -> throw new IOException("Unexpected client message " + type);
                 }
@@ -251,6 +281,7 @@ public final class RfbLoopbackBenchmark {
                     out.write(raw, offset, bytes);
                     if (measuring()) bytesToClient.addAndGet(bytes);
                 }
+                if (measuring()) pixelMessages.incrementAndGet();
             }
         } catch (InterruptedException cancelled) {
             Thread.currentThread().interrupt();

@@ -31,18 +31,18 @@ public class FramebufferDamageTest {
         FrameCapture rendered = capture(false, false);
         assertNull(rendered.pixels());
         assertEquals(2, rendered.regions().size());
-        assertEquals(64, rendered.regions().get(0).height);
-        assertEquals(16, rendered.regions().get(1).width);
-        assertEquals(31, rendered.regions().get(1).height);
+        assertEquals(50, rendered.regions().get(0).height);
+        assertEquals(1, rendered.regions().get(1).width);
+        assertEquals(1, rendered.regions().get(1).height);
         assertEquals(42, rendered.regions().get(0).argb[15 * 32 + 20]);
-        assertEquals(82, rendered.regions().get(1).argb[30 * 16 + 15]);
+        assertEquals(82, rendered.regions().get(1).argb[0]);
         assertEquals(0, damage.pendingPixels());
         assertNull(capture(false, false));
         rendered.finish(true);
         assertNull(capture(false, false));
         assertEquals(0, wakes.get());
 
-        edit(0, 0, 32, 64, 102, 20);
+        edit(0, 0, 32, 50, 102, 20);
         var next = capture(false, false);
         assertSame(rendered.regions().get(0).argb, next.regions().get(0).argb);
         assertEquals(102, next.regions().get(0).argb[3]);
@@ -61,7 +61,7 @@ public class FramebufferDamageTest {
         var next = capture(false, false);
         assertEquals(2, next.regions().size());
         assertEquals(17, next.regions().get(0).argb[0]);
-        assertEquals(29, next.regions().get(1).argb[33]);
+        assertEquals(29, next.regions().get(1).argb[0]);
         next.finish(true);
 
         edit(33, 33, 1, 1, 37, 25);

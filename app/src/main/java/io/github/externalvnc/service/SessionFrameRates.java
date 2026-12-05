@@ -15,6 +15,20 @@ final class SessionFrameRates {
         boolean apply(boolean presentation, AdaptiveFrameRate.Adjustment change);
     }
 
+    record UserChange(boolean presentation, boolean request) {
+        boolean any() { return presentation || request; }
+        int primary(int presentationFps, int requestFps) { return presentation ? presentationFps : requestFps; }
+    }
+
+    static UserChange userChange(QualitySettings previous, QualitySettings next) {
+        return new UserChange(differentRate(previous, next), differentRate(previous.requestPolicy(), next.requestPolicy()));
+    }
+
+    private static boolean differentRate(QualitySettings previous, QualitySettings next) {
+        return previous.mode() != next.mode() || previous.fixedFps() != next.fixedFps()
+                || previous.maximumFps() != next.maximumFps();
+    }
+
     private AdaptiveFrameRate presentation, request;
     private long lastWindow;
 

@@ -173,6 +173,10 @@ final class LoopbackViewer implements AutoCloseable {
         });
     }
 
+    void move(int x, int y) throws Exception {
+        ui.submit(() -> service.move(x, y)).get(4, TimeUnit.SECONDS);
+    }
+
     boolean key(int symbol, boolean down) throws Exception {
         return ui.submit(() -> service.key(symbol, down)).get(4, TimeUnit.SECONDS);
     }

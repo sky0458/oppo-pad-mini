@@ -377,8 +377,6 @@ public final class SessionService {
             requestFps = sessionSettings.quality.requestPolicy().initialFps();
             autoReconnect = sessionSettings.quality.autoReconnect();
             encodingFallback.reset(sessionSettings.encodingMode);
-            encoding.reset();
-            fallbackRetryAvailable = false;
             startTransport(false);
             statusPulse.start();
             recoveryPulse.start();
@@ -565,14 +563,18 @@ public final class SessionService {
             Code.TAILNET_TCP_FAILED);
 
     private void fail(BusinessException error) {
-        retireTransport();
-        session.end(false);
-        clearRecovery();
-        health = ConnectionHealth.DISCONNECTED;
-        resetOutput(FrameSyncState.WAITING_SEED);
+        endSession(false);
         failure = error;
         logFailure.accept(error);
         publish(State.FAILED);
+    }
+
+    private void endSession(boolean graceful) {
+        retireTransport();
+        session.end(graceful);
+        clearRecovery();
+        health = ConnectionHealth.DISCONNECTED;
+        resetOutput(FrameSyncState.WAITING_SEED);
     }
 
     private void retireTransport() {
@@ -689,22 +691,14 @@ public final class SessionService {
     }
 
     private void applyChangedRates(QualitySettings previous, QualitySettings next) {
-        boolean presentationChanged = differentRateSettings(previous, next);
-        boolean requestChanged = differentRateSettings(previous.requestPolicy(), next.requestPolicy());
-        if (presentationChanged || requestChanged) {
-            preemptAutoTraffic(PreemptionCause.USER_QUALITY_CHANGED, "USER_QUALITY_CHANGED");
-            int old = presentationChanged ? targetFps : requestFps;
-            if (presentationChanged) setTargetFps(next.initialFps());
-            if (requestChanged) setRequestFps(next.requestPolicy().initialFps());
-            resetQuality(true);
-            trafficOrchestrator.recordAdjustment(next.mode(), old,
-                    presentationChanged ? targetFps : requestFps, Reason.USER_CHANGED);
-        }
-    }
-
-    private static boolean differentRateSettings(QualitySettings previous, QualitySettings next) {
-        return previous.mode() != next.mode() || previous.fixedFps() != next.fixedFps()
-                || previous.maximumFps() != next.maximumFps();
+        var changed = SessionFrameRates.userChange(previous, next);
+        if (!changed.any()) return;
+        preemptAutoTraffic(PreemptionCause.USER_QUALITY_CHANGED, "USER_QUALITY_CHANGED");
+        int old = changed.primary(targetFps, requestFps);
+        if (changed.presentation()) setTargetFps(next.initialFps());
+        if (changed.request()) setRequestFps(next.requestPolicy().initialFps());
+        resetQuality(true);
+        trafficOrchestrator.recordAdjustment(next.mode(), old, changed.primary(targetFps, requestFps), Reason.USER_CHANGED);
     }
 
     /** Persists a new connection-time encoding mode without silently disconnecting the active desktop. */
@@ -798,14 +792,10 @@ public final class SessionService {
 
     public void disconnect() {
         if (!active() && !canRetry()) return;
-        retireTransport();
         session.focus(false);
-        session.end(true);
-        clearRecovery();
+        endSession(true);
         fallbackRetryAvailable = false;
         profileSnapshot = null;
-        health = ConnectionHealth.DISCONNECTED;
-        resetOutput(FrameSyncState.WAITING_SEED);
         publish(State.DISCONNECTED);
     }
 
@@ -814,7 +804,7 @@ public final class SessionService {
         newOutputBinding(clock.getAsLong());
         frameSync.resetForAttach();
         output = new FrameDeliveryCoordinator(observer, ui, clock, frameSync);
-        waitingForFrame(FrameSyncState.WAITING_SEED);
+        waitingForFrame(FrameSyncState.WAITING_SEED, true);
         observer.onState(state);
         if (state == State.CONNECTED && attachedTo(observer) && current != null) {
             observer.onFrameRefreshState(frameRefreshState);
@@ -831,7 +821,7 @@ public final class SessionService {
             newOutputBinding(clock.getAsLong());
             mainThreadHeartbeat.reset();
             session.focus(false);
-            waitingForFrame(FrameSyncState.WAITING_SEED);
+            waitingForFrame(FrameSyncState.WAITING_SEED, true);
             output = null;
             if (current != null) {
                 current.presentation.suspend();
@@ -839,10 +829,6 @@ public final class SessionService {
                 current.pipeline.recordRenderQueueState(0, 0);
             }
         }
-    }
-
-    private void waitingForFrame(FrameSyncState next) {
-        waitingForFrame(next, true);
     }
 
     private void waitingForFrame(FrameSyncState next, boolean resetPipelineOutput) {
@@ -858,7 +844,7 @@ public final class SessionService {
             current.metrics.renderQueue(0, 0);
             current.pipeline.recordRenderQueueState(0, 0);
         }
-        waitingForFrame(next);
+        waitingForFrame(next, true);
     }
 
     private void publish(State next) {
@@ -1219,23 +1205,14 @@ public final class SessionService {
 
         @Override public void onValidatedFrame(long gen, long sequence, int w, int h,
                                                List<FrameRegion> regions, int[] pixels, boolean pixelsOwned) {
-            long now = clock.getAsLong();
-            long pixelChangeNs = pipeline.snapshot(now).lastActualPixelChangeNs();
-            long decodedAt = pixelChangeNs > 0L ? pixelChangeNs : now;
-            boolean fullRegions = isFullScreenRegions(regions, w, h);
-            FrameMetadata meta = new FrameMetadata(
-                    epoch, gen, sequence, decodedAt, now, fullRegions, false, true, 0L);
-            onValidatedFrame(meta, w, h, regions, pixels, pixelsOwned);
+            onValidatedFrame(presentation.legacyMetadata(gen, sequence, w, h, regions), w, h, regions, pixels, pixelsOwned);
         }
 
         @Override public void onValidatedFrame(FrameMetadata meta, int w, int h,
                                                List<FrameRegion> regions,
                                                int[] pixels, boolean pixelsOwned) {
-            if (meta == null || meta.framebufferTainted()
-                    || (meta.snapshotIdentity() != null && !liveRecovery(meta.snapshotIdentity()))) return;
+            if (!presentation.recordLegacy(meta, SessionService.this::liveRecovery)) return;
             validatedFrame = true;
-            pipeline.recordValidatedFramePublished(meta.frameGeneration(), meta.frameSequence(),
-                    meta.framebufferCompleteTrusted(), clock.getAsLong());
             FrameDeliveryCoordinator target = output;
             if (current == this && target != null) {
                 target.enqueue(epoch, generation, meta, w, h, regions, pixels, pixelsOwned,

@@ -2,9 +2,13 @@ package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.service.SessionService.Frame;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.ObjLongConsumer;
@@ -60,6 +64,22 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         else suspend();
     }
     void close() { scheduler.close(); }
+
+    FrameMetadata legacyMetadata(long generation, long sequence, int width, int height, List<FrameRegion> regions) {
+        long now = clock.getAsLong();
+        long pixelChangeNs = pipeline.snapshot(now).lastActualPixelChangeNs();
+        boolean full = FrameDeliveryCoordinator.isFullScreenRegions(regions, width, height);
+        return FrameMetadata.trusted(epoch, generation, sequence, pixelChangeNs > 0 ? pixelChangeNs : now,
+                now, full, false, true, 0);
+    }
+
+    boolean recordLegacy(FrameMetadata meta, Predicate<OperationIdentity> liveRecovery) {
+        if (meta == null || meta.framebufferTainted()) return false;
+        if (meta.snapshotIdentity() != null && !liveRecovery.test(meta.snapshotIdentity())) return false;
+        pipeline.recordValidatedFramePublished(meta.frameGeneration(), meta.frameSequence(),
+                meta.framebufferCompleteTrusted(), clock.getAsLong());
+        return true;
+    }
 
     void onApplied(Frame frame, long durationNs) {
         long now = clock.getAsLong();
