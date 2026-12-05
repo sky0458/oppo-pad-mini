@@ -41,6 +41,7 @@ final class QualityControls extends LinearLayout {
     private final Consumer<TrafficControlPreferences> trafficChanged;
     private final MaterialButton mode, fixed, maximum, color, encoding, reconnectButton;
     private final MaterialButton advancedTrafficToggle, softBudgetButton;
+    private final MaterialButton requestFixed, requestMaximum;
     private final LinearLayout advancedTrafficPanel;
     private final TextView hint, encodingHint, encodingPending;
     private QualitySettings value;
@@ -110,6 +111,11 @@ final class QualityControls extends LinearLayout {
         advancedTrafficPanel.setPadding(indent, Ui.dp(context, 4), 0, Ui.dp(context, 4));
         addView(advancedTrafficPanel, new LayoutParams(-1, -2));
 
+        requestFixed = action(advancedTrafficPanel);
+        requestMaximum = action(advancedTrafficPanel);
+        requestFixed.setOnClickListener(v -> chooseRates(false, true));
+        requestMaximum.setOnClickListener(v -> chooseRates(true, true));
+
         MaterialSwitch autoEncodingSwitch = trafficSwitch(context, R.string.traffic_pref_auto_encoding,
                 trafficPrefs.autoEncoding(), TrafficExperiment.AUTOMATIC_ENCODING.available(), checked -> setTraffic(trafficPrefs.withAutoEncoding(checked)));
         advancedTrafficPanel.addView(autoEncodingSwitch, new LayoutParams(-1, -2));
@@ -143,17 +149,14 @@ final class QualityControls extends LinearLayout {
         });
 
         mode.setOnClickListener(v -> choose(R.string.quality_title, labels(MODE_LABELS), value.mode().ordinal(),
-                index -> set(new QualitySettings(MODES[index], value.fixedFps(), 0, value.color(),
-                        value.autoReconnect()))));
-        fixed.setOnClickListener(v -> chooseRates(false));
-        maximum.setOnClickListener(v -> chooseRates(true));
+                index -> set(value.withMode(MODES[index]))));
+        fixed.setOnClickListener(v -> chooseRates(false, false));
+        maximum.setOnClickListener(v -> chooseRates(true, false));
         color.setOnClickListener(v -> choose(R.string.quality_color_title, labels(COLORS), value.color().ordinal(),
-                index -> set(new QualitySettings(value.mode(), value.fixedFps(), value.maximumFps(),
-                        QualitySettings.Color.values()[index], value.autoReconnect()))));
+                index -> set(value.withColor(QualitySettings.Color.values()[index]))));
         encoding.setOnClickListener(v -> choose(R.string.encoding_title, labels(ENCODING_LABELS), encodingMode.ordinal(),
                 index -> setEncoding(ENCODING_MODES[index])));
-        retry.setOnCheckedChangeListener((button, enabled) -> set(new QualitySettings(value.mode(),
-                value.fixedFps(), value.maximumFps(), value.color(), enabled)));
+        retry.setOnCheckedChangeListener((button, enabled) -> set(value.withAutoReconnect(enabled)));
         updateLabels();
     }
 
@@ -260,9 +263,10 @@ final class QualityControls extends LinearLayout {
                 .show();
     }
 
-    private void chooseRates(boolean cap) {
+    private void chooseRates(boolean cap, boolean request) {
         int[] supported = Arrays.stream(FrameRate.values()).filter(fps -> !cap ||
                 (fps >= value.mode().minimumFps && fps <= value.mode().maximumFps)).toArray();
+        QualitySettings rates = request ? value.requestPolicy() : value;
         String[] entries = new String[supported.length + 1];
         Context context = getContext();
         entries[0] = context.getString(cap ? R.string.quality_default_cap : R.string.quality_adaptive);
@@ -271,12 +275,15 @@ final class QualityControls extends LinearLayout {
             int fps = supported[i];
             entries[i + 1] = context.getString(fps == 90 ? R.string.quality_advanced_fps
                     : R.string.settings_fps_value, fps);
-            if (fps == (cap ? value.maximumFps() : value.fixedFps())) checked = i + 1;
+            if (fps == (cap ? rates.maximumFps() : rates.fixedFps())) checked = i + 1;
         }
-        choose(cap ? R.string.settings_fps : R.string.quality_fixed_title, entries, checked, index -> {
+        int title = request ? R.string.quality_request_rate_title : R.string.quality_presentation_title;
+        choose(title, entries, checked, index -> {
             int selected = index == 0 ? 0 : supported[index - 1];
-            set(new QualitySettings(value.mode(), cap ? value.fixedFps() : selected,
-                    cap ? selected : value.maximumFps(), value.color(), value.autoReconnect()));
+            int chosenFixed = cap ? rates.fixedFps() : selected;
+            int chosenMaximum = cap ? selected : rates.maximumFps();
+            set(request ? value.withRequestRate(chosenFixed, chosenMaximum)
+                    : value.withPresentationRate(chosenFixed, chosenMaximum));
         });
     }
 
@@ -317,10 +324,8 @@ final class QualityControls extends LinearLayout {
         Context context = getContext();
         mode.setText(modeLabel(value.mode()));
         hint.setText(MODE_HINTS[value.mode().ordinal()]);
-        fixed.setText(value.fixedFps() == 0 ? context.getString(R.string.quality_adaptive)
-                : context.getString(R.string.quality_fixed_value, value.fixedFps()));
-        maximum.setEnabled(value.fixedFps() == 0);
-        maximum.setText(context.getString(R.string.quality_cap_value, value.cap()));
+        labelRates(fixed, maximum, value, R.string.quality_presentation_title);
+        labelRates(requestFixed, requestMaximum, value.requestPolicy(), R.string.quality_request_rate_title);
         color.setText(context.getString(R.string.quality_color_value, context.getString(COLORS[value.color().ordinal()])));
         encoding.setText(context.getString(R.string.encoding_value, context.getString(encodingLabel(encodingMode))));
         encodingHint.setText(ENCODING_HINTS[encodingMode.ordinal()]);
@@ -333,5 +338,16 @@ final class QualityControls extends LinearLayout {
                 ? context.getString(R.string.traffic_pref_soft_budget_mb_min, trafficPrefs.softBudgetMbPerMin())
                 : context.getString(R.string.traffic_pref_soft_budget_unlimited);
         softBudgetButton.setText(context.getString(R.string.traffic_pref_soft_budget_label, budgetText));
+    }
+
+    private void labelRates(MaterialButton fixed, MaterialButton maximum, QualitySettings rates, int title) {
+        Context context = getContext();
+        String name = context.getString(title);
+        String selected = rates.fixedFps() == 0 ? context.getString(R.string.quality_adaptive)
+                : context.getString(R.string.quality_fixed_value, rates.fixedFps());
+        fixed.setText(context.getString(R.string.settings_slider_value, name, selected));
+        maximum.setEnabled(rates.fixedFps() == 0);
+        maximum.setText(context.getString(R.string.settings_slider_value, name,
+                context.getString(R.string.quality_cap_value, rates.cap())));
     }
 }

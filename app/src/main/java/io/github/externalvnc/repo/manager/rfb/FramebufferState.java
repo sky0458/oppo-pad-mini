@@ -19,7 +19,7 @@ public final class FramebufferState {
     /** Isolated copy owned by frame delivery. Recipients can adopt it for read-only rendering. */
     public record FullSnapshot(long generation, long sequence, int width, int height, int[] pixels) { }
 
-    private final ReentrantLock lock = new ReentrantLock();
+    private final ReentrantLock lock = new ReentrantLock(true);
     private volatile int width;
     private volatile int height;
     private volatile long generation;
@@ -113,9 +113,13 @@ public final class FramebufferState {
 
     public FrameRegion snapshotRegion(int x, int y, int w, int h) {
         int[] copy = new int[w * h];
-        for (int row = 0; row < h; row++) {
-            System.arraycopy(pixels, (y + row) * width + x, copy, row * w, w);
-        }
+        copyRegion(x, y, w, h, copy);
         return new FrameRegion(x, y, w, h, copy);
+    }
+
+    void copyRegion(int x, int y, int w, int h, int[] destination) {
+        for (int row = 0; row < h; row++) {
+            System.arraycopy(pixels, (y + row) * width + x, destination, row * w, w);
+        }
     }
 }

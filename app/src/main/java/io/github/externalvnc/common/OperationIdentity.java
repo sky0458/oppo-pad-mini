@@ -31,6 +31,7 @@ public record OperationIdentity(
         APPLE_PUSH_CHANGE,
         DISPLAY_SCOPE_SWITCH,
         ENCODING_SWITCH,
+        REMOTE_RESOLUTION,
         TRAFFIC_ACTION
     }
 

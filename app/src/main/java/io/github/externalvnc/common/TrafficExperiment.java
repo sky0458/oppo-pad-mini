@@ -10,7 +10,8 @@ public enum TrafficExperiment {
     APPLE_REGION,
     AUTOMATIC_DISPLAY,
     RUNTIME_ENCODING,
-    AUTOMATIC_ENCODING;
+    AUTOMATIC_ENCODING,
+    REMOTE_RESOLUTION;
 
     private static final Set<TrafficExperiment> DEVICE_VERIFIED = Collections.emptySet();
 

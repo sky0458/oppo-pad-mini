@@ -25,7 +25,7 @@ compile() {
     if [[ -f "$rfb/ApplePushController.java" ]]; then
         parts+=("$rfb/ApplePushController.java")
     fi
-    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java; do
+    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java FramebufferDamage.java ResolutionController.java; do
         if [[ -f "$rfb/$extra_rfb" ]]; then
             parts+=("$rfb/$extra_rfb")
         fi
@@ -33,7 +33,8 @@ compile() {
     while IFS= read -r extra; do
         parts+=("$extra")
     done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)
-    javac -d "$classes" "$root"/common/*.java "$root/repo/RemoteConnection.java" "${parts[@]}" "$harness"
+    javac -d "$classes" "$root"/common/*.java "$root"/repo/*.java "$root"/domain/*.java "$root"/service/*.java \
+        "${parts[@]}" "$harness" scripts/benchmark/LoopbackViewer.java
 }
 if [[ $baseline == --soak ]]; then
     if (( $# != 4 )); then
@@ -41,7 +42,7 @@ if [[ $baseline == --soak ]]; then
         exit 2
     fi
     compile "$sources" "$scratch/soak"
-    java -Xmx256m -cp "$scratch/soak" RfbLoopbackBenchmark 30 0 0 "$2" "$3" "$4"
+    java -Xmx256m -cp "$scratch/soak" RfbLoopbackBenchmark 30 0 0 "$2" "$3" "$4" viewer
     exit
 fi
 

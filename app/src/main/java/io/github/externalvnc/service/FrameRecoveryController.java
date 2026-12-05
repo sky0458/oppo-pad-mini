@@ -110,6 +110,7 @@ final class FrameRecoveryController {
     private boolean l3RequiresFullSeed;
     private RefreshReason activeL3Reason;
     private boolean manualLocalRebuildPending;
+    private final ManualRefreshHistory manualRefreshHistory = new ManualRefreshHistory();
     private long lastProbedInputSentNs;
     private long waitingSeedSinceNs;
     private long stableSyncedSinceNs;
@@ -127,6 +128,7 @@ final class FrameRecoveryController {
 
     synchronized void resetForNewLogicalSession(long nowNs) {
         retireRemoteRefresh();
+        manualRefreshHistory.reset();
         activeToken++;
         budget.resetAll();
         healthState = FrameHealthState.WAITING_SEED;
@@ -167,6 +169,7 @@ final class FrameRecoveryController {
 
     synchronized void onTransportStarted(long sessionId, long nextEpoch, long nowNs) {
         logicalSessionId = sessionId;
+        manualRefreshHistory.reset();
         remoteRefresh = null;
         earlyApplied = null;
         remoteSendStartedAt = 0;
@@ -239,6 +242,7 @@ final class FrameRecoveryController {
         Runnable postLockAction = null;
         synchronized (this) {
             if (progress.epoch() != activeEpoch || progress.generation() < activeGeneration) return;
+            manualRefreshHistory.observe(progress, transportStalled);
             if (progress.lastActualPixelChangeNs() > latestObservedPixelChangeNs) {
                 latestObservedPixelChangeNs = progress.lastActualPixelChangeNs();
             }
@@ -286,11 +290,6 @@ final class FrameRecoveryController {
                         }
                     }
                     if (timedOut) {
-                        if (manualActive) {
-                            actions.log(LogLevel.WARN, "FRAME_RECOVERY",
-                                    "Refresh timed out epoch=" + activeEpoch + " generation=" + activeGeneration
-                                            + " reason=" + timeoutReason);
-                        }
                         postLockAction = handleLevelFailureLocked(nowNs, progress, autoReconnect,
                                 reconnectBudgetAvailable, timeoutReason);
                     }
@@ -392,6 +391,7 @@ final class FrameRecoveryController {
         Runnable action;
         synchronized (this) {
             if (progress.epoch() != activeEpoch) return false;
+            if (manualActive && isRecoveryActive()) return true;
             if (isRecoveryActive()) {
                 cancelActiveLocked("PREEMPTED_BY_MANUAL_REFRESH", nowNs, false);
             }
@@ -427,18 +427,15 @@ final class FrameRecoveryController {
             boolean tryLocal = progress.framebufferComplete();
             action = () -> {
                 if (tryLocal) {
-                    actions.triggerLocalSnapshot(local, new FrameSnapshotCoordinator.Callback() {
+                    boolean admitted = actions.triggerLocalSnapshot(local, new FrameSnapshotCoordinator.Callback() {
                         @Override public void onUnavailable(long e, long g) {
-                            synchronized (FrameRecoveryController.this) {
-                                if (activeToken == token) manualLocalRebuildPending = false;
-                            }
+                            finishManualSnapshot(token, "UNAVAILABLE");
                         }
                         @Override public void onTimedOut(long e, long g) {
-                            synchronized (FrameRecoveryController.this) {
-                                if (activeToken == token) manualLocalRebuildPending = false;
-                            }
+                            finishManualSnapshot(token, "TIMED_OUT");
                         }
                     });
+                    if (!admitted) finishManualSnapshot(token, "REJECTED");
                 }
                 boolean sent = actions.triggerRemoteRefresh(request, RefreshReason.USER_REFRESH);
                 if (!sent) {
@@ -459,6 +456,12 @@ final class FrameRecoveryController {
         }
         action.run();
         return true;
+    }
+
+    private synchronized void finishManualSnapshot(long token, String result) {
+        if (activeToken != token || !manualLocalRebuildPending) return;
+        manualLocalRebuildPending = false;
+        actions.log(LogLevel.INFO, "FRAME_RECOVERY", "Manual local snapshot result=" + result);
     }
 
     synchronized void onRefreshFlushed(long epoch, RefreshReason reason, long flushedAtNs, boolean appleResubscribed) {
@@ -826,6 +829,9 @@ final class FrameRecoveryController {
         actions.log(LogLevel.WARN, "FRAME_RECOVERY",
                 "level=" + failed + " result=TIMED_OUT reason=" + reason
                         + " epoch=" + activeEpoch + " generation=" + activeGeneration);
+        if (wasManual) {
+            return finishManualRemoteRefresh(nowNs, progress, autoReconnect, reconnectBudgetAvailable);
+        }
         if (failed == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
             retireRemoteRefresh();
             activeL3Reason = null;
@@ -836,17 +842,6 @@ final class FrameRecoveryController {
         }
         manualActive = false;
         manualLocalRebuildPending = false;
-        if (wasManual) {
-            // Manual refresh timed out cleanly; leave user in control rather than looping automatically.
-            phase = Phase.FAILED;
-            activeLevel = FrameRecoveryLevel.NONE;
-            healthState = FrameHealthState.RECEIVE_STALLED;
-            healthReason = FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
-            stateSinceNs = nowNs;
-            actions.setDeltaSuppression(false, false);
-            publishStatusLocked();
-            return null;
-        }
         boolean fbComplete = progress != null && progress.framebufferComplete();
         FrameRecoveryLevel next = policy.selectNextEscalation(
                 failed, originState, fbComplete, autoReconnect, reconnectBudgetAvailable, budget, nowNs);
@@ -854,6 +849,28 @@ final class FrameRecoveryController {
             return startAutomaticLevelLocked(next, nowNs, progress);
         }
         enterExhaustedLocked(nowNs, reason);
+        return null;
+    }
+
+    private Runnable finishManualRemoteRefresh(long nowNs, FramePipelineProgress.Snapshot progress,
+                                               boolean autoReconnect, boolean reconnectBudgetAvailable) {
+        boolean reconnect = manualRefreshHistory.timedOut(progress, nowNs, l3FlushedAtNs, l3ObservedPixels);
+        retireRemoteRefresh();
+        activeL3Reason = null;
+        manualActive = false;
+        manualLocalRebuildPending = false;
+        if (reconnect && autoReconnect && reconnectBudgetAvailable) {
+            manualRefreshHistory.reset();
+            return startAutomaticLevelLocked(FrameRecoveryLevel.L4_RECONNECT_TRANSPORT, nowNs, progress);
+        }
+        phase = Phase.FAILED;
+        activeLevel = FrameRecoveryLevel.NONE;
+        healthState = FrameHealthState.SUSPECTED;
+        healthReason = reconnect ? FrameHealthReason.MANUAL_RECONNECT_REQUIRED
+                : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
+        stateSinceNs = nowNs;
+        actions.setDeltaSuppression(false, false);
+        publishStatusLocked();
         return null;
     }
 

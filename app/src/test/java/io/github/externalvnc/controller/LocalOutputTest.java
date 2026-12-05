@@ -142,7 +142,8 @@ public class LocalOutputTest {
         try (LoopbackDesktop server = new LoopbackDesktop();
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
             ViewerActivity activity = window.get();
-            idleUntil(() -> image(activity).bitmap != null && server.repaints.get() >= 2);
+            idleUntil(() -> image(activity).bitmap != null);
+            assertEquals(1, server.repaints.get());
             android.graphics.Bitmap original = image(activity).bitmap;
             int repaints = server.repaints.get();
             VirtualDisplay external = plugIn(activity);
@@ -272,7 +273,7 @@ public class LocalOutputTest {
         try (LoopbackDesktop server = new LoopbackDesktop();
              ActivityController<ViewerActivity> window = showViewer(connect(server))) {
             ViewerActivity activity = window.get();
-            idleUntil(() -> image(activity).bitmap != null && server.repaints.get() >= 2);
+            idleUntil(() -> image(activity).bitmap != null);
             DesktopImage image = image(activity);
             android.graphics.Bitmap previous = image.bitmap;
             long sequence = image.frameSequence;
@@ -438,7 +439,7 @@ public class LocalOutputTest {
             Spinner outputs = activity.findViewById(R.id.local_display);
             assertEquals(1, outputs.getCount());
             assertEquals(0, outputs.getSelectedItemPosition());
-            idleUntil(() -> image(activity).bitmap != null && server.repaints.get() >= 2);
+            idleUntil(() -> image(activity).bitmap != null);
             assertEquals(0xffff00ff, image(activity).bitmap.getPixel(7, 3));
             assertEquals(View.VISIBLE, activity.findViewById(R.id.pad_desktop).getVisibility());
             android.graphics.Bitmap original = image(activity).bitmap;
@@ -472,7 +473,8 @@ public class LocalOutputTest {
             window.configurationChange(landscape);
             ViewerActivity rotated = window.get();
             assertNotSame(activity, rotated);
-            idleUntil(() -> image(rotated).bitmap != null && server.repaints.get() > repaints);
+            idleUntil(() -> image(rotated).bitmap != null);
+            assertEquals(repaints, server.repaints.get());
             assertEquals(0xffff00ff, image(rotated).bitmap.getPixel(7, 3));
             assertEquals(1, server.authentications.get());
             assertNotNull(button(rotated.getWindow().getDecorView(), rotated.getString(R.string.relative_touch)));

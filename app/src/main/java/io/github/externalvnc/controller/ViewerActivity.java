@@ -90,12 +90,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
     private boolean directTouch, resumed, restoring, serverPush;
-    private long lastFrameDrawMs, lastDrawLogMs, activeEpoch, outputGeneration;
+    private long lastDrawLogMs, activeEpoch, outputGeneration;
     private boolean outputSwitching;
     private boolean restoreRemoteSelection, selectedAppleDisplay;
     private Long remoteDisplayId;
-    private boolean frameDrawPosted;
-    private final Runnable drawFrame = this::drawLatestFrame;
 
     private DisplayManager displayManager;
     private Spinner displaySelector;
@@ -487,18 +485,13 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             showResolutionHelp();
             return;
         }
-        String[] options = {"1280 × 720", "1600 × 900", "1920 × 1080",
-                "2560 × 1440", "2880 × 1800", "3840 × 2160", "自定义…"};
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("远端桌面分辨率")
-                .setItems(options, (dialog, index) -> {
-                    if (index == options.length - 1) { showCustomResolution(); return; }
-                    int[][] modes = {{1280, 720}, {1600, 900}, {1920, 1080},
-                            {2560, 1440}, {2880, 1800}, {3840, 2160}};
-                    requestRemoteResolution(modes[index][0], modes[index][1]);
-                })
-                .setNeutralButton("能力说明", (dialog, which) -> showResolutionHelp())
-                .setNegativeButton("取消", null).show();
+        int[][] modes = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+        String[] options = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) options[i] = modes[i][0] + " × " + modes[i][1];
+        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
+                .setItems(options, (dialog, index) -> requestRemoteResolution(modes[index][0], modes[index][1]))
+                .setNeutralButton(R.string.remote_resolution_restore, (dialog, which) -> confirmResolutionRestore())
+                .setNegativeButton(android.R.string.cancel, null).show();
     }
 
     private void showRemoteDisplays() {
@@ -649,6 +642,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             boolean visible = resumed && !activeOutput().frame.showsPattern();
             FramePipelineProgress.OutputType type = presentation == null
                     ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
+            Display display = activeOutput().frame.getDisplay();
+            if (display != null) sessions.setOutputRefreshRate(display.getRefreshRate());
             sessions.setOutputState(type, outputGeneration, visible, outputSwitching);
             sessions.focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
                     && !activeOutput().frame.drawFailed());
@@ -735,52 +730,30 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 }).show();
     }
 
-    private void showCustomResolution() {
-        LinearLayout inputs = new LinearLayout(this);
-        inputs.setPadding(dp(12), dp(4), dp(12), dp(4));
-        EditText widthField = new EditText(this);
-        EditText heightField = new EditText(this);
-        widthField.setHint("宽度，例如 1920");
-        heightField.setHint("高度，例如 1080");
-        widthField.setInputType(InputType.TYPE_CLASS_NUMBER);
-        heightField.setInputType(InputType.TYPE_CLASS_NUMBER);
-        inputs.setOrientation(LinearLayout.VERTICAL);
-        inputs.addView(widthField);
-        inputs.addView(heightField);
-        new MaterialAlertDialogBuilder(this).setTitle("自定义远端分辨率")
-                .setView(inputs).setPositiveButton("申请调整", (dialog, which) -> {
-                    try {
-                        int w = Integer.parseInt(widthField.getText().toString());
-                        int h = Integer.parseInt(heightField.getText().toString());
-                        if (w < 320 || h < 240 || (long) w * h > 16_777_216L)
-                            throw new NumberFormatException();
-                        requestRemoteResolution(w, h);
-                    } catch (NumberFormatException ex) {
-                        status("无效分辨率：宽度至少 320、高度至少 240、总像素最多 1677 万。");
-                    }
-                }).setNegativeButton("取消", null).show();
+    private void requestRemoteResolution(int width, int height) {
+        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
+                .setMessage(getString(R.string.remote_resolution_confirm, width, height))
+                .setPositiveButton(android.R.string.ok, (dialog, which) ->
+                        showResolutionSubmission(sessions.requestDesktopResize(width, height)))
+                .setNegativeButton(android.R.string.cancel, null).show();
     }
 
-    private void requestRemoteResolution(int width, int height) {
-        if (!sessions.active() || !sessions.supportsRemoteResize()) {
-            showResolutionHelp();
-            return;
-        }
-        if (sessions.requestDesktopResize(width, height))
-            status("已向远端请求 " + width + "×" + height + "；等待服务端确认。 ");
-        else status("请求失败：连接未就绪或分辨率超出范围。");
+    private void confirmResolutionRestore() {
+        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_restore)
+                .setMessage(R.string.remote_resolution_restore_confirm)
+                .setPositiveButton(android.R.string.ok, (dialog, which) ->
+                        showResolutionSubmission(sessions.restoreDesktopResolution()))
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void showResolutionSubmission(boolean accepted) {
+        status(getString(accepted ? R.string.remote_resolution_pending : R.string.remote_resolution_rejected));
     }
 
     private void showResolutionHelp() {
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("macOS VNC 分辨率限制")
-                .setMessage("标准 VNC 只能在服务器声明 ExtendedDesktopSize 能力时，"
-                        + "修改真实远端桌面分辨率。\n\n"
-                        + "当前连接" + (sessions.active() && sessions.supportsRemoteResize()
-                            ? "已声明支持，可选择预设或自定义尺寸。"
-                            : "未声明支持；macOS 内置屏幕共享通常不支持该功能。"
-                            + "\n请在 Mac『系统设置 → 显示器』调整分辨率后，返回本应用点击『远端重绘』；"
-                            + "也可调节『画面：适应/裁切/拉伸』，但后者不会改变远端像素数。"))
+        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
+                .setMessage(sessions.remoteResolution().phase() == io.github.externalvnc.common.RemoteResolution.Phase.UNVERIFIED
+                        ? R.string.remote_resolution_unverified : R.string.remote_resolution_unavailable)
                 .setPositiveButton("知道了", null).show();
     }
 
@@ -1088,13 +1061,14 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             return;
         }
         image.frameStalled = false;
-        sessions.frameApplied(frame, System.nanoTime() - started);
+        long applyNs = System.nanoTime() - started;
         if (resized && (image.cropWidth > 0 || image.cropHeight > 0)) {
             var valid = image.viewport(frame.width, frame.height);
             setRemoteViewport(valid.x, valid.y, valid.width, valid.height);
         }
+        sessions.frameApplied(frame, applyNs);
         if (initialRemoteDisplay == InitialRemoteDisplay.WAITING) selectDefaultRemoteDisplay();
-        scheduleFrameDraw();
+        activeOutput().frame.postInvalidateOnAnimation();
         if (resized) updateInputFocus();
     }
 
@@ -1123,23 +1097,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         activeOutput().frame.retryDrawing();
     }
 
-    private void scheduleFrameDraw() {
-        if (frameDrawPosted) return;
-        long deadline = lastFrameDrawMs + (1000L + targetFps - 1) / targetFps;
-        if (!serverPush || SystemClock.uptimeMillis() >= deadline) drawLatestFrame();
-        else frameDrawPosted = ui.postAtTime(drawFrame, deadline);
-    }
-
-    private void drawLatestFrame() {
-        frameDrawPosted = false;
-        if (!hasCurrentSession() || !sessions.attachedTo(this)) return;
-        lastFrameDrawMs = SystemClock.uptimeMillis();
-        activeOutput().redraw();
-    }
-
     private void logDrawnFrame(RemoteFrameView view, long sequence) {
         if (!resumed || activeOutput().frame != view || !sessions.attachedTo(this)) return;
-        sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence);
+        sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence,
+                view.lastDrawDurationNs(), image.decodedAtNs);
         if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
         long now = SystemClock.uptimeMillis();
         if (lastDrawLogMs != 0 && now - lastDrawLogMs < 2000) return;
@@ -1200,14 +1161,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     @Override public void onTransportStatus(SessionService.TransportStatus info) {
         if (diagnosticMode || fpsButton == null || !sessions.attachedTo(this)) return;
         serverPush = info.serverPush();
-        if (targetFps != info.targetFps() && info.targetFps() > 0) {
-            targetFps = info.targetFps();
-            if (frameDrawPosted) {
-                ui.removeCallbacks(drawFrame);
-                frameDrawPosted = false;
-                scheduleFrameDraw();
-            }
-        }
+        if (info.targetFps() > 0) targetFps = info.targetFps();
         refreshButton.setEnabled(sessions.state() == SessionService.State.CONNECTED);
         boolean retrying = sessions.state() == SessionService.State.RECONNECT_WAIT
                 || sessions.state() == SessionService.State.RECONNECTING;
@@ -1234,12 +1188,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         FrameRecoveryStatus recovery = info.recovery();
         FramePipelineProgress.Snapshot pipeline = info.pipeline();
         fpsButton.setText(QualityControls.modeLabel(configured.mode()));
-        String policy = getString(configured.fixedFps() == 0 ? R.string.quality_cap_value
-                : R.string.quality_fixed_value, configured.fixedFps() == 0 ? configured.cap() : configured.fixedFps());
-        StringBuilder text = new StringBuilder(getString(serverPush ? R.string.quality_push_target
-                : R.string.quality_request_target, targetFps, policy));
+        StringBuilder text = new StringBuilder(getString(R.string.quality_presentation_limit, sessions.presentationLimit()));
+        text.append('\n').append(serverPush ? getText(R.string.quality_server_push)
+                : getString(R.string.quality_request_fps_value, sessions.requestFps()));
+        var resolution = sessions.remoteResolution();
+        if (resolution.phase().pending()) text.append('\n').append(getText(R.string.remote_resolution_pending));
+        else if (resolution.phase() == io.github.externalvnc.common.RemoteResolution.Phase.UNCONFIRMED)
+            text.append('\n').append(getText(R.string.remote_resolution_unconfirmed));
 
         if (recovery != null) {
+            if (recovery.healthReason() == io.github.externalvnc.common.FrameHealthReason.MANUAL_RECONNECT_REQUIRED) {
+                text.append('\n').append(getText(R.string.session_refresh_reconnect_manually));
+            }
             text.append('\n').append(getString(R.string.frame_sidebar_health,
                     getString(frameHealthLabel(recovery.healthState()))));
             if (recovery.recovering() || recovery.exhausted() || recovery.totalRecoveries() > 0) {
@@ -1768,7 +1728,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override protected void onDestroy() {
-        ui.removeCallbacks(drawFrame);
         if (displayManager != null) displayManager.unregisterDisplayListener(this);
         cancelInput();
         if (sessions != null && sessions.attachedTo(this)) {

@@ -205,6 +205,7 @@ public class OperationIdentityFencingTest {
         assertTrue(ctrl.startManualRefresh(time.get(), pipe.snapshot()));
         var older = sent.get();
         deliverRefresh(ctrl, pipe, older, RecoveryRefreshEvent.Phase.FLUSHED, time.get());
+        deliverRefresh(ctrl, pipe, older, RecoveryRefreshEvent.Phase.TIMED_OUT, time.get());
         time.addAndGet(SEC);
         assertTrue(ctrl.startManualRefresh(time.get(), pipe.snapshot()));
         var newer = sent.get();

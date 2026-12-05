@@ -69,6 +69,7 @@ public final class AdaptiveTrafficController {
     private int consecutiveUnderBudgetWindows;
     private long underBudgetSinceNs;
     private int softBudgetFpsCap;
+    private boolean externallyMeasuredFps;
 
     public AdaptiveTrafficController(QualitySettings qualitySettings,
                                      int startFps,
@@ -120,6 +121,13 @@ public final class AdaptiveTrafficController {
 
     public synchronized int softBudgetFpsCap() {
         return softBudgetFpsCap;
+    }
+
+    public synchronized void useMeasuredFpsControl() { externallyMeasuredFps = true; }
+
+    public synchronized boolean canAdjustMeasuredFps(long nowNs) {
+        return !budget.isInControlTransient(nowNs) && !verifyingAction && !lastApplePush.isTransitionInFlight()
+                && !lastDisplayScope.verifying() && state != State.PAUSED_BY_RECOVERY && state != State.ADJUSTING;
     }
 
     public synchronized TrafficControlPreferences preferences() {
@@ -221,7 +229,7 @@ public final class AdaptiveTrafficController {
         boolean softBudgetConfirmed = consecutiveOverBudgetWindows >= SOFT_BUDGET_CONFIRM_WINDOWS;
 
         // 1. Baseline FPS stepping delegated to AdaptiveQualityController (preserves NFR-03 100%).
-        AdaptiveQualityController.Decision fpsDecision = fpsController.evaluate(sample, transportProgress, nowNs);
+        AdaptiveQualityController.Decision fpsDecision = baselineFps(sample, transportProgress, currentTargetFps, nowNs);
 
         boolean fpsChanged = fpsDecision.fps() != currentTargetFps
                 && fpsDecision.reason() != AdaptiveQualityController.Reason.NONE;
@@ -308,6 +316,13 @@ public final class AdaptiveTrafficController {
             state = State.STABLE;
         }
         return new Evaluation(fpsDecision, TrafficAction.none(), snapshot(false));
+    }
+
+    private AdaptiveQualityController.Decision baselineFps(SessionMetrics.Sample sample, TransportProgress progress,
+                                                           int current, long now) {
+        if (!externallyMeasuredFps) return fpsController.evaluate(sample, progress, now);
+        return new AdaptiveQualityController.Decision(current, AdaptiveQualityController.Stage.STABLE,
+                AdaptiveQualityController.Reason.NONE);
     }
 
     private void updateSoftBudgetWindowTracking(TrafficEstimate traffic, long nowNs) {

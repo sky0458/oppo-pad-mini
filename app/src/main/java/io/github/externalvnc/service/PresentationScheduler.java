@@ -1,0 +1,138 @@
+package io.github.externalvnc.service;
+
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/** One wake and one materialized delivery. New pixels only mark work pending while an output is busy. */
+final class PresentationScheduler<T> {
+    interface Target<T> {
+        boolean ready();
+        T capture();
+        void queued(T batch);
+        boolean apply(T batch);
+        void release(T batch, boolean applied);
+        void due(long atNs);
+        void failed(RuntimeException error);
+    }
+
+    private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
+    private final LongSupplier clock;
+    private final SessionService.DelayScheduler timer;
+    private final Executor worker, ui;
+    private final Target<T> target;
+    private boolean pending, priority, running, closed;
+    private int limit = 30;
+    private long wakeId, lastApplied = Long.MIN_VALUE, lastPriority = Long.MIN_VALUE;
+    private Runnable cancelWake;
+
+    PresentationScheduler(LongSupplier clock, SessionService.DelayScheduler timer,
+                          Executor worker, Executor ui, Target<T> target) {
+        this.clock = clock;
+        this.timer = timer;
+        this.worker = worker;
+        this.ui = ui;
+        this.target = target;
+    }
+
+    synchronized void request(boolean urgent) {
+        if (closed) return;
+        pending = true;
+        priority |= urgent;
+        if (urgent) cancelTimer();
+        arm();
+    }
+
+    synchronized void limit(int fps) {
+        if (limit == fps || closed) return;
+        limit = Math.max(1, fps);
+        cancelTimer();
+        arm();
+    }
+
+    synchronized void suspend() {
+        cancelTimer();
+        target.due(0);
+    }
+
+    synchronized void close() {
+        closed = true;
+        suspend();
+    }
+
+    private void arm() {
+        if (closed || running || cancelWake != null || !pending || !target.ready()) return;
+        long now = clock.getAsLong();
+        long interval = (1_000_000_000L + limit - 1) / limit;
+        long due = priorityEligible(now) ? now : Math.max(now, lastApplied + interval);
+        long revision = ++wakeId;
+        target.due(due);
+        cancelWake = timer.schedule((due - now + 999_999L) / 1_000_000L, () -> wake(revision));
+    }
+
+    private boolean priorityEligible(long now) {
+        return priority && now >= lastPriority + MIN_PRIORITY_INTERVAL_NS;
+    }
+
+    private void cancelTimer() {
+        wakeId++;
+        if (cancelWake != null) cancelWake.run();
+        cancelWake = null;
+    }
+
+    private void wake(long revision) {
+        synchronized (this) {
+            if (revision != wakeId || closed) return;
+            cancelWake = null;
+            if (!target.ready()) return;
+            running = true;
+            pending = false;
+            if (priorityEligible(clock.getAsLong())) lastPriority = clock.getAsLong();
+            priority = false;
+        }
+        try {
+            worker.execute(this::capture);
+        } catch (RuntimeException error) {
+            target.failed(error);
+            completed(false, 0);
+        }
+    }
+
+    private void capture() {
+        T batch = null;
+        try {
+            if (target.ready()) batch = target.capture();
+            if (batch != null) {
+                submit(batch);
+                return;
+            }
+        } catch (RuntimeException error) {
+            if (batch != null) target.release(batch, false);
+            target.failed(error);
+        }
+        completed(false, 0);
+    }
+
+    private void submit(T batch) {
+        target.queued(batch);
+        ui.execute(() -> {
+            long started = clock.getAsLong();
+            boolean applied = false;
+            try {
+                applied = target.ready() && target.apply(batch);
+            } catch (RuntimeException error) {
+                target.failed(error);
+            } finally {
+                target.release(batch, applied);
+                completed(applied, started);
+            }
+        });
+    }
+
+    private synchronized void completed(boolean applied, long started) {
+        if (applied) lastApplied = started;
+        running = false;
+        target.due(0);
+        arm();
+    }
+}

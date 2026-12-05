@@ -1,5 +1,6 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
@@ -39,6 +40,20 @@ final class FrameDeliveryCoordinator {
 
     long lastLogNs() { return lastLog; }
     void setLastLogNs(long nowNs) { lastLog = nowNs; }
+
+    SessionService.Frame prepare(long epoch, FrameCapture capture) {
+        FrameMetadata meta = capture.metadata();
+        int stored = capture.pixels() == null ? 0 : capture.pixels().length;
+        return new SessionService.Frame(epoch, meta.frameGeneration(), meta.frameSequence(), capture.width(),
+                capture.height(), capture.pixels(), capture.regions(), clock.getAsLong(), stored,
+                meta.decodedAtNs(), meta.publishedAtNs(), capture.pixels() != null,
+                meta.pixelUpdateObserved(), meta.encodingObservationGeneration(), meta.snapshotIdentity());
+    }
+
+    boolean apply(SessionService.Frame frame) {
+        observer.onFrame(frame);
+        return syncState.appliedSequence() == frame.sequence;
+    }
 
     synchronized void enqueue(long epoch, long expectedGeneration,
                               FrameMetadata meta, int w, int h,

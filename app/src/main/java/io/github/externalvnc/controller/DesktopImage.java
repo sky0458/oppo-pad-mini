@@ -9,7 +9,7 @@ import io.github.externalvnc.service.SessionService.Frame;
 final class DesktopImage {
     Bitmap bitmap;
     String message, overlay;
-    long frameEpoch, frameGeneration, frameSequence;
+    long frameEpoch, frameGeneration, frameSequence, decodedAtNs;
     boolean frameStalled;
     boolean rebuildOnNextSeed;
     int scaleMode, cropX, cropY, cropWidth, cropHeight, cursorX, cursorY;
@@ -36,6 +36,7 @@ final class DesktopImage {
         frameEpoch = frame.epoch;
         frameGeneration = frame.generation;
         frameSequence = frame.sequence;
+        decodedAtNs = frame.decodedAtNs;
         message = null;
     }
 }

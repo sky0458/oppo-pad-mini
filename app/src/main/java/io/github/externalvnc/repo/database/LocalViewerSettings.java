@@ -31,10 +31,12 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                     fast ? QualitySettings.Color.RGB565 : QualitySettings.Color.RGB888, true);
             saveQuality(prefs.edit(), quality).apply();
         } else {
+            int fixed = value(values, "manualFpsEnabled", false) ? value(values, "manualFps", FrameRate.DEFAULT) : 0;
+            int maximum = value(values, "maxFps", 0);
             quality = new QualitySettings(option(values, "qualityMode", defaults.quality.mode()),
-                    value(values, "manualFpsEnabled", false) ? value(values, "manualFps", FrameRate.DEFAULT) : 0,
-                    value(values, "maxFps", 0), option(values, "colorPreference", defaults.quality.color()),
-                    value(values, "autoReconnect", defaults.quality.autoReconnect()));
+                    fixed, maximum, option(values, "colorPreference", defaults.quality.color()),
+                    value(values, "autoReconnect", defaults.quality.autoReconnect()),
+                    value(values, "requestFixedFps", fixed), value(values, "requestMaximumFps", maximum));
         }
         EncodingMode encodingMode = option(values, "encodingMode", defaults.encodingMode);
         TrafficControlPreferences defTc = defaults.trafficControl == null
@@ -73,6 +75,8 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
         return edit.putString("qualityMode", quality.mode().name())
                 .putBoolean("manualFpsEnabled", quality.fixedFps() != 0)
                 .putInt("manualFps", quality.fixedFps()).putInt("maxFps", quality.maximumFps())
+                .putInt("requestFixedFps", quality.requestFixedFps())
+                .putInt("requestMaximumFps", quality.requestMaximumFps())
                 .putString("colorPreference", quality.color().name()).putBoolean("autoReconnect", quality.autoReconnect())
                 .putInt("targetFps", quality.initialFps()).putBoolean("fastColor", quality.fastColor());
     }

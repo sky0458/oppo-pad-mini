@@ -25,6 +25,14 @@ public final class SessionMetrics {
     };
     private static final int SLOT_OTHER = TRACKED_ENCODINGS.length - 1;
 
+    public enum Stage { PAYLOAD_READ, DECODE, LOCK_WAIT, LOCK_HELD, COPY, UI_QUEUE, DRAW, DECODE_TO_DRAW }
+
+    public record Performance(long elapsedNs, long payloadP95Ms, long decodeP50Ms, long decodeP95Ms,
+                              long decodeP99Ms, long lockWaitP95Ms, long lockHeldP95Ms, long copyP95Ms,
+                              long uiQueueP95Ms, long drawP95Ms, long decodeToDrawP95Ms, long copyBytes,
+                              long copyNs, int fullCopies, int baselineCopies, int committed, int published,
+                              long protocolUpdates, long decodedPixels) { }
+
     public record Sample(long elapsedNs, long rxBytes, long txBytes,
                          int received, int applied, int drawn, int requests, int fullRequests,
                          int collapsedFrames, int dirtyPercent, int inputCount, int inputPeak,
@@ -70,6 +78,9 @@ public final class SessionMetrics {
         final int[] firstByte = new int[LATENCY_MS.length], decode = firstByte.clone(),
                 apply = firstByte.clone(), wait = firstByte.clone(), send = firstByte.clone();
         final EncodingSlot[] encodings = new EncodingSlot[TRACKED_ENCODINGS.length];
+        final int[][] stages = new int[Stage.values().length][LATENCY_MS.length];
+        long copyBytes, copyNs, protocolUpdates, decodedPixels;
+        int fullCopies, baselineCopies, committed, published;
 
         Bucket() {
             Arrays.setAll(encodings, ignored -> new EncodingSlot());
@@ -79,8 +90,11 @@ public final class SessionMetrics {
             interval = next;
             rx = tx = dirty = oldestRenderMs = 0;
             received = applied = drawn = requests = full = collapsed = input = inputPeak = renderPeak = 0;
+            fullCopies = baselineCopies = committed = published = 0;
+            copyBytes = copyNs = protocolUpdates = decodedPixels = 0;
             for (int[] histogram : new int[][]{firstByte, decode, apply, wait, send})
                 Arrays.fill(histogram, 0);
+            for (int[] histogram : stages) Arrays.fill(histogram, 0);
             for (EncodingSlot slot : encodings) slot.reset();
         }
 
@@ -97,6 +111,14 @@ public final class SessionMetrics {
             input += source.input;
             inputPeak = Math.max(inputPeak, source.inputPeak);
             renderPeak = Math.max(renderPeak, source.renderPeak);
+            copyBytes += source.copyBytes;
+            copyNs += source.copyNs;
+            fullCopies += source.fullCopies;
+            baselineCopies += source.baselineCopies;
+            committed += source.committed;
+            published += source.published;
+            protocolUpdates += source.protocolUpdates;
+            decodedPixels += source.decodedPixels;
             oldestRenderMs = Math.max(oldestRenderMs, source.oldestRenderMs);
             for (int i = 0; i < LATENCY_MS.length; i++) {
                 firstByte[i] += source.firstByte[i];
@@ -104,6 +126,9 @@ public final class SessionMetrics {
                 apply[i] += source.apply[i];
                 wait[i] += source.wait[i];
                 send[i] += source.send[i];
+            }
+            for (int stage = 0; stage < stages.length; stage++) {
+                for (int i = 0; i < LATENCY_MS.length; i++) stages[stage][i] += source.stages[stage][i];
             }
             for (int i = 0; i < encodings.length; i++) {
                 encodings[i].add(source.encodings[i]);
@@ -182,7 +207,8 @@ public final class SessionMetrics {
 
     public synchronized void decodedRectangle(int encodingId, long pixels, long payloadBytes,
                                               long rawReferenceBytes, long readNs, long decodeNs) {
-        EncodingSlot slot = current().encodings[slotFor(encodingId)];
+        Bucket bucket = current();
+        EncodingSlot slot = bucket.encodings[slotFor(encodingId)];
         slot.rects++;
         slot.pixels += Math.max(0L, pixels);
         slot.payloadBytes += Math.max(0L, payloadBytes);
@@ -190,6 +216,43 @@ public final class SessionMetrics {
         slot.readNs += Math.max(0L, readNs);
         slot.decodeNs += Math.max(0L, decodeNs);
         record(slot.decodeHistogram, decodeNs);
+        bucket.decodedPixels += Math.max(0L, pixels);
+        record(bucket.stages[Stage.PAYLOAD_READ.ordinal()], readNs);
+        record(bucket.stages[Stage.DECODE.ordinal()], decodeNs);
+    }
+
+    public synchronized void recordStage(Stage stage, long durationNs) {
+        record(current().stages[stage.ordinal()], durationNs);
+    }
+
+    public synchronized void recordPixelCopy(long pixels, long durationNs, boolean fullCopy, boolean baseline) {
+        Bucket bucket = current();
+        bucket.copyBytes += pixels * Integer.BYTES;
+        bucket.copyNs += durationNs;
+        if (fullCopy) bucket.fullCopies++;
+        if (baseline) bucket.baselineCopies++;
+        record(bucket.stages[Stage.COPY.ordinal()], durationNs);
+    }
+
+    public synchronized void updateParsed() { current().protocolUpdates++; }
+    public synchronized void frameCommitted() { current().committed++; }
+    public synchronized void framePublished() { current().published++; }
+
+    public synchronized Performance performance(boolean latestWindow) {
+        long elapsed = clock.getAsLong() - start, interval = elapsed / WINDOW_NS;
+        Bucket total = aggregate(latestWindow, interval);
+        return new Performance(windowDuration(latestWindow, elapsed, interval),
+                stagePercentile(total, Stage.PAYLOAD_READ, 95), stagePercentile(total, Stage.DECODE, 50),
+                stagePercentile(total, Stage.DECODE, 95), stagePercentile(total, Stage.DECODE, 99),
+                stagePercentile(total, Stage.LOCK_WAIT, 95), stagePercentile(total, Stage.LOCK_HELD, 95),
+                stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
+                stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
+                total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
+                total.published, total.protocolUpdates, total.decodedPixels);
+    }
+
+    private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {
+        return percentile(bucket.stages[stage.ordinal()], percentile, 3);
     }
 
     public synchronized void decodeError(int encodingId) {

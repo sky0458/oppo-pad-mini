@@ -144,7 +144,7 @@ public class SessionServiceTest {
             assertEquals(1, old.frames);
             assertEquals(id, service.id());
             assertEquals(1, server.authentications.get());
-            assertEquals(2, server.repaints.get());
+            assertEquals(1, server.repaints.get());
             service.focus(true);
             service.frameApplied(rotated.frame, 1);
             service.move(2, 2);

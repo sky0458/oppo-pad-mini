@@ -70,7 +70,10 @@ public final class FramePipelineProgress {
             // 5.5 Active rectangle receive & decode progress (FR-03 / FIX-05)
             RectangleProgress.Snapshot rectangle,
             // Snapshot clock
-            long capturedAtNs) {
+            long capturedAtNs,
+            long presentationDueNs,
+            long pendingPixelsSinceNs,
+            int pendingDirtyPixels) {
 
         public long ageMs(long timestampNs) {
             return timestampNs <= 0 || capturedAtNs < timestampNs
@@ -108,6 +111,8 @@ public final class FramePipelineProgress {
     private long lastActualPixelChangeNs;
     private long lastFramebufferUpdateNs;
     private long latestValidFrameSequence;
+    private long presentationDueNs, pendingPixelsSinceNs;
+    private int pendingDirtyPixels;
     private long lastCompleteSeedNs;
     private boolean framebufferComplete;
     private long lastMvsStateUpdateNs;
@@ -210,6 +215,8 @@ public final class FramePipelineProgress {
         this.lastDrawnNs = 0L;
         this.renderQueueDepth = 0;
         this.oldestRenderQueuedNs = 0L;
+        presentationDueNs = pendingPixelsSinceNs = 0L;
+        pendingDirtyPixels = 0;
     }
 
     public synchronized void recordObservedEncoding(String encodingName) {
@@ -232,8 +239,8 @@ public final class FramePipelineProgress {
         }
     }
 
-    public synchronized void recordValidatedFramePublished(long frameGeneration, long sequence,
-                                                           boolean complete, long nowNs) {
+    public synchronized void recordTrustedFrameDecoded(long frameGeneration, long sequence,
+                                                       boolean complete, long nowNs) {
         if (frameGeneration != this.generation) return;
         if (complete) {
             if (!this.framebufferComplete) {
@@ -244,6 +251,12 @@ public final class FramePipelineProgress {
         if (sequence > this.latestValidFrameSequence) {
             this.latestValidFrameSequence = sequence;
         }
+    }
+
+    public synchronized void recordValidatedFramePublished(long frameGeneration, long sequence,
+                                                           boolean complete, long nowNs) {
+        if (frameGeneration != this.generation) return;
+        recordTrustedFrameDecoded(frameGeneration, sequence, complete, nowNs);
         if (sequence > this.publishedSequence) {
             if (this.publishedSequence <= this.enqueuedSequence && sequence > this.enqueuedSequence) {
                 this.publishLagSinceNs = nowNs;
@@ -252,6 +265,16 @@ public final class FramePipelineProgress {
             this.lastPublishedNs = nowNs;
         }
     }
+
+    public synchronized void recordPresentationDue(long dueNs) { presentationDueNs = dueNs; }
+
+    public synchronized void recordPendingPixels(long frameGeneration, int pixels, long sinceNs) {
+        if (frameGeneration != generation) return;
+        pendingDirtyPixels = pixels;
+        pendingPixelsSinceNs = sinceNs;
+    }
+
+    public synchronized boolean hasTrustedFramebuffer() { return framebufferComplete; }
 
     public synchronized void recordFramebufferTainted() {
         this.framebufferComplete = false;
@@ -442,7 +465,10 @@ public final class FramePipelineProgress {
                 inputQueueDepth,
                 oldestInputQueuedNs,
                 rectangleProgress.snapshot(nowNs),
-                nowNs);
+                nowNs,
+                presentationDueNs,
+                pendingPixelsSinceNs,
+                pendingDirtyPixels);
     }
 
     public RectangleProgress rectangleProgress() {

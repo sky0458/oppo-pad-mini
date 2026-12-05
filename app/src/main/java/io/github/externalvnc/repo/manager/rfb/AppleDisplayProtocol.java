@@ -17,7 +17,7 @@ import java.util.List;
  */
 final class AppleDisplayProtocol {
 
-    record ExtendedDesktopSizePayload(int screenCount, int primaryScreenId,
+    record ExtendedDesktopSizePayload(int screenCount, int primaryScreenId, int primaryScreenFlags,
                                       List<RemoteDisplay> displays) { }
 
     record DisplayInfoPayload(int fbWidth, int fbHeight, List<RemoteDisplay> displays) { }
@@ -34,7 +34,7 @@ final class AppleDisplayProtocol {
         if (screens > 16 || (screens == 0 && status == 0)) {
             throw protocolError("Invalid remote screen count", null);
         }
-        int primaryId = 0;
+        int primaryId = 0, primaryFlags = 0;
         List<RemoteDisplay> screenLayout = new ArrayList<>();
         for (int screen = 0; screen < screens; screen++) {
             int id = in.readInt();
@@ -43,13 +43,28 @@ final class AppleDisplayProtocol {
             int sw = in.readUnsignedShort();
             int sh = in.readUnsignedShort();
             int flags = in.readInt();
-            if (screen == 0) primaryId = id;
+            if (screen == 0) {
+                primaryId = id;
+                primaryFlags = flags;
+            }
             if (sw > 0 && sh > 0) {
                 screenLayout.add(new RemoteDisplay(id & 0xffffffffL,
                         sx, sy, sw, sh, screen == 0 || (flags & 1) != 0));
             }
         }
-        return new ExtendedDesktopSizePayload(screens, primaryId, screenLayout);
+        return new ExtendedDesktopSizePayload(screens, primaryId, primaryFlags, screenLayout);
+    }
+
+    static void validateLayout(ExtendedDesktopSizePayload layout, int width, int height) throws IOException {
+        if (layout.screenCount() != layout.displays().size())
+            throw protocolError("Invalid ExtendedDesktopSize screen", null);
+        var seen = new java.util.HashSet<Long>();
+        for (RemoteDisplay screen : layout.displays()) {
+            if (!seen.add(screen.id) || (long) screen.x + screen.width > width
+                    || (long) screen.y + screen.height > height) {
+                throw protocolError("Invalid ExtendedDesktopSize layout", null);
+            }
+        }
     }
 
     /** Apple's optional DisplayInfo pseudo-rectangle (1101), independent of ExtendedDesktopSize. */
@@ -129,19 +144,19 @@ final class AppleDisplayProtocol {
     }
 
     static void writeSetDesktopSize(DataOutputStream output, int requestedWidth, int requestedHeight,
-                                    int primaryScreenId) throws IOException {
+                                    int primaryScreenId, int flags) throws IOException {
         output.writeByte(251); // SetDesktopSize
         output.writeByte(0);
         output.writeShort(requestedWidth);
         output.writeShort(requestedHeight);
         output.writeByte(1); // one screen
-        output.write(new byte[1 + 2]);
+        output.writeByte(0);
         output.writeInt(primaryScreenId); // server-advertised screen id
         output.writeShort(0);
         output.writeShort(0);
         output.writeShort(requestedWidth);
         output.writeShort(requestedHeight);
-        output.writeInt(0); // flags
+        output.writeInt(flags);
         output.flush();
     }
 

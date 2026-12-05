@@ -97,8 +97,26 @@ public final class RemoteSession {
         RemoteConnection connection = transport;
         return ready && connection != null && connection.requestLocalFrameSnapshot(identity);
     }
+    public boolean supportsFrameCapture() {
+        RemoteConnection connection = transport;
+        return connection != null && connection.supportsFrameCapture();
+    }
+
+    public io.github.externalvnc.common.FrameCapture captureFrame(long generation, boolean baseline) {
+        RemoteConnection connection = transport;
+        return ready && connection != null ? connection.captureFrame(generation, baseline) : null;
+    }
     public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
     public boolean canResize() { return ready && transport.supportsRemoteResize(); }
+    public io.github.externalvnc.common.RemoteResolution resolution() {
+        RemoteConnection connection = transport;
+        return ready && connection != null ? connection.resolution()
+                : io.github.externalvnc.common.RemoteResolution.unavailable();
+    }
+    public boolean restoreResolution() { return ready && transport.restoreDesktopResolution(); }
+    public void resolutionFrameApplied(long generation, int width, int height) {
+        if (canResize()) transport.resolutionFrameApplied(generation, width, height);
+    }
     public boolean canSwitch() { return ready && transport.supportsDisplaySwitch(); }
     public boolean selectDisplay(Long id) { return ready && transport.selectAppleDisplay(id); }
     public List<RemoteDisplay> displays() {

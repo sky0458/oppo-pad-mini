@@ -27,6 +27,7 @@ final class RemoteFrameView extends View {
     private Bitmap failedImage;
     private boolean diagnosticPattern;
     private long lastDrawnEpoch, lastDrawnGeneration, lastDrawnFrame;
+    private long lastDrawDurationNs;
 
     RemoteFrameView(Context context, DesktopImage image, Consumer<BusinessException> errors, RemoteFrameView.DrawListener drawn) {
         super(context);
@@ -38,6 +39,7 @@ final class RemoteFrameView extends View {
 
     boolean drawFailed() { return failedImage != null && failedImage == image.bitmap; }
     long lastDrawnFrame() { return lastDrawnFrame; }
+    long lastDrawDurationNs() { return lastDrawDurationNs; }
 
     void retryDrawing() {
         failedImage = null;
@@ -61,6 +63,7 @@ final class RemoteFrameView extends View {
             return;
         }
         if (image.bitmap != null && !drawFailed()) {
+            long started = System.nanoTime();
             DesktopViewport v = image.viewport(getWidth(), getHeight());
             paint.setColor(Color.WHITE);
             try {
@@ -78,6 +81,7 @@ final class RemoteFrameView extends View {
                     lastDrawnEpoch = image.frameEpoch;
                     lastDrawnGeneration = image.frameGeneration;
                     lastDrawnFrame = image.frameSequence;
+                    lastDrawDurationNs = System.nanoTime() - started;
                     drawn.drawn(this, lastDrawnFrame);
                 }
                 if (image.overlay != null || image.frameStalled) drawStallMessage(canvas);

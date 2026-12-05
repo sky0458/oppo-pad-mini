@@ -57,7 +57,9 @@ public final class RfbLoopbackBenchmark {
         long before = System.nanoTime();
         for (int i = 0; i < connections; i++) {
             long duration = seconds / connections + (i < seconds % connections ? 1 : 0);
-            new RfbLoopbackBenchmark(profile, Math.multiplyExact(1000, duration)).run(fps, delayMs, mbps);
+            var benchmark = new RfbLoopbackBenchmark(profile, Math.multiplyExact(1000, duration));
+            if (args.length == 7 && args[6].equals("viewer")) benchmark.runViewer(fps, delayMs, mbps);
+            else benchmark.run(fps, delayMs, mbps);
             logResources(i + 1);
         }
         System.out.printf("profile=%s elapsedSeconds=%d completedConnections=%d%n", profile,
@@ -122,6 +124,53 @@ public final class RfbLoopbackBenchmark {
             if (!profile.equals("static") && frames.get() == 0) throw new IllegalStateException("No dynamic frames");
             Collections.sort(keyDelays);
             double p95 = keyDelays.isEmpty() ? -1 : keyDelays.get((keyDelays.size() * 95 + 99) / 100 - 1) / 1e6;
+            System.out.printf(java.util.Locale.ROOT, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f%n",
+                    fps, delayMs, mbps, frames.get(), requests.get(), full.get(), bytesToClient.get(),
+                    bytesFromClient.get(), keyDelays.size(), p95);
+        } finally {
+            threads.shutdownNow();
+            if (!threads.awaitTermination(4, TimeUnit.SECONDS)) throw new IllegalStateException("Peer threads leaked");
+        }
+    }
+
+    private void runViewer(int fps, int delayMs, int mbps) throws Exception {
+        int keys = profile.equals("static") ? 0 : KEYS;
+        var threads = Executors.newFixedThreadPool(4);
+        try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            var peer = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    serve(socket, threads, delayMs, mbps);
+                }
+                return null;
+            });
+            try (var viewer = new LoopbackViewer(server.getInetAddress().getHostAddress(), server.getLocalPort(),
+                    fps, threads, () -> {
+                        seed.countDown();
+                        if (measuring()) frames.incrementAndGet();
+                    }, problem -> error.compareAndSet(null, problem))) {
+                if (!seed.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("Seed timeout", error.get());
+                Thread.sleep(1000);
+                start = System.nanoTime();
+                end = start + TimeUnit.MILLISECONDS.toNanos(durationMs);
+                for (int i = 0; i < keys; i++) {
+                    long next = start + i * TimeUnit.MILLISECONDS.toNanos(durationMs / KEYS);
+                    TimeUnit.NANOSECONDS.sleep(Math.max(0, next - System.nanoTime()));
+                    submitted.set(i, System.nanoTime());
+                    if (!viewer.key(i + 32, true) || !viewer.key(i + 32, false))
+                        throw new IllegalStateException("Viewer rejected input during a trusted session");
+                    if (profile.equals("mixed") && i % 20 == 0) viewer.refreshAndSwitchOutput();
+                }
+                TimeUnit.NANOSECONDS.sleep(Math.max(0, end - System.nanoTime()));
+                stopped = true;
+            }
+            peer.get(4, TimeUnit.SECONDS);
+            if (error.get() != null) throw new IllegalStateException("RFB peer failed", error.get());
+            if (keyDelays.size() != keys) throw new IllegalStateException("Input delivery mismatch: " + keyDelays.size());
+            if (keys == 0 && (full.get() != 0 || frames.get() != 0))
+                throw new IllegalStateException("Idle viewer requested or presented another full frame");
+            if (!profile.equals("static") && frames.get() == 0) throw new IllegalStateException("No dynamic frames");
+            Collections.sort(keyDelays);
+            double p95 = keys == 0 ? -1 : keyDelays.get((keyDelays.size() * 95 + 99) / 100 - 1) / 1e6;
             System.out.printf(java.util.Locale.ROOT, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%.3f%n",
                     fps, delayMs, mbps, frames.get(), requests.get(), full.get(), bytesToClient.get(),
                     bytesFromClient.get(), keyDelays.size(), p95);

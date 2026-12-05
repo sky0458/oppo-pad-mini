@@ -52,6 +52,10 @@ public class FrameRecoveryRefreshIdentityTest {
         fixture.manual();
         OperationIdentity retired = fixture.refresh;
         fixture.manual();
+        assertEquals(retired, fixture.refresh);
+        fixture.event(retired, Phase.FLUSHED, fixture.now);
+        fixture.event(retired, Phase.TIMED_OUT, fixture.now);
+        fixture.manual();
         assertNotEquals(retired, fixture.refresh);
         for (var phase : Phase.values()) fixture.event(retired, phase, fixture.now);
         assertTrue(fixture.recovery.isCurrentOperation(fixture.refresh));

@@ -11,6 +11,9 @@ public interface DesktopEvents {
     void onFrame(int width, int height, int[] pixels);
     /** Opt in to immutable dirty rectangles instead of copying every full desktop frame. */
     default boolean usesFrameRegions() { return false; }
+    /** Deferred delivery exchanges progress notifications for pixel copies at presentation time. */
+    default boolean usesFrameCapture() { return false; }
+    default void onFrameAvailable(long generation, boolean priority) { }
     /** currentPixels is reader-owned, usable synchronously to seed or recover the render queue. */
     default void onFrameRegions(int width, int height, List<FrameRegion> regions,
                                 int[] currentPixels) { }
@@ -52,6 +55,7 @@ public interface DesktopEvents {
     /** Called locally before sending the mouse packet, so the cursor remains responsive. */
     default void onPointerMoved(int x, int y, int width, int height) { }
     default void onResizeCapabilityChanged(boolean supported) { }
+    default void onResolutionChanged() { }
     /** Called whenever a server reports physical/virtual remote display geometry. */
     default void onRemoteDisplaysChanged(List<RemoteDisplay> screens, boolean canSwitch) { }
     /** Called when server framebuffer dimensions or Apple active display ID change. */

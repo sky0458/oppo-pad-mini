@@ -5,7 +5,9 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.TrafficExperiment;
 import io.github.externalvnc.common.OperationIdentity;
@@ -31,6 +33,9 @@ public interface RemoteConnection extends AutoCloseable {
     boolean supportsRemoteResize();
     boolean selectAppleDisplay(Long id);
     boolean requestDesktopResize(int width, int height);
+    default RemoteResolution resolution() { return RemoteResolution.unavailable(); }
+    default boolean restoreDesktopResolution() { return false; }
+    default void resolutionFrameApplied(long generation, int width, int height) { }
     boolean requestFullRefresh();
     default boolean requestRefresh(RefreshReason reason) { return requestFullRefresh(); }
     default boolean requestRefresh(RefreshReason reason, OperationIdentity identity) { return requestRefresh(reason); }
@@ -40,6 +45,9 @@ public interface RemoteConnection extends AutoCloseable {
     default boolean requestLocalFrameSnapshot(OperationIdentity identity) {
         return requestLocalFrameSnapshot(identity.frame().frameGeneration());
     }
+    default boolean supportsFrameCapture() { return false; }
+    /** Called off the UI thread. The returned batch must be finished even when the output changes. */
+    default FrameCapture captureFrame(long generation, boolean baseline) { return null; }
     void setPointerViewport(int x, int y, int width, int height);
     InputResult sendAbsoluteMove(int x, int y);
     InputResult sendRelativeMove(float dx, float dy);

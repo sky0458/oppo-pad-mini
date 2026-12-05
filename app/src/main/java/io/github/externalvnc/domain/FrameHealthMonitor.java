@@ -118,6 +118,8 @@ public final class FrameHealthMonitor {
         }
 
         // Local pipeline lag detection (FR-03 §5.9, UT-04, UT-05): single pending frame is sufficient.
+        Assessment presentation = assessPresentation(nowNs, p);
+        if (presentation != null) return presentation;
         if (p.publishedSequence() > p.enqueuedSequence()) {
             long since = lagBaseline(p.publishLagSinceNs(), p.lastPublishedNs(), p.outputChangedNs());
             if (expired(nowNs, since, config.localStallWindowNs())) {
@@ -180,6 +182,14 @@ public final class FrameHealthMonitor {
         FrameHealthReason reason = hasRecentNonPixelTraffic(p, sentAt)
                 ? FrameHealthReason.NON_PIXEL_ONLY_TRAFFIC : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
         return new Assessment(FrameHealthState.RECEIVE_STALLED, reason, false, duration);
+    }
+
+    private Assessment assessPresentation(long nowNs, FramePipelineProgress.Snapshot p) {
+        if (p.latestValidFrameSequence() <= p.publishedSequence()
+                || !expired(nowNs, p.presentationDueNs(), config.localStallWindowNs())) return null;
+        if (isLargeMessageActivelyReading(nowNs, p)) return null;
+        return new Assessment(FrameHealthState.PUBLISH_STALLED, FrameHealthReason.PUBLISH_LAG,
+                false, durationMs(nowNs, p.presentationDueNs()));
     }
 
     private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p) {

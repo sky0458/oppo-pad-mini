@@ -407,7 +407,7 @@ final class FramebufferRequestCoordinator {
             case HEALTH_PROBE -> waitsForFullResponse() ? Long.MAX_VALUE
                     : remaining(sentProbe, lastProbe, PROBE_INTERVAL_NS, now);
             case APPLE_REARM -> push ? 0 : Long.MAX_VALUE;
-            case SUBSCRIPTION_REBIND, RENDER_RECOVERY -> waitsForFullResponse() ? Long.MAX_VALUE : 0;
+            case SUBSCRIPTION_REBIND, RENDER_RECOVERY, DISPLAY_SELECTION -> waitsForFullResponse() ? Long.MAX_VALUE : 0;
             case INITIAL_SYNC, DESKTOP_RESIZE -> layoutDelay();
         };
     }

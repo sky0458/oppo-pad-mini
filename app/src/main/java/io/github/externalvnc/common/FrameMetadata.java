@@ -31,6 +31,12 @@ public record FrameMetadata(
                 framebufferCompleteTrusted, framebufferTainted, pixelUpdateObserved, encodingObservationGeneration, identity);
     }
 
+    public FrameMetadata publishedAt(long sequence, long nowNs) {
+        return new FrameMetadata(transportEpoch, frameGeneration, sequence, decodedAtNs, nowNs,
+                framebufferCompleteTrusted, framebufferTainted, pixelUpdateObserved, encodingObservationGeneration,
+                snapshotIdentity);
+    }
+
     public static FrameMetadata trusted(long transportEpoch, long frameGeneration, long frameSequence,
                                         long decodedAtNs, long publishedAtNs,
                                         boolean framebufferCompleteTrusted,

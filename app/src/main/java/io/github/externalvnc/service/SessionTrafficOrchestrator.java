@@ -67,6 +67,7 @@ final class SessionTrafficOrchestrator {
     private Reason lastAdjustment = Reason.NONE;
     private int previousFps;
     private long sampledWindow;
+    private boolean measuredRates;
 
     SessionTrafficOrchestrator(Host host, Predicate<TrafficExperiment> experiments) {
         this.host = host;
@@ -76,6 +77,12 @@ final class SessionTrafficOrchestrator {
     boolean experimentAvailable(TrafficExperiment experiment) {
         return experiments.test(experiment);
     }
+
+    void useMeasuredRates() { measuredRates = true; }
+
+    int requestBudgetCap() { return controller == null ? 0 : controller.softBudgetFpsCap(); }
+
+    boolean canAdjustRates(long now) { return controller != null && controller.canAdjustMeasuredFps(now); }
 
     private TrafficControlPreferences availablePreferences(TrafficControlPreferences prefs) {
         var chosen = prefs == null ? TrafficControlPreferences.defaults() : prefs;
@@ -119,6 +126,7 @@ final class SessionTrafficOrchestrator {
             controller.reconfigureQuality(quality, targetFps);
         } else {
             controller = new AdaptiveTrafficController(quality, targetFps, tcPrefs);
+            if (measuredRates) controller.useMeasuredFpsControl();
             coordinator.resetForNewTransport();
             appleIntervalRejected = false;
             appleRequestPacedRejected = false;
