@@ -219,6 +219,18 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertFalse(controller.pending());
     }
 
+    @Test public void writerFailureCanPrecedeTheQueueDeadline() {
+        server.apple = true;
+        server.delayWrite = true;
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(controller.request(SECOND, false));
+        assertTrue(server.claim(server.command));
+        assertTrue(server.command.sendUncertain());
+        timers.get(0).run();
+        assertNull(displayed.pending());
+        assertTrue(displayed.unconfirmed());
+    }
+
     @Test public void respectsReadinessAndRevalidatesCropWhenFramebufferChanges() {
         assertFalse(controller.step(1));
         connected = false;
