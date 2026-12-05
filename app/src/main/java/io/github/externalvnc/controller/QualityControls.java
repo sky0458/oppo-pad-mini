@@ -113,8 +113,6 @@ final class QualityControls extends LinearLayout {
 
         requestFixed = action(advancedTrafficPanel);
         requestMaximum = action(advancedTrafficPanel);
-        requestFixed.setOnClickListener(v -> chooseRates(false, true));
-        requestMaximum.setOnClickListener(v -> chooseRates(true, true));
 
         MaterialSwitch autoEncodingSwitch = trafficSwitch(context, R.string.traffic_pref_auto_encoding,
                 trafficPrefs.autoEncoding(), TrafficExperiment.AUTOMATIC_ENCODING.available(), checked -> setTraffic(trafficPrefs.withAutoEncoding(checked)));
@@ -148,16 +146,22 @@ final class QualityControls extends LinearLayout {
             updateLabels();
         });
 
+        bindQualityActions(retry);
+        updateLabels();
+    }
+
+    private void bindQualityActions(MaterialSwitch retry) {
         mode.setOnClickListener(v -> choose(R.string.quality_title, labels(MODE_LABELS), value.mode().ordinal(),
                 index -> set(value.withMode(MODES[index]))));
         fixed.setOnClickListener(v -> chooseRates(false, false));
         maximum.setOnClickListener(v -> chooseRates(true, false));
+        requestFixed.setOnClickListener(v -> chooseRates(false, true));
+        requestMaximum.setOnClickListener(v -> chooseRates(true, true));
         color.setOnClickListener(v -> choose(R.string.quality_color_title, labels(COLORS), value.color().ordinal(),
                 index -> set(value.withColor(QualitySettings.Color.values()[index]))));
         encoding.setOnClickListener(v -> choose(R.string.encoding_title, labels(ENCODING_LABELS), encodingMode.ordinal(),
                 index -> setEncoding(ENCODING_MODES[index])));
         retry.setOnCheckedChangeListener((button, enabled) -> set(value.withAutoReconnect(enabled)));
-        updateLabels();
     }
 
     static int modeLabel(QualityMode mode) { return MODE_LABELS[mode.ordinal()]; }
@@ -267,6 +271,7 @@ final class QualityControls extends LinearLayout {
         int[] supported = Arrays.stream(FrameRate.values()).filter(fps -> !cap ||
                 (fps >= value.mode().minimumFps && fps <= value.mode().maximumFps)).toArray();
         QualitySettings rates = request ? value.requestPolicy() : value;
+        int selectedRate = cap ? rates.maximumFps() : rates.fixedFps();
         String[] entries = new String[supported.length + 1];
         Context context = getContext();
         entries[0] = context.getString(cap ? R.string.quality_default_cap : R.string.quality_adaptive);
@@ -275,16 +280,17 @@ final class QualityControls extends LinearLayout {
             int fps = supported[i];
             entries[i + 1] = context.getString(fps == 90 ? R.string.quality_advanced_fps
                     : R.string.settings_fps_value, fps);
-            if (fps == (cap ? rates.maximumFps() : rates.fixedFps())) checked = i + 1;
+            if (fps == selectedRate) checked = i + 1;
         }
         int title = request ? R.string.quality_request_rate_title : R.string.quality_presentation_title;
-        choose(title, entries, checked, index -> {
-            int selected = index == 0 ? 0 : supported[index - 1];
-            int chosenFixed = cap ? rates.fixedFps() : selected;
-            int chosenMaximum = cap ? selected : rates.maximumFps();
-            set(request ? value.withRequestRate(chosenFixed, chosenMaximum)
-                    : value.withPresentationRate(chosenFixed, chosenMaximum));
-        });
+        choose(title, entries, checked, index -> changeRate(rates, request, cap, index == 0 ? 0 : supported[index - 1]));
+    }
+
+    private void changeRate(QualitySettings rates, boolean request, boolean cap, int selected) {
+        int chosenFixed = cap ? rates.fixedFps() : selected;
+        int chosenMaximum = cap ? selected : rates.maximumFps();
+        set(request ? value.withRequestRate(chosenFixed, chosenMaximum)
+                : value.withPresentationRate(chosenFixed, chosenMaximum));
     }
 
     private String[] labels(int[] resources) {

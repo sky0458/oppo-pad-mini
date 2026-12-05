@@ -34,46 +34,11 @@ final class FrameRecoveryController {
     static final long MAX_LARGE_MESSAGE_EXTENSION_NS = TimeUnit.SECONDS.toNanos(60);
     static final long MIN_ACTIVE_BYTES_PER_SEC = 512L;
 
-    interface Actions {
-        default void triggerLocalRedraw(long epoch, long generation, boolean rebindOutput) { }
-        default void triggerLocalRedraw(long epoch, long generation, long outputGeneration, boolean rebindOutput) {
-            triggerLocalRedraw(epoch, generation, rebindOutput);
-        }
-        default boolean triggerLocalSnapshot(long epoch, long generation, FrameSnapshotCoordinator.Callback callback) {
-            return false;
-        }
-        default boolean triggerLocalSnapshot(long epoch, long generation, long outputGeneration,
-                                             FrameSnapshotCoordinator.Callback callback) {
-            return triggerLocalSnapshot(epoch, generation, callback);
-        }
-        default boolean triggerRemoteRefresh(long epoch, long generation, RefreshReason reason) { return false; }
-        default boolean triggerRemoteRefresh(OperationIdentity identity, RefreshReason reason) {
-            return triggerRemoteRefresh(identity.session().transportEpoch(), identity.frame().frameGeneration(), reason);
-        }
-        default void cancelRemoteRefresh() { }
-        default void cancelRemoteRefresh(OperationIdentity identity) { cancelRemoteRefresh(); }
-        default void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
-            triggerLocalRedraw(identity.session().transportEpoch(), identity.frame().frameGeneration(),
-                    identity.output().outputGeneration(), rebind);
-        }
-        default boolean triggerLocalSnapshot(OperationIdentity identity, FrameSnapshotCoordinator.Callback callback) {
-            return triggerLocalSnapshot(identity.session().transportEpoch(), identity.frame().frameGeneration(),
-                    identity.output().outputGeneration(), callback);
-        }
-        default boolean triggerTransportReconnect(long epoch, String reason) { return false; }
-        default boolean triggerTransportReconnect(OperationIdentity identity, String reason) {
-            return triggerTransportReconnect(identity.session().transportEpoch(), reason);
-        }
-        void setDeltaSuppression(boolean suppress, boolean exhausted);
-        void onStatusChanged(FrameRecoveryStatus status);
-        void log(LogLevel level, String category, String message);
-    }
-
     private final FrameHealthMonitor monitor;
     private final FrameRecoveryPolicy policy;
     private final FrameRecoveryBudget budget;
     private final LongSupplier clock;
-    private final Actions actions;
+    private final FrameRecoveryActions actions;
 
     private FrameHealthState healthState = FrameHealthState.WAITING_SEED;
     private FrameHealthReason healthReason = FrameHealthReason.WAITING_INITIAL_SEED;
@@ -117,7 +82,7 @@ final class FrameRecoveryController {
     private long lastDebugLogNs;
 
     FrameRecoveryController(FrameHealthMonitor monitor, FrameRecoveryPolicy policy,
-                            FrameRecoveryBudget budget, LongSupplier clock, Actions actions) {
+                            FrameRecoveryBudget budget, LongSupplier clock, FrameRecoveryActions actions) {
         this.monitor = monitor;
         this.policy = policy;
         this.budget = budget;
@@ -297,7 +262,7 @@ final class FrameRecoveryController {
                         && nowNs - actionStartedNs >= MAX_LARGE_MESSAGE_EXTENSION_NS) {
                     enterExhaustedLocked(nowNs, "L4_FRAME_NOT_CONFIRMED");
                 }
-            } else {
+            } else if (!manualRefreshHistory.reconnectRequired()) {
                 // 2. Evaluate independent FrameHealthMonitor.
                 var obs = new FrameHealthMonitor.Observation(
                         progress, true, false, exhausted, transportStalled,
@@ -401,19 +366,15 @@ final class FrameRecoveryController {
             activeGeneration = progress.generation();
             if (progress.outputGeneration() > 0L) activeOutputGeneration = progress.outputGeneration();
             activeToken++;
-            long token = activeToken;
             OperationIdentity request = beginRemoteRefresh(progress.generation());
             OperationIdentity local = operation(OperationType.LOCAL_SNAPSHOT, progress.generation(), progress.outputGeneration());
-            long epoch = activeEpoch;
-            long gen = activeGeneration;
             phase = Phase.RECOVERING;
             activeLevel = FrameRecoveryLevel.L3_REMOTE_REFRESH;
             healthState = FrameHealthState.RECOVERING;
             healthReason = FrameHealthReason.RECOVERY_ACTIVE;
             attemptInLevel = 1;
             totalRecoveries++;
-            stateSinceNs = nowNs;
-            actionStartedNs = nowNs;
+            stateSinceNs = actionStartedNs = nowNs;
             priorPixelChangeNs = progress.lastActualPixelChangeNs();
             resetRemoteEvidence();
             l3RequiresFullSeed = false;
@@ -421,41 +382,33 @@ final class FrameRecoveryController {
             manualLocalRebuildPending = progress.framebufferComplete();
             actions.setDeltaSuppression(false, false);
             actions.log(LogLevel.INFO, "FRAME_RECOVERY",
-                    "Manual refresh requested epoch=" + epoch + " generation=" + gen
+                    "Manual refresh requested epoch=" + activeEpoch + " generation=" + activeGeneration
                             + " localComplete=" + progress.framebufferComplete());
             publishStatusLocked();
             boolean tryLocal = progress.framebufferComplete();
-            action = () -> {
-                if (tryLocal) {
-                    boolean admitted = actions.triggerLocalSnapshot(local, new FrameSnapshotCoordinator.Callback() {
-                        @Override public void onUnavailable(long e, long g) {
-                            finishManualSnapshot(token, "UNAVAILABLE");
-                        }
-                        @Override public void onTimedOut(long e, long g) {
-                            finishManualSnapshot(token, "TIMED_OUT");
-                        }
-                    });
-                    if (!admitted) finishManualSnapshot(token, "REJECTED");
-                }
-                boolean sent = actions.triggerRemoteRefresh(request, RefreshReason.USER_REFRESH);
-                if (!sent) {
-                    synchronized (FrameRecoveryController.this) {
-                        if (activeToken == token) {
-                            retireRemoteRefresh();
-                            phase = Phase.FAILED;
-                            lastResult = Result.FAILED;
-                            lastLevel = FrameRecoveryLevel.L3_REMOTE_REFRESH;
-                            activeLevel = FrameRecoveryLevel.NONE;
-                            activeL3Reason = null;
-                            manualActive = false;
-                            publishStatusLocked();
-                        }
-                    }
-                }
-            };
+            action = () -> sendManualRefresh(request, local, tryLocal);
         }
         action.run();
         return true;
+    }
+
+    private void sendManualRefresh(OperationIdentity request, OperationIdentity local, boolean tryLocal) {
+        long token = request.operationToken();
+        if (tryLocal) {
+            boolean admitted = actions.triggerLocalSnapshot(local, new FrameSnapshotCoordinator.Callback() {
+                @Override public void onUnavailable(long e, long g) { finishManualSnapshot(token, "UNAVAILABLE"); }
+                @Override public void onTimedOut(long e, long g) { finishManualSnapshot(token, "TIMED_OUT"); }
+            });
+            if (!admitted) finishManualSnapshot(token, "REJECTED");
+        }
+        if (!actions.triggerRemoteRefresh(request, RefreshReason.USER_REFRESH)) rejectManualRefresh(request);
+    }
+
+    private synchronized void rejectManualRefresh(OperationIdentity request) {
+        if (!request.equals(remoteRefresh)) return;
+        lastResult = Result.FAILED;
+        lastLevel = FrameRecoveryLevel.L3_REMOTE_REFRESH;
+        endManualRefresh(clock.getAsLong(), FrameHealthReason.REMOTE_REFRESH_TIMED_OUT);
     }
 
     private synchronized void finishManualSnapshot(long token, String result) {
@@ -855,23 +808,27 @@ final class FrameRecoveryController {
     private Runnable finishManualRemoteRefresh(long nowNs, FramePipelineProgress.Snapshot progress,
                                                boolean autoReconnect, boolean reconnectBudgetAvailable) {
         boolean reconnect = manualRefreshHistory.timedOut(progress, nowNs, l3FlushedAtNs, l3ObservedPixels);
-        retireRemoteRefresh();
-        activeL3Reason = null;
-        manualActive = false;
-        manualLocalRebuildPending = false;
         if (reconnect && autoReconnect && reconnectBudgetAvailable) {
             manualRefreshHistory.reset();
+            retireRemoteRefresh();
             return startAutomaticLevelLocked(FrameRecoveryLevel.L4_RECONNECT_TRANSPORT, nowNs, progress);
         }
+        endManualRefresh(nowNs, reconnect ? FrameHealthReason.MANUAL_RECONNECT_REQUIRED
+                : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT);
+        return null;
+    }
+
+    private void endManualRefresh(long nowNs, FrameHealthReason reason) {
+        retireRemoteRefresh();
+        activeL3Reason = null;
+        manualActive = manualLocalRebuildPending = false;
         phase = Phase.FAILED;
         activeLevel = FrameRecoveryLevel.NONE;
         healthState = FrameHealthState.SUSPECTED;
-        healthReason = reconnect ? FrameHealthReason.MANUAL_RECONNECT_REQUIRED
-                : FrameHealthReason.REMOTE_REFRESH_TIMED_OUT;
+        healthReason = reason;
         stateSinceNs = nowNs;
         actions.setDeltaSuppression(false, false);
         publishStatusLocked();
-        return null;
     }
 
     private void completeRecoveryLocked(long nowNs, String detail) {

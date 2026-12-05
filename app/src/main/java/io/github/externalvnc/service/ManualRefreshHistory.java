@@ -7,15 +7,18 @@ import java.util.concurrent.TimeUnit;
 final class ManualRefreshHistory {
     private static final long WINDOW_NS = TimeUnit.SECONDS.toNanos(90);
     private long previousFailureNs;
+    private long protocolAtFailureNs;
     private long generation;
     private long trustedPixelAtNs;
     private boolean transportStalled;
+    private boolean reconnectRequired;
 
     void reset() {
         previousFailureNs = 0;
+        protocolAtFailureNs = 0;
         generation = 0;
         trustedPixelAtNs = 0;
-        transportStalled = false;
+        transportStalled = reconnectRequired = false;
     }
 
     void observe(FramePipelineProgress.Snapshot progress, boolean stalled) {
@@ -25,6 +28,7 @@ final class ManualRefreshHistory {
             generation = progress.generation();
             trustedPixelAtNs = trustedPixels;
             previousFailureNs = 0;
+            reconnectRequired = false;
         }
     }
 
@@ -32,15 +36,20 @@ final class ManualRefreshHistory {
         if (progress == null) return false;
         observe(progress, transportStalled);
         if (flushedAt <= 0 || sawPixels || progress.lastValidPixelDecodeNs() >= flushedAt) return false;
-        long previous = previousFailureNs;
+        boolean corroborated = transportStalled || unansweredInteraction(progress);
+        boolean consecutive = previousFailureNs > 0 && now - previousFailureNs <= WINDOW_NS;
         previousFailureNs = now;
-        return previous > 0 && now - previous <= WINDOW_NS
-                && (transportStalled || unansweredInteraction(progress, previous));
+        protocolAtFailureNs = progress.lastProtocolMsgNs();
+        reconnectRequired = consecutive && corroborated;
+        return reconnectRequired;
     }
 
-    private static boolean unansweredInteraction(FramePipelineProgress.Snapshot progress, long previousFailure) {
+    boolean reconnectRequired() { return reconnectRequired; }
+
+    private boolean unansweredInteraction(FramePipelineProgress.Snapshot progress) {
         long input = progress.lastMeaningfulInputSentNs();
-        return input > progress.lastValidPixelDecodeNs() && input <= previousFailure
+        return input > progress.lastValidPixelDecodeNs() && input <= previousFailureNs
+                && progress.lastProtocolMsgNs() <= protocolAtFailureNs
                 && progress.currentMsgStartNs() == 0;
     }
 }

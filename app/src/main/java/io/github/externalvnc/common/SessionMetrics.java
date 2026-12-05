@@ -1,5 +1,9 @@
 package io.github.externalvnc.common;
 
+import static io.github.externalvnc.common.LatencyHistogram.LATENCY_MS;
+import static io.github.externalvnc.common.LatencyHistogram.percentile;
+import static io.github.externalvnc.common.LatencyHistogram.record;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -10,10 +14,6 @@ import java.util.function.LongSupplier;
 public final class SessionMetrics {
     public static final long WINDOW_NS = 2_000_000_000L;
     private static final int WINDOWS = 10;
-    private static final int[] LATENCY_MS = {
-            1, 2, 4, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 120,
-            140, 150, 175, 200, 250, 350, 500, 750, 1000, 2000, 5000, 15000, 60000
-    };
     private static final int[] TRACKED_ENCODINGS = {
             EncodingCapabilities.ENCODING_RAW,
             EncodingCapabilities.ENCODING_COPY_RECT,
@@ -221,38 +221,61 @@ public final class SessionMetrics {
         record(bucket.stages[Stage.DECODE.ordinal()], decodeNs);
     }
 
-    public synchronized void recordStage(Stage stage, long durationNs) {
-        record(current().stages[stage.ordinal()], durationNs);
-    }
+    private final FrameTimings frameTimings = new FrameTimings();
 
-    public synchronized void recordPixelCopy(long pixels, long durationNs, boolean fullCopy, boolean baseline) {
-        Bucket bucket = current();
-        bucket.copyBytes += pixels * Integer.BYTES;
-        bucket.copyNs += durationNs;
-        if (fullCopy) bucket.fullCopies++;
-        if (baseline) bucket.baselineCopies++;
-        record(bucket.stages[Stage.COPY.ordinal()], durationNs);
-    }
+    public FrameTimings timings() { return frameTimings; }
 
-    public synchronized void updateParsed() { current().protocolUpdates++; }
-    public synchronized void frameCommitted() { current().committed++; }
-    public synchronized void framePublished() { current().published++; }
+    /** Stage samples share the transport's clock and bounded window ring. */
+    public final class FrameTimings {
+        private FrameTimings() { }
 
-    public synchronized Performance performance(boolean latestWindow) {
-        long elapsed = clock.getAsLong() - start, interval = elapsed / WINDOW_NS;
-        Bucket total = aggregate(latestWindow, interval);
-        return new Performance(windowDuration(latestWindow, elapsed, interval),
-                stagePercentile(total, Stage.PAYLOAD_READ, 95), stagePercentile(total, Stage.DECODE, 50),
-                stagePercentile(total, Stage.DECODE, 95), stagePercentile(total, Stage.DECODE, 99),
-                stagePercentile(total, Stage.LOCK_WAIT, 95), stagePercentile(total, Stage.LOCK_HELD, 95),
-                stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
-                stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
-                total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
-                total.published, total.protocolUpdates, total.decodedPixels);
-    }
+        public void recordStage(Stage stage, long durationNs) {
+            synchronized (SessionMetrics.this) {
+                record(current().stages[stage.ordinal()], durationNs);
+            }
+        }
 
-    private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {
-        return percentile(bucket.stages[stage.ordinal()], percentile, 3);
+        public void recordPixelCopy(long pixels, long durationNs, boolean fullCopy, boolean baseline) {
+            synchronized (SessionMetrics.this) {
+                Bucket bucket = current();
+                bucket.copyBytes += pixels * Integer.BYTES;
+                bucket.copyNs += durationNs;
+                if (fullCopy) bucket.fullCopies++;
+                if (baseline) bucket.baselineCopies++;
+                record(bucket.stages[Stage.COPY.ordinal()], durationNs);
+            }
+        }
+
+        public void updateParsed() {
+            synchronized (SessionMetrics.this) { current().protocolUpdates++; }
+        }
+
+        public void frameCommitted() {
+            synchronized (SessionMetrics.this) { current().committed++; }
+        }
+
+        public void framePublished() {
+            synchronized (SessionMetrics.this) { current().published++; }
+        }
+
+        public Performance snapshot(boolean latestWindow) {
+            synchronized (SessionMetrics.this) {
+                long elapsed = clock.getAsLong() - start, interval = elapsed / WINDOW_NS;
+                Bucket total = aggregate(latestWindow, interval);
+                return new Performance(windowDuration(latestWindow, elapsed, interval),
+                        stagePercentile(total, Stage.PAYLOAD_READ, 95), stagePercentile(total, Stage.DECODE, 50),
+                        stagePercentile(total, Stage.DECODE, 95), stagePercentile(total, Stage.DECODE, 99),
+                        stagePercentile(total, Stage.LOCK_WAIT, 95), stagePercentile(total, Stage.LOCK_HELD, 95),
+                        stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
+                        stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
+                        total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
+                        total.published, total.protocolUpdates, total.decodedPixels);
+            }
+        }
+
+        private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {
+            return percentile(bucket.stages[stage.ordinal()], percentile, 3);
+        }
     }
 
     public synchronized void decodeError(int encodingId) {
@@ -446,23 +469,4 @@ public final class SessionMetrics {
         return depth == 0 ? 0 : (now - oldest) / 1_000_000;
     }
 
-    private static void record(int[] histogram, long durationNs) {
-        if (durationNs < 0) return;
-        long ms = (durationNs + 999_999L) / 1_000_000L;
-        int slot = 0;
-        while (slot < LATENCY_MS.length - 1 && ms > LATENCY_MS[slot]) slot++;
-        histogram[slot]++;
-    }
-
-    private static int percentile(int[] histogram, int pct, int minSamples) {
-        int samples = 0;
-        for (int count : histogram) samples += count;
-        if (samples < minSamples) return -1;
-        int rank = (samples * pct + 99) / 100;
-        for (int i = 0; i < histogram.length; i++) {
-            rank -= histogram[i];
-            if (rank <= 0) return LATENCY_MS[i];
-        }
-        return -1;
-    }
 }

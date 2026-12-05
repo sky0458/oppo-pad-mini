@@ -5,10 +5,10 @@ import android.content.Intent;
 import android.graphics.Insets;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
+import android.text.InputType;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.text.InputType;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -18,12 +18,12 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.EditText;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AlertDialog;
@@ -485,13 +485,25 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             showResolutionHelp();
             return;
         }
-        int[][] modes = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-        String[] options = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) options[i] = modes[i][0] + " × " + modes[i][1];
-        new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
-                .setItems(options, (dialog, index) -> requestRemoteResolution(modes[index][0], modes[index][1]))
-                .setNeutralButton(R.string.remote_resolution_restore, (dialog, which) -> confirmResolutionRestore())
-                .setNegativeButton(android.R.string.cancel, null).show();
+        var resolution = sessions.remoteResolution();
+        var modes = resolution.verifiedModes();
+        if (modes.isEmpty() && !resolution.canRestore()) {
+            showResolutionHelp();
+            return;
+        }
+        var dialog = new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
+                .setNegativeButton(android.R.string.cancel, null);
+        if (!modes.isEmpty()) {
+            String[] options = modes.stream().map(size -> size.width() + " × " + size.height())
+                    .toArray(String[]::new);
+            dialog.setItems(options, (ignored, index) -> {
+                var size = modes.get(index);
+                requestRemoteResolution(size.width(), size.height());
+            });
+        }
+        if (resolution.canRestore())
+            dialog.setNeutralButton(R.string.remote_resolution_restore, (ignored, which) -> confirmResolutionRestore());
+        dialog.show();
     }
 
     private void showRemoteDisplays() {
@@ -752,8 +764,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void showResolutionHelp() {
         new MaterialAlertDialogBuilder(this).setTitle(R.string.remote_resolution_title)
-                .setMessage(sessions.remoteResolution().phase() == io.github.externalvnc.common.RemoteResolution.Phase.UNVERIFIED
-                        ? R.string.remote_resolution_unverified : R.string.remote_resolution_unavailable)
+                .setMessage(sessions.remoteResolution().phase() == io.github.externalvnc.common.RemoteResolution.Phase.UNAVAILABLE
+                        ? R.string.remote_resolution_unavailable : R.string.remote_resolution_unverified)
                 .setPositiveButton("知道了", null).show();
     }
 
@@ -1192,9 +1204,13 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         text.append('\n').append(serverPush ? getText(R.string.quality_server_push)
                 : getString(R.string.quality_request_fps_value, sessions.requestFps()));
         var resolution = sessions.remoteResolution();
-        if (resolution.phase().pending()) text.append('\n').append(getText(R.string.remote_resolution_pending));
-        else if (resolution.phase() == io.github.externalvnc.common.RemoteResolution.Phase.UNCONFIRMED)
-            text.append('\n').append(getText(R.string.remote_resolution_unconfirmed));
+        int resolutionStatus = switch (resolution.phase()) {
+            case QUEUED, SENDING, WAITING_GEOMETRY, WAITING_BASELINE -> R.string.remote_resolution_pending;
+            case REJECTED -> R.string.remote_resolution_rejected;
+            case UNCONFIRMED -> R.string.remote_resolution_unconfirmed;
+            default -> 0;
+        };
+        if (resolutionStatus != 0) text.append('\n').append(getText(resolutionStatus));
 
         if (recovery != null) {
             if (recovery.healthReason() == io.github.externalvnc.common.FrameHealthReason.MANUAL_RECONNECT_REQUIRED) {
@@ -1332,6 +1348,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                     latency(sample.firstByteP90Ms()), latency(sample.decodeP90Ms()), latency(sample.applyP90Ms()),
                     sample.renderDepth(), sample.renderAgeMs(), sample.collapsedFrames(), sample.fullRequests(),
                     sample.inputDepth(), sample.inputAgeMs(), latency(sample.inputWaitP95Ms()), latency(sample.sendP90Ms())));
+            ViewerPerformanceDiagnostics.append(this, diag, sessions.framePerformance(), sample);
             if (info.progress() != null) {
                 var progress = info.progress();
                 diag.append('\n').append(getString(R.string.quality_progress, latency(progress.readAgeMs()),

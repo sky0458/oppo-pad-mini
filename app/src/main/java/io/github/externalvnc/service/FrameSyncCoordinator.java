@@ -1,6 +1,8 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FrameSyncState;
+import java.util.ArrayDeque;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Single explicit owner of UI frame synchronization, applied/drawn sequence tracking, and
@@ -16,6 +18,7 @@ final class FrameSyncCoordinator {
     private long drawnSequence;
     private long lastDraw;
     private long synchronizedAt;
+    private final ArrayDeque<Long> manualRenderAttempts = new ArrayDeque<>(2);
 
     FrameSyncState sync() { return sync; }
     boolean isRecoveryInProgress() { return recoveryInProgress; }
@@ -69,6 +72,18 @@ final class FrameSyncCoordinator {
     void setRecoveryFlags(boolean recovering, boolean exhausted) {
         recoveryInProgress = recovering;
         autoRecoveryExhausted = exhausted;
+    }
+
+    void resetManualRenderBudget() { manualRenderAttempts.clear(); }
+
+    boolean admitManualRenderRecovery(long now) {
+        while (!manualRenderAttempts.isEmpty()
+                && now - manualRenderAttempts.peekFirst() >= TimeUnit.SECONDS.toNanos(30))
+            manualRenderAttempts.removeFirst();
+        boolean exhausted = manualRenderAttempts.size() >= 2;
+        enterManualRenderRecovery(exhausted);
+        if (!exhausted) manualRenderAttempts.addLast(now);
+        return !exhausted;
     }
 
     void enterManualRenderRecovery(boolean exhausted) {

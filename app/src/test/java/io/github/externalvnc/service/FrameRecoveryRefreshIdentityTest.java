@@ -452,7 +452,7 @@ public class FrameRecoveryRefreshIdentityTest {
         assertEquals(FrameRecoveryLevel.L1_LOCAL_REDRAW, local.recovery.status().activeLevel());
     }
 
-    private static final class Fixture implements FrameRecoveryController.Actions {
+    private static final class Fixture implements FrameRecoveryActions {
         long now = SEC;
         final FramePipelineProgress progress = new FramePipelineProgress(1, () -> now);
         final FrameRecoveryController recovery = new FrameRecoveryController(new FrameHealthMonitor(),

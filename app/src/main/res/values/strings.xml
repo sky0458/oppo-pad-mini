@@ -356,4 +356,20 @@
     <string name="apple_push_send_uncertain">Apple Push 命令可能未完整发送，连接已关闭。可以立即重连。</string>
     <string name="traffic_sidebar_apple_push_unconfirmed">Apple Push 模式未确认，正在使用标准更新请求。</string>
     <string name="traffic_experiment_unavailable">这些实验功能仍待实机验证，当前版本停用。已保存的偏好会保留。</string>
+    <string name="frame_performance_bottleneck">主要瓶颈 %1$s</string>
+    <string name="frame_performance_stages">P95 负载读取 %1$s · 解码 %2$s · 应用 %3$s · 主线程排队 %4$s · 绘制 %5$s</string>
+    <string name="frame_performance_copy">像素复制 P95 %1$s · %2$s · 完整帧 %3$d 次</string>
+    <string name="frame_performance_copy_rate">%1$.2f MB/s</string>
+    <string name="frame_performance_pending">待呈现 %1$s · %2$d 像素 · 计划等待 %3$s · 逾期 %4$s</string>
+    <string name="frame_performance_sequence">可信 %1$d · 应用 %2$d · 绘制 %3$d · 本地解码至绘制 P95 %4$s</string>
+    <string name="frame_performance_ms">%1$d 毫秒</string>
+    <string name="frame_performance_normal">正常</string>
+    <string name="frame_performance_network">网络等待</string>
+    <string name="frame_performance_decode">解码</string>
+    <string name="frame_performance_copying">像素复制</string>
+    <string name="frame_performance_applying">UI 应用</string>
+    <string name="frame_performance_drawing">绘制</string>
+    <string name="frame_performance_memory">内存</string>
+    <string name="frame_performance_input">输入排队</string>
+    <string name="frame_performance_mixed">多个阶段</string>
 </resources>

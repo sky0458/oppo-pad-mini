@@ -6,6 +6,7 @@ import io.github.externalvnc.common.FrameRefreshState;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.TrafficExperiment;
 
 import org.junit.Test;
 
@@ -67,7 +68,6 @@ public class RfbClientProtocolTest {
                         out.writeInt(0); out.write(new byte[16]);
                     }
                     out.flush();
-                    readAppleFullRefresh(in, 8, 4);
                     sendDisplayInfo2(out, 101, 4, 4);
                     readAppleFullRefresh(in, 4, 4);
 
@@ -84,7 +84,7 @@ public class RfbClientProtocolTest {
                     assertEquals(0, in.readUnsignedByte());
                     assertEquals(0, in.readUnsignedShort());
                     assertEquals(202, in.readInt());
-                    readAppleFullRefresh(in, 4, 4);
+                    assertFalse(readUpdateRequestIncremental(in));
                     sendDisplayInfo2(out, 202, 4, 4); // Same geometry, different screen.
                     readAppleFullRefresh(in, 4, 4);
                     sendPixelUpdate(out, 0x07e0, 4, 4);
@@ -381,7 +381,6 @@ public class RfbClientProtocolTest {
                     assertEquals(1080, in.readUnsignedShort());
                     assertEquals(1, in.readUnsignedByte());
                     assertEquals(0, in.readUnsignedByte());
-                    assertEquals(0, in.readUnsignedShort());
                     assertEquals(23, in.readInt());
                     assertEquals(0, in.readUnsignedShort());
                     assertEquals(0, in.readUnsignedShort());
@@ -404,7 +403,7 @@ public class RfbClientProtocolTest {
                 @Override public void onResizeCapabilityChanged(boolean supported) {
                     if (supported) capability.countDown();
                 }
-            });
+            }, new TcpDialer(null), experiment -> experiment == TrafficExperiment.REMOTE_RESOLUTION);
             Future<?> clientFuture = threads.submit(client::runBlocking);
             try {
                 assertFalse(client.supportsRemoteResize());

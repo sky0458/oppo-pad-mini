@@ -15,6 +15,7 @@ import io.github.externalvnc.repo.ProfileStore;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 import io.github.externalvnc.repo.manager.rfb.RfbClient;
 import io.github.externalvnc.service.SessionService;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -30,6 +31,37 @@ final class LoopbackViewer implements AutoCloseable {
     private final CountDownLatch readerFinished = new CountDownLatch(1);
     private int[] image;
     private long binding;
+    private Measurement measurement;
+
+    static final class Measurement {
+        private long startedAt = System.nanoTime(), firstApply, lastApply;
+        private final List<Long> times = new ArrayList<>();
+        private long bytes;
+        private int fullCopies;
+
+        private void add(SessionService.Frame frame, long applyNs) {
+            if (frame.pixels != null) {
+                fullCopies++;
+                bytes += (long) Integer.BYTES * frame.pixels.length;
+            } else {
+                for (var region : frame.regions) bytes += (long) Integer.BYTES * region.argb.length;
+            }
+            times.add(applyNs);
+            lastApply = System.nanoTime();
+            if (firstApply == 0) firstApply = lastApply;
+        }
+
+        String csv(long finalPacketNs) {
+            double elapsed = (finalPacketNs - startedAt) / 1e9;
+            int frames = times.size();
+            double activeFps = frames < 2 ? 0 : (frames - 1) * 1e9 / (lastApply - firstApply);
+            times.sort(Long::compare);
+            long p95 = times.isEmpty() ? 0 : times.get((int) Math.ceil(times.size() * .95) - 1);
+            double tailMs = Math.max(0, lastApply - finalPacketNs) / 1e6;
+            return String.format(java.util.Locale.ROOT, "%.3f,%d,%.3f,%d,%d,%.3f,%.3f",
+                    elapsed, frames, activeFps, fullCopies, bytes, p95 / 1e6, tailMs);
+        }
+    }
 
     LoopbackViewer(String host, int port, int fps, Executor reader,
                    Runnable onFrame, Consumer<BusinessException> failure) throws Exception {
@@ -75,7 +107,9 @@ final class LoopbackViewer implements AutoCloseable {
                 @Override public void onFrame(SessionService.Frame frame) {
                     long started = System.nanoTime();
                     apply(frame);
-                    service.frameApplied(frame, System.nanoTime() - started);
+                    long elapsed = System.nanoTime() - started;
+                    if (measurement != null) measurement.add(frame, elapsed);
+                    service.frameApplied(frame, elapsed);
                     service.frameDrawn(frame.epoch, frame.generation, frame.sequence);
                     service.focus(true);
                     onFrame.run();
@@ -98,6 +132,45 @@ final class LoopbackViewer implements AutoCloseable {
                         (region.y + row) * frame.width + region.x, region.width);
             }
         }
+    }
+
+    void startMeasurement() throws Exception {
+        ui.submit(() -> { measurement = new Measurement(); }).get(4, TimeUnit.SECONDS);
+    }
+
+    Measurement stopMeasurement() throws Exception {
+        return ui.submit(() -> {
+            Measurement result = measurement;
+            measurement = null;
+            return result;
+        }).get(4, TimeUnit.SECONDS);
+    }
+
+    int pixel(int index) throws Exception {
+        return ui.submit(() -> image == null ? 0 : image[index]).get(4, TimeUnit.SECONDS);
+    }
+
+    long checksum() throws Exception {
+        return ui.submit(() -> {
+            var crc = new java.util.zip.CRC32();
+            for (int pixel : image) {
+                crc.update(pixel >>> 24);
+                crc.update(pixel >>> 16);
+                crc.update(pixel >>> 8);
+                crc.update(pixel);
+            }
+            return crc.getValue();
+        }).get(4, TimeUnit.SECONDS);
+    }
+
+    void blockOutputFor(long millis) {
+        ui.execute(() -> {
+            try {
+                TimeUnit.MILLISECONDS.sleep(millis);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+        });
     }
 
     boolean key(int symbol, boolean down) throws Exception {

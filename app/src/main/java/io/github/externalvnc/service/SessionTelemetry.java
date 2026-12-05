@@ -2,13 +2,18 @@ package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
+import io.github.externalvnc.common.FramePerformance;
 import io.github.externalvnc.common.FrameSyncState;
+import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
 import io.github.externalvnc.common.ConnectionHealth;
+import io.github.externalvnc.common.TransportProgress;
+import io.github.externalvnc.domain.DisplayScopeController;
+import io.github.externalvnc.domain.TrafficEstimator;
 import java.util.Locale;
 
 /**
@@ -24,6 +29,53 @@ final class SessionTelemetry {
     }
 
     private SessionTelemetry() { }
+
+    record TransportSample(long epoch, SessionMetrics.Sample sample, TransportProgress progress,
+                           EncodingStatistics encoding, FramePipelineProgress.Snapshot pipeline,
+                           boolean reconnecting, boolean inputCongested,
+                           long receivedBytes, long sentBytes) {
+        static final TransportSample EMPTY = new TransportSample(0, null, null, null, null, false, false, 0, 0);
+    }
+
+    static TransportSample sample(long epoch, SessionMetrics metrics, FramePipelineProgress pipeline,
+                                  TransportProgress progress, boolean reconnecting, boolean inputCongested,
+                                  int fallbackCount) {
+        metrics.setEncodingFallbackCount(fallbackCount);
+        return new TransportSample(epoch, metrics.snapshot(false), progress, metrics.encodingSnapshot(false),
+                pipeline.snapshot(), reconnecting, inputCongested, metrics.totalRfbRxBytes(), metrics.totalRfbTxBytes());
+    }
+
+    static TrafficEstimate traffic(boolean connected, TransportSample sample, TrafficEstimator estimates) {
+        return estimates.estimate(connected && sample != TransportSample.EMPTY, sample.epoch(), sample.sample(),
+                sample.receivedBytes(), sample.sentBytes());
+    }
+
+    static void publishPerformance(FrameDeliveryCoordinator target, SessionService.TransportStatus info,
+                                   FramePerformance performance, QualityMode mode, EncodingMode runtimeEncoding,
+                                   int encodingFallbacks, long now, Logger logger) {
+        SessionMetrics.Sample sample = info.sample();
+        if (sample == null) return;
+        target.observer.onPerformance(sample.receiveFps(), sample.firstByteP90Ms(), sample.decodeP90Ms());
+        long previous = target.lastLogNs();
+        long next = maybeEmitPeriodicLogs(now, previous, info, mode, info.health(), info.sync(), info.targetFps(),
+                runtimeEncoding, encodingFallbacks, info.retryAttempt(), logger);
+        if (next != previous && performance != null)
+            logger.log(LogLevel.DEBUG, "FRAME_PERFORMANCE", performance.toString());
+        target.setLastLogNs(next);
+    }
+
+    static boolean handleGeometry(DisplayScopeController scope, SessionTrafficOrchestrator traffic, int w, int h,
+                                  Long activeDisplay, long logicalId, long epoch, long generation,
+                                  long outputGeneration, long now, Logger logger) {
+        if (!scope.onServerGeometry(w, h, activeDisplay)) return false;
+        var status = scope.status();
+        traffic.onDisplayScopeConfirmed(status, logicalId, epoch, generation, outputGeneration, now);
+        logger.log(LogLevel.INFO, "DISPLAY_SCOPE", String.format(Locale.ROOT,
+                "action=CONFIRMED mode=%s displayId=%s area=%d baseline=%d reductionPct=%.1f",
+                status.mode(), status.activeDisplayId(), status.serverAreaPixels(),
+                status.baselineAllDisplaysAreaPixels(), status.areaReductionPercent()));
+        return true;
+    }
 
     static long maybeEmitPeriodicLogs(long nowNs, long lastLogNs,
                                       SessionService.TransportStatus info,

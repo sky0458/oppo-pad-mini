@@ -51,7 +51,7 @@ import org.junit.Test;
 public class RecoveryWrapUpFixesTest {
     private static final long SEC = TimeUnit.SECONDS.toNanos(1);
 
-    private static final class RecordingActions implements FrameRecoveryController.Actions {
+    private static final class RecordingActions implements FrameRecoveryActions {
         final List<String> events = new ArrayList<>();
         final List<String> logs = new ArrayList<>();
         final AtomicInteger redraws = new AtomicInteger();

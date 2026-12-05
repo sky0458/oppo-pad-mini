@@ -31,6 +31,8 @@ final class FramebufferDamage {
         int pixels() { return width * height; }
     }
 
+    private record Reservation(long lease, BitSet tiles) { }
+
     synchronized void reset(long next, int w, int h) {
         generation = next;
         width = w;
@@ -68,16 +70,17 @@ final class FramebufferDamage {
 
     FrameCapture capture(FramebufferState source, FrameMetadata metadata, boolean baseline,
                          boolean localSnapshot, SessionMetrics metrics, Runnable wake) {
-        long owner = reserve(source.generation(), baseline, localSnapshot);
-        if (owner == 0) return null;
+        Reservation reservation = reserve(source.generation(), baseline, localSnapshot);
+        if (reservation == null) return null;
+        long owner = reservation.lease();
         var regions = new ArrayList<FrameRegion>();
         long start = System.nanoTime();
         try {
-            List<Rect> rectangles = baseline ? List.of() : patches(borrowed);
+            List<Rect> rectangles = baseline ? List.of() : patches(reservation.tiles());
             long pixels = rectangles.stream().mapToLong(Rect::pixels).sum();
             if (baseline || pixels * 4 >= (long) width * height * 3) {
                 int[] image = source.pixels().clone();
-                metrics.recordPixelCopy(image.length, System.nanoTime() - start, true, baseline);
+                metrics.timings().recordPixelCopy(image.length, System.nanoTime() - start, true, baseline);
                 return new FrameCapture(metadata, width, height, image, null,
                         applied -> release(owner, metadata.frameGeneration(), regions, applied, wake));
             }
@@ -86,7 +89,7 @@ final class FramebufferDamage {
                 regions.add(new FrameRegion(rect.x(), rect.y(), rect.width(), rect.height(), array));
                 source.copyRegion(rect.x(), rect.y(), rect.width(), rect.height(), array);
             }
-            metrics.recordPixelCopy(pixels, System.nanoTime() - start, false, false);
+            metrics.timings().recordPixelCopy(pixels, System.nanoTime() - start, false, false);
             return new FrameCapture(metadata, width, height, null, List.copyOf(regions),
                     applied -> release(owner, metadata.frameGeneration(), regions, applied, wake));
         } catch (RuntimeException failure) {
@@ -95,8 +98,8 @@ final class FramebufferDamage {
         }
     }
 
-    private synchronized long reserve(long expected, boolean baseline, boolean localSnapshot) {
-        if (closed || generation != expected || lease != 0 || (!baseline && pending.isEmpty())) return 0;
+    private synchronized Reservation reserve(long expected, boolean baseline, boolean localSnapshot) {
+        if (closed || generation != expected || lease != 0 || (!baseline && pending.isEmpty())) return null;
         if (!localSnapshot) {
             BitSet previous = borrowed;
             borrowed = pending;
@@ -105,7 +108,7 @@ final class FramebufferDamage {
             pendingSince = 0L;
         }
         lease = ++nextLease;
-        return lease;
+        return new Reservation(lease, borrowed);
     }
 
     private void release(long owner, long expected, List<FrameRegion> regions, boolean applied, Runnable wake) {
@@ -179,10 +182,11 @@ final class FramebufferDamage {
         var available = pool.iterator();
         while (available.hasNext()) {
             int[] array = available.next();
-            if (array.length != length) continue;
-            available.remove();
-            pooledBytes -= length * Integer.BYTES;
-            return array;
+            if (array.length == length) {
+                available.remove();
+                pooledBytes -= length * Integer.BYTES;
+                return array;
+            }
         }
         return new int[length];
     }

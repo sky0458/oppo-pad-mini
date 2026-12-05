@@ -402,14 +402,16 @@ final class FramebufferRequestCoordinator {
         return switch (reason) {
             case INCREMENTAL -> push || ordinary || waitFull ? Long.MAX_VALUE
                     : remaining(sentOrdinary, lastOrdinary, 1_000_000_000L / fps, now);
-            case USER_REFRESH -> waitsForFullResponse() ? Long.MAX_VALUE
-                    : remaining(sentUser, lastUser, MANUAL_INTERVAL_NS, now);
-            case HEALTH_PROBE -> waitsForFullResponse() ? Long.MAX_VALUE
-                    : remaining(sentProbe, lastProbe, PROBE_INTERVAL_NS, now);
+            case USER_REFRESH -> fullDelay(sentUser, lastUser, MANUAL_INTERVAL_NS, now);
+            case HEALTH_PROBE -> fullDelay(sentProbe, lastProbe, PROBE_INTERVAL_NS, now);
             case APPLE_REARM -> push ? 0 : Long.MAX_VALUE;
-            case SUBSCRIPTION_REBIND, RENDER_RECOVERY, DISPLAY_SELECTION -> waitsForFullResponse() ? Long.MAX_VALUE : 0;
             case INITIAL_SYNC, DESKTOP_RESIZE -> layoutDelay();
+            default -> fullDelay(false, 0, 0, now);
         };
+    }
+
+    private long fullDelay(boolean sent, long last, long interval, long now) {
+        return waitsForFullResponse() ? Long.MAX_VALUE : remaining(sent, last, interval, now);
     }
 
     private long layoutDelay() {

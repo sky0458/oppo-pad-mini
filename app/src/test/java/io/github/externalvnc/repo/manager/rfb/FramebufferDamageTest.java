@@ -1,0 +1,167 @@
+package io.github.externalvnc.repo.manager.rfb;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+
+import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.SessionMetrics;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.Test;
+
+public class FramebufferDamageTest {
+    private final FramebufferState pixels = new FramebufferState();
+    private final FramebufferDamage damage = new FramebufferDamage();
+    private final SessionMetrics metrics = new SessionMetrics(System::nanoTime);
+    private final AtomicInteger wakes = new AtomicInteger();
+
+    @Test public void overlappingAndSeparatedEditsRoundTripOnlyTheirLatestPixels() throws Exception {
+        resize(112, 95);
+        edit(0, 0, 20, 40, 41, 10);
+        edit(16, 10, 16, 40, 42, 11);
+        edit(111, 94, 1, 1, 82, 12);
+        assertEquals(10, damage.pendingSince());
+        FrameCapture rendered = capture(false, false);
+        assertNull(rendered.pixels());
+        assertEquals(2, rendered.regions().size());
+        assertEquals(64, rendered.regions().get(0).height);
+        assertEquals(16, rendered.regions().get(1).width);
+        assertEquals(31, rendered.regions().get(1).height);
+        assertEquals(42, rendered.regions().get(0).argb[15 * 32 + 20]);
+        assertEquals(82, rendered.regions().get(1).argb[30 * 16 + 15]);
+        assertEquals(0, damage.pendingPixels());
+        assertNull(capture(false, false));
+        rendered.finish(true);
+        assertNull(capture(false, false));
+        assertEquals(0, wakes.get());
+
+        edit(0, 0, 32, 64, 102, 20);
+        var next = capture(false, false);
+        assertSame(rendered.regions().get(0).argb, next.regions().get(0).argb);
+        assertEquals(102, next.regions().get(0).argb[3]);
+        next.finish(true);
+    }
+
+    @Test public void rejectingAStaleBatchRetainsBothOldAndNewDamage() throws Exception {
+        resize(128, 96);
+        edit(0, 0, 1, 1, 17, 10);
+        var first = capture(false, false);
+        edit(65, 65, 1, 1, 29, 20);
+        first.finish(false);
+        first.finish(false); // A late duplicate release cannot consume another lease.
+        assertEquals(1, wakes.get());
+        assertEquals(10, damage.pendingSince());
+        var next = capture(false, false);
+        assertEquals(2, next.regions().size());
+        assertEquals(17, next.regions().get(0).argb[0]);
+        assertEquals(29, next.regions().get(1).argb[33]);
+        next.finish(true);
+
+        edit(33, 33, 1, 1, 37, 25);
+        capture(false, false).finish(false);
+        assertEquals(25, damage.pendingSince());
+        var after = capture(false, false);
+        after.finish(true);
+    }
+
+    @Test public void localSnapshotLeavesDecoderDamagePendingAndDenseUpdatesUseOneFullCopy() throws Exception {
+        resize(128, 96);
+        edit(16, 16, 1, 1, 23, 10);
+        var full = capture(true, true);
+        assertNotSame(pixels.pixels(), full.pixels());
+        assertEquals(23, full.pixels()[16 + 16 * 128]);
+        assertTrue(damage.pendingPixels() > 0);
+        full.finish(true);
+        capture(false, false).finish(true);
+
+        edit(0, 0, 128, 96, 25, 20);
+        var dense = capture(false, false);
+        assertEquals(25, dense.pixels()[0]);
+        dense.finish(true);
+        assertEquals(2, metrics.timings().snapshot(false).fullCopies());
+        assertEquals(1, metrics.timings().snapshot(false).baselineCopies());
+    }
+
+    @Test public void bandsBoundFragmentationAndKeepEdgesValid() throws Exception {
+        resize(10_240, 70);
+        for (int x = 0; x < 10_240; x += 64) edit(x, 65, 1, 1, 9, 10);
+        DecodeResult sparse = DecodeResult.partialPixelUpdate(EncodingId.ARD_MVS, 0, 0, 10240, 70,
+                1, 0, 0, 0, 2, List.of(new DecodeResult.DirtyRect(0, 0, 1, 1),
+                        new DecodeResult.DirtyRect(99, 0, 1, 1)), 4, 2);
+        damage.mark(sparse, 11);
+        var compacted = capture(false, false);
+        assertTrue(compacted.regions().size() <= 128);
+        var edge = compacted.regions().get(compacted.regions().size() - 1);
+        assertEquals(6, edge.height);
+        assertEquals(9, edge.argb[edge.width + 64]);
+        compacted.finish(true); // This patch is too large for the pool.
+        assertNull(capture(false, false));
+    }
+
+    @Test public void oldGenerationAndClosedLeasesCannotReturnStaleArrays() throws Exception {
+        damage.mark(new DecodeResult(EncodingId.RAW, 0, 0, 1, 1, 2, 0, 0, 2), 1);
+        resize(128, 96);
+        damage.mark(DecodeResult.stateUpdate(EncodingId.ARD_MVS, 1, 0, 0), 2);
+        edit(0, 0, 1, 1, 17, 10);
+        var old = capture(false, false);
+        resize(128, 96);
+        edit(64, 64, 1, 1, 29, 20);
+        assertNull(capture(false, false));
+        old.finish(false);
+        assertEquals(1, wakes.get());
+        var current = capture(false, false);
+        assertNotSame(old.regions().get(0).argb, current.regions().get(0).argb);
+        assertEquals(29, current.regions().get(0).argb[0]);
+        damage.close();
+        current.finish(false);
+        damage.mark(new DecodeResult(EncodingId.RAW, 0, 0, 1, 1, 2, 0, 0, 2), 25);
+        assertNull(capture(true, false));
+        assertEquals(1, wakes.get());
+        assertEquals(0, damage.pendingSince());
+    }
+
+    @Test public void poolCapsAtThirtyTwoArraysAndRejectsDifferentGeneration() throws Exception {
+        resize(4096, 64);
+        for (int x = 0; x < 4096; x += 64) edit(x, 0, 1, 1, 99, 10);
+        var first = capture(false, false);
+        assertEquals(64, first.regions().size());
+        first.finish(true);
+        for (int x = 0; x < 4096; x += 64) edit(x, 0, 1, 1, 77, 20);
+        var second = capture(false, false);
+        assertSame(first.regions().get(31).argb, second.regions().get(31).argb);
+        assertNotSame(first.regions().get(32).argb, second.regions().get(32).argb);
+        second.finish(true);
+        pixels.resize(640, 480); // owner advances before this generation binds to the accumulator.
+        assertNull(capture(true, false));
+    }
+
+    private void resize(int w, int h) throws Exception {
+        damage.reset(pixels.resize(w, h), w, h);
+        pixels.markValid(0, 0, w, h);
+    }
+
+    private void edit(int x, int y, int w, int h, int color, long at) {
+        for (int row = y; row < y + h; row++)
+            Arrays.fill(pixels.pixels(), row * pixels.width() + x, row * pixels.width() + x + w, color);
+        damage.mark(new DecodeResult(EncodingId.RAW, x, y, w, h, 2L * w * h, 0, 0, 2L * w * h), at);
+    }
+
+    private FrameCapture capture(boolean baseline, boolean snapshot) {
+        pixels.lock();
+        try {
+            long now = System.nanoTime();
+            var frame = FrameMetadata.trusted(1, pixels.generation(), pixels.nextSequence(),
+                    now, now, true, false, true, 0);
+            return damage.capture(pixels, frame, baseline, snapshot, metrics, wakes::incrementAndGet);
+        } finally {
+            pixels.unlock();
+        }
+    }
+}

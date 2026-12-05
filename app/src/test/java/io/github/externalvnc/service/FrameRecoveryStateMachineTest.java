@@ -42,7 +42,7 @@ public class FrameRecoveryStateMachineTest {
         FrameRecoveryStatus latestStatus = FrameRecoveryStatus.initial();
 
         final FrameRecoveryController controller = new FrameRecoveryController(
-                monitor, policy, budget, clock::get, new FrameRecoveryController.Actions() {
+                monitor, policy, budget, clock::get, new FrameRecoveryActions() {
             @Override public void triggerLocalRedraw(long epoch, long gen, boolean rebind) {
                 calls.add("L1:" + epoch + ":" + gen + ":" + rebind);
             }

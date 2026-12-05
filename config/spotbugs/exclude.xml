@@ -53,6 +53,21 @@
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
 
+    <!-- A FrameCapture leases a batch solely for synchronous application. Copying at this
+         boundary would allocate the full frame twice. The writer's framebuffer is isolated
+         before construction, regions are read-only, and the lease ends after the callback. -->
+    <Match>
+        <Class name="io.github.externalvnc.common.FrameCapture"/>
+        <Method name="~pixels|regions"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.common.FrameCapture"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="~pixels|regions"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
     <!-- Reader-only decoder buffers, packet views, and inflater state. -->
     <Match>
         <Class name="io.github.externalvnc.repo.manager.rfb.codec.DecodeContext"/>

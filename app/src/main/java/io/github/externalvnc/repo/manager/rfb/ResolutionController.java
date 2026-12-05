@@ -89,11 +89,16 @@ final class ResolutionController {
 
     synchronized void independentGeometry(long actualGeneration) {
         if (phase.pending() && command.identity().frame().frameGeneration() != actualGeneration
-                && confirmGeneration != actualGeneration) phase = Phase.UNCONFIRMED;
+                && confirmGeneration != actualGeneration) invalidateLayout();
         if (phase == Phase.EFFECTIVE && actualGeneration != confirmGeneration) {
-            original = null;
-            phase = Phase.IDLE;
+            invalidateLayout();
         }
+    }
+
+    synchronized void invalidateLayout() {
+        original = null;
+        if (phase == Phase.EFFECTIVE) phase = Phase.IDLE;
+        else if (phase.pending()) phase = phase == Phase.QUEUED ? Phase.REJECTED : Phase.UNCONFIRMED;
     }
 
     synchronized boolean applied(long generation, Size size) {

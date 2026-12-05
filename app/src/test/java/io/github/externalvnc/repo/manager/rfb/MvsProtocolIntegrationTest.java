@@ -638,7 +638,10 @@ public class MvsProtocolIntegrationTest {
             AtomicInteger framesSeen = new AtomicInteger();
             service.attach(new SessionService.Observer() {
                 @Override public void onState(SessionService.State state) { }
-                @Override public void onFrame(SessionService.Frame frame) { framesSeen.incrementAndGet(); }
+                @Override public void onFrame(SessionService.Frame frame) {
+                    service.frameApplied(frame, 0);
+                    framesSeen.incrementAndGet();
+                }
                 @Override public void onCursor(int x, int y) { }
                 @Override public void onDisplaysChanged() { }
             });

@@ -16,17 +16,21 @@ final class PresentationScheduler<T> {
         void failed(RuntimeException error);
     }
 
+    @FunctionalInterface interface Timer {
+        Runnable schedule(long delayNs, Runnable wake);
+    }
+
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private final LongSupplier clock;
-    private final SessionService.DelayScheduler timer;
+    private final Timer timer;
     private final Executor worker, ui;
     private final Target<T> target;
     private boolean pending, priority, running, closed;
     private int limit = 30;
-    private long wakeId, lastApplied = Long.MIN_VALUE, lastPriority = Long.MIN_VALUE;
+    private long wakeId, lastDelivery = Long.MIN_VALUE, lastPriority = Long.MIN_VALUE;
     private Runnable cancelWake;
 
-    PresentationScheduler(LongSupplier clock, SessionService.DelayScheduler timer,
+    PresentationScheduler(LongSupplier clock, Timer timer,
                           Executor worker, Executor ui, Target<T> target) {
         this.clock = clock;
         this.timer = timer;
@@ -64,10 +68,10 @@ final class PresentationScheduler<T> {
         if (closed || running || cancelWake != null || !pending || !target.ready()) return;
         long now = clock.getAsLong();
         long interval = (1_000_000_000L + limit - 1) / limit;
-        long due = priorityEligible(now) ? now : Math.max(now, lastApplied + interval);
+        long due = priorityEligible(now) ? now : Math.max(now, lastDelivery + interval);
         long revision = ++wakeId;
         target.due(due);
-        cancelWake = timer.schedule((due - now + 999_999L) / 1_000_000L, () -> wake(revision));
+        cancelWake = timer.schedule(due - now, () -> wake(revision));
     }
 
     private boolean priorityEligible(long now) {
@@ -94,14 +98,14 @@ final class PresentationScheduler<T> {
             worker.execute(this::capture);
         } catch (RuntimeException error) {
             target.failed(error);
-            completed(false, 0);
+            completed(0);
         }
     }
 
     private void capture() {
         T batch = null;
         try {
-            if (target.ready()) batch = target.capture();
+            if (readyForDelivery()) batch = target.capture();
             if (batch != null) {
                 submit(batch);
                 return;
@@ -110,7 +114,7 @@ final class PresentationScheduler<T> {
             if (batch != null) target.release(batch, false);
             target.failed(error);
         }
-        completed(false, 0);
+        completed(batch == null ? 0 : clock.getAsLong());
     }
 
     private void submit(T batch) {
@@ -119,18 +123,20 @@ final class PresentationScheduler<T> {
             long started = clock.getAsLong();
             boolean applied = false;
             try {
-                applied = target.ready() && target.apply(batch);
+                applied = readyForDelivery() && target.apply(batch);
             } catch (RuntimeException error) {
                 target.failed(error);
             } finally {
                 target.release(batch, applied);
-                completed(applied, started);
+                completed(started);
             }
         });
     }
 
-    private synchronized void completed(boolean applied, long started) {
-        if (applied) lastApplied = started;
+    private synchronized boolean readyForDelivery() { return !closed && target.ready(); }
+
+    private synchronized void completed(long started) {
+        if (started > 0) lastDelivery = started;
         running = false;
         target.due(0);
         arm();

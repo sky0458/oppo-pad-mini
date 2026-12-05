@@ -166,8 +166,8 @@ public final class FramePipelineProgress {
 
     public synchronized void recordSocketState(long lastReadNs, long lastWriteNs,
                                                long readingSinceNs, long writingSinceNs) {
-        if (lastReadNs > this.lastNetReadNs) this.lastNetReadNs = lastReadNs;
-        if (lastWriteNs > this.lastNetWriteNs) this.lastNetWriteNs = lastWriteNs;
+        this.lastNetReadNs = Math.max(this.lastNetReadNs, lastReadNs);
+        this.lastNetWriteNs = Math.max(this.lastNetWriteNs, lastWriteNs);
         this.readBlockedSinceNs = readingSinceNs;
         this.writeBlockedSinceNs = writingSinceNs;
     }
@@ -177,21 +177,19 @@ public final class FramePipelineProgress {
     }
 
     public synchronized void recordProtocolMessageCompleted(long nowNs, boolean isFramebufferUpdate) {
-        if (nowNs > this.lastProtocolMsgNs) this.lastProtocolMsgNs = nowNs;
+        this.lastProtocolMsgNs = Math.max(this.lastProtocolMsgNs, nowNs);
         this.currentMsgStartNs = 0L;
-        if (isFramebufferUpdate && nowNs > this.lastFramebufferUpdateNs) {
-            this.lastFramebufferUpdateNs = nowNs;
-        }
+        if (isFramebufferUpdate) this.lastFramebufferUpdateNs = Math.max(this.lastFramebufferUpdateNs, nowNs);
     }
 
     public synchronized void recordRefreshSent(long nowNs) {
-        if (nowNs > this.lastRefreshSentNs) this.lastRefreshSentNs = nowNs;
-        if (nowNs > this.lastNetWriteNs) this.lastNetWriteNs = nowNs;
+        this.lastRefreshSentNs = Math.max(this.lastRefreshSentNs, nowNs);
+        this.lastNetWriteNs = Math.max(this.lastNetWriteNs, nowNs);
     }
 
     public synchronized void recordAppleSubscribeSent(long nowNs) {
-        if (nowNs > this.lastAppleSubscribeSentNs) this.lastAppleSubscribeSentNs = nowNs;
-        if (nowNs > this.lastNetWriteNs) this.lastNetWriteNs = nowNs;
+        this.lastAppleSubscribeSentNs = Math.max(this.lastAppleSubscribeSentNs, nowNs);
+        this.lastNetWriteNs = Math.max(this.lastNetWriteNs, nowNs);
     }
 
     // --- 5.2 Decode & framebuffer ---

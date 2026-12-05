@@ -25,7 +25,7 @@ compile() {
     if [[ -f "$rfb/ApplePushController.java" ]]; then
         parts+=("$rfb/ApplePushController.java")
     fi
-    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java FramebufferDamage.java ResolutionController.java; do
+    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java FramebufferDamage.java FramebufferPresentation.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java; do
         if [[ -f "$rfb/$extra_rfb" ]]; then
             parts+=("$rfb/$extra_rfb")
         fi
@@ -34,8 +34,40 @@ compile() {
         parts+=("$extra")
     done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)
     javac -d "$classes" "$root"/common/*.java "$root"/repo/*.java "$root"/domain/*.java "$root"/service/*.java \
-        "${parts[@]}" "$harness" scripts/benchmark/LoopbackViewer.java
+        "${parts[@]}" "$harness" scripts/benchmark/LoopbackViewer.java scripts/benchmark/ApplePresentationBenchmark.java
 }
+if [[ $baseline == --presentation || $baseline == --presentation-smoke ]]; then
+    mode=$baseline
+    baseline=${2:-15ac32c}
+    trials=${3:-5}
+    mkdir -p "$scratch/baseline"
+    git archive "$baseline" "$sources" | tar -x -C "$scratch/baseline"
+    compile "$scratch/baseline/$sources" "$scratch/old"
+    compile "$sources" "$scratch/new"
+    header='version,trial,width,height,cap,offered,ui_pause_ms,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
+    printf '%s\n' "$header"
+    if [[ $mode == --presentation-smoke ]]; then
+        for cap in 5 10 20 30; do
+            printf 'new,1,%s\n' "$(java -Xmx384m -cp "$scratch/new" ApplePresentationBenchmark 320 180 "$cap" 90 0)"
+        done
+        exit
+    fi
+    for ((trial = 1; trial <= trials; trial++)); do
+        versions=(old new)
+        if (( trial % 2 == 0 )); then versions=(new old); fi
+        for geometry in '1920 1080' '2560 1440' '3840 2160' '4740 2160'; do
+            read -r w h <<< "$geometry"
+            for version in "${versions[@]}"; do
+                for pause in 0 250; do
+                    result=$(java -Xmx384m -XX:ActiveProcessorCount=2 -cp "$scratch/$version" \
+                        ApplePresentationBenchmark "$w" "$h" 30 180 "$pause")
+                    printf '%s,%d,%s\n' "$version" "$trial" "$result"
+                done
+            done
+        done
+    done
+    exit
+fi
 if [[ $baseline == --soak ]]; then
     if (( $# != 4 )); then
         printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --soak PROFILE SECONDS CONNECTIONS' >&2

@@ -1,0 +1,129 @@
+package io.github.externalvnc.service;
+
+import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.SessionMetrics;
+import io.github.externalvnc.domain.RemoteSession;
+import io.github.externalvnc.service.SessionService.Frame;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+import java.util.function.ObjLongConsumer;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+/** Delivers leased pixels to the output that requested them, within the active transport epoch. */
+final class SessionPresentation implements PresentationScheduler.Target<SessionPresentation.Batch> {
+    record Output(FrameDeliveryCoordinator delivery, long revision, long generation) { }
+    record Batch(Output output, FrameCapture capture, Frame frame) { }
+
+    private final PresentationScheduler<Batch> scheduler;
+    private final LongSupplier clock;
+    private final RemoteSession session;
+    private final FrameSyncCoordinator frameSync;
+    private final SessionMetrics metrics;
+    private final FramePipelineProgress pipeline;
+    private final long epoch;
+    private final Supplier<Output> output;
+    private final Predicate<Frame> accepts;
+    private final Consumer<RuntimeException> failure;
+    private final FrameSnapshotCoordinator snapshots;
+    private final FrameRecoveryController recovery;
+    private final ObjLongConsumer<Frame> onSync;
+
+    SessionPresentation(LongSupplier clock, PresentationScheduler.Timer timer, Executor worker, Executor ui,
+                        RemoteSession session, FrameSyncCoordinator frameSync, SessionMetrics metrics,
+                        FramePipelineProgress pipeline, long epoch, Supplier<Output> output,
+                        FrameSnapshotCoordinator snapshots, FrameRecoveryController recovery, ObjLongConsumer<Frame> onSync,
+                        Predicate<Frame> accepts, Consumer<RuntimeException> failure) {
+        this.clock = clock;
+        this.session = session;
+        this.frameSync = frameSync;
+        this.metrics = metrics;
+        this.pipeline = pipeline;
+        this.epoch = epoch;
+        this.output = output;
+        this.accepts = accepts;
+        this.failure = failure;
+        this.snapshots = snapshots;
+        this.recovery = recovery;
+        this.onSync = onSync;
+        scheduler = new PresentationScheduler<>(clock, timer, worker, ui, this);
+    }
+
+    void request(boolean priority) { scheduler.request(priority); }
+    void limit(int fps) { scheduler.limit(fps); }
+    void suspend() { scheduler.suspend(); }
+
+    void visibility(boolean visible) {
+        if (visible) request(true);
+        else suspend();
+    }
+    void close() { scheduler.close(); }
+
+    void onApplied(Frame frame, long durationNs) {
+        long now = clock.getAsLong();
+        metrics.applied(durationNs);
+        pipeline.recordFrameApplied(frame.generation, frame.sequence, now);
+        boolean baseline = frame.completeBaseline || frame.pixels != null;
+        if (baseline) {
+            snapshots.markDelivered(frame.epoch, frame.generation, frame.snapshotIdentity);
+            session.resolutionFrameApplied(frame.generation, frame.width, frame.height);
+        }
+        if (frameSync.onFrameApplied(frame.generation, frame.sequence, baseline, now)) {
+            session.synchronizedFrame(true);
+            onSync.accept(frame, now);
+        }
+        long pixelChange = frame.pixelUpdateObserved ? frame.decodedAtNs : 0;
+        recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, baseline, pixelChange, now);
+        session.notifyFrameAppliedForEncodingSwitch(frame.encodingObservationGeneration, frame.generation, frame.sequence);
+    }
+
+    void onDrawn(long generation, long outputRevision, long sequence, long drawNs, long decodedAtNs) {
+        long now = clock.getAsLong();
+        if (!frameSync.onFrameDrawn(sequence, now)) return;
+        metrics.drawn(generation, sequence);
+        metrics.timings().recordStage(SessionMetrics.Stage.DRAW, drawNs);
+        if (decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - decodedAtNs);
+        pipeline.recordFrameDrawn(generation, sequence, now);
+        recovery.onFrameDrawn(epoch, generation, outputRevision, sequence, now);
+    }
+
+    @Override public boolean ready() { return output.get() != null; }
+
+    @Override public Batch capture() {
+        Output binding = output.get();
+        if (binding == null) return null;
+        long generation = binding.generation();
+        FrameCapture capture = session.captureFrame(generation, frameSync.needsBaseline(generation));
+        if (capture == null) return null;
+        try {
+            return new Batch(binding, capture, binding.delivery().prepare(epoch, capture));
+        } catch (RuntimeException error) {
+            capture.finish(false);
+            throw error;
+        }
+    }
+
+    @Override public void queued(Batch batch) {
+        Frame frame = batch.frame();
+        pipeline.recordFrameEnqueued(frame.generation, frame.sequence, 1, frame.queuedAt(), clock.getAsLong());
+        metrics.renderQueue(1, frame.queuedAt());
+    }
+
+    @Override public boolean apply(Batch batch) {
+        Frame frame = batch.frame();
+        if (!batch.output().equals(output.get()) || !accepts.test(frame)) return false;
+        metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - frame.queuedAt());
+        return batch.output().delivery().apply(frame);
+    }
+
+    @Override public void release(Batch batch, boolean applied) {
+        metrics.renderQueue(0, 0);
+        pipeline.recordRenderQueueState(0, 0);
+        batch.capture().finish(applied);
+    }
+
+    @Override public void due(long atNs) { pipeline.recordPresentationDue(atNs); }
+    @Override public void failed(RuntimeException error) { failure.accept(error); }
+}

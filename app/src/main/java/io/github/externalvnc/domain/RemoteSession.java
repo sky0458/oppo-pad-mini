@@ -2,11 +2,14 @@ package io.github.externalvnc.domain;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Function;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.TrafficExperiment;
@@ -45,8 +48,8 @@ public final class RemoteSession {
             if (graceful) transport.closeAfterInput();
             else transport.close();
         }
-        transport = null;
         ready = false;
+        transport = null;
         synchronizedFrame = false;
     }
 
@@ -73,58 +76,59 @@ public final class RemoteSession {
     public void click(int button) { if (acceptsInput()) transport.click(button); }
     public void scroll(boolean up, int steps) { if (acceptsInput()) transport.scrollSteps(up, steps); }
 
-    public int frameWidth() { return ready ? transport.getFramebufferWidth() : 0; }
-    public int frameHeight() { return ready ? transport.getFramebufferHeight() : 0; }
-    public int interactionWidth() { return ready ? transport.getInteractionWidth() : 0; }
-    public int interactionHeight() { return ready ? transport.getInteractionHeight() : 0; }
+    public int frameWidth() { return whenReady(RemoteConnection::getFramebufferWidth, 0); }
+    public int frameHeight() { return whenReady(RemoteConnection::getFramebufferHeight, 0); }
+    public int interactionWidth() { return whenReady(RemoteConnection::getInteractionWidth, 0); }
+    public int interactionHeight() { return whenReady(RemoteConnection::getInteractionHeight, 0); }
     public void viewport(int x, int y, int w, int h) {
         if (ready) transport.setPointerViewport(x, y, w, h);
     }
-    public boolean redraw(RefreshReason reason) { return ready && transport.requestRefresh(reason); }
+    public boolean redraw(RefreshReason reason) { return whenReady(connection -> connection.requestRefresh(reason), false); }
     public boolean redraw(RefreshReason reason, OperationIdentity identity) {
-        RemoteConnection connection = transport;
-        return ready && connection != null && connection.requestRefresh(reason, identity);
+        return whenReady(connection -> connection.requestRefresh(reason, identity), false);
     }
     public void cancelPendingRefresh(OperationIdentity identity) {
-        RemoteConnection connection = transport;
-        if (ready && connection != null) connection.cancelPendingRefresh(identity);
+        RemoteConnection connection = readyTransport();
+        if (connection != null) connection.cancelPendingRefresh(identity);
     }
-    public boolean requestLocalFrameSnapshot() { return ready && transport.requestLocalFrameSnapshot(); }
+    public boolean requestLocalFrameSnapshot() { return whenReady(RemoteConnection::requestLocalFrameSnapshot, false); }
     public boolean requestLocalFrameSnapshot(long expectedGeneration) {
-        return ready && transport.requestLocalFrameSnapshot(expectedGeneration);
+        return whenReady(connection -> connection.requestLocalFrameSnapshot(expectedGeneration), false);
     }
     public boolean requestLocalFrameSnapshot(OperationIdentity identity) {
-        RemoteConnection connection = transport;
-        return ready && connection != null && connection.requestLocalFrameSnapshot(identity);
+        return whenReady(connection -> connection.requestLocalFrameSnapshot(identity), false);
     }
     public boolean supportsFrameCapture() {
-        RemoteConnection connection = transport;
-        return connection != null && connection.supportsFrameCapture();
+        return whenReady(RemoteConnection::supportsFrameCapture, false);
     }
 
-    public io.github.externalvnc.common.FrameCapture captureFrame(long generation, boolean baseline) {
-        RemoteConnection connection = transport;
-        return ready && connection != null ? connection.captureFrame(generation, baseline) : null;
+    public FrameCapture captureFrame(long generation, boolean baseline) {
+        return whenReady(connection -> connection.captureFrame(generation, baseline), null);
     }
-    public boolean resize(int w, int h) { return ready && transport.requestDesktopResize(w, h); }
-    public boolean canResize() { return ready && transport.supportsRemoteResize(); }
-    public io.github.externalvnc.common.RemoteResolution resolution() {
-        RemoteConnection connection = transport;
-        return ready && connection != null ? connection.resolution()
-                : io.github.externalvnc.common.RemoteResolution.unavailable();
+    private RemoteConnection readyTransport() { return ready ? transport : null; }
+    public boolean resize(int w, int h) { return whenReady(connection -> connection.requestDesktopResize(w, h), false); }
+    public boolean canResize() { return whenReady(RemoteConnection::supportsRemoteResize, false); }
+    public RemoteResolution resolution() {
+        return whenReady(RemoteConnection::resolution, RemoteResolution.unavailable());
     }
-    public boolean restoreResolution() { return ready && transport.restoreDesktopResolution(); }
+
+    private <T> T whenReady(Function<RemoteConnection, T> call, T defaultValue) {
+        RemoteConnection connection = readyTransport();
+        return connection == null ? defaultValue : call.apply(connection);
+    }
+    public boolean restoreResolution() { return whenReady(RemoteConnection::restoreDesktopResolution, false); }
     public void resolutionFrameApplied(long generation, int width, int height) {
-        if (canResize()) transport.resolutionFrameApplied(generation, width, height);
+        RemoteConnection connection = readyTransport();
+        if (connection != null) connection.resolutionFrameApplied(generation, width, height);
     }
-    public boolean canSwitch() { return ready && transport.supportsDisplaySwitch(); }
-    public boolean selectDisplay(Long id) { return ready && transport.selectAppleDisplay(id); }
+    public boolean canSwitch() { return whenReady(RemoteConnection::supportsDisplaySwitch, false); }
+    public boolean selectDisplay(Long id) { return whenReady(connection -> connection.selectAppleDisplay(id), false); }
     public List<RemoteDisplay> displays() {
-        return ready ? transport.getRemoteDisplays() : Collections.emptyList();
+        return whenReady(RemoteConnection::getRemoteDisplays, Collections.emptyList());
     }
     public void setTargetFps(int fps) { if (transport != null) transport.setTargetFps(fps); }
     public boolean allowsTrafficExperiment(TrafficExperiment experiment) {
-        return ready && transport.allowsTrafficExperiment(experiment);
+        return whenReady(connection -> connection.allowsTrafficExperiment(experiment), false);
     }
 
     public boolean requestApplePushThrottle(int intervalMs, boolean authorized,

@@ -135,7 +135,7 @@ public class OperationIdentityFencingTest {
         AtomicLong clock = new AtomicLong(10 * SEC);
         FrameRecoveryController ctrl = new FrameRecoveryController(
                 new FrameHealthMonitor(), new FrameRecoveryPolicy(), new FrameRecoveryBudget(),
-                clock::get, new FrameRecoveryController.Actions() {
+                clock::get, new FrameRecoveryActions() {
             @Override public void triggerLocalRedraw(long e, long g, boolean r) { }
             @Override public boolean triggerLocalSnapshot(long e, long g, FrameSnapshotCoordinator.Callback c) { return false; }
             @Override public boolean triggerRemoteRefresh(long e, long g, RefreshReason r) { return true; }
@@ -184,7 +184,7 @@ public class OperationIdentityFencingTest {
         List<OperationIdentity> retired = new ArrayList<>();
         FrameRecoveryController ctrl = new FrameRecoveryController(
                 new FrameHealthMonitor(), new FrameRecoveryPolicy(), new FrameRecoveryBudget(),
-                time::get, new FrameRecoveryController.Actions() {
+                time::get, new FrameRecoveryActions() {
             @Override public void triggerLocalRedraw(long e, long g, boolean r) { }
             @Override public boolean triggerLocalSnapshot(long e, long g, FrameSnapshotCoordinator.Callback c) { return false; }
             @Override public boolean triggerRemoteRefresh(long e, long g, RefreshReason r) { return false; }

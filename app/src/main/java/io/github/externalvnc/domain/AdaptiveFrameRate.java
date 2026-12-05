@@ -25,8 +25,12 @@ public final class AdaptiveFrameRate {
 
         boolean lowerCost(Window before) {
             return inputP95Ms <= Math.max(10, before.inputP95Ms) + 10
-                    && (timeP95Ms * 10 < before.timeP95Ms * 9 || queueP95Ms * 10 < before.queueP95Ms * 9
-                    || workFps < before.workFps - 1);
+                    && (less(timeP95Ms, before.timeP95Ms) || less(queueP95Ms, before.queueP95Ms)
+                    || (!pressured && before.pressured && workFps < before.workFps - 1));
+        }
+
+        private static boolean less(long after, long before) {
+            return after >= 0 && before > 0 && after * 10 < before * 9;
         }
     }
     public record Adjustment(int fps, Reason reason, Effect effect) { }
@@ -54,16 +58,22 @@ public final class AdaptiveFrameRate {
             if (pressureWindows >= 3 && fps > settings.mode().minimumFps && now - changedAt >= COOL_DOWN_NS) {
                 return change(fps, step(fps, -1), sample, now, pressureReason);
             }
-        } else {
-            pressureWindows = 0;
-            int cap = externalCap > 0 ? Math.min(externalCap, settings.cap()) : settings.cap();
-            if (sample.receiveFps() < fps - 1 || sample.timeP95Ms() < 0) {
-                stableSince = 0;
-            } else if (stableSince == 0) {
-                stableSince = now;
-            } else if (now - stableSince >= STABLE_NS && fps < cap) {
-                return change(fps, Math.min(step(fps, 1), cap), sample, now, Reason.RECOVERY_PROBE);
-            }
+            return hold(fps, Effect.NONE);
+        }
+        return considerProbe(fps, externalCap, sample, now);
+    }
+
+    public boolean verifying() { return before != null; }
+
+    private Adjustment considerProbe(int fps, int externalCap, Window sample, long now) {
+        pressureWindows = 0;
+        int cap = externalCap > 0 ? Math.min(externalCap, settings.cap()) : settings.cap();
+        if (sample.receiveFps() < fps - 1 || sample.timeP95Ms() < 0) {
+            stableSince = 0;
+        } else if (stableSince == 0) {
+            stableSince = now;
+        } else if (now - stableSince >= STABLE_NS && fps < cap) {
+            return change(fps, Math.min(step(fps, 1), cap), sample, now, Reason.RECOVERY_PROBE);
         }
         return hold(fps, Effect.NONE);
     }
