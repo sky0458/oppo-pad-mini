@@ -44,6 +44,7 @@ import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.RecoveryRefreshEvent;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.RemoteDisplayAdvice;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.TrafficControlStatus;
@@ -1060,6 +1061,16 @@ public final class SessionService {
     }
 
     public DisplaySelection displaySelection() { return displays.snapshot(); }
+
+    public RemoteDisplayAdvice remoteDisplayAdvice() {
+        return viewerSettings().trafficControl.recommendSmallerDisplay()
+                ? displays.advice(trafficOrchestrator.persistentNetworkPressure(),
+                        trafficControlStatus().pressure().upgradeReady()) : null;
+    }
+
+    public boolean acceptRemoteDisplayAdvice(RemoteDisplayAdvice advice) {
+        return displays.acceptAdvice(advice, remoteDisplayAdvice());
+    }
 
     public boolean stepRemoteDisplay(int direction) { return displays.step(direction); }
 

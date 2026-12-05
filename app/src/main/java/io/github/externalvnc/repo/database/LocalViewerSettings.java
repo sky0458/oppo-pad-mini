@@ -47,7 +47,8 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 value(values, "trafficWeakNetSingleDisplay", defTc.weakNetSingleDisplay()),
                 value(values, "trafficSoftBudgetMbPerMin", (float) defTc.softBudgetMbPerMin()),
                 value(values, "trafficExperimentalApplePush", defTc.experimentalApplePushControl()),
-                value(values, "trafficExperimentalEncodingSwitch", defTc.experimentalRuntimeEncodingSwitch()));
+                value(values, "trafficExperimentalEncodingSwitch", defTc.experimentalRuntimeEncodingSwitch()),
+                value(values, "trafficRecommendSmallerDisplay", defTc.recommendSmallerDisplay()));
         // Older settings saved direct touch even when it was only the factory default.
         return new ViewerSettings(value(values, "defaultDirectTouch", defaults.directTouch),
                 value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode, trafficControl,
@@ -70,6 +71,7 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 .putFloat("trafficSoftBudgetMbPerMin", (float) tc.softBudgetMbPerMin())
                 .putBoolean("trafficExperimentalApplePush", tc.experimentalApplePushControl())
                 .putBoolean("trafficExperimentalEncodingSwitch", tc.experimentalRuntimeEncodingSwitch())
+                .putBoolean("trafficRecommendSmallerDisplay", tc.recommendSmallerDisplay())
                 .putBoolean("defaultDirectTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
                 .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
                 .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)

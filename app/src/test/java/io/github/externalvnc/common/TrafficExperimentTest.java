@@ -7,12 +7,13 @@ import org.junit.Test;
 
 public class TrafficExperimentTest {
     @Test public void savedAuthorizationCannotEnableUnverifiedRemoteControl() {
-        var saved = new TrafficControlPreferences(true, true, 8, true, true);
+        var saved = new TrafficControlPreferences(true, true, 8, true, true, false);
         var release = TrafficExperiment.admit(saved, TrafficExperiment::available);
         assertFalse(release.autoEncoding());
         assertFalse(release.weakNetSingleDisplay());
         assertFalse(release.experimentalApplePushControl());
         assertFalse(release.experimentalRuntimeEncodingSwitch());
+        assertFalse(release.recommendSmallerDisplay());
         assertEquals(8d, release.softBudgetMbPerMin(), 0);
     }
 

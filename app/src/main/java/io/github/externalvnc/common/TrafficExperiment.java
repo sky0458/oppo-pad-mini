@@ -30,6 +30,6 @@ public enum TrafficExperiment {
         return new TrafficControlPreferences(
                 chosen.autoEncoding() && runtimeEncoding && verified.test(AUTOMATIC_ENCODING),
                 chosen.weakNetSingleDisplay() && verified.test(AUTOMATIC_DISPLAY),
-                chosen.softBudgetMbPerMin(), push, runtimeEncoding);
+                chosen.softBudgetMbPerMin(), push, runtimeEncoding, chosen.recommendSmallerDisplay());
     }
 }

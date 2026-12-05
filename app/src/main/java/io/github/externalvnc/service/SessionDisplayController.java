@@ -6,6 +6,7 @@ import io.github.externalvnc.common.DisplaySelection.Target;
 import io.github.externalvnc.common.DisplaySwitchCommand;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
+import io.github.externalvnc.common.RemoteDisplayAdvice;
 import io.github.externalvnc.domain.RemoteDisplayNavigation;
 import io.github.externalvnc.domain.RemoteSession;
 import java.util.List;
@@ -31,6 +32,7 @@ final class SessionDisplayController {
     }
 
     private final RemoteDisplayNavigation navigation = new RemoteDisplayNavigation();
+    private final SessionDisplayAdvice advice = new SessionDisplayAdvice();
     private final RemoteSession session;
     private final Host host;
     private final DisplaySwitchDeadline deadline;
@@ -58,6 +60,7 @@ final class SessionDisplayController {
         if (command != null) command.cancelQueued();
         retireCommand();
         navigation.newTransport();
+        advice.cancel();
         lastApplied = 0;
         initialPending = true;
     }
@@ -87,6 +90,14 @@ final class SessionDisplayController {
         return startSwitch(target, automatic);
     }
 
+    RemoteDisplayAdvice advice(boolean pressured, boolean stable) {
+        return advice.offerWhenReady(host, session, snapshot(), pressured, stable);
+    }
+
+    boolean acceptAdvice(RemoteDisplayAdvice expected, RemoteDisplayAdvice current) {
+        return advice.accept(expected, current, snapshot(), target -> request(target, false));
+    }
+
     private boolean admitted(Target target) {
         return host.connected() && navigation.valid(target) && !navigation.unconfirmed()
                 && !session.resolution().phase().pending();
@@ -111,6 +122,7 @@ final class SessionDisplayController {
         var next = new DisplaySwitchCommand(host.identity(++nextCommand), target.displayId(), clock.getAsLong());
         session.releaseInput();
         if (!session.submitDisplaySwitch(next)) return false;
+        advice.cancel();
         command = next;
         navigation.begin(target, next.identity().frame().frameGeneration());
         initialPending = false;
@@ -145,6 +157,7 @@ final class SessionDisplayController {
             if (queued != null && !queued.equals(snapshot().selected())) request(queued, false);
         } else if (navigation.reconcile(generation, !initialPending)) {
             deadline.stop();
+            advice.cancel();
             apply();
         } else {
             selectInitial();

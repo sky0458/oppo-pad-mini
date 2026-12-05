@@ -108,6 +108,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private List<RemoteDisplay> renderedDisplays = null;
     private DisplaySelection lastDisplaySelection;
     private TextView fpsStatus;
+    private ViewerAdaptiveQuality adaptiveQuality;
     private TouchpadView touchpad;
     private ExternalPresentation presentation;
     private InputTestPresentation inputTestPresentation;
@@ -320,6 +321,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private void buildQualityPanel(LinearLayout layout, ViewerSettings options) {
         fpsStatus = label("", 14);
         layout.addView(fpsStatus);
+        adaptiveQuality = new ViewerAdaptiveQuality(layout, sessions);
         statsButton = panelAction(layout, R.string.quality_show_diagnostics, () -> {
             expandedStats = !expandedStats;
             advancedStats.setVisibility(expandedStats ? View.VISIBLE : View.GONE);
@@ -1012,14 +1014,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         text.append('\n').append(getString(R.string.traffic_sidebar_estimate, formatTrafficPerMin(traffic)));
 
         if (serverPush && tc != null) text.append('\n').append(QualityControls.applePushLabel(this, tc.applePush()));
+        adaptiveQuality.render(text, configured.mode(), tc);
         if (tc != null) {
-            if (tc.state() == io.github.externalvnc.common.TrafficControlStatus.State.PAUSED_BY_RECOVERY) {
-                text.append('\n').append(getText(R.string.traffic_sidebar_paused_recovery));
-            } else if (tc.pressure().isStressed()) {
-                text.append('\n').append(getString(R.string.traffic_sidebar_pressure,
-                        getString(pressureTypeLabel(tc.pressure().type())),
-                        getString(pressureLevelLabel(tc.pressure().level()))));
-            }
             if (tc.softBudgetExceededUnreachable() && tc.softBudgetMbPerMin() > 0.0) {
                 text.append('\n').append(getString(R.string.traffic_sidebar_budget_unreachable,
                         tc.softBudgetMbPerMin()));

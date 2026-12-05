@@ -13,8 +13,6 @@ final class ViewerPerformanceDiagnostics {
         if (performance == null) return;
         var stages = performance.stages();
         double copyRate = stages.elapsedNs() > 0 ? stages.copyBytes() * 1000.0 / stages.elapsedNs() : -1;
-        text.append('\n').append(context.getString(R.string.frame_performance_bottleneck,
-                context.getString(label(performance.bottleneck()))));
         text.append('\n').append(context.getString(R.string.frame_performance_stages,
                 millis(context, stages.payloadP95Ms()), millis(context, stages.decodeP95Ms()),
                 millis(context, sample == null ? -1 : sample.applyP95Ms()),
@@ -37,7 +35,7 @@ final class ViewerPerformanceDiagnostics {
                 : context.getString(R.string.frame_performance_ms, value);
     }
 
-    private static int label(FramePerformance.Bottleneck bottleneck) {
+    static int label(FramePerformance.Bottleneck bottleneck) {
         return switch (bottleneck) {
             case NORMAL -> R.string.frame_performance_normal;
             case IDLE -> R.string.quality_idle;

@@ -310,6 +310,32 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertFalse(controller.pending());
     }
 
+    @Test public void adviceDoesNotSendWithoutConfirmationAndRejectsRetiredGeometry() {
+        server.apple = true;
+        RemoteDisplay smaller = new RemoteDisplay(2, 400, 0, 100, 100, false);
+        controller.layouts(List.of(ONE, smaller), true);
+        controller.observe(generation, 1L);
+        assertTrue(controller.request(FIRST, false));
+        var offer = controller.advice(true, false);
+        assertEquals(smaller.id, offer.target().id);
+        assertTrue(server.writes.isEmpty());
+        connected = false;
+        assertNull(controller.advice(true, false));
+        connected = true;
+        synced = false;
+        assertNull(controller.advice(true, false));
+        synced = true;
+        assertFalse(controller.acceptAdvice(null, offer));
+        controller.observe(++generation, 1L);
+        assertFalse(controller.acceptAdvice(offer, controller.advice(true, false)));
+        var current = controller.advice(true, false);
+        server.acceptSelection = false;
+        assertFalse(controller.acceptAdvice(current, current));
+        server.acceptSelection = true;
+        assertTrue(controller.acceptAdvice(current, controller.advice(true, false)));
+        assertEquals(List.of(2L), server.writes);
+    }
+
     @Override public boolean connected() { return connected; }
     @Override public boolean synchronizedOutput() { return synced; }
     @Override public boolean serverPush() { return push; }

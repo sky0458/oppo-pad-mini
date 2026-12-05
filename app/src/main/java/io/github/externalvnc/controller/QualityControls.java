@@ -121,6 +121,9 @@ final class QualityControls extends LinearLayout {
         MaterialSwitch weakSingleDisplaySwitch = trafficSwitch(context, R.string.traffic_pref_weak_single_display,
                 trafficPrefs.weakNetSingleDisplay(), TrafficExperiment.AUTOMATIC_DISPLAY.available(), checked -> setTraffic(trafficPrefs.withWeakNetSingleDisplay(checked)));
         advancedTrafficPanel.addView(weakSingleDisplaySwitch, new LayoutParams(-1, -2));
+        advancedTrafficPanel.addView(trafficSwitch(context, R.string.traffic_pref_smaller_display_advice,
+                trafficPrefs.recommendSmallerDisplay(), true,
+                checked -> setTraffic(trafficPrefs.withRecommendSmallerDisplay(checked))), new LayoutParams(-1, -2));
 
         softBudgetButton = action(advancedTrafficPanel);
         softBudgetButton.setOnClickListener(v -> chooseSoftBudget());
@@ -139,6 +142,8 @@ final class QualityControls extends LinearLayout {
         TextView expHint = Ui.text(context, context.getText(R.string.traffic_experiment_unavailable),
                 com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
         advancedTrafficPanel.addView(expHint, new LayoutParams(-1, -2));
+        advancedTrafficPanel.addView(Ui.text(context, context.getText(R.string.traffic_remote_resolution_unverified),
+                com.google.android.material.R.style.TextAppearance_Material3_BodySmall), new LayoutParams(-1, -2));
 
         advancedTrafficToggle.setOnClickListener(v -> {
             advancedTrafficExpanded = !advancedTrafficExpanded;

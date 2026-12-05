@@ -11,11 +11,18 @@ public record TrafficControlPreferences(
         boolean weakNetSingleDisplay,
         double softBudgetMbPerMin,
         boolean experimentalApplePushControl,
-        boolean experimentalRuntimeEncodingSwitch) {
+        boolean experimentalRuntimeEncodingSwitch,
+        boolean recommendSmallerDisplay) {
 
     public static final double UNLIMITED_BUDGET = 0.0;
     public static final double MIN_SOFT_BUDGET_MB_PER_MIN = 1.0;
     public static final double MAX_SOFT_BUDGET_MB_PER_MIN = 500.0;
+
+    public TrafficControlPreferences(boolean autoEncoding, boolean weakNetSingleDisplay, double softBudgetMbPerMin,
+                                     boolean experimentalApplePushControl, boolean experimentalRuntimeEncodingSwitch) {
+        this(autoEncoding, weakNetSingleDisplay, softBudgetMbPerMin, experimentalApplePushControl,
+                experimentalRuntimeEncodingSwitch, true);
+    }
 
     public TrafficControlPreferences {
         if (!Double.isFinite(softBudgetMbPerMin) || softBudgetMbPerMin <= 0.0) {
@@ -41,26 +48,31 @@ public record TrafficControlPreferences(
 
     public TrafficControlPreferences withAutoEncoding(boolean value) {
         return new TrafficControlPreferences(value, weakNetSingleDisplay, softBudgetMbPerMin,
-                experimentalApplePushControl, experimentalRuntimeEncodingSwitch);
+                experimentalApplePushControl, experimentalRuntimeEncodingSwitch, recommendSmallerDisplay);
     }
 
     public TrafficControlPreferences withWeakNetSingleDisplay(boolean value) {
         return new TrafficControlPreferences(autoEncoding, value, softBudgetMbPerMin,
-                experimentalApplePushControl, experimentalRuntimeEncodingSwitch);
+                experimentalApplePushControl, experimentalRuntimeEncodingSwitch, recommendSmallerDisplay);
     }
 
     public TrafficControlPreferences withSoftBudgetMbPerMin(double value) {
         return new TrafficControlPreferences(autoEncoding, weakNetSingleDisplay, value,
-                experimentalApplePushControl, experimentalRuntimeEncodingSwitch);
+                experimentalApplePushControl, experimentalRuntimeEncodingSwitch, recommendSmallerDisplay);
     }
 
     public TrafficControlPreferences withExperimentalApplePushControl(boolean value) {
         return new TrafficControlPreferences(autoEncoding, weakNetSingleDisplay, softBudgetMbPerMin,
-                value, experimentalRuntimeEncodingSwitch);
+                value, experimentalRuntimeEncodingSwitch, recommendSmallerDisplay);
     }
 
     public TrafficControlPreferences withExperimentalRuntimeEncodingSwitch(boolean value) {
         return new TrafficControlPreferences(autoEncoding, weakNetSingleDisplay, softBudgetMbPerMin,
-                experimentalApplePushControl, value);
+                experimentalApplePushControl, value, recommendSmallerDisplay);
+    }
+
+    public TrafficControlPreferences withRecommendSmallerDisplay(boolean value) {
+        return new TrafficControlPreferences(autoEncoding, weakNetSingleDisplay, softBudgetMbPerMin,
+                experimentalApplePushControl, experimentalRuntimeEncodingSwitch, value);
     }
 }
