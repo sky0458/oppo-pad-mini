@@ -142,6 +142,41 @@ public class FramebufferDamageTest {
         assertNull(capture(true, false));
     }
 
+    @Test public void mergesAdjacentTileEdgesWithoutFillingGaps() throws Exception {
+        resize(128, 128);
+        edit(23, 3, 20, 7, 13, 10);
+        edit(23, 67, 20, 7, 17, 20);
+        assertEquals(280, damage.pendingPixels());
+        var frame = capture(false, false);
+        assertEquals(2, frame.regions().size());
+        assertEquals(23, frame.regions().get(0).x);
+        assertEquals(20, frame.regions().get(0).width);
+        assertEquals(7, frame.regions().get(0).height);
+        assertEquals(67, frame.regions().get(1).y);
+        assertEquals(140, frame.regions().get(1).argb.length);
+        frame.finish(true);
+    }
+
+    @Test public void fragmentedBandsCoveringMostOfTheScreenConvertToOneCopy() throws Exception {
+        resize(1024, 4224);
+        for (int y = 0; y < 4224; y += 32) {
+            edit(0, y, 1, 1, 11, 10);
+            edit(1023, y, 1, 1, 17, 10);
+        }
+        assertEquals(264, damage.pendingPixels());
+        var full = capture(false, false);
+        assertNull(full.regions());
+        assertEquals(17, full.pixels()[1023]);
+        assertEquals(1, metrics.timings().snapshot(false).fullCopies());
+        full.finish(true);
+
+        capture(true, false).finish(false);
+        assertEquals(0, damage.pendingPixels());
+        damage.close();
+        resize(32, 32);
+        assertNull(capture(true, false));
+    }
+
     private void resize(int w, int h) throws Exception {
         damage.reset(pixels.resize(w, h), w, h);
         pixels.markValid(0, 0, w, h);

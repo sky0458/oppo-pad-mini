@@ -21,6 +21,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Controlled changing RAW desktop. Delay and rate limits apply to the mock peer's reply path. */
@@ -41,12 +43,25 @@ public final class RfbLoopbackBenchmark {
     private final String profile;
     private final long durationMs;
 
+    interface Viewer extends AutoCloseable {
+        boolean key(int symbol, boolean down) throws Exception;
+        void move(int x, int y) throws Exception;
+        void refreshAndSwitchOutput() throws Exception;
+    }
+
+    @FunctionalInterface interface ViewerFactory {
+        Viewer create(String host, int port, int fps, Executor reader, Runnable onFrame,
+                      Consumer<BusinessException> failure) throws Exception;
+    }
+
     private RfbLoopbackBenchmark(String profile, long durationMs) {
         this.profile = profile;
         this.durationMs = durationMs;
     }
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws Exception { run(args, null); }
+
+    static void run(String[] args, ViewerFactory viewer) throws Exception {
         int fps = Integer.parseInt(args[0]), delayMs = Integer.parseInt(args[1]), mbps = Integer.parseInt(args[2]);
         if (args.length == 3) {
             new RfbLoopbackBenchmark("dynamic", MEASUREMENT_MS).run(fps, delayMs, mbps);
@@ -61,8 +76,8 @@ public final class RfbLoopbackBenchmark {
         for (int i = 0; i < connections; i++) {
             long duration = seconds / connections + (i < seconds % connections ? 1 : 0);
             var benchmark = new RfbLoopbackBenchmark(profile, Math.multiplyExact(1000, duration));
-            if (args.length == 7 && args[6].equals("viewer")) benchmark.runViewer(fps, delayMs, mbps);
-            else benchmark.run(fps, delayMs, mbps);
+            if (viewer == null) benchmark.run(fps, delayMs, mbps);
+            else benchmark.runViewer(fps, delayMs, mbps, viewer);
             logResources(i + 1);
         }
         System.out.printf("profile=%s elapsedSeconds=%d completedConnections=%d%n", profile,
@@ -136,7 +151,15 @@ public final class RfbLoopbackBenchmark {
         }
     }
 
-    private void runViewer(int fps, int delayMs, int mbps) throws Exception {
+    record ViewerResult(int applied, int requests) { }
+
+    static ViewerResult pacedSample(int fps, ViewerFactory viewer) throws Exception {
+        var sample = new RfbLoopbackBenchmark("dynamic", MEASUREMENT_MS);
+        sample.runViewer(fps, 0, 0, viewer);
+        return new ViewerResult(sample.frames.get(), sample.requests.get());
+    }
+
+    private void runViewer(int fps, int delayMs, int mbps, ViewerFactory viewerFactory) throws Exception {
         int keys = profile.equals("static") ? 0 : KEYS;
         var threads = Executors.newFixedThreadPool(4);
         try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
@@ -146,7 +169,7 @@ public final class RfbLoopbackBenchmark {
                 }
                 return null;
             });
-            try (var viewer = new LoopbackViewer(server.getInetAddress().getHostAddress(), server.getLocalPort(),
+            try (var viewer = viewerFactory.create(server.getInetAddress().getHostAddress(), server.getLocalPort(),
                     fps, threads, () -> {
                         seed.countDown();
                         if (measuring()) frames.incrementAndGet();

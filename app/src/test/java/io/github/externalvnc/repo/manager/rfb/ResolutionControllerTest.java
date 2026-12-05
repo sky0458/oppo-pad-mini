@@ -124,6 +124,20 @@ public class ResolutionControllerTest {
         assertEquals(Phase.UNCONFIRMED, state.status().phase());
     }
 
+    @Test public void independentlyReportedLayoutRetiresPendingVerificationAndRestore() {
+        var command = queue();
+        assertTrue(state.claim(command, 5, 2));
+        assertFalse(state.flushed(command, 3));
+        state.response(1, 0, REQUESTED, SCREEN, 6, 4);
+        state.independentGeometry(6);
+        assertEquals(Phase.WAITING_BASELINE, state.status().phase());
+        state.independentGeometry(7);
+        assertEquals(Phase.UNCONFIRMED, state.status().phase());
+        state.invalidateLayout();
+        assertNull(state.restorable(6));
+        assertNull(state.status().original());
+    }
+
     private ResolutionController.Command queue() {
         return state.queue(OWNER, 5, ORIGINAL, REQUESTED, SCREEN, 0, 1);
     }

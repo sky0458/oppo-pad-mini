@@ -3,6 +3,10 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.FrameRefreshState;
+import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.RemoteResolution;
+import java.util.List;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.LogLevel;
@@ -340,88 +344,139 @@ public class RfbClientProtocolTest {
         }
     }
 
-    @Test public void extendedDesktopSizeMustBeAdvertisedBeforeResizeRequest() throws Exception {
+    @Test public void standardResizePreservesFlagsAndRequiresNewAppliedBaselineAfterRefusal() throws Exception {
         ExecutorService threads = Executors.newFixedThreadPool(2);
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            CountDownLatch connected = new CountDownLatch(1), advertise = new CountDownLatch(1);
             CountDownLatch capability = new CountDownLatch(1);
-            CountDownLatch updateSeen = new CountDownLatch(1);
-            CountDownLatch resizeSeen = new CountDownLatch(1);
+            BlockingQueue<RemoteResolution.Phase> phases = new LinkedBlockingQueue<>();
+            BlockingQueue<FrameMetadata> frames = new LinkedBlockingQueue<>();
             Future<?> serverFuture = threads.submit(() -> {
                 try (Socket socket = server.accept()) {
-                    socket.setSoTimeout(10000);
-                    DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-                    out.write("RFB 003.008\n".getBytes(StandardCharsets.US_ASCII)); out.flush();
-                    byte[] greeting = new byte[12]; in.readFully(greeting);
-                    out.writeByte(1); out.writeByte(1); out.flush(); // None
-                    assertEquals(1, in.readUnsignedByte());
-                    out.writeInt(0); out.flush();
-                    assertEquals(1, in.readUnsignedByte());
-                    out.writeShort(4); out.writeShort(4); out.write(new byte[16]);
-                    out.writeInt(4); out.write("test".getBytes(StandardCharsets.US_ASCII)); out.flush();
-                    byte[] format = new byte[20]; in.readFully(format);
-                    assertEquals(16, format[4]); // default fast color RGB565
-                    byte[] encodings = new byte[24]; in.readFully(encodings);
+                    socket.setSoTimeout(8000);
+                    var in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+                    var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                    initializeDesktop(in, out, false, 4, 4);
                     assertFalse(readUpdateRequestIncremental(in));
+                    assertTrue(advertise.await(5, TimeUnit.SECONDS));
 
-                    out.writeByte(0); out.writeByte(0); out.writeShort(1);
-                    writeRectangleHeader(out, 0, 0, 4, 4, -308);
-                    out.writeByte(1); out.write(new byte[3]); // 1 screen
-                    out.writeInt(23); // server screen ID
-                    out.writeShort(0); out.writeShort(0); out.writeShort(4); out.writeShort(4);
-                    out.writeInt(0); out.flush();
-                    // A server's ExtendedDesktopSize announcement may trigger either
-                    // an incremental request or a full repaint, depending on state.
-                    readUpdateRequestIncremental(in);
-                    updateSeen.countDown();
+                    out.writeInt(1);
+                    writeExtendedLayout(out, 0, 4, 4);
+                    out.flush();
+                    readDesktopSizeRequest(in, 1920, 1080);
+                    out.writeInt(1);
+                    writeRectangleHeader(out, 1, 1, 0, 0, -308);
+                    out.writeInt(0); // Failed response includes the framing but need not describe a layout.
+                    out.flush();
 
-                    assertEquals(251, in.readUnsignedByte());
-                    assertEquals(0, in.readUnsignedByte());
-                    assertEquals(1920, in.readUnsignedShort());
-                    assertEquals(1080, in.readUnsignedShort());
-                    assertEquals(1, in.readUnsignedByte());
-                    assertEquals(0, in.readUnsignedByte());
-                    assertEquals(23, in.readInt());
-                    assertEquals(0, in.readUnsignedShort());
-                    assertEquals(0, in.readUnsignedShort());
-                    assertEquals(1920, in.readUnsignedShort());
-                    assertEquals(1080, in.readUnsignedShort());
-                    assertEquals(0, in.readInt());
-                    resizeSeen.countDown();
-                    assertEquals(-1, in.read());
+                    readDesktopSizeRequest(in, 8, 6);
+                    sendResizedPixels(out, 8, 6);
+                    readDesktopSizeRequest(in, 4, 4);
+                    sendResizedPixels(out, 4, 4);
+                    while (in.read() != -1) { }
                     return null;
                 }
             });
-            AtomicReference<String> error = new AtomicReference<>();
-            RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "",
-                    AuthMode.AUTO, new DesktopEvents() {
-                @Override public void onConnected(String name, int w, int h) { }
-                @Override public void onFrame(int w, int h, int[] pixels) { }
-                @Override public void onError(BusinessException errorValue) { error.set(errorValue.getMessage()); }
-                @Override public void onDisconnected() { }
-                @Override public void onDiagnostic(LogLevel level, String message) { }
-                @Override public void onResizeCapabilityChanged(boolean supported) {
-                    if (supported) capability.countDown();
+            var error = new AtomicReference<BusinessException>();
+            var owner = new AtomicReference<RfbClient>();
+            try (RfbClient client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO,
+                    new DesktopEvents() {
+                        @Override public void onConnected(String name, int w, int h) { connected.countDown(); }
+                        @Override public void onFrame(int w, int h, int[] pixels) { }
+                        @Override public void onValidatedFrame(FrameMetadata frame, int w, int h,
+                                                               List<FrameRegion> patches, int[] pixels, boolean owned) {
+                            assertEquals(0xffffffff, pixels[0]);
+                            frames.add(frame);
+                        }
+                        @Override public void onError(BusinessException errorValue) { error.set(errorValue); }
+                        @Override public void onDisconnected() { }
+                        @Override public void onDiagnostic(LogLevel level, String message) { }
+                        @Override public void onResizeCapabilityChanged(boolean supported) {
+                            if (supported) capability.countDown();
+                        }
+                        @Override public void onResolutionChanged() { phases.add(owner.get().resolution().phase()); }
+                    }, new TcpDialer(null), experiment -> experiment == TrafficExperiment.REMOTE_RESOLUTION)) {
+                owner.set(client);
+                Future<?> clientFuture = threads.submit(client::runBlocking);
+                try {
+                    assertTrue(connected.await(5, TimeUnit.SECONDS));
+                    assertFalse(client.supportsRemoteResize());
+                    assertFalse(client.requestDesktopResize(1920, 1080));
+                    advertise.countDown();
+                    assertTrue(capability.await(5, TimeUnit.SECONDS));
+                    assertTrue(client.requestDesktopResize(1920, 1080));
+                    awaitResolution(phases, RemoteResolution.Phase.REJECTED);
+                    assertEquals(4, client.getFramebufferWidth());
+                    assertTrue(client.requestDesktopResize(8, 6));
+                    var approved = frames.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(approved);
+                    assertEquals(8, client.getFramebufferWidth());
+                    assertEquals(6, client.getFramebufferHeight());
+                    assertEquals(RemoteResolution.Phase.WAITING_BASELINE, client.resolution().phase());
+                    client.resolutionFrameApplied(approved.frameGeneration() - 1, 8, 6);
+                    assertEquals(RemoteResolution.Phase.WAITING_BASELINE, client.resolution().phase());
+                    client.resolutionFrameApplied(approved.frameGeneration(), 8, 6);
+                    awaitResolution(phases, RemoteResolution.Phase.EFFECTIVE);
+                    assertTrue(client.restoreDesktopResolution());
+                    var restored = frames.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(restored);
+                    assertTrue(restored.frameGeneration() > approved.frameGeneration());
+                    client.resolutionFrameApplied(restored.frameGeneration(), 4, 4);
+                    awaitResolution(phases, RemoteResolution.Phase.EFFECTIVE);
+                    assertEquals(4, client.getFramebufferWidth());
+                    assertFalse(client.restoreDesktopResolution());
+                    assertNull(error.get());
+                } finally {
+                    client.close();
+                    clientFuture.get(5, TimeUnit.SECONDS);
                 }
-            }, new TcpDialer(null), experiment -> experiment == TrafficExperiment.REMOTE_RESOLUTION);
-            Future<?> clientFuture = threads.submit(client::runBlocking);
-            try {
-                assertFalse(client.supportsRemoteResize());
-                assertFalse(client.requestDesktopResize(1920, 1080));
-                assertTrue(capability.await(10, TimeUnit.SECONDS));
-                assertTrue(updateSeen.await(10, TimeUnit.SECONDS));
-                assertTrue(client.supportsRemoteResize());
-                assertTrue(client.requestDesktopResize(1920, 1080));
-                assertTrue(resizeSeen.await(10, TimeUnit.SECONDS));
-            } finally {
-                client.close();
-                clientFuture.get(10, TimeUnit.SECONDS);
             }
-            serverFuture.get(10, TimeUnit.SECONDS);
-            assertNull(error.get());
+            serverFuture.get(5, TimeUnit.SECONDS);
         } finally {
             threads.shutdownNow();
         }
+    }
+
+    private static void readDesktopSizeRequest(DataInputStream in, int width, int height) throws Exception {
+        int type;
+        while ((type = in.readUnsignedByte()) == 3) in.skipNBytes(9);
+        assertEquals(251, type);
+        assertEquals(0, in.readUnsignedByte());
+        assertEquals(width, in.readUnsignedShort());
+        assertEquals(height, in.readUnsignedShort());
+        assertEquals(1, in.readUnsignedByte());
+        assertEquals(0, in.readUnsignedByte());
+        assertEquals(23, in.readInt());
+        assertEquals(0, in.readUnsignedShort());
+        assertEquals(0, in.readUnsignedShort());
+        assertEquals(width, in.readUnsignedShort());
+        assertEquals(height, in.readUnsignedShort());
+        assertEquals(17, in.readInt());
+    }
+
+    private static void writeExtendedLayout(DataOutputStream out, int reason, int width, int height) throws Exception {
+        writeRectangleHeader(out, reason, 0, width, height, -308);
+        out.writeByte(1); out.write(new byte[3]);
+        out.writeInt(23);
+        out.writeShort(0); out.writeShort(0); out.writeShort(width); out.writeShort(height);
+        out.writeInt(17);
+    }
+
+    private static void sendResizedPixels(DataOutputStream out, int width, int height) throws Exception {
+        out.writeInt(2);
+        writeExtendedLayout(out, 1, width, height);
+        writeRectangleHeader(out, 0, 0, width, height, 0);
+        for (int i = 0; i < width * height; i++) out.writeShort(0xffff);
+        out.flush();
+    }
+
+    private static void awaitResolution(BlockingQueue<RemoteResolution.Phase> phases,
+                                        RemoteResolution.Phase expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (phases.poll(100, TimeUnit.MILLISECONDS) == expected) return;
+        }
+        fail("Timed out waiting for " + expected);
     }
 
     @Test public void desktopSizeCausesFullRefreshAndRawPixelsReachListener() throws Exception {

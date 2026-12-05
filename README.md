@@ -75,7 +75,7 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 
 ## 传输质量、编码策略与恢复
 
-「设置 → 传输质量」配置下次连接。会话控制中也能修改模式、帧率上限、编码策略和自动重连。模式、帧率上限和自动重连立即应用并保存；色彩和编码策略会保存到配置，并在下次新建会话生效（不会静默中断当前连接）。
+「设置 → 传输质量」配置下次连接。会话控制中也能修改模式、帧率上限、编码策略和自动重连。模式、帧率和自动重连实时应用并保存。色彩和编码策略保存后在下次新建会话生效。
 
 | 模式 | 初始 FPS | 自动调档范围 | 下次连接默认色深 |
 | --- | ---: | --- | --- |
@@ -84,7 +84,7 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 | 均衡 | 20 | 10–30 | RGB565 / 16 bpp |
 | 弱网 | 10 | 5–15 | RGB565 / 16 bpp |
 
-手动固定帧率支持 5、10、15、20、30、60、90 FPS。升级时保留旧版明确保存的 30、60 或 90 FPS 和色彩偏好。要启用自适应，选择「自动调节帧率」。色彩可跟随模式，也可手选。新设的色彩在下次新建会话时生效，自动重连沿用当前会话色彩。
+固定帧率支持 5、10、15、20、30、60、90 FPS。新安装的两个默认目标均为 30 FPS。升级时，旧版已保存的固定帧率和上限会分别作为呈现与请求的初始设置。保存后可独立调整。色彩可跟随模式，也可手选。自动重连沿用当前会话色彩。
 
 ### 编码策略与实际观测
 
@@ -104,7 +104,7 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 - 若启用 MVS / ARD Thousands / ZRLE 后发生归因于实验编码（`1011/1002/16`）或未知/未声明编码的协议解码错误，客户端会在当前逻辑会话内按编码归因分级/跳级降级（`1011 → ARD Thousands 优先`、`1002 → ZRLE 优先`、`16 → 兼容模式`，每级最多 1 次，共享重连预算），不改写用户已保存的偏好。关闭「自动重连」时不会自动重连，而是记录降级档位供手动点击「立即重连」使用；认证失败、基础编码异常与弱网超时不触发编码降级。
 - 侧栏可展开「编码详情与诊断」，查看无损编码总压缩比（排除 CopyRect 与有损有状态 MVS）、解码 P95、各编码矩形数/字节占比/解码耗时，以及 RFB 应用层累计收发量与平均/峰值带宽（非整机系统流量）。
 
-普通 VNC 使用增量请求，帧率目标控制请求频率。macOS 使用主动推送时，帧率目标控制本地绘制，推送频率由服务端决定。静止画面可以维持 0 FPS。会话控制分别显示接收、应用、绘制 FPS，以及实际传输量、远端尺寸和色深。远端分辨率调整需要服务端声明 `ExtendedDesktopSize`。使用 macOS 内置屏幕共享时，可在 Mac 系统设置调整分辨率。 [Apple 更新协议参考](https://github.com/peetinc/noVNC-ARD/blob/d699293635083c9e0c30c8f9480993865653772a/ard/ard-patch.js#L951)
+「呈现 FPS」限制当前输出的像素提取、Bitmap 应用及新画面呈现。「高级流量控制」中的「标准 RFB 请求 FPS」只控制增量请求频率。macOS 主动推送频率由服务端决定，静止画面可维持 0 FPS。会话侧栏分别显示请求、接收、呈现上限、应用和绘制 FPS，并显示实际流量、远端尺寸和色深。远端分辨率控制需要服务端能力与真实设备验证，当前候选在入口显示不可用及原因。 [呈现设计](docs/v0.16.0-rendering.md) · [分辨率调研](docs/v0.16.0-resolution-research.md)
 
 会话失去网络或画面进展时，客户端将**传输连通性**与**画面链路健康**分开监测：
 - **静止桌面保护**：静止桌面保持 0 FPS 与「正常（静止画面）」状态，仅移动本地鼠标指针、收到非像素控制报文或 MVS 量化/全跳过更新都不会触发刷新或重连。
@@ -128,7 +128,9 @@ v0.15.2 停用待实机验证的 Apple Push 间隔、Request-Paced、区域订�
 gradle --no-daemon :app:qualityGate :app:assembleDebug
 ```
 
-开发包生成在 `app/build/outputs/apk/debug/app-debug.apk`。自动化测试覆盖 309 项单元测试、回环协议测试与 Robolectric 窗口测试：含流量估算与 64-epoch 跨重连累计隔离、软预算双窗确认与防抖上限、多维纯解码压力评估、Apple Push 协议控制/可比负载判定/回滚与界面诚实状态（`WAITING_SEND`/`WAITING_VERIFY`/`ROLLING_BACK`/`INCONCLUSIVE`/`UNSUPPORTED`/`EFFECTIVE`）、单显示器范围控制、自适应流量控制与恢复仲裁、编码能力分层与有界 9 态运行时切换及延迟历史编码连续解码、六元组异步身份围栏、可信完整帧缓冲局部更新基线恢复、画面冻结检测与 L1–L5 分级恢复、6 组组合故障注入场景、确定性 60 分钟长稳压测与五分辨率（`320×180`–`4740×2160`）解码快照基准、ArchUnit 8 项分层规则、解码器（Raw、CopyRect、Zlib、ZRLE、ARD Thousands、ARD MVS 1011 与 `noVNC-ARD@d699293` 逐像素交叉校验）、有界 Fuzz、坐标换算、触摸、日志导出脱敏、认证和 IPv6 优先拨号。
+开发包位于 `app/build/outputs/apk/debug/app-debug.apk`。质量门禁涵盖单元、协议回环、Robolectric 窗口、架构检查、静态分析和核心模块覆盖率。测试 APK 的固定签名流程和实机检查见对应版本验收指南。
+
+- v0.16.0 呈现与分辨率 · [设计与恢复](docs/v0.16.0-rendering.md) · [分辨率调研](docs/v0.16.0-resolution-research.md) · [性能基准](docs/v0.16.0-benchmark.md) · [验收记录](docs/v0.16.0-validation.md) · [实机验收指南](docs/v0.16.0-device-acceptance.md)
 
 - v0.15.1 代码质量与协议稳定性： [缺陷修复报告](docs/v0.15.1-review-fixes.md) · [状态所有权矩阵](docs/v0.15.1-state-ownership.md) · [架构重构报告](docs/v0.15.1-architecture-refactoring.md) · [质量门禁报告](docs/v0.15.1-quality-gates.md) · [回归测试矩阵](docs/v0.15.1-regression-tests.md) · [性能与长稳基准](docs/v0.15.1-benchmark.md) · [综合验证报告](docs/v0.15.1-validation.md) · [实机验收指南](docs/v0.15.1-device-acceptance.md)
 - v0.15.0 自适应流量控制： [架构设计](docs/v0.15.0-traffic-control-design.md) · [Apple Push 协议调研](docs/v0.15.0-apple-push-research.md) · [运行时编码切换设计](docs/v0.15.0-encoding-switch-design.md) · [流量估算口径](docs/v0.15.0-traffic-estimation.md) · [性能基准报告](docs/v0.15.0-benchmark.md) · [自动化验证报告](docs/v0.15.0-validation.md) · [实机验收指南](docs/v0.15.0-device-acceptance.md)

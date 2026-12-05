@@ -69,6 +69,27 @@ public class LocalViewerSettingsTest {
         assertEquals(EncodingMode.AUTO, upgraded.encodingMode);
     }
 
+    @Test public void independentRequestRateMigratesLegacyChoicesAndPreservesExplicitAuto() {
+        saved.edit().putString("qualityMode", "AUTO").putBoolean("manualFpsEnabled", true)
+                .putInt("manualFps", 20).putInt("maxFps", 60).commit();
+        var previous = settings.read();
+        assertEquals(20, previous.quality.requestFixedFps());
+        assertEquals(60, previous.quality.requestMaximumFps());
+
+        var adjusted = previous.quality.withPresentationRate(10, 30).withRequestRate(0, 20);
+        settings.save(previous.withQuality(adjusted));
+        var reopened = new ViewerPreferences(new LocalViewerSettings(RuntimeEnvironment.getApplication()));
+        assertEquals(adjusted, reopened.read().quality);
+        assertEquals(10, reopened.read().quality.initialFps());
+        assertEquals(20, reopened.read().quality.requestPolicy().initialFps());
+        assertEquals(0, reopened.read().quality.requestFixedFps());
+
+        settings.save(previous.withQuality(adjusted.withRequestRate(30, 0)));
+        assertEquals(10, reopened.read().quality.initialFps());
+        assertEquals(30, reopened.read().quality.requestFixedFps());
+        assertEquals(0, reopened.read().quality.requestMaximumFps());
+    }
+
     @Test public void ut35_trafficControlMigrationDefaultsOffAndPreservesExistingSettingsAndLogLevel() {
         Context app = RuntimeEnvironment.getApplication();
         // Simulate v0.14.1 saved preferences + user log level in AppLog prefs

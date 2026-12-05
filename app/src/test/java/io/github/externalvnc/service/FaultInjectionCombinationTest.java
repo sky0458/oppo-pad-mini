@@ -983,6 +983,19 @@ public class FaultInjectionCombinationTest {
         assertEquals(TrafficAction.Kind.NONE, rig.traffic.status(false).lastAction().kind());
     }
 
+    @Test public void measuredRateControlUsesTrafficFencesAndRetainsTheRequestBudgetCap() {
+        var rig = new TrafficRig(TrafficControlPreferences.defaults());
+        rig.traffic.useMeasuredRates();
+        assertEquals(0, rig.traffic.requestBudgetCap());
+        assertFalse(rig.traffic.canAdjustRates(rig.now));
+        rig.start(false);
+        assertEquals(0, rig.traffic.requestBudgetCap());
+        assertTrue(rig.traffic.canAdjustRates(rig.now));
+        rig.traffic.beginSyncAwareControlTransient(rig.now);
+        assertFalse(rig.traffic.canAdjustRates(rig.now));
+        assertTrue(rig.traffic.canAdjustRates(rig.now + 60 * SEC));
+    }
+
     private static final class TrafficRig implements SessionTrafficOrchestrator.Host {
         long now = SEC;
         int target = 5, intervals, paced, rollbacks, displayRequests;

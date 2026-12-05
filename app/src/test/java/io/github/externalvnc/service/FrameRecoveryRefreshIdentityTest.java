@@ -14,6 +14,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRecoveryLevel;
 import io.github.externalvnc.common.FrameHealthState;
+import io.github.externalvnc.common.FrameHealthReason;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RecoveryRefreshEvent;
@@ -452,6 +453,53 @@ public class FrameRecoveryRefreshIdentityTest {
         assertEquals(FrameRecoveryLevel.L1_LOCAL_REDRAW, local.recovery.status().activeLevel());
     }
 
+    @Test public void consecutiveManualWireTimeoutsUseExistingReconnectBudgetAndKeepThePromptVisible() {
+        for (boolean autoReconnect : new boolean[]{false, true}) {
+            for (boolean budgetAvailable : new boolean[]{false, true}) {
+                var fixture = new Fixture();
+                fixture.reconnectAllowed = true;
+                fixture.now += SEC;
+                fixture.progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.CLICK, fixture.now);
+                fixture.manualTimeout(autoReconnect, budgetAvailable);
+                assertEquals(FAILED, fixture.recovery.status().phase());
+                assertEquals(0, fixture.reconnects);
+                fixture.now += TimeUnit.MILLISECONDS.toNanos(59_055);
+                fixture.manualTimeout(autoReconnect, budgetAvailable);
+                if (autoReconnect && budgetAvailable) {
+                    assertEquals(FrameRecoveryLevel.L4_RECONNECT_TRANSPORT, fixture.recovery.status().activeLevel());
+                    assertEquals(1, fixture.reconnects);
+                    continue;
+                }
+                assertEquals(FrameHealthReason.MANUAL_RECONNECT_REQUIRED, fixture.recovery.status().healthReason());
+                fixture.now += SEC;
+                fixture.tick(false);
+                assertEquals(FrameHealthReason.MANUAL_RECONNECT_REQUIRED, fixture.recovery.status().healthReason());
+                assertEquals(0, fixture.reconnects);
+                fixture.apply(2, true);
+                fixture.tick(false);
+                assertNotEquals(FrameHealthReason.MANUAL_RECONNECT_REQUIRED, fixture.recovery.status().healthReason());
+            }
+        }
+    }
+
+    @Test public void manualRefreshNeverReconnectsAnIdleOrRecoveringDesktop() {
+        var fixture = new Fixture();
+        fixture.reconnectAllowed = true;
+        fixture.manualTimeout(true, true);
+        fixture.now += 60 * SEC;
+        fixture.manualTimeout(true, true);
+        assertEquals(FrameHealthReason.REMOTE_REFRESH_TIMED_OUT, fixture.recovery.status().healthReason());
+        assertEquals(0, fixture.reconnects);
+
+        fixture.progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, ++fixture.now);
+        fixture.manualTimeout(true, true);
+        fixture.apply(2, true);
+        fixture.now += 60 * SEC;
+        fixture.manualTimeout(true, true);
+        assertEquals(FrameHealthReason.REMOTE_REFRESH_TIMED_OUT, fixture.recovery.status().healthReason());
+        assertEquals(0, fixture.reconnects);
+    }
+
     private static final class Fixture implements FrameRecoveryActions {
         long now = SEC;
         final FramePipelineProgress progress = new FramePipelineProgress(1, () -> now);
@@ -498,6 +546,18 @@ public class FrameRecoveryRefreshIdentityTest {
         void manual() {
             now += SEC;
             assertTrue(recovery.startManualRefresh(now, progress.snapshot(now)));
+        }
+
+        void manualTimeout(boolean autoReconnect, boolean budgetAvailable) {
+            manual();
+            long sendAt = now;
+            for (Phase phase : List.of(Phase.SENDING, Phase.FLUSHED)) {
+                recovery.onRemoteRefreshEvent(new RecoveryRefreshEvent(refresh, RefreshReason.USER_REFRESH,
+                        phase, sendAt, true), progress.snapshot(now), autoReconnect, budgetAvailable);
+            }
+            now += 10 * SEC;
+            recovery.onRemoteRefreshEvent(new RecoveryRefreshEvent(refresh, RefreshReason.USER_REFRESH,
+                    Phase.TIMED_OUT, sendAt, true), progress.snapshot(now), autoReconnect, budgetAvailable);
         }
 
         void event(OperationIdentity owner, Phase phase, long receipt) {

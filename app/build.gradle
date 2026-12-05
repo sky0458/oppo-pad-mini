@@ -151,6 +151,12 @@ def coreModules = [
         'io.github.externalvnc.service.SessionTrafficOrchestrator',
         'io.github.externalvnc.repo.manager.rfb.FramebufferRequestCoordinator',
         'io.github.externalvnc.service.FrameSnapshotCoordinator',
+        'io.github.externalvnc.service.PresentationScheduler',
+        'io.github.externalvnc.service.ManualRefreshHistory',
+        'io.github.externalvnc.repo.manager.rfb.FramebufferDamage',
+        'io.github.externalvnc.repo.manager.rfb.DamageTiles',
+        'io.github.externalvnc.repo.manager.rfb.ResolutionController',
+        'io.github.externalvnc.domain.AdaptiveFrameRate',
 ]
 def jacocoCoreStateMachineClasses = fileTree(
         dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),

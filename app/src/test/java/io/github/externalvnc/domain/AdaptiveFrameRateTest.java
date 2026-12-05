@@ -84,6 +84,28 @@ public class AdaptiveFrameRateTest {
         evaluate(capped, 20, STABLE, 80);
     }
 
+    @Test public void comparesActualQueueCostAndRejectsMissingOrMismatchedWork() {
+        var waiting = new Window(60, 30, 50, -1, 40, 10, true);
+        assertTrue(new Window(60, 20, 50, -1, 20, 10, true).lowerCost(waiting));
+        assertFalse(new Window(60, 20, 50, -1, -1, 10, true).lowerCost(waiting));
+        assertTrue(new Window(60, 20, 50, 35, 40, 10, false).lowerCost(waiting));
+        assertFalse(new Window(60, 20, 50, 35, 40, 45, false).lowerCost(waiting));
+        assertFalse(new Window(60, 20, 50, 35, 40, 10, false).lowerCost(STABLE));
+        assertFalse(new Window(60, 20, 10, 35, 40, 10, false).comparable(waiting));
+        assertFalse(waiting.comparable(UNKNOWN));
+        assertTrue(new Window(60, 20, 50, 35, 40, 10, false)
+                .lowerCost(new Window(60, 29, 50, 40, 40, 10, true)));
+    }
+
+    @Test public void missingTimingAndEarlyPressureCannotTriggerAPrematureRateChange() {
+        var policy = policy(0);
+        assertEquals(30, evaluate(policy, 30, STRESSED, 1).fps());
+        assertEquals(30, evaluate(policy, 30, STRESSED, 2).fps());
+        assertEquals(30, evaluate(policy, 30, STRESSED, 3).fps());
+        assertEquals(30, evaluate(policy, 30, new Window(60, 20, 50, -1, 4, 10, false), 4).fps());
+        assertEquals(30, evaluate(policy, 30, STRESSED, 9).fps());
+    }
+
     private static AdaptiveFrameRate startReduction() {
         var policy = policy(0);
         assertEquals(30, evaluate(policy, 30, STRESSED, 4).fps());

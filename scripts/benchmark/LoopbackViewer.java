@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /** Real session and transport feeding a JVM pixel surface from the serialized output executor. */
-final class LoopbackViewer implements AutoCloseable {
+final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     private final ExecutorService ui = Executors.newSingleThreadExecutor();
     private final SessionService service;
     private final CountDownLatch readerFinished = new CountDownLatch(1);
@@ -65,6 +65,12 @@ final class LoopbackViewer implements AutoCloseable {
 
     LoopbackViewer(String host, int port, int fps, Executor reader,
                    Runnable onFrame, Consumer<BusinessException> failure) throws Exception {
+        this(host, port, new QualitySettings(QualityMode.AUTO, fps, 0, QualitySettings.Color.RGB565, false),
+                reader, onFrame, failure);
+    }
+
+    LoopbackViewer(String host, int port, QualitySettings quality, Executor reader,
+                   Runnable onFrame, Consumer<BusinessException> failure) throws Exception {
         var profile = new ConnectionProfile("bench", "bench", host, port, "", AuthMode.AUTO,
                 ConnectionMode.DIRECT, 0, 0);
         var profiles = new SavedProfiles(new ProfileStore() {
@@ -83,8 +89,7 @@ final class LoopbackViewer implements AutoCloseable {
         });
         var preferences = new ViewerPreferences(new ViewerSettingsStore() {
             @Override public ViewerSettings read(ViewerSettings defaults) {
-                return defaults.withQuality(new QualitySettings(QualityMode.AUTO, fps, 0,
-                        QualitySettings.Color.RGB565, false));
+                return defaults.withQuality(quality);
             }
             @Override public void save(ViewerSettings settings) { }
         });
@@ -173,21 +178,25 @@ final class LoopbackViewer implements AutoCloseable {
         });
     }
 
-    void move(int x, int y) throws Exception {
+    @Override public void move(int x, int y) throws Exception {
         ui.submit(() -> service.move(x, y)).get(4, TimeUnit.SECONDS);
     }
 
-    boolean key(int symbol, boolean down) throws Exception {
+    @Override public boolean key(int symbol, boolean down) throws Exception {
         return ui.submit(() -> service.key(symbol, down)).get(4, TimeUnit.SECONDS);
     }
 
-    void refreshAndSwitchOutput() throws Exception {
+    @Override public void refreshAndSwitchOutput() throws Exception {
         ui.submit(() -> {
             FramePipelineProgress.OutputType type = ++binding % 2 == 0
                     ? FramePipelineProgress.OutputType.HDMI : FramePipelineProgress.OutputType.PAD;
             service.setOutputState(type, binding, true, false);
             if (!service.refreshAndRebuild()) throw new IllegalStateException("Refresh rejected on active viewer");
         }).get(4, TimeUnit.SECONDS);
+    }
+
+    public static void main(String[] args) throws Exception {
+        RfbLoopbackBenchmark.run(args, LoopbackViewer::new);
     }
 
     @Override public void close() throws Exception {

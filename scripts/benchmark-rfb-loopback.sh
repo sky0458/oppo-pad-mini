@@ -33,25 +33,32 @@ compile() {
     while IFS= read -r extra; do
         parts+=("$extra")
     done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)
-    javac -d "$classes" "$root"/common/*.java "$root"/repo/*.java "$root"/domain/*.java "$root"/service/*.java \
-        "${parts[@]}" "$harness" scripts/benchmark/LoopbackViewer.java scripts/benchmark/ApplePresentationBenchmark.java
+    if [[ ${3:-wire} == wire ]]; then
+        javac -d "$classes" "$root"/common/*.java "$root/repo/RemoteConnection.java" "${parts[@]}" "$harness"
+    else
+        javac -d "$classes" "$root"/common/*.java "$root"/repo/*.java "$root"/domain/*.java "$root"/service/*.java \
+            "${parts[@]}" "$harness" scripts/benchmark/LoopbackViewer.java scripts/benchmark/ApplePresentationBenchmark.java \
+            "${@:4}"
+    fi
 }
 if [[ $baseline == --presentation || $baseline == --presentation-smoke ]]; then
     mode=$baseline
     baseline=${2:-15ac32c}
     trials=${3:-5}
-    mkdir -p "$scratch/baseline"
-    git archive "$baseline" "$sources" | tar -x -C "$scratch/baseline"
-    compile "$scratch/baseline/$sources" "$scratch/old"
-    compile "$sources" "$scratch/new"
+    compile "$sources" "$scratch/new" viewer
     header='version,trial,width,height,cap,offered,ui_pause_ms,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
     printf '%s\n' "$header"
     if [[ $mode == --presentation-smoke ]]; then
         for cap in 5 10 20 30; do
-            printf 'new,1,%s\n' "$(java -Xmx384m -cp "$scratch/new" ApplePresentationBenchmark 320 180 "$cap" 90 0)"
+            result=$(java -Xmx384m -cp "$scratch/new" ApplePresentationBenchmark 320 180 "$cap" 90 0)
+            printf 'new,1,%s\n' "$result"
+            awk -F, -v cap="$cap" '$7 < 2 || $8 > cap + .2 || $14 != "PASS" { exit 1 }' <<< "$result"
         done
         exit
     fi
+    mkdir -p "$scratch/baseline"
+    git archive "$baseline" "$sources" | tar -x -C "$scratch/baseline"
+    compile "$scratch/baseline/$sources" "$scratch/old" viewer
     for ((trial = 1; trial <= trials; trial++)); do
         versions=(old new)
         if (( trial % 2 == 0 )); then versions=(new old); fi
@@ -73,8 +80,27 @@ if [[ $baseline == --soak ]]; then
         printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --soak PROFILE SECONDS CONNECTIONS' >&2
         exit 2
     fi
-    compile "$sources" "$scratch/soak"
-    java -Xmx256m -cp "$scratch/soak" RfbLoopbackBenchmark 30 0 0 "$2" "$3" "$4" viewer
+    compile "$sources" "$scratch/soak" viewer
+    java -Xmx256m -cp "$scratch/soak" LoopbackViewer 30 0 0 "$2" "$3" "$4"
+    exit
+fi
+
+if [[ $baseline == --presentation-sample ]]; then
+    if (( $# != 6 )); then
+        printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --presentation-sample WIDTH HEIGHT CAP UPDATES TRIALS' >&2
+        exit 2
+    fi
+    compile "$sources" "$scratch/sample" viewer
+    printf '%s\n' 'trial,width,height,cap,offered,ui_pause_ms,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
+    for ((trial = 1; trial <= $6; trial++)); do
+        row=$(java -Xmx384m -XX:ActiveProcessorCount=2 -cp "$scratch/sample" ApplePresentationBenchmark "$2" "$3" "$4" "$5" 0)
+        printf '%d,%s\n' "$trial" "$row"
+    done
+    exit
+fi
+if [[ $baseline == --paced-smoke ]]; then
+    compile "$sources" "$scratch/paced" viewer scripts/benchmark/PacedPresentationBenchmark.java
+    java -Xmx256m -cp "$scratch/paced" PacedPresentationBenchmark
     exit
 fi
 

@@ -124,6 +124,34 @@ public class FrameHealthMonitorTest {
         assertEquals(FrameHealthReason.DRAW_LAG, drawStall.reason());
     }
 
+    @Test public void aScheduledPresentationIsHealthyUntilItIsOverdueAndTheReaderHasStopped() {
+        AtomicLong clock = new AtomicLong(SEC);
+        var pipeline = syncedPipeline(clock);
+        var monitor = new FrameHealthMonitor();
+        pipeline.recordTrustedFrameDecoded(1, 2, true, 8 * SEC);
+        pipeline.recordValidPixelDecoded(8 * SEC, true, false);
+        pipeline.recordPendingPixels(1, 512, 8 * SEC);
+        pipeline.recordPresentationDue(9 * SEC);
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED, monitor.evaluate(8 * SEC,
+                baseObs(pipeline.snapshot(8 * SEC))).state());
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED, monitor.evaluate(11 * SEC,
+                baseObs(pipeline.snapshot(11 * SEC))).state());
+        pipeline.recordMessageStarted(11 * SEC);
+        pipeline.recordSocketState(11 * SEC, 0, 11 * SEC, 0);
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED, monitor.evaluate(12 * SEC,
+                baseObs(pipeline.snapshot(12 * SEC))).state());
+        pipeline.recordProtocolMessageCompleted(12 * SEC, true);
+        var overdue = monitor.evaluate(12 * SEC, baseObs(pipeline.snapshot(12 * SEC)));
+        assertEquals(FrameHealthState.PUBLISH_STALLED, overdue.state());
+        assertEquals(FrameHealthReason.PUBLISH_LAG, overdue.reason());
+        pipeline.recordValidatedFramePublished(1, 2, true, 12 * SEC);
+        pipeline.recordFrameEnqueued(1, 2, 1, 12 * SEC, 12 * SEC);
+        pipeline.recordFrameApplied(1, 2, 12 * SEC);
+        pipeline.recordFrameDrawn(1, 2, 12 * SEC);
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED, monitor.evaluate(15 * SEC,
+                baseObs(pipeline.snapshot(15 * SEC))).state());
+    }
+
     @Test public void ut05SinglePendingUndrawnFrameDetectsDrawStallWithoutThreeFrameThreshold() {
         AtomicLong clock = new AtomicLong(1 * SEC);
         FramePipelineProgress p = new FramePipelineProgress(1L, clock::get);

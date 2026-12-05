@@ -60,6 +60,13 @@ jobs:
       - name: Verify required reports and APK provenance
         if: steps.quality.outcome == 'success'
         run: python3 scripts/verify-quality-reports.py verify-build app/build "$GITHUB_SHA" --run "$GITHUB_RUN_ID"
+      - name: Verify real RFB frame presentation in loopback
+        if: steps.quality.outcome == 'success'
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/benchmark-rfb-loopback.sh --presentation-smoke | tee "$RUNNER_TEMP/apple-presentation.csv"
+          bash scripts/benchmark-rfb-loopback.sh --paced-smoke | tee "$RUNNER_TEMP/standard-presentation.log"
       - name: Upload quality and test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -76,6 +83,8 @@ jobs:
             app/build/reports/lint-results-debug.xml
             app/build/reports/quality
             ${{ runner.temp }}/quality-gate.log
+            ${{ runner.temp }}/apple-presentation.csv
+            ${{ runner.temp }}/standard-presentation.log
             app/build/outputs/apk/debug/output-metadata.json
           if-no-files-found: warn
       - name: Upload development APK
