@@ -37,7 +37,10 @@ final class SessionDisplayController {
         this.delays = delays;
     }
 
-    void initialize(boolean enabled) { initialize = enabled; }
+    void initialize(boolean enabled) {
+        initialize = enabled;
+        selectInitial();
+    }
     void newSession() { navigation.newSession(); }
     boolean pending() { return navigation.pending(); }
     DisplaySelection snapshot() { return navigation.snapshot(); }
@@ -65,7 +68,7 @@ final class SessionDisplayController {
             if (!automatic) navigation.queue(target);
             return !automatic;
         }
-        if (!session.canSwitch()) return selectLocal(target);
+        if (!canSwitchOnServer()) return selectLocal(target);
         if (navigation.observed(target, host.generation()) && host.synchronizedOutput()) {
             select(target, null, !automatic);
             return true;
@@ -75,6 +78,10 @@ final class SessionDisplayController {
 
     private boolean admitted(Target target) {
         return host.connected() && navigation.valid(target) && !session.resolution().phase().pending();
+    }
+
+    private boolean canSwitchOnServer() {
+        return navigation.serverSelection() && session.canSwitch();
     }
 
     private boolean selectLocal(Target target) {
@@ -105,7 +112,7 @@ final class SessionDisplayController {
         var selection = snapshot();
         if (selection.pending() != null && !navigation.valid(selection.pending())) failSwitch();
         if (!navigation.valid(selection.selected())) select(Target.ALL, null, false);
-        if (initialPending) selectInitial();
+        selectInitial();
         publish();
     }
 
@@ -119,7 +126,7 @@ final class SessionDisplayController {
             stopDeadline();
             apply();
             if (queued != null && !queued.equals(snapshot().selected())) request(queued, false);
-        } else if (initialPending && !pending()) {
+        } else {
             selectInitial();
         }
         Crop crop = navigation.crop();
@@ -127,12 +134,16 @@ final class SessionDisplayController {
     }
 
     private void selectInitial() {
-        if (!initialize || !host.synchronizedOutput() || !navigation.hasScreens()) return;
+        if (!initialize || !initialPending || !host.connected() || !navigation.hasScreens()) return;
         Target target = navigation.initialTarget();
-        if (target == null) select(new Target(snapshot().screens().get(0).id), null, false);
-        else if (navigation.crop() == null || session.canSwitch()) {
-            boolean provisional = host.serverPush() && !session.canSwitch() && target.displayId() != null;
-            if (request(target, false) && provisional) initialPending = true;
+        if (target != null && canSwitchOnServer()) {
+            // Apple may only supply a complete baseline after the server selects one display.
+            if (!navigation.observed(target, host.generation()) || host.synchronizedOutput()) request(target, false);
+        } else if (host.synchronizedOutput()) {
+            if (target == null) select(new Target(snapshot().screens().get(0).id), null, false);
+            else if (navigation.crop() == null && request(target, false)) {
+                initialPending = host.serverPush() && target.displayId() != null;
+            }
         }
     }
 

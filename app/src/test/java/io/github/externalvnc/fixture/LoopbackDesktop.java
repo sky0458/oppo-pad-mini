@@ -46,6 +46,7 @@ public final class LoopbackDesktop implements AutoCloseable {
     private final String username, password;
     private final boolean appleServer;
     private volatile Layout layout = Layout.NONE;
+    private volatile boolean partialCombinedFrames;
     private volatile PixelCodec pixelCodec = PixelCodec.RAW;
     private volatile int pixelOffset;
     private volatile boolean holdGreeting;
@@ -97,6 +98,7 @@ public final class LoopbackDesktop implements AutoCloseable {
 
     public void advertiseExtendedLayout() { layout = Layout.EXTENDED; }
     public void advertiseAppleLayout() { layout = Layout.APPLE; }
+    public void sendPartialCombinedFrames() { partialCombinedFrames = true; }
     public void usePixelCodec(PixelCodec codec) { pixelCodec = codec; }
     public void changePixels() { pixelOffset = 1; }
 
@@ -241,6 +243,7 @@ public final class LoopbackDesktop implements AutoCloseable {
             out.writeShort(2);
             appleScreen(out, FIRST_DISPLAY, 4, false);
             appleScreen(out, SECOND_DISPLAY, 0, true);
+            if (selectedDisplay == 0 && partialCombinedFrames) width = 4;
         }
         int offset = pixelOffset;
         PixelCodec codec = pixelCodec;

@@ -816,12 +816,12 @@ public final class SessionService {
     }
 
     public void attach(Observer observer, boolean initializeDisplay) {
-        displays.initialize(initializeDisplay);
         session.focus(false);
         newOutputBinding(clock.getAsLong());
         frameSync.resetForAttach();
         output = new FrameDeliveryCoordinator(observer, ui, clock, frameSync);
         waitingForFrame(FrameSyncState.WAITING_SEED, true);
+        displays.initialize(initializeDisplay);
         observer.onState(state);
         observer.onDisplaySelectionChanged(displays.snapshot());
         if (state == State.CONNECTED && attachedTo(observer) && current != null) {
@@ -841,6 +841,7 @@ public final class SessionService {
             session.focus(false);
             waitingForFrame(FrameSyncState.WAITING_SEED, true);
             output = null;
+            displays.initialize(false);
             if (current != null) {
                 current.presentation.suspend();
                 current.metrics.renderQueue(0, 0);

@@ -26,6 +26,7 @@ public final class RemoteDisplayNavigation {
     }
 
     public boolean hasScreens() { return !screens.isEmpty(); }
+    public boolean serverSelection() { return serverSelection; }
     public Crop crop() { return crop; }
 
     public void newSession() {

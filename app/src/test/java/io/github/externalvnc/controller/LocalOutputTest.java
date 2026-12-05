@@ -245,6 +245,32 @@ public class LocalOutputTest {
         }
     }
 
+    @Test public void selectsFirstAppleScreenWhenCombinedDesktopNeverCompletes() throws Exception {
+        VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
+        app.profiles().saveSettings(app.profiles().settings()
+                .withEncodingMode(io.github.externalvnc.common.EncodingMode.ARD_MVS_PREFERRED));
+        try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {
+            server.advertiseAppleLayout();
+            server.sendPartialCombinedFrames();
+            server.usePixelCodec(LoopbackDesktop.PixelCodec.ARD_MVS);
+            Intent intent = connect(server);
+            SessionService sessions = app.sessions();
+            idleUntil(() -> sessions.displaySelection().screens().size() == 2);
+            assertFalse(sessions.pipelineSnapshot().framebufferComplete());
+            assertTrue(server.displaySelections.isEmpty());
+
+            try (ActivityController<ViewerActivity> window = showViewer(intent)) {
+                ViewerActivity activity = window.get();
+                idleUntil(() -> sessions.displaySelection().selectedOnServer() && image(activity).bitmap != null);
+                assertEquals(List.of(LoopbackDesktop.FIRST_DISPLAY), server.displaySelections);
+                assertEquals(4, image(activity).bitmap.getWidth());
+                assertEquals(0xff949494, image(activity).bitmap.getPixel(0, 0));
+                assertTrue(sessions.pipelineSnapshot().framebufferComplete());
+                assertEquals(1, server.authentications.get());
+            }
+        }
+    }
+
     @Test public void swipingToolRailSwitchesSameSizeRemoteScreensWithoutChangingLocalOutput() throws Exception {
         VncApplication app = (VncApplication) RuntimeEnvironment.getApplication();
         try (LoopbackDesktop server = LoopbackDesktop.appleServer()) {

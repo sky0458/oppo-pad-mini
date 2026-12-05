@@ -74,6 +74,45 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertEquals(List.of(1L), server.writes);
     }
 
+    @Test public void appleLayoutStartsSelectionBeforeTheFirstTrustedFrame() {
+        server.apple = true;
+        synced = false;
+        controller.initialize(true);
+        controller.layouts(List.of(ONE, TWO), true);
+        assertEquals(List.of(1L), server.writes);
+        assertEquals(FIRST, displayed.pending());
+        assertEquals(Target.ALL, displayed.selected());
+
+        controller.layouts(List.of(ONE, TWO), true);
+        controller.baselineApplied(generation);
+        assertEquals(List.of(1L), server.writes);
+        assertTrue(controller.pending());
+
+        generation = 2;
+        controller.observe(generation, 1L);
+        synced = true;
+        controller.baselineApplied(generation);
+        assertEquals(FIRST, displayed.selected());
+        assertFalse(controller.pending());
+    }
+
+    @Test public void advertisedActiveFirstScreenWaitsForItsFrameWithoutAnotherRequest() {
+        server.apple = true;
+        synced = false;
+        controller.initialize(true);
+        controller.observe(generation, 1L);
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(server.writes.isEmpty());
+        assertEquals(Target.ALL, displayed.selected());
+        assertFalse(controller.pending());
+
+        synced = true;
+        controller.baselineApplied(generation);
+        assertTrue(server.writes.isEmpty());
+        assertEquals(FIRST, displayed.selected());
+        assertTrue(displayed.selectedOnServer());
+    }
+
     @Test public void newestTargetWaitsForTrustedFrameAndStaleDeadlineIsHarmless() {
         server.apple = true;
         controller.layouts(List.of(ONE, TWO, THREE), true);
@@ -122,6 +161,7 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertNull(viewport);
         assertFalse(controller.crop(new Crop(-1, 0, 10, 10)));
         server.apple = true;
+        controller.layouts(List.of(ONE, TWO), true);
         server.acceptSelection = false;
         assertFalse(controller.request(SECOND, false));
         server.acceptSelection = true;
