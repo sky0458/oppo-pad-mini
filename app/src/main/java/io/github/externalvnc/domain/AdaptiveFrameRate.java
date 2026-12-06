@@ -76,6 +76,10 @@ public final class AdaptiveFrameRate {
             return active() && previous.active() && similar(workPerUpdate, previous.workPerUpdate);
         }
 
+        Window evidenceWithCurrentTrigger(Window baseline) {
+            return baseline.costs.driver == costs.driver ? baseline : this;
+        }
+
         boolean comparableSource(Window previous, boolean local) {
             if (!comparable(previous)) return false;
             if (local || load.requestFps() < 0 || previous.load.requestFps() < 0)
@@ -204,8 +208,7 @@ public final class AdaptiveFrameRate {
 
     private Adjustment protect(int fps, Window sample, long now) {
         if (before != null && fps > from) return revert(now, Effect.PROBE_REVERTED);
-        Window evidence = before == null ? baseline.medianOr(sample) : before;
-        if (evidence.costs().driver() != sample.costs().driver()) evidence = sample;
+        Window evidence = sample.evidenceWithCurrentTrigger(before == null ? baseline.medianOr(sample) : before);
         return change(fps, Math.max(protectiveFloor(), step(fps, -1)), evidence, now, pressureReason, true);
     }
 

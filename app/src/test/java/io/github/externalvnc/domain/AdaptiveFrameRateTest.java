@@ -4,10 +4,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import io.github.externalvnc.common.FramePerformance.Bottleneck;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
+import io.github.externalvnc.domain.AdaptiveFrameRate.Costs;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
+import io.github.externalvnc.domain.AdaptiveFrameRate.InputDemand;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Load;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Window;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
@@ -57,6 +60,48 @@ public class AdaptiveFrameRateTest {
         assertEquals(new Adjustment(30, Reason.PROBE_REVERTED, Effect.UNCHANGED), verify(policy, 20, sameCost, 8));
         assertTrue(policy.limited());
         for (int now = 20; now <= 100; now += 2) assertEquals(30, evaluate(policy, 30, STRESSED, now).fps());
+    }
+
+    @Test public void lockReliefRequiresImprovedWaitOrMissesWithoutAdditionalMisses() {
+        var before = measured(costs(Bottleneck.FRAMEBUFFER_LOCK, 50, 6, 200, 1000), 30, 6000);
+        assertEquals(50, before.costs().metric(Bottleneck.FRAMEBUFFER_LOCK));
+        assertTrue(measured(costs(Bottleneck.UNKNOWN, 20, 6, 200, 1000), 30, 6000).relieves(before, true));
+        assertTrue(measured(costs(Bottleneck.UNKNOWN, 50, 2, 200, 1000), 30, 6000).relieves(before, true));
+        assertFalse(measured(costs(Bottleneck.UNKNOWN, 20, 7, 200, 1000), 30, 6000).relieves(before, true));
+        assertFalse(measured(costs(Bottleneck.UNKNOWN, 50, 6, 100, 1000), 30, 6000).relieves(before, true));
+    }
+
+    @Test public void copyReliefRequiresLowerCopyCostOrAllocationWithStableAmplification() {
+        var before = measured(costs(Bottleneck.COPY_PRESSURE, 50, 0, 200, 1000), 30, 6000);
+        assertTrue(measured(costs(Bottleneck.UNKNOWN, 20, 0, 200, 1000), 30, 6000).relieves(before, true));
+        assertTrue(measured(costs(Bottleneck.UNKNOWN, 50, 0, 100, 1000), 30, 6000).relieves(before, true));
+        assertFalse(measured(costs(Bottleneck.UNKNOWN, 20, 0, 100, 2000), 30, 6000).relieves(before, true));
+        assertFalse(measured(costs(Bottleneck.UNKNOWN, 50, 0, 200, 1000), 30, 6000).relieves(before, true));
+    }
+
+    @Test public void verifiesTheTriggerEvenIfTheDominantStageChangesAndRecordsMissingInputEvidence() {
+        var after = measured(costs(Bottleneck.UNKNOWN, 20, 0, 200, 1000), 20, 4000);
+        for (var trigger : new Bottleneck[]{Bottleneck.DRAW_PRESSURE, Bottleneck.INPUT_PRESSURE, Bottleneck.DECODER_PRESSURE}) {
+            var before = measured(costs(trigger, 50, 0, 200, 1000), 30, 6000);
+            assertTrue(after.relieves(before, trigger == Bottleneck.DRAW_PRESSURE));
+            assertTrue(after.hasSafeguards(before));
+        }
+        assertFalse(after.hasSafeguards(new Window(30, 30, 50, 20, 20, -1, false)));
+        assertFalse(new Window(30, 30, 50, 20, -1, -1, false).hasSafeguards(after));
+        var network = measured(costs(Bottleneck.NETWORK_WAIT, 50, 0, 200, 1000), 30, 6000);
+        var unchanged = costs(Bottleneck.UNKNOWN, 50, 0, 200, 1000);
+        assertTrue(measured(unchanged, 20, 4000).relieves(network, false));
+        assertFalse(measured(unchanged, 20, 6000).relieves(network, false));
+        assertFalse(measured(unchanged, 30, 4000).relieves(network, false));
+    }
+
+    private static Costs costs(Bottleneck trigger, long time, long misses, long bytes, long amplification) {
+        return new Costs(trigger, InputDemand.NONE, time, misses, time, bytes, amplification, time, time, time, time, time);
+    }
+
+    private static Window measured(Costs costs, float requestRate, long receivedBytes) {
+        return new Window(requestRate, requestRate, 50, 20, 10, -1, true,
+                new Load(-1, receivedBytes, requestRate), 5, 2, -1, costs);
     }
 
     @Test public void dissimilarWorkCannotVerifyAnAdjustment() {
