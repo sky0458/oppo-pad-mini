@@ -26,6 +26,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingCapabilities;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.EncodingStatistics;
+import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.MvsStats;
@@ -67,6 +68,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.zip.Deflater;
 import org.junit.Test;
 
@@ -169,6 +171,139 @@ public class MvsProtocolIntegrationTest {
         Arrays.fill(out, (byte) value);
         out[0] = MvsPacketReader.UPDATE_QUANTIZATION;
         return out;
+    }
+
+    @Test public void slowSecondRectangleCannotPublishDuringOutputRebindOrResize() throws Exception {
+        verifySplitUpdate(false, SplitEnd.COMPLETE);
+        verifySplitUpdate(true, SplitEnd.COMPLETE);
+    }
+
+    @Test public void eofInvalidMarkerAndCloseRetireAnIncompleteUpdate() throws Exception {
+        verifySplitUpdate(false, SplitEnd.EOF);
+        verifySplitUpdate(false, SplitEnd.INVALID_MARKER);
+        verifySplitUpdate(false, SplitEnd.CLOSE);
+    }
+
+    private enum SplitEnd { COMPLETE, EOF, INVALID_MARKER, CLOSE }
+
+    private static void verifySplitUpdate(boolean resize, SplitEnd end) throws Exception {
+        var pipeline = new FramePipelineProgress(1, System::nanoTime);
+        var metrics = new SessionMetrics(System::nanoTime);
+        var baselineReady = new CountDownLatch(1);
+        var sendUpdate = new CountDownLatch(1);
+        var finishPayload = new CountDownLatch(1);
+        var failure = new AtomicReference<BusinessException>();
+        var worker = Executors.newFixedThreadPool(2);
+        try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            var peer = worker.submit(() -> splitPeer(server, resize, end, sendUpdate, finishPayload));
+            DesktopEvents listener = new DesktopEvents() {
+                @Override public SessionMetrics metrics() { return metrics; }
+                @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
+                @Override public boolean usesFrameCapture() { return true; }
+                @Override public void onFrameAvailable(long generation, boolean priority) { baselineReady.countDown(); }
+                @Override public void onConnected(String name, int w, int h) { }
+                @Override public void onFrame(int w, int h, int[] pixels) { fail("Expected deferred presentation"); }
+                @Override public void onError(BusinessException error) { failure.set(error); }
+                @Override public void onDisconnected() { }
+                @Override public void onDiagnostic(LogLevel level, String message) { }
+            };
+            try (var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, listener)) {
+                client.setEncodingMode(EncodingMode.ARD_MVS_PREFERRED);
+                var reader = worker.submit(client::runBlocking);
+                try {
+                    assertTrue(baselineReady.await(5, TimeUnit.SECONDS));
+                    var original = client.captureFrame(1, true);
+                    assertNotNull(original);
+                    assertEquals(GRAY, original.pixels()[0]);
+                    long seq = original.metadata().frameSequence();
+                    if (!resize) original.finish(true);
+                    sendUpdate.countDown();
+                    awaitCondition(() -> {
+                        var rectangle = pipeline.snapshot().rectangle();
+                        return rectangle.active() && rectangle.encodingId() == EncodingId.ARD_MVS
+                                && rectangle.payloadTotalBytes() > 0 && rectangle.payloadCompletedNs() == 0;
+                    });
+
+                    long generation = resize ? 2 : 1;
+                    pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, System.nanoTime());
+                    assertNull(client.captureFrame(generation, true));
+                    assertEquals(1, metrics.timings().snapshot(false).pixels().deferredCaptures());
+                    if (end == SplitEnd.CLOSE) client.close();
+                    finishPayload.countDown();
+                    if (end == SplitEnd.COMPLETE) {
+                        awaitCondition(() -> pipeline.snapshot().latestValidFrameSequence() > seq);
+                        if (resize) {
+                            assertNull(client.captureFrame(generation, true)); // Held by the old output.
+                            original.finish(false);
+                        }
+                        var finalFrame = client.captureFrame(generation, true);
+                        assertNotNull(finalFrame);
+                        assertEquals(generation, finalFrame.metadata().frameGeneration());
+                        assertEquals(0xffffffff, finalFrame.pixels()[0]);
+                        assertEquals(resize ? 0xffffffff : GRAY, finalFrame.pixels()[finalFrame.pixels().length - 1]);
+                        original.finish(false); // An old or repeated acknowledgement cannot retire the new lease.
+                        assertNull(client.captureFrame(generation, true));
+                        finalFrame.finish(true);
+                    } else {
+                        reader.get(5, TimeUnit.SECONDS);
+                        assertNull(client.captureFrame(generation, true));
+                        if (end != SplitEnd.CLOSE) assertNotNull(failure.get());
+                    }
+                } finally {
+                    finishPayload.countDown();
+                    client.close();
+                    reader.get(5, TimeUnit.SECONDS);
+                }
+            }
+            peer.get(5, TimeUnit.SECONDS);
+        } finally {
+            sendUpdate.countDown();
+            finishPayload.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    private static Void splitPeer(ServerSocket server, boolean resize, SplitEnd end, CountDownLatch sendUpdate,
+                                  CountDownLatch finishPayload) throws Exception {
+        try (Socket socket = server.accept()) {
+            socket.setSoTimeout(5000);
+            var in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+            var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            handshake(in, out, true, 16, 8);
+            readAppleInitialRequest(in);
+            out.writeByte(0); out.writeByte(0); out.writeShort(1);
+            writeMvsRect(out, 0, 0, 16, 8, full16x8Gray());
+            out.flush();
+            assertTrue(sendUpdate.await(5, TimeUnit.SECONDS));
+
+            out.writeByte(0); out.writeByte(0); out.writeShort(resize ? 3 : 2);
+            if (resize) {
+                out.writeInt(0); out.writeShort(32); out.writeShort(16); out.writeInt(EncodingId.DESKTOP_SIZE);
+            }
+            int w = resize ? 32 : 1, h = resize ? 16 : 1;
+            out.writeInt(0); out.writeShort(w); out.writeShort(h); out.writeInt(EncodingId.RAW);
+            byte[] white = new byte[w * h * 2];
+            Arrays.fill(white, (byte) 0xff);
+            out.write(white);
+            out.writeInt(0); out.writeShort(16); out.writeShort(8); out.writeInt(EncodingId.ARD_MVS);
+            byte[] skip = partial16x8AllSkip();
+            out.writeInt(skip.length);
+            out.writeByte(skip[0]);
+            out.flush();
+            assertTrue(finishPayload.await(5, TimeUnit.SECONDS));
+            if (end == SplitEnd.EOF || end == SplitEnd.CLOSE) return null;
+            if (end == SplitEnd.INVALID_MARKER) skip[skip.length - 2] ^= (byte) 0xff;
+            out.write(skip, 1, skip.length - 1);
+            out.flush();
+            while (in.read() != -1) { }
+        }
+        return null;
+    }
+
+    private static void awaitCondition(BooleanSupplier ready) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        while (!ready.getAsBoolean() && System.nanoTime() < deadline) TimeUnit.MILLISECONDS.sleep(2);
+        assertTrue("Timed out waiting for Reader", ready.getAsBoolean());
     }
 
     private static int[] handshake(DataInputStream in, DataOutputStream out,

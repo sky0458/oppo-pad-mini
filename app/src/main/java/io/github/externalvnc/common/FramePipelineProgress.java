@@ -413,6 +413,8 @@ public final class FramePipelineProgress {
         this.oldestInputQueuedNs = queueDepth > 0 ? oldestQueuedNs : 0L;
     }
 
+    public synchronized long outputGeneration() { return outputGeneration; }
+
     public Snapshot snapshot() {
         return snapshot(clock.getAsLong());
     }

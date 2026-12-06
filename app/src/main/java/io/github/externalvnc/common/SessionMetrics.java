@@ -277,10 +277,15 @@ public final class SessionMetrics {
         }
 
         public void captureLockMissed(long waitNs) {
+            captureLockMissed(waitNs, -1);
+        }
+
+        public void captureLockMissed(long waitNs, long heldNs) {
             synchronized (SessionMetrics.this) {
                 Bucket bucket = current();
                 bucket.pixels.lockMissed();
                 record(bucket.stages[Stage.CAPTURE_LOCK_WAIT.ordinal()], waitNs);
+                record(bucket.stages[Stage.CAPTURE_LOCK_HELD.ordinal()], heldNs);
             }
         }
 
@@ -304,10 +309,23 @@ public final class SessionMetrics {
             synchronized (SessionMetrics.this) { current().pixels.captureDeferred(); }
         }
 
-        public void planPixels(long durationNs) {
+        public void budgetDeferred() {
+            synchronized (SessionMetrics.this) { current().pixels.budgetDeferred(); }
+        }
+
+        public void captureReplanned() {
+            synchronized (SessionMetrics.this) { current().pixels.replanned(); }
+        }
+
+        public void captureRetryWake(long delayNs) {
+            synchronized (SessionMetrics.this) { current().pixels.retryWake(delayNs); }
+        }
+
+        public void planPixels(long durationNs, int candidates, int patches) {
             synchronized (SessionMetrics.this) {
                 Bucket bucket = current();
                 bucket.planWorkNs += durationNs;
+                bucket.pixels.planned(candidates, patches);
                 record(bucket.stages[Stage.PIXEL_PLAN.ordinal()], durationNs);
             }
         }

@@ -86,8 +86,7 @@ final class FrameDeliveryCoordinator {
             if (generation == gen && overloaded && !frames.isEmpty()) metrics.collapsed();
             frames.clear();
             FrameRegion only = fullRegions && regions != null && regions.size() == 1 ? regions.get(0) : null;
-            int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
-                    && only.isPackedArray() ? only.argb : (pixelsOwned ? framebuffer : framebuffer.clone());
+            int[] seed = seedPixels(only, w, h, framebuffer, pixelsOwned);
             frames.add(new SessionService.Frame(epoch, gen, sequence, w, h, seed, null,
                     now, seed.length,
                     meta.decodedAtNs(), meta.publishedAtNs(), true,
@@ -138,10 +137,13 @@ final class FrameDeliveryCoordinator {
         ui.execute(() -> drain(metrics, pipeline, stillActive, acceptsFrame));
     }
 
-    /**
-     * Exact coverage check supporting both single-rect and multi-rect full-screen updates
-     * (e.g., macOS striped or dual-display tiles) so valid multi-rect full frames promote cleanly.
-     */
+    private static int[] seedPixels(FrameRegion region, int width, int height, int[] pixels, boolean owned) {
+        if (region != null && region.x == 0 && region.y == 0 && region.width == width && region.height == height
+                && region.isPackedArray()) return region.argb;
+        return owned ? pixels : pixels.clone();
+    }
+
+    /** Accepts both single-rectangle and tiled full-screen updates as trusted seeds. */
     static boolean isFullScreenRegions(List<FrameRegion> regions, int w, int h) {
         if (regions == null) return true;
         if (w <= 0 || h <= 0 || regions.isEmpty()) return false;

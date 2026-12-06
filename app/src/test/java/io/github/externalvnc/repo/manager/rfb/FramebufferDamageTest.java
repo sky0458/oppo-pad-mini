@@ -1,6 +1,7 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -179,6 +180,63 @@ public class FramebufferDamageTest {
         third.finish(true);
     }
 
+    @Test public void committedWritesThatArriveDuringPlanningJoinTheSameFrame() throws Exception {
+        resize(128, 96);
+        edit(1, 0, 1, 1, 41, 10);
+        var lease = damage.reserve(pixels.generation(), false, false);
+        var plan = damage.plan(lease, null, metrics.timings());
+        assertTrue(damage.prepare(lease, plan, metrics.timings()));
+        assertTrue(damage.mergeCommitted(lease));
+        edit(1, 0, 1, 1, 42, 20);
+        assertTrue(damage.mergeCommitted(lease));
+        assertTrue(damage.prepare(lease, plan, metrics.timings()));
+        edit(65, 65, 1, 1, 81, 30);
+        assertFalse(damage.mergeCommitted(lease));
+        var both = damage.plan(lease, null, metrics.timings());
+        assertTrue(damage.prepare(lease, both, metrics.timings()));
+        var frame = FrameMetadata.trusted(1, pixels.generation(), 8, 31, 31, true, false, true, 0);
+        var batch = damage.copy(pixels, frame, lease, both, metrics.timings(), wakes::incrementAndGet);
+        assertEquals(42, capturedPixel(batch, 1, 0));
+        assertEquals(81, capturedPixel(batch, 65, 65));
+        batch.finish(false);
+        assertEquals(10, damage.pendingSince());
+        capture(false, false).finish(true);
+    }
+
+    @Test public void retiredOrClosedReservationCannotMaterializeAnArray() throws Exception {
+        resize(128, 96);
+        edit(1, 0, 1, 1, 41, 10);
+        var lease = damage.reserve(pixels.generation(), false, false);
+        var plan = damage.plan(lease, null, metrics.timings());
+        resize(96, 128);
+        assertFalse(damage.prepare(lease, plan, metrics.timings()));
+        damage.release(lease, false, metrics.timings(), null);
+        var active = damage.reserve(pixels.generation(), true, false);
+        damage.close();
+        assertFalse(damage.prepare(active, plan, metrics.timings()));
+        damage.release(active, false, metrics.timings(), null);
+    }
+
+    @Test public void allocationReturnsAfterReaderRetiresOldCanonicalStorage() throws Exception {
+        var low = new FramebufferDamage(1024 * 1024);
+        low.reserveGeometry(180_000, metrics.timings());
+        low.reset(1, new FramebufferDamage.Layout(300, 150));
+        low.reserveGeometry(290_000, metrics.timings());
+        low.reset(2, new FramebufferDamage.Layout(290, 250));
+        var lease = low.reserve(2, true, false);
+        var plan = low.plan(lease, Cause.INITIAL_BASELINE, metrics.timings());
+        assertFalse(low.prepare(lease, plan, metrics.timings()));
+        low.release(lease, false, metrics.timings(), null);
+        low.readerFinished(metrics.timings());
+        var second = low.reserve(2, true, false);
+        assertTrue(low.prepare(second, plan, metrics.timings()));
+        low.release(second, true, metrics.timings(), null);
+        var stats = metrics.timings().snapshot(false).pixels();
+        assertEquals(290_000, stats.resources().canonicalBytes());
+        assertEquals(0, stats.resources().reservedBytes());
+        assertEquals(0, stats.resources().retiredBytes());
+    }
+
     @Test public void mergesAdjacentTileEdgesWithoutFillingGaps() throws Exception {
         resize(128, 128);
         edit(23, 3, 20, 7, 13, 10);
@@ -226,7 +284,7 @@ public class FramebufferDamageTest {
     }
 
     private void resize(int w, int h) throws Exception {
-        damage.reset(pixels.resize(w, h), w, h);
+        damage.reset(pixels.resize(w, h), new FramebufferDamage.Layout(w, h));
         pixels.markValid(0, 0, w, h);
     }
 
@@ -243,7 +301,14 @@ public class FramebufferDamageTest {
             var frame = FrameMetadata.trusted(1, pixels.generation(), pixels.nextSequence(),
                     now, now, true, false, true, 0);
             var reason = snapshot ? Cause.RECOVERY_SNAPSHOT : baseline ? Cause.INITIAL_BASELINE : null;
-            return damage.capture(pixels, frame, reason, snapshot, metrics, wakes::incrementAndGet);
+            var lease = damage.reserve(pixels.generation(), baseline || snapshot, snapshot);
+            if (lease == null) return null;
+            var plan = damage.plan(lease, reason, metrics.timings());
+            if (!damage.prepare(lease, plan, metrics.timings())) {
+                damage.release(lease, false, metrics.timings(), null);
+                return null;
+            }
+            return damage.copy(pixels, frame, lease, plan, metrics.timings(), wakes::incrementAndGet);
         } finally {
             pixels.unlock();
         }

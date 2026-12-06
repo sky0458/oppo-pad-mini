@@ -9,10 +9,11 @@ import java.util.List;
 /** Selects bounded, disjoint capture patches from exact writes on the canonical surface. */
 final class PatchPlanner {
     private static final int MAX_PATCHES = 128;
-    // A fixed cost represents each array / Bitmap.setPixels call in equivalent pixels.
+    // Shared storage charges one allocation; each Bitmap call still carries a fixed copy-equivalent cost.
     private static final int PATCH_COST = 64;
 
-    record Plan(Cause cause, int pixels, List<Rect> rectangles) {
+    record Plan(Cause cause, int pixels, List<Rect> rectangles, int candidates) {
+        Plan(Cause cause, int pixels, List<Rect> rectangles) { this(cause, pixels, rectangles, 1); }
         long cost() { return pixels + (long) rectangles.size() * PATCH_COST; }
     }
 
@@ -29,26 +30,33 @@ final class PatchPlanner {
     }
 
     Plan plan(DamageTiles writes, int actual) {
-        if (actual * 4L >= framePixels * 3L) return full(Cause.DAMAGE_COVERAGE_THRESHOLD, actual);
+        if (actual * 4L >= framePixels * 3L) return full(Cause.DAMAGE_COVERAGE_THRESHOLD, actual, 1);
         Plan exact = exact(writes, actual);
         if (exact != null && exact.rectangles().size() == 1) return exact;
-        // Every approximation pays for at least one patch and covers every written pixel.
         accumulateGrids(writes);
-        Plan best = cheaper(exact, grid.plan(Cause.MERGED_PATCHES));
-        best = cheaper(best, vertical.plan(Cause.BANDS));
-        best = cheaper(best, horizontal.plan(Cause.BANDS));
-        if (best.cost() >= framePixels + PATCH_COST) {
-            Cause cause = exact == null ? Cause.PATCH_COUNT_OVERFLOW : Cause.DAMAGE_BOUNDING_EXPANSION;
-            return full(cause, best.pixels());
+        return select(exact, bestGrid());
+    }
+
+    private Grid bestGrid() {
+        Grid best = vertical.cost() < grid.cost() ? vertical : grid;
+        return horizontal.cost() < best.cost() ? horizontal : best;
+    }
+
+    private Plan select(Plan exact, Grid best) {
+        long bestCost = best.cost();
+        if (exact != null && exact.cost() <= bestCost) {
+            if (exact.cost() >= framePixels + PATCH_COST) return full(Cause.DAMAGE_BOUNDING_EXPANSION, exact.pixels(), 4);
+            return new Plan(exact.cause(), exact.pixels(), exact.rectangles(), 4);
         }
-        return best;
+        int candidates = exact == null ? 3 : 4;
+        if (bestCost >= framePixels + PATCH_COST) {
+            Cause cause = exact == null ? Cause.PATCH_COUNT_OVERFLOW : Cause.DAMAGE_BOUNDING_EXPANSION;
+            return full(cause, best.pixels(), candidates);
+        }
+        return best.plan(best == grid ? Cause.MERGED_PATCHES : Cause.BANDS, candidates);
     }
 
-    private static Plan full(Cause cause, int pixels) { return new Plan(cause, pixels, List.of()); }
-
-    private static Plan cheaper(Plan first, Plan second) {
-        return first == null || second.cost() < first.cost() ? second : first;
-    }
+    private static Plan full(Cause cause, int pixels, int candidates) { return new Plan(cause, pixels, List.of(), candidates); }
 
     private Plan exact(DamageTiles writes, int actual) {
         var patches = new ArrayList<Rect>();
@@ -61,19 +69,19 @@ final class PatchPlanner {
                 int lines = heightOfRun(writes, start, end, y);
                 patches.add(new Rect(x, y, end - start, lines));
             }
-            start = writes.next(end);
+            start = nextRun(writes, end, rowStart + width, writes.bandEnd(y));
         }
         return new Plan(Cause.EXACT_PATCHES, actual, patches);
     }
 
     private int heightOfRun(DamageTiles writes, int start, int end, int y) {
-        int lines = 1;
-        for (int row = y + 1; row < height; row++) {
+        int row = writes.bandEnd(y);
+        while (row < height) {
             int offset = (row - y) * width;
             if (!writes.matchesRun(start + offset, end + offset, row * width, (row + 1) * width)) break;
-            lines++;
+            row = writes.bandEnd(row);
         }
-        return lines;
+        return row - y;
     }
 
     private void accumulateGrids(DamageTiles writes) {
@@ -84,11 +92,17 @@ final class PatchPlanner {
             int y = start / width;
             int rowStart = y * width;
             int end = writes.endOfRun(start, rowStart + width);
-            vertical.include(start - rowStart, y, end - rowStart);
-            horizontal.include(start - rowStart, y, end - rowStart);
-            grid.include(start - rowStart, y, end - rowStart);
-            start = writes.next(end);
+            int bottom = writes.bandEnd(y);
+            vertical.include(start - rowStart, y, end - rowStart, bottom);
+            horizontal.include(start - rowStart, y, end - rowStart, bottom);
+            grid.include(start - rowStart, y, end - rowStart, bottom);
+            start = nextRun(writes, end, rowStart + width, bottom);
         }
+    }
+
+    private int nextRun(DamageTiles writes, int end, int rowEnd, int bottom) {
+        int next = writes.next(end);
+        return next >= rowEnd && next < bottom * width ? writes.next(bottom * width) : next;
     }
 
     /** Each cell bounds its own writes, so even approximate rectangles never overlap. */
@@ -110,17 +124,21 @@ final class PatchPlanner {
 
         void clear() { Arrays.fill(edges, 0); }
 
-        void include(int start, int y, int end) {
-            int cellRow = (y / stepY) * stride;
-            for (int x = start; x < end; ) {
-                int column = x / stepX;
-                int right = Math.min(end, (column + 1) * stepX);
-                includeCell(4 * (cellRow + column), x, y, right);
-                x = right;
+        void include(int start, int top, int end, int bottom) {
+            for (int y = top; y < bottom; ) {
+                int band = y / stepY;
+                int last = Math.min(bottom, (band + 1) * stepY);
+                for (int x = start; x < end; ) {
+                    int column = x / stepX;
+                    int right = Math.min(end, (column + 1) * stepX);
+                    includeCell(4 * (band * stride + column), x, y, right, last);
+                    x = right;
+                }
+                y = last;
             }
         }
 
-        private void includeCell(int index, int left, int y, int right) {
+        private void includeCell(int index, int left, int y, int right, int bottom) {
             if (edges[index + 3] == 0) {
                 edges[index] = left;
                 edges[index + 1] = y;
@@ -129,10 +147,28 @@ final class PatchPlanner {
                 edges[index] = Math.min(left, edges[index]);
                 edges[index + 2] = Math.max(right, edges[index + 2]);
             }
-            edges[index + 3] = y + 1;
+            edges[index + 3] = bottom;
         }
 
-        Plan plan(Cause cause) {
+        long cost() {
+            long cost = 0;
+            for (int i = 0; i < edges.length; i += 4) {
+                if (edges[i + 3] != 0) cost += area(i) + PATCH_COST;
+            }
+            return cost;
+        }
+
+        int pixels() {
+            int area = 0;
+            for (int i = 0; i < edges.length; i += 4) {
+                if (edges[i + 3] != 0) area += area(i);
+            }
+            return area;
+        }
+
+        private int area(int i) { return (edges[i + 2] - edges[i]) * (edges[i + 3] - edges[i + 1]); }
+
+        Plan plan(Cause cause, int candidates) {
             var rectangles = new ArrayList<Rect>();
             int pixels = 0;
             for (int i = 0; i < edges.length; i += 4) {
@@ -141,7 +177,7 @@ final class PatchPlanner {
                 rectangles.add(rectangle);
                 pixels += rectangle.pixels();
             }
-            return new Plan(cause, pixels, rectangles);
+            return new Plan(cause, pixels, rectangles, candidates);
         }
     }
 }

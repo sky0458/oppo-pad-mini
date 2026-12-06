@@ -197,9 +197,8 @@ public class FramebufferPresentationTest {
         }
 
         void resize(int w, int h) throws Exception {
-            long gen = framebuffer.resize(w, h);
+            long gen = presentation.install(presentation.prepareResize(w, h));
             pipeline.recordGenerationChanged(gen, clock.incrementAndGet());
-            presentation.reset(gen, w, h);
         }
 
         boolean commitPixel(long sequence, int color) {

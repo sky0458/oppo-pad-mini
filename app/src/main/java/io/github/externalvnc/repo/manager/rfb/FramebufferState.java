@@ -20,6 +20,8 @@ public final class FramebufferState {
     /** Isolated copy owned by frame delivery. Recipients can adopt it for read-only rendering. */
     public record FullSnapshot(long generation, long sequence, int width, int height, int[] pixels) { }
 
+    record Surface(int width, int height, int[] storage, FrameCoverage validity) { }
+
     private final ReentrantLock lock = new ReentrantLock(true);
     private final BooleanSupplier uncommittedPixels;
     private volatile int width;
@@ -58,15 +60,26 @@ public final class FramebufferState {
 
     /** Replaces the framebuffer buffer and advances generation. */
     public long resize(int nextWidth, int nextHeight) throws DecodeException {
-        int count = checkedPixels(nextWidth, nextHeight);
-        int[] storage = new int[count];
-        FrameCoverage validity = new FrameCoverage(nextWidth, nextHeight);
-        pixels = storage;
-        coverage = validity;
-        width = nextWidth;
-        height = nextHeight;
+        return install(allocate(nextWidth, nextHeight, checkedPixels(nextWidth, nextHeight)));
+    }
+
+    static Surface allocate(int width, int height, int count) {
+        return new Surface(width, height, new int[count], new FrameCoverage(width, height));
+    }
+
+    long install(Surface surface) {
+        pixels = surface.storage();
+        coverage = surface.validity();
+        width = surface.width();
+        height = surface.height();
         tainted = false;
         return ++generation;
+    }
+
+    void releaseStorage() {
+        pixels = null;
+        coverage = null;
+        tainted = true;
     }
 
     static int checkedPixels(int nextWidth, int nextHeight) throws DecodeException {

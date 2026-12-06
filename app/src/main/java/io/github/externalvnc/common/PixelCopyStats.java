@@ -10,10 +10,13 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
                              long arrayAllocations, long allocatedBytes, long fullAllocations, long fullReuses,
                              long peakIdleBytes, long peakLeasedBytes, long deferredCaptures,
                              long arrayReuses, long validBufferPixels, long bufferCapacityPixels,
-                             Resources resources, long peakReservedBytes, long peakRetiredBytes) {
+                             Resources resources, long peakReservedBytes, long peakRetiredBytes,
+                             long candidatePlans, long plannedPatches, long budgetDeferrals, long replans,
+                             long retryWakes, long longestDeferredNs) {
     public enum Cause {
         INITIAL_BASELINE(true, true), RECOVERY_SNAPSHOT(true, true), OUTPUT_REBIND(true, true),
         DAMAGE_COVERAGE_THRESHOLD(true, false), PATCH_COUNT_OVERFLOW(true, false), DAMAGE_BOUNDING_EXPANSION(true, false),
+        CONCURRENT_DAMAGE_FALLBACK(true, false),
         EXACT_PATCHES(false, false), MERGED_PATCHES(false, false), BANDS(false, false);
 
         private final boolean full, baseline;
@@ -45,6 +48,8 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
         private long arrays, allocated, fullAllocations, fullReuses;
         private long peakIdle, peakLeased, deferredCaptures;
         private long reuses, valid, capacity, peakReserved, peakRetired, resourcesAt = -1;
+        private long candidates, patches, budgetDeferrals, replans;
+        private long retryWakes, longestDeferredNs;
         private Resources latest = Resources.UNKNOWN;
 
         void reset() {
@@ -55,6 +60,8 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
             arrays = allocated = fullAllocations = fullReuses = 0;
             peakIdle = peakLeased = deferredCaptures = 0;
             reuses = valid = capacity = peakReserved = peakRetired = 0;
+            candidates = patches = budgetDeferrals = replans = 0;
+            retryWakes = longestDeferredNs = 0;
             resourcesAt = -1;
             latest = Resources.UNKNOWN;
         }
@@ -82,6 +89,12 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
             reuses += other.reuses;
             valid += other.valid;
             capacity += other.capacity;
+            candidates += other.candidates;
+            patches += other.patches;
+            budgetDeferrals += other.budgetDeferrals;
+            replans += other.replans;
+            retryWakes += other.retryWakes;
+            longestDeferredNs = Math.max(longestDeferredNs, other.longestDeferredNs);
             peakReserved = Math.max(peakReserved, other.peakReserved);
             peakRetired = Math.max(peakRetired, other.peakRetired);
             if (other.resourcesAt > resourcesAt) {
@@ -112,6 +125,20 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
         void lockMissed() { lockMisses++; }
 
         void captureDeferred() { deferredCaptures++; }
+
+        void budgetDeferred() { budgetDeferrals++; }
+
+        void replanned() { replans++; }
+
+        void retryWake(long deferredNs) {
+            retryWakes++;
+            longestDeferredNs = Math.max(longestDeferredNs, deferredNs);
+        }
+
+        void planned(int candidates, int patches) {
+            this.candidates += candidates;
+            this.patches += patches;
+        }
 
         void poolIdle(int bytes) { peakIdle = Math.max(peakIdle, bytes); }
 
@@ -145,7 +172,8 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
             }
             return new PixelCopyStats(result, written, planned, copied, pairedCopied, decodedTiles, writtenTiles,
                     lockMisses, arrays, allocated, fullAllocations, fullReuses, peakIdle, peakLeased, deferredCaptures,
-                    reuses, valid, capacity, latest, peakReserved, peakRetired);
+                    reuses, valid, capacity, latest, peakReserved, peakRetired, candidates, patches, budgetDeferrals, replans,
+                    retryWakes, longestDeferredNs);
         }
     }
 }

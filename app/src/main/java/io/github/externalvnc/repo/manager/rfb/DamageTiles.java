@@ -6,6 +6,7 @@ import java.util.BitSet;
 final class DamageTiles {
     private final int width;
     private final BitSet written;
+    private final BitSet rowBoundaries;
     private int count;
 
     record Rect(int x, int y, int width, int height) {
@@ -15,11 +16,14 @@ final class DamageTiles {
     DamageTiles(int width, int height) {
         this.width = width;
         written = new BitSet(width * height);
+        rowBoundaries = new BitSet(height + 1);
     }
 
     void mark(int x, int y, int w, int h) {
         if (w <= 0 || h <= 0) return;
         count = -1;
+        rowBoundaries.set(y);
+        rowBoundaries.set(y + h);
         if (w == width) {
             written.set(y * width, (y + h) * width);
             return;
@@ -37,10 +41,14 @@ final class DamageTiles {
 
     void merge(DamageTiles other) {
         written.or(other.written);
+        rowBoundaries.or(other.rowBoundaries);
         count = -1;
     }
 
     int next(int start) { return written.nextSetBit(start); }
+
+    /** All marked rectangles have constant horizontal coverage up to the next row boundary. */
+    int bandEnd(int y) { return rowBoundaries.nextSetBit(y + 1); }
 
     int endOfRun(int start, int rowEnd) { return Math.min(rowEnd, written.nextClearBit(start)); }
 
@@ -53,6 +61,7 @@ final class DamageTiles {
 
     void clear() {
         written.clear();
+        rowBoundaries.clear();
         count = 0;
     }
 }

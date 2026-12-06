@@ -36,7 +36,6 @@ import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
 import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Work;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeEffect;
-import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingRegistry;
@@ -193,7 +192,7 @@ public final class RfbClient implements RemoteConnection {
                 () -> output, this::displayAllowed, task -> enqueueOutbound(task, false), timers,
                 error -> finish(error, TransportCloseReason.WATCHDOG), requests);
         presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
-                () -> ready.get() && !closing);
+                () -> ready.get() && !closing, task -> timers.schedule(task, 48, TimeUnit.MILLISECONDS));
         progress = new SocketProgress(metrics, System::nanoTime);
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
@@ -310,6 +309,7 @@ public final class RfbClient implements RemoteConnection {
         } finally {
             close();
             encodings.close();
+            presentation.readerStopped();
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
             listener.onDisconnected();
@@ -875,21 +875,19 @@ public final class RfbClient implements RemoteConnection {
             return presentation.capture(generation, baseline);
         } catch (BusinessException error) {
             finish(error);
-            return null;
+        } catch (OutOfMemoryError exhausted) {
+            finish(new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted));
         }
+        return null;
     }
 
     @Override public void trimFrameBuffers() { presentation.trimBuffers(); }
 
     private void resize(int w, int h) throws IOException {
+        var layout = readerPixels.prepareResize(() -> presentation.prepareResize(w, h));
         framebuffer.lock();
         try {
-            long nextGeneration;
-            try {
-                nextGeneration = presentation.resize(w, h);
-            } catch (DecodeException error) {
-                throw protocolError(error.getMessage(), error);
-            }
+            long nextGeneration = presentation.install(layout);
             long now = System.nanoTime();
             synchronized (this) {
                 width = w;
@@ -1146,10 +1144,6 @@ public final class RfbClient implements RemoteConnection {
 
     private static BusinessException protocolError(String message) {
         return AppleDisplayProtocol.protocolError(message, null);
-    }
-
-    private static BusinessException protocolError(String message, Throwable cause) {
-        return AppleDisplayProtocol.protocolError(message, cause);
     }
 
     private static void skip(DataInputStream in, int count) throws IOException {

@@ -12,7 +12,7 @@ final class ReaderFramebufferAccess implements ArdMvsDecoder.ReadGate {
     private final FramePipelineProgress pipeline;
     private long waitNs, lockedAt;
     // Observed only through the framebuffer while its pixel lock is held.
-    private boolean uncommitted;
+    private boolean uncommitted, readingUpdate;
 
     ReaderFramebufferAccess(SessionMetrics metrics, FramePipelineProgress pipeline) {
         framebuffer = new FramebufferState(() -> uncommitted);
@@ -24,6 +24,7 @@ final class ReaderFramebufferAccess implements ArdMvsDecoder.ReadGate {
 
     void begin() {
         acquire();
+        readingUpdate = true;
     }
 
     void rectangle(int index) {
@@ -37,7 +38,12 @@ final class ReaderFramebufferAccess implements ArdMvsDecoder.ReadGate {
             pipeline.recordFramebufferTainted();
         }
         uncommitted = false;
+        readingUpdate = false;
         release();
+    }
+
+    <T> T prepareResize(ArdMvsDecoder.PayloadRead<T> allocation) throws IOException {
+        return readingUpdate ? read(allocation) : allocation.read();
     }
 
     @Override public <T> T read(ArdMvsDecoder.PayloadRead<T> packet) throws IOException {

@@ -54,7 +54,11 @@ final class PixelBufferPool {
         clearIdle();
     }
 
-    synchronized void readerFinished() { retiredCanonical = 0; }
+    synchronized boolean readerFinished() {
+        long retired = retiredCanonical;
+        retiredCanonical = 0;
+        return retired != 0;
+    }
 
     synchronized Ticket reserve(int pixels, boolean complete) {
         if (active != null) return null;
