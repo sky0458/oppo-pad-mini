@@ -2,6 +2,8 @@ package io.github.externalvnc.service;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.fail;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.AdaptiveRateDecision.Result;
@@ -237,6 +239,31 @@ public class SessionFrameRatesTest {
         assertTrue(h.rates.controlLimited());
         assertEquals(TrafficControlStatus.State.CONTROL_LIMIT_REACHED, TrafficActionCoordinator.displayedStatus(
                 TrafficControlStatus.initial(), null, h.rates).state());
+        var changes = new ArrayList<String>();
+        h.rates.reportRestrictions((axis, limit) -> changes.add(axis + " " + limit.result()));
+        assertEquals(List.of("PRESENTATION REGRESSED"), changes);
+        h.rates.reportRestrictions((axis, limit) -> fail("An unchanged restriction must not emit another log"));
+        h.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, h.now.get());
+        h.liveWindow(2, 0, 3, 0);
+        h.rates.reportRestrictions((axis, limit) -> {
+            assertNull(limit);
+            changes.add(axis + " CLEARED");
+        });
+        assertFalse(h.rates.controlLimited());
+        assertEquals(List.of("PRESENTATION REGRESSED", "PRESENTATION CLEARED"), changes);
+    }
+
+    @Test public void requestFailureKeepsItsOwnRestrictionWithoutRestrictingThePresentationRate() {
+        var h = new Harness(30, QualitySettings.DEFAULT.withPresentationRate(30, 0));
+        for (int i = 0; i < 4; i++) h.liveWindow(125, 0, 3, 0);
+        assertEquals(20, h.requestFps);
+        h.freshnessMs = 130;
+        for (int i = 0; i < 6; i++) h.liveWindow(125, 0, 3, 0);
+        assertEquals(30, h.requestFps);
+        assertEquals(30, h.presentationFps);
+        var restrictions = new ArrayList<String>();
+        h.rates.reportRestrictions((axis, limit) -> restrictions.add(axis + " " + limit.result()));
+        assertEquals(List.of("REQUEST REGRESSED"), restrictions);
     }
 
     private static SessionFrameRates.Observation observation(SessionMetrics.ControlWindow window,
