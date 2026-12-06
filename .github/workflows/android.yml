@@ -1,7 +1,7 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2]
   pull_request:
   workflow_dispatch:
 jobs:
