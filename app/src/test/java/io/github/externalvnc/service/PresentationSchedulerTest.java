@@ -121,6 +121,23 @@ public class PresentationSchedulerTest {
         assertTrue(h.target.lastAccepted);
     }
 
+    @Test public void repeatedGenerationChangesReuseOnePhysicalUiWake() {
+        Harness h = new Harness();
+        for (int frame = 1; frame <= 12; frame++) {
+            h.offer(frame, false);
+            h.runTimer();
+            h.worker.removeFirst().run();
+            assertEquals(1, h.ui.size());
+            if (frame < 12) h.scheduler.reset();
+        }
+        assertEquals(11, h.target.released);
+        assertEquals(0, h.target.frames.size());
+        h.ui.removeFirst().run();
+        assertEquals(List.of(12), h.target.frames);
+        assertEquals(12, h.target.released);
+        assertTrue(h.timers.isEmpty());
+    }
+
     @Test public void priorityAndCapChangesCancelWakeRevisionsAndClosingReleasesQueuedLease() {
         Harness h = new Harness();
         h.scheduler.limit(5);

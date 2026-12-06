@@ -227,6 +227,7 @@ def coreModules = [
         'io.github.externalvnc.repo.manager.rfb.FramebufferRequestCoordinator',
         'io.github.externalvnc.service.FrameSnapshotCoordinator',
         'io.github.externalvnc.service.PresentationScheduler',
+        'io.github.externalvnc.service.SessionPresentation',
         'io.github.externalvnc.service.ManualRefreshHistory',
         'io.github.externalvnc.repo.manager.rfb.FramebufferDamage',
         'io.github.externalvnc.repo.manager.rfb.DamageTiles',

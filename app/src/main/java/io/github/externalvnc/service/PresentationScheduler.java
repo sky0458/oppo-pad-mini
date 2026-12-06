@@ -37,7 +37,7 @@ final class PresentationScheduler<T> {
 
     private record Slot(long available, long captureDue, long deadline, long interval, long previousApply, boolean priority) { }
 
-    /** All ownership transitions run under the scheduler monitor. UI callbacks retain only this token. */
+    /** The scheduler monitor owns the flight and any batch awaiting the output. */
     private static final class Flight<T> {
         final Slot slot;
         long capturedFrom = UNSET, capturedAt = UNSET, enqueued = UNSET;
@@ -58,7 +58,7 @@ final class PresentationScheduler<T> {
     private final Timer timer;
     private final Executor worker, ui;
     private final Target<T> target;
-    private boolean pending, priority, suspended, closed;
+    private boolean pending, priority, suspended, closed, uiWakeQueued;
     private int limit = 30;
     private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
     private long lastApplied = UNSET, lastPriority = UNSET;
@@ -214,19 +214,47 @@ final class PresentationScheduler<T> {
     }
 
     private void enqueue(Flight<T> flight) {
+        boolean post;
         try {
-            synchronized (this) {
-                if (active != flight || flight.retired) return;
-                cancelWake = null;
-                flight.enqueued = clock.getAsLong();
-                target.queued(flight.batch);
-            }
-            ui.execute(() -> apply(flight));
+            post = markQueued(flight);
         } catch (RuntimeException error) {
-            target.failed(error);
-            T batch = takeBatch(flight);
-            if (batch != null) finish(flight, batch, false);
+            rejectDelivery(flight, error);
+            return;
         }
+        if (!post) return;
+        try {
+            ui.execute(this::applyQueued);
+        } catch (RuntimeException error) {
+            rejectDelivery(consumeUiWake(), error);
+        }
+    }
+
+    private synchronized boolean markQueued(Flight<T> flight) {
+        if (active != flight || flight.retired) return false;
+        cancelWake = null;
+        flight.enqueued = clock.getAsLong();
+        target.queued(flight.batch);
+        if (uiWakeQueued) return false;
+        uiWakeQueued = true;
+        return true;
+    }
+
+    // A cancelled delivery leaves at most one runnable on a blocked UI queue.
+    private synchronized Flight<T> consumeUiWake() {
+        uiWakeQueued = false;
+        return active != null && active.enqueued != UNSET ? active : null;
+    }
+
+    private void applyQueued() {
+        var flight = consumeUiWake();
+        if (flight != null) apply(flight);
+    }
+
+    private void rejectDelivery(Flight<T> flight, RuntimeException error) {
+        target.failed(error);
+        if (flight == null) return;
+        T batch = takeBatch(flight);
+        if (batch != null) finish(flight, batch, false);
     }
 
     private synchronized T takeBatch(Flight<T> flight) {
