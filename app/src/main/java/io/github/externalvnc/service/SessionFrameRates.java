@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FramePerformance.Bottleneck;
 import io.github.externalvnc.common.AdaptiveRateDecision;
 import io.github.externalvnc.common.AdaptiveRateDecision.Axis;
 import io.github.externalvnc.common.AdaptiveRateDecision.Result;
@@ -13,7 +14,9 @@ import io.github.externalvnc.common.TrafficAction;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.domain.AdaptiveFrameRate;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
+import io.github.externalvnc.domain.AdaptiveFrameRate.Costs;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
+import io.github.externalvnc.domain.AdaptiveFrameRate.InputDemand;
 import io.github.externalvnc.domain.AdaptivePressurePolicy;
 import io.github.externalvnc.domain.AdaptivePressurePolicy.Assessment;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
@@ -90,7 +93,7 @@ final class SessionFrameRates {
     boolean applyBudget(long logicalId, SessionMetrics.ControlWindow window, FramePipelineProgress.Snapshot pipeline,
                         long now, TrafficAction action, Limits limits, AdjustmentConsumer changes) {
         if (limits == null || limits.request() <= 0 || verifying() || !settled(window, pipeline)) return false;
-        var next = request.limitForBudget(limits.request(), action.toFps(), requestObservation(window, true), now);
+        var next = request.limitForBudget(limits.request(), action.toFps(), requestObservation(window, Bottleneck.NETWORK_WAIT), now);
         return apply(logicalId, pipeline, Axis.REQUEST, limits.request(), next, action.token(), changes);
     }
 
@@ -120,25 +123,37 @@ final class SessionFrameRates {
                   boolean enabled, Limits limits, AdjustmentConsumer changes) {
         lastWindow = window.number();
         if (!enabled) return;
-        var local = localObservation(window, pipeline, pressure.local());
+        var local = localObservation(window, pipeline, driver(pressure, true));
         boolean allowProbe = pressure.level() == TrafficPressure.Level.NORMAL;
         if (limits.request() > 0 && request.verifying()) {
             if (pressure.local() && local.severe() && presentation.canProtect(limits.presentation())) {
                 request.cancelObservation();
                 cancelDecision();
             } else {
-                evaluateRequest(logicalId, pipeline, now, limits, changes, window, pressure.request(), allowProbe);
+                evaluateRequest(logicalId, pipeline, now, limits, changes, window, driver(pressure, false), allowProbe);
             }
             return;
         }
         var adjustment = presentation.evaluate(limits.presentation(), limits.outputCap(), local, now, allowProbe);
         boolean adjusted = apply(logicalId, pipeline, Axis.PRESENTATION, limits.presentation(), adjustment, 0, changes);
         if (limits.request() > 0 && !adjusted && !presentation.verifying())
-            evaluateRequest(logicalId, pipeline, now, limits, changes, window, pressure.request(), allowProbe);
+            evaluateRequest(logicalId, pipeline, now, limits, changes, window, driver(pressure, false), allowProbe);
+    }
+
+    private static Bottleneck driver(Assessment pressure, boolean local) {
+        for (Bottleneck bottleneck : pressure.evidence()) {
+            boolean presentationCost = switch (bottleneck) {
+                case FRAMEBUFFER_LOCK, COPY_PRESSURE, UI_APPLY_PRESSURE, DRAW_PRESSURE -> true;
+                default -> false;
+            };
+            if (local && presentationCost) return bottleneck;
+            if (!local && pressure.request() && !presentationCost) return bottleneck;
+        }
+        return Bottleneck.UNKNOWN;
     }
 
     private static AdaptiveFrameRate.Window localObservation(SessionMetrics.ControlWindow window,
-                                                              FramePipelineProgress.Snapshot pipeline, boolean pressured) {
+                                                              FramePipelineProgress.Snapshot pipeline, Bottleneck driver) {
         var sample = window.rates();
         var performance = window.stages();
         long drawing = Math.max(Math.max(sample.applyP95Ms(), performance.drawP95Ms()),
@@ -146,27 +161,45 @@ final class SessionFrameRates {
         long pending = AdaptivePressurePolicy.presentationOverdueMs(pipeline);
         return new AdaptiveFrameRate.Window(sample.receiveFps(), sample.drawFps(), workPerUpdate(window),
                 drawing, Math.max(performance.uiQueueP95Ms(), pending),
-                sample.inputWaitP95Ms(), pressured,
+                sample.inputWaitP95Ms(), driver != Bottleneck.UNKNOWN,
                 new AdaptiveFrameRate.Load(performance.copyBytes(), -1, -1, performance.applyWorkNs()),
-                performance.decodeToDrawP95Ms(), performance.captureWaitP95Ms(), window.startedAtNs());
+                performance.decodeToDrawP95Ms(), performance.captureWaitP95Ms(), window.startedAtNs(),
+                costs(window, driver, pending));
     }
 
     private void evaluateRequest(long logicalId, FramePipelineProgress.Snapshot pipeline, long now, Limits limits,
-                                 AdjustmentConsumer changes, SessionMetrics.ControlWindow window, boolean pressured,
+                                 AdjustmentConsumer changes, SessionMetrics.ControlWindow window, Bottleneck driver,
                                  boolean allowProbe) {
-        var observation = requestObservation(window, pressured);
+        var observation = requestObservation(window, driver);
         var adjustment = request.evaluate(limits.request(), limits.requestBudget(), observation, now, allowProbe);
         apply(logicalId, pipeline, Axis.REQUEST, limits.request(), adjustment, 0, changes);
     }
 
-    private static AdaptiveFrameRate.Window requestObservation(SessionMetrics.ControlWindow window, boolean pressured) {
+    private static AdaptiveFrameRate.Window requestObservation(SessionMetrics.ControlWindow window, Bottleneck driver) {
         var rates = window.rates();
         var timing = window.stages();
         float requested = rates.requests() * 1e9f / rates.elapsedNs();
         return new AdaptiveFrameRate.Window(rates.receiveFps(), rates.receiveFps(), workPerUpdate(window),
-                timing.decodeP95Ms(), timing.payloadP95Ms(), rates.inputWaitP95Ms(), pressured,
+                timing.decodeP95Ms(), timing.payloadP95Ms(), rates.inputWaitP95Ms(), driver != Bottleneck.UNKNOWN,
                 new AdaptiveFrameRate.Load(-1, rates.rxBytes(), requested),
-                timing.decodeToDrawP95Ms(), timing.readerWaitP95Ms(), window.startedAtNs());
+                timing.decodeToDrawP95Ms(), timing.readerWaitP95Ms(), window.startedAtNs(), costs(window, driver, -1));
+    }
+
+    private static Costs costs(SessionMetrics.ControlWindow window, Bottleneck driver, long overdueMs) {
+        var t = window.stages();
+        var rates = window.rates();
+        long lock = Math.max(Math.max(t.readerWaitP95Ms(), t.captureWaitP95Ms()), t.captureHeldP95Ms());
+        var pixels = t.pixels();
+        long apply = Math.max(Math.max(rates.applyP95Ms(), t.uiQueueP95Ms()), overdueMs);
+        return new Costs(driver, inputDemand(rates), lock, pixels.lockMisses(), Math.max(t.copyP95Ms(), t.planP95Ms()),
+                pixels.allocatedBytes(), Math.round(pixels.amplification() * 1000), apply,
+                t.drawP95Ms(), t.decodeP95Ms(), t.payloadP95Ms(), Math.max(rates.inputWaitP95Ms(), rates.sendP90Ms()));
+    }
+
+    private static InputDemand inputDemand(SessionMetrics.Sample rates) {
+        if (rates.inputWaitP95Ms() >= 0) return InputDemand.MEASURED;
+        return rates.inputCount() == 0 && rates.inputDepth() == 0 && rates.inputPeak() == 0
+                ? InputDemand.NONE : InputDemand.UNKNOWN;
     }
 
     private static long workPerUpdate(SessionMetrics.ControlWindow window) {
@@ -176,17 +209,20 @@ final class SessionFrameRates {
     private boolean apply(long logicalId, FramePipelineProgress.Snapshot pipeline, Axis axis, int previous,
                           Adjustment adjustment, long budgetToken, AdjustmentConsumer changes) {
         boolean local = axis == Axis.PRESENTATION;
+        var engine = local ? presentation : request;
         boolean sent = changes.apply(local, adjustment);
         if (adjustment.effect() != Effect.NONE && decision != null && decision.axis() == axis) {
-            decision = decision.withResult(Result.valueOf(adjustment.effect().name()), sent ? adjustment.fps() : previous);
+            decision = decision.withResult(Result.valueOf(adjustment.effect().name()), sent ? adjustment.fps() : previous,
+                    engine.observation());
         } else if (sent) {
             var identity = OperationIdentity.of(logicalId, pipeline.epoch(), pipeline.generation(),
                     pipeline.latestValidFrameSequence(), pipeline.outputGeneration(), ++nextToken,
                     OperationIdentity.OperationType.ADAPTIVE_FPS);
             decision = new AdaptiveRateDecision(identity, axis, previous, adjustment.fps(),
-                    QualityAdjustmentReason.valueOf(adjustment.reason().name()), Result.VERIFYING, budgetToken, adjustment.fps());
+                    QualityAdjustmentReason.valueOf(adjustment.reason().name()), Result.VERIFYING, budgetToken, adjustment.fps(),
+                    engine.observation());
         } else if (adjustment.fps() != previous) {
-            (local ? presentation : request).rejectAdjustment();
+            engine.rejectAdjustment();
             cancelDecision();
         }
         return sent || adjustment.effect() != Effect.NONE;

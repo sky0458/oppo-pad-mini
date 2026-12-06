@@ -37,7 +37,7 @@ public class SessionFrameRatesTest {
         for (int i = 0; i < 6; i++) h.window(true, 2, 0, 37, 0);
         assertEquals(30, h.presentationFps);
         assertEquals(20, h.requestFps);
-        assertTrue(h.effects.contains(Effect.IMPROVED));
+        assertTrue(h.effects + " " + h.rates.decision(), h.effects.contains(Effect.IMPROVED));
 
         for (int i = 0; i < 4; i++) h.window(true, 2, 0, 37, 0);
         assertEquals(20, h.presentationFps);
@@ -66,8 +66,18 @@ public class SessionFrameRatesTest {
         assertEquals(List.of(Reason.LOCAL_RENDER_PRESSURE), h.adjustments);
         assertEquals(20, h.presentationFps);
         for (int i = 0; i < 7; i++) h.window(true, 175, 125, 2, 0);
-        assertTrue(h.effects.contains(Effect.IMPROVED));
+        assertTrue(h.effects + " " + h.rates.decision(), h.effects.contains(Effect.IMPROVED));
         assertEquals(0, h.requestFps);
+    }
+
+    @Test public void reducedQueueAloneCannotVerifyAnActionTriggeredByCopyPressure() {
+        var h = new Harness(0);
+        h.planMs = 20;
+        for (int i = 0; i < 4 && h.presentationFps == 30; i++) h.window(true, 175, 125, 2, h.now.get());
+        assertEquals(20, h.presentationFps);
+        for (int i = 0; i < 7; i++) h.window(true, 175, 125, 2, 0);
+        assertTrue(h.effects.contains(Effect.UNCHANGED));
+        assertEquals(30, h.presentationFps);
     }
 
     @Test public void userChangesAffectOnlyTheSelectedAxisAndKeepItsRecordedPreviousRate() {
@@ -215,6 +225,7 @@ public class SessionFrameRatesTest {
         int requestFps;
         long drawn;
         long freshnessMs = 5;
+        long planMs;
         boolean acceptRate = true;
 
         Harness(int requestFps) {
@@ -257,6 +268,7 @@ public class SessionFrameRatesTest {
                         metrics.drawn(1, ++drawn);
                         metrics.timings().recordStage(SessionMetrics.Stage.DRAW, 2 * MS);
                         metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, freshnessMs * MS);
+                        if (planMs > 0) metrics.timings().planPixels(planMs * MS, 4, 8);
                     }
                 }
             }

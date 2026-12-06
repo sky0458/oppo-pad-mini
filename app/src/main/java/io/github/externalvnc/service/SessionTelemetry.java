@@ -53,6 +53,9 @@ final class SessionTelemetry {
         log.log(decision.result() == AdaptiveRateDecision.Result.REGRESSED ? LogLevel.WARN : LogLevel.INFO, event,
                 "axis=" + decision.axis() + " before=" + decision.before() + " target=" + decision.target()
                         + " reason=" + decision.reason() + " result=" + decision.result()
+                        + " trigger=" + decision.observation().trigger()
+                        + " beforeCost=" + decision.observation().beforeCost()
+                        + " observedCost=" + decision.observation().observedCost()
                         + " token=" + decision.identity().operationToken()
                         + " frameGeneration=" + decision.identity().frame().frameGeneration()
                         + " outputGeneration=" + decision.identity().output().outputGeneration());
@@ -87,8 +90,12 @@ final class SessionTelemetry {
         long previous = target.lastLogNs();
         long next = maybeEmitPeriodicLogs(now, previous, info, mode, info.health(), info.sync(), info.targetFps(),
                 runtimeEncoding, encodingFallbacks, info.retryAttempt(), logger);
-        if (next != previous && performance != null)
-            logger.log(LogLevel.DEBUG, "FRAME_PERFORMANCE", performance.toString());
+        if (next != previous && performance != null) {
+            var decoder = info.encodingStats() == null ? null : info.encodingStats().mvs();
+            long decoderBytes = decoder == null ? -1 : decoder.estimatedMemoryBytes();
+            logger.log(LogLevel.DEBUG, "FRAME_PERFORMANCE", performance
+                    + " mvsDecoderEstimatedBytes=" + decoderBytes);
+        }
         target.setLastLogNs(next);
     }
 

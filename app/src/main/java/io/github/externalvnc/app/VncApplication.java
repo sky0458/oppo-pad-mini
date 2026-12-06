@@ -60,6 +60,11 @@ public final class VncApplication extends Application {
 
                     @Override public void accept(LogLevel level, String category, DiagnosticContext context,
                                                   boolean essential, String message) {
+                        if ("FRAME_PERFORMANCE".equals(category) && diagnostics.level().includes(level)) {
+                            message += " nativeHeapBytes=" + android.os.Debug.getNativeHeapAllocatedSize()
+                                    + " artGcCount=" + artStat("art.gc.gc-count")
+                                    + " artGcTimeMs=" + artStat("art.gc.gc-time");
+                        }
                         diagnostics.log(level, category, context, essential, message);
                     }
                 },
@@ -86,6 +91,11 @@ public final class VncApplication extends Application {
     }
 
     public AppBuildInfo buildInfo() { return buildInfo; }
+
+    private static String artStat(String name) {
+        String value = android.os.Debug.getRuntimeStat(name);
+        return value == null ? "N/A" : value;
+    }
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);

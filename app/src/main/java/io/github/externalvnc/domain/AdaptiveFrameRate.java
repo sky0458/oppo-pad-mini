@@ -1,6 +1,8 @@
 package io.github.externalvnc.domain;
 
 import io.github.externalvnc.common.FrameRate;
+import io.github.externalvnc.common.AdaptiveRateDecision.Observation;
+import io.github.externalvnc.common.FramePerformance.Bottleneck;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
@@ -24,9 +26,36 @@ public final class AdaptiveFrameRate {
         }
     }
 
+    public enum InputDemand { NONE, MEASURED, UNKNOWN }
+
+    public record Costs(Bottleneck driver, InputDemand input, long lockMs, long lockMisses, long copyMs,
+                        long allocationBytes, long amplification, long applyMs, long drawMs,
+                        long decodeMs, long payloadMs, long inputMs) {
+        static final Costs LEGACY = new Costs(Bottleneck.UNKNOWN, InputDemand.UNKNOWN, -1, -1, -1,
+                -1, -1, -1, -1, -1, -1, -1);
+
+        long metric(Bottleneck trigger) {
+            return switch (trigger) {
+                case FRAMEBUFFER_LOCK -> lockMs;
+                case COPY_PRESSURE -> copyMs;
+                case UI_APPLY_PRESSURE -> applyMs;
+                case DRAW_PRESSURE -> drawMs;
+                case DECODER_PRESSURE -> decodeMs;
+                case NETWORK_WAIT -> payloadMs;
+                case INPUT_PRESSURE -> inputMs;
+                default -> -1;
+            };
+        }
+    }
+
     public record Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms, long queueP95Ms,
                          long inputP95Ms, boolean pressured, Load load, long freshnessMs, long lockMs,
-                         long startedAtNs) {
+                         long startedAtNs, Costs costs) {
+        public Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms, long queueP95Ms,
+                      long inputP95Ms, boolean pressured, Load load, long freshnessMs, long lockMs, long startedAtNs) {
+            this(receiveFps, workFps, workPerUpdate, timeP95Ms, queueP95Ms, inputP95Ms, pressured, load, freshnessMs,
+                    lockMs, startedAtNs, Costs.LEGACY);
+        }
         public Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms,
                       long queueP95Ms, long inputP95Ms, boolean pressured, Load load) {
             this(receiveFps, workFps, workPerUpdate, timeP95Ms, queueP95Ms, inputP95Ms, pressured, load, queueP95Ms, -1, -1);
@@ -54,7 +83,11 @@ public final class AdaptiveFrameRate {
             return requestedAndAnswered() && previous.requestedAndAnswered() && similarPayload(previous);
         }
 
-        boolean hasSafeguards() { return inputP95Ms >= 0 && freshnessMs >= 0; }
+        boolean hasSafeguards(Window other) {
+            return freshnessMs >= 0 && other.freshnessMs >= 0
+                    && ((inputP95Ms >= 0 && other.inputP95Ms >= 0)
+                    || (costs.input == InputDemand.NONE && other.costs.input == InputDemand.NONE));
+        }
 
         boolean regressed(Window previous) {
             return inputP95Ms > Math.max(10, previous.inputP95Ms) + 10
@@ -88,6 +121,21 @@ public final class AdaptiveFrameRate {
                     && less(load.receivedBytes(), previous.load.receivedBytes()));
         }
 
+        boolean relieves(Window before, boolean local) {
+            Costs base = before.costs;
+            if (base == Costs.LEGACY) return local ? lowerCost(before) : lowerNetworkCost(before);
+            return switch (base.driver) {
+                case FRAMEBUFFER_LOCK -> costs.lockMisses <= base.lockMisses
+                        && (less(costs.lockMs, base.lockMs) || less(costs.lockMisses, base.lockMisses));
+                case COPY_PRESSURE -> costs.amplification <= Math.max(0, base.amplification) * 1.15
+                        && (less(costs.copyMs, base.copyMs) || less(costs.allocationBytes, base.allocationBytes));
+                case NETWORK_WAIT -> less(costs.payloadMs, base.payloadMs)
+                        || (load.requestFps() < before.load.requestFps() - 1
+                        && less(load.receivedBytes(), before.load.receivedBytes()));
+                default -> less(costs.metric(base.driver), base.metric(base.driver));
+            };
+        }
+
         private static boolean less(long after, long before) {
             return after >= 0 && before > 0 && after < before * .9;
         }
@@ -102,6 +150,7 @@ public final class AdaptiveFrameRate {
     private int pressureWindows, from, expectedFps;
     private long stableSince, retryAfter, changedAt, previouslyChangedAt;
     private Window before;
+    private Observation observation = Observation.UNKNOWN;
     private boolean limited, protectedInEpisode, previouslyProtected, protective;
 
     public AdaptiveFrameRate(QualitySettings settings, Reason pressureReason) {
@@ -126,6 +175,7 @@ public final class AdaptiveFrameRate {
 
     public boolean verifying() { return before != null; }
     public boolean limited() { return limited; }
+    public Observation observation() { return observation; }
 
     public void cancelObservation() {
         before = null;
@@ -143,7 +193,7 @@ public final class AdaptiveFrameRate {
 
     public boolean canProtect(int fps) {
         if (settings.fixedFps() != 0) return false;
-        return (before != null && fps > from) || (!protectedInEpisode && fps > protectiveFloor());
+        return before != null ? fps > from : !protectedInEpisode && fps > protectiveFloor();
     }
 
     private int protectiveFloor() {
@@ -153,7 +203,8 @@ public final class AdaptiveFrameRate {
 
     private Adjustment protect(int fps, Window sample, long now) {
         if (before != null && fps > from) return revert(now, Effect.PROBE_REVERTED);
-        Window evidence = before == null ? baseline.medianOr(sample) : before;
+        Window evidence = baseline.medianOr(sample);
+        if (evidence.costs().driver() != sample.costs().driver()) evidence = sample;
         return change(fps, Math.max(protectiveFloor(), step(fps, -1)), evidence, now, pressureReason, true);
     }
 
@@ -203,7 +254,7 @@ public final class AdaptiveFrameRate {
 
     private Adjustment verify(int fps, Window sample, long now) {
         long start = sample.startedAtNs() >= 0 ? sample.startedAtNs() : now - TimeUnit.SECONDS.toNanos(2);
-        if (start - changedAt >= SETTLE_NS && before.hasSafeguards() && sample.hasSafeguards()
+        if (start - changedAt >= SETTLE_NS && before.hasSafeguards(sample)
                 && sample.comparableSource(before, local)) {
             followup.add(sample);
         }
@@ -213,13 +264,14 @@ public final class AdaptiveFrameRate {
     }
 
     private Adjustment compare(int fps, Window sample, long now) {
+        observation = observeEffect(before, sample);
         if (fps > from) {
             if (sample.pressured() || sample.regressed(before) || sample.workFps() <= before.workFps() + 1)
                 return revert(now, Effect.PROBE_REVERTED);
             return finish(fps, Effect.PROBE_ACCEPTED);
         }
         if (sample.regressed(before)) return decideFailure(fps, sample, now, Effect.REGRESSED);
-        boolean improved = local ? sample.lowerCost(before) : sample.lowerNetworkCost(before);
+        boolean improved = sample.relieves(before, local);
         return improved ? finish(fps, Effect.IMPROVED) : decideFailure(fps, sample, now, Effect.UNCHANGED);
     }
 
@@ -246,6 +298,7 @@ public final class AdaptiveFrameRate {
     private Adjustment change(int fps, int next, Window sample, long now, Reason reason, boolean emergency) {
         cancelObservation();
         before = sample;
+        observation = observeEffect(sample, null);
         from = fps;
         expectedFps = next;
         previouslyChangedAt = changedAt;
@@ -254,6 +307,11 @@ public final class AdaptiveFrameRate {
         protective = emergency;
         protectedInEpisode |= emergency;
         return new Adjustment(next, reason, Effect.NONE);
+    }
+
+    private static Observation observeEffect(Window baseline, Window after) {
+        Bottleneck trigger = baseline.costs.driver;
+        return new Observation(trigger, baseline.costs.metric(trigger), after == null ? -1 : after.costs.metric(trigger));
     }
 
     private static int step(int fps, int direction) {

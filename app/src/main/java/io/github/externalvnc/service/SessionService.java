@@ -806,6 +806,10 @@ public final class SessionService {
 
     public void disconnect() { disconnectWithReason(TransportCloseReason.USER_DISCONNECT); }
 
+    public void frameMemoryLimit(Frame frame, OutOfMemoryError error) {
+        if (acceptsFrame(frame)) fail(new BusinessException(Code.FRAMEBUFFER_MEMORY_LIMIT, error));
+    }
+
     public void disconnectWithReason(TransportCloseReason reason) {
         if (!hasSessionSettings()) return;
         session.focus(false);

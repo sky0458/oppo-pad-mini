@@ -291,7 +291,7 @@ public class SessionServiceTest {
                 viewer.setForeground(false);
                 server.dropClients();
                 dispatchUntil(() -> viewer.state() == SessionService.State.RECONNECT_WAIT);
-                time.advance(243_000);
+                time.advance(360_000);
                 assertEquals(SessionService.State.RECONNECT_WAIT, viewer.state());
                 assertEquals(0, viewer.transportStatus().retryAttempt());
                 assertEquals(1, server.authentications.get());
@@ -307,7 +307,8 @@ public class SessionServiceTest {
                     assertEquals(event, 1, lifecycle.stream().filter(message ->
                             message.contains("event=" + event + " monoNs=")).count());
                 }
-                assertTrue(lifecycle.stream().anyMatch(message -> message.contains("backgroundMs=243000")));
+                assertTrue(lifecycle.stream().anyMatch(message -> message.contains("backgroundMs=360000")));
+                assertTrue(lifecycle.stream().anyMatch(message -> message.contains("schedulerLateMs=0")));
             } finally {
                 viewer.disconnect();
             }

@@ -340,7 +340,11 @@ final class SessionTrafficOrchestrator {
         if (measuredRates && action.kind() == TrafficAction.Kind.ADJUST_FPS) {
             started = frameRates.applyBudget(logicalId, window, pipeSnap, nowNs, action, currentLimits, host::applyMeasuredRate);
             if (started) controller.budgetApplied(action.token(), frameRates.decision().effectiveFps(), nowNs);
-            else controller.budgetRejected(action.token(), nowNs);
+            else {
+                controller.budgetRejected(action.token(), nowNs);
+                host.log(LogLevel.DEBUG, "TRAFFIC_CONTROL", "action=ADJUST_FPS result=REJECTED token="
+                        + action.token() + " reason=request_rate_not_admitted");
+            }
         } else if (action.isActionable() && coordinator.canBegin(paused)) {
             executeTrafficAction(action, pressureSample, nowNs,
                     logicalId, epoch, frameGeneration, outputGeneration, targetFps, TrafficExperiment.admit(prefs, experiments), session);

@@ -44,10 +44,12 @@ final class SessionRetrySchedule {
         if (plan != pending || held()) return;
         cancelTimer();
         long ticket = alarmGeneration;
-        Runnable cancellation = delays.schedule(millisUntil(plan.dueNs()), () -> {
+        long delay = millisUntil(plan.dueNs());
+        long scheduledAt = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(delay);
+        Runnable cancellation = delays.schedule(delay, () -> {
             if (ticket != alarmGeneration) return;
-            lifecycle.log("RETRY_DISPATCH", plan.context(), "lateMs="
-                    + millisSince(plan.dueNs()));
+            lifecycle.log("RETRY_DISPATCH", plan.context(), "schedulerLateMs=" + millisSince(scheduledAt)
+                    + " planLateMs=" + millisSince(plan.dueNs()));
             retry.run();
         });
         if (ticket == alarmGeneration) cancelAlarm = cancellation;

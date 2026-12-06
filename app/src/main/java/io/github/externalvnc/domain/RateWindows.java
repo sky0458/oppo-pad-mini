@@ -1,6 +1,8 @@
 package io.github.externalvnc.domain;
 
 import io.github.externalvnc.domain.AdaptiveFrameRate.Load;
+import io.github.externalvnc.domain.AdaptiveFrameRate.Costs;
+import io.github.externalvnc.domain.AdaptiveFrameRate.InputDemand;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Window;
 import java.util.function.ToDoubleFunction;
 import java.util.function.ToLongFunction;
@@ -42,8 +44,22 @@ final class RateWindows {
                 rate(w -> w.load().requestFps()), time(w -> w.load().applyWorkNs()));
         return new Window(rate(Window::receiveFps), rate(Window::workFps), time(Window::workPerUpdate),
                 time(Window::timeP95Ms), time(Window::queueP95Ms), time(Window::inputP95Ms),
-                pressure >= 2, load, time(Window::freshnessMs), time(Window::lockMs), -1);
+                pressure >= 2, load, time(Window::freshnessMs), time(Window::lockMs), -1, medianCosts());
     }
+
+    private Costs medianCosts() {
+        Costs latest = windows[Math.floorMod(next - 1, COUNT)].costs();
+        if (latest == Costs.LEGACY) return latest;
+        InputDemand input = latest.input();
+        for (Window window : windows) {
+            if (window.costs().input() != input) input = InputDemand.UNKNOWN;
+        }
+        return new Costs(latest.driver(), input, cost(Costs::lockMs), cost(Costs::lockMisses),
+                cost(Costs::copyMs), cost(Costs::allocationBytes), cost(Costs::amplification),
+                cost(Costs::applyMs), cost(Costs::drawMs), cost(Costs::decodeMs), cost(Costs::payloadMs), cost(Costs::inputMs));
+    }
+
+    private long cost(ToLongFunction<Costs> value) { return time(window -> value.applyAsLong(window.costs())); }
 
     private long time(ToLongFunction<Window> value) {
         long a = value.applyAsLong(windows[0]), b = value.applyAsLong(windows[1]), c = value.applyAsLong(windows[2]);

@@ -829,6 +829,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         long started = System.nanoTime();
         try {
             image.apply(frame);
+        } catch (OutOfMemoryError error) {
+            image.bitmap = null;
+            sessions.frameMemoryLimit(frame, error);
+            return;
         } catch (RuntimeException error) {
             showDrawingFailure(new BusinessException(Code.RENDER_FAILED, error));
             return;
