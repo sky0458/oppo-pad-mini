@@ -179,13 +179,14 @@ public class FramebufferPresentationTest {
 
     private static final class Fixture implements DesktopEvents {
         final boolean deferred;
+        boolean uncommitted;
         final AtomicLong clock = new AtomicLong(1);
         final FramebufferState framebuffer = new FramebufferState(() -> uncommitted);
         final FramePipelineProgress pipeline = new FramePipelineProgress(1, clock::get);
         final SessionMetrics metrics = new SessionMetrics(clock::get);
         final FramebufferPresentation presentation;
         final List<Boolean> signals = new ArrayList<>();
-        boolean available = true, owned, uncommitted;
+        boolean available = true, owned;
         long availabilityChecks = Long.MAX_VALUE;
         int[] delivered;
 
