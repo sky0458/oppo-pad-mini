@@ -34,7 +34,8 @@ public final class MvsPartialUpdateDecoder {
     private final short[] coeffs = new short[192];
     private final byte[] cacheEntry = new byte[MvsTileCache.ENTRY_SIZE];
     private final int[] tileArgb = new int[64];
-    private final List<DecodeResult.DirtyRect> stripScratch = new ArrayList<>(MAX_DIRTY_STRIPS);
+    private final int[] stripScratch = new int[MAX_DIRTY_STRIPS * 4];
+    private int stripCount;
     private long[] changedBits = new long[0];
 
     public record Outcome(int totalTiles, int changedTiles, int dctTiles,
@@ -66,7 +67,7 @@ public final class MvsPartialUpdateDecoder {
         int fbWidth = framebuffer.width();
         int fbHeight = framebuffer.height();
 
-        stripScratch.clear();
+        stripCount = 0;
         boolean stripOverflow = false;
         int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE;
@@ -193,20 +194,24 @@ public final class MvsPartialUpdateDecoder {
     }
 
     private List<DecodeResult.DirtyRect> completedStrips(FramebufferState framebuffer) {
-        if (!framebuffer.isComplete()) {
-            for (DecodeResult.DirtyRect strip : stripScratch) {
-                framebuffer.markValid(strip.x(), strip.y(), strip.width(), strip.height());
-            }
+        boolean needCoverage = !framebuffer.isComplete();
+        var strips = new ArrayList<DecodeResult.DirtyRect>(stripCount);
+        for (int index = 0; index < stripCount * 4; index += 4) {
+            var strip = new DecodeResult.DirtyRect(stripScratch[index], stripScratch[index + 1],
+                    stripScratch[index + 2], stripScratch[index + 3]);
+            if (needCoverage) framebuffer.markValid(strip.x(), strip.y(), strip.width(), strip.height());
+            strips.add(strip);
         }
-        return List.copyOf(stripScratch);
+        return strips;
     }
 
     private boolean emitStrip(int sx, int sy, int sw, int sh) {
-        if (stripScratch.size() >= MAX_DIRTY_STRIPS) {
-            stripScratch.clear();
-            return true;
-        }
-        stripScratch.add(new DecodeResult.DirtyRect(sx, sy, sw, sh));
+        if (stripCount == MAX_DIRTY_STRIPS) return true;
+        int index = stripCount++ * 4;
+        stripScratch[index] = sx;
+        stripScratch[index + 1] = sy;
+        stripScratch[index + 2] = sw;
+        stripScratch[index + 3] = sh;
         return false;
     }
 
@@ -317,7 +322,7 @@ public final class MvsPartialUpdateDecoder {
     }
 
     public void release() {
-        stripScratch.clear();
+        stripCount = 0;
         changedBits = new long[0];
     }
 }
