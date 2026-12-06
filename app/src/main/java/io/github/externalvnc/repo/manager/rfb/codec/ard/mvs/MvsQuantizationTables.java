@@ -113,18 +113,15 @@ public final class MvsQuantizationTables {
     }
 
     private int transformPlane(short[] coeffs, int planeOffset, int[] quant, int[] out) {
-        int ac = 0;
+        int dc = coeffs[planeOffset] * quant[0];
+        int first = 1;
+        while (first < 64 && coeffs[planeOffset + first] == 0) first++;
+        if (first == 64) return MvsIdct.idctFlat(dc);
         int[] dq = this.dqBuf;
         int[] zigzag = MvsTables.ZIGZAG;
         for (int i = 1; i < 64; i++) {
-            int value = coeffs[planeOffset + i];
-            ac |= value;
             int n = zigzag[i];
-            dq[n] = value * quant[n];
-        }
-        int dc = coeffs[planeOffset] * quant[0];
-        if (ac == 0) {
-            return MvsIdct.idctFlat(dc);
+            dq[n] = coeffs[planeOffset + i] * quant[n];
         }
         dq[0] = dc;
         idct.idct8x8(dq, out);

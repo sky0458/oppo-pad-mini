@@ -84,15 +84,14 @@ public final class MvsPartialUpdateDecoder {
                 int tileIdx = tileRow * tilesX + tileCol;
                 int tileX = x + (tileCol << 3);
                 int tileW = Math.min(8, x + width - tileX);
-                int slot = slab == null ? -1 : slab.slotFor(tileX, tileY);
-
                 boolean changed = false;
-                int tileType = bs.readBits(2);
+                int tileType = bs.readTileType();
                 switch (tileType) {
                     case 0 -> {
                         // Skip: leave framebuffer untouched and do not mark valid
                     }
                     case 1 -> {
+                        int slot = slot(slab, tileX, tileY);
                         if (slab == null || !slab.hasDctBaseline(slot, activeLayoutGen)) {
                             state.recordBaselineMissing();
                             throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
@@ -105,6 +104,7 @@ public final class MvsPartialUpdateDecoder {
                         dctTiles++;
                     }
                     case 2 -> {
+                        int slot = slot(slab, tileX, tileY);
                         if (slab == null || !slab.hasValidLayout(slot, activeLayoutGen)) {
                             state.recordBaselineMissing();
                             throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
@@ -179,21 +179,26 @@ public final class MvsPartialUpdateDecoder {
             return new Outcome(totalTiles, 0, 0, 0L, Collections.emptyList(), null);
         }
 
-        // Mark ONLY actually changed tiles valid in FrameCoverage (never Skip tiles)
-        List<DecodeResult.DirtyRect> dirtyRects;
-        TileWrites tileWrites = null;
         if (!stripOverflow) {
+            return new Outcome(totalTiles, changedTiles, dctTiles, changedPixels, completedStrips(framebuffer), null);
+        }
+        var tileWrites = new TileWrites(x, y, width, height, changedBits);
+        if (!framebuffer.isComplete()) tileWrites.forEachRun(framebuffer::markValid);
+        var dirtyRects = Collections.singletonList(new DecodeResult.DirtyRect(minX, minY, maxX - minX, maxY - minY));
+        return new Outcome(totalTiles, changedTiles, dctTiles, changedPixels, dirtyRects, tileWrites);
+    }
+
+    private static int slot(MvsTileBaseline.PhaseSlab slab, int x, int y) {
+        return slab == null ? -1 : slab.slotFor(x, y);
+    }
+
+    private List<DecodeResult.DirtyRect> completedStrips(FramebufferState framebuffer) {
+        if (!framebuffer.isComplete()) {
             for (DecodeResult.DirtyRect strip : stripScratch) {
                 framebuffer.markValid(strip.x(), strip.y(), strip.width(), strip.height());
             }
-            dirtyRects = Collections.unmodifiableList(new ArrayList<>(stripScratch));
-        } else {
-            tileWrites = new TileWrites(x, y, width, height, changedBits);
-            tileWrites.forEachRun(framebuffer::markValid);
-            dirtyRects = Collections.singletonList(new DecodeResult.DirtyRect(minX, minY, maxX - minX, maxY - minY));
         }
-
-        return new Outcome(totalTiles, changedTiles, dctTiles, changedPixels, dirtyRects, tileWrites);
+        return List.copyOf(stripScratch);
     }
 
     private boolean emitStrip(int sx, int sy, int sw, int sh) {

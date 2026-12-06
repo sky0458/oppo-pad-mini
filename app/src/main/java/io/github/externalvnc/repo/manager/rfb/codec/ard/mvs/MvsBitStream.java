@@ -115,6 +115,15 @@ public final class MvsBitStream {
         return readBits(8);
     }
 
+    int readTileType() throws DecodeException {
+        int next = bitPos + 2;
+        if (next > 8 || bytePos >= length) return readBits(2);
+        int type = (data[offset + bytePos] >>> (8 - next)) & 3;
+        bytePos += next >>> 3;
+        bitPos = next & 7;
+        return type;
+    }
+
     /**
      * Reads and validates a 1-byte unaligned end marker (Full Update header/body 'm' = 0x6d)
      * followed by zero padding bits to the byte boundary and at most 3 trailing 0x00 alignment bytes.

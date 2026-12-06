@@ -106,6 +106,26 @@ public class MvsCoreComponentsTest {
     }
 
     @Test
+    public void fastTileTypeReadMatchesTheGeneralReadAtEveryBitOffset() throws Exception {
+        byte[] packet = {(byte) 0x7b, (byte) 0x8d, (byte) 0xb0, (byte) 0xff};
+        for (int bit = 0; bit < 15; bit++) {
+            MvsBitStream reference = new MvsBitStream(packet, 1, 2);
+            MvsBitStream fast = new MvsBitStream(packet, 1, 2);
+            reference.readBits(bit);
+            fast.readBits(bit);
+            assertEquals(reference.readBits(2), fast.readTileType());
+            assertEquals(reference.remainingBits(), fast.remainingBits());
+        }
+        MvsBitStream lastBit = new MvsBitStream(packet, 1, 1);
+        lastBit.readBits(7);
+        assertEquals(DecodeException.Reason.TRUNCATED_STREAM,
+                assertThrows(DecodeException.class, lastBit::readTileType).reason());
+        lastBit.readBit();
+        assertEquals(DecodeException.Reason.TRUNCATED_STREAM,
+                assertThrows(DecodeException.class, lastBit::readTileType).reason());
+    }
+
+    @Test
     public void dcAndAcRiceDecodingMatchesReferenceSpec() throws Exception {
         // DC Rice: 0, +1, -1, +2, -3, +4, -7, +8, -10
         MvsBitStream bs = new MvsBitStream(bits(
