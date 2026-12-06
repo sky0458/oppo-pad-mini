@@ -151,7 +151,7 @@ public final class AdaptiveFrameRate {
     private long stableSince, retryAfter, changedAt, previouslyChangedAt;
     private Window before;
     private Observation observation = Observation.UNKNOWN;
-    private boolean limited, protectedInEpisode, previouslyProtected, protective;
+    private boolean limited, protectedInEpisode, previouslyProtected, protective, budgetVerification;
 
     public AdaptiveFrameRate(QualitySettings settings, Reason pressureReason) {
         this.settings = settings;
@@ -179,6 +179,7 @@ public final class AdaptiveFrameRate {
 
     public void cancelObservation() {
         before = null;
+        budgetVerification = false;
         stableSince = 0;
         pressureWindows = 0;
         baseline.clear();
@@ -192,8 +193,8 @@ public final class AdaptiveFrameRate {
     }
 
     public boolean canProtect(int fps) {
-        if (settings.fixedFps() != 0) return false;
-        return before != null ? fps > from : !protectedInEpisode && fps > protectiveFloor();
+        if (settings.fixedFps() != 0 || budgetVerification) return false;
+        return (before != null && fps > from) || (!protectedInEpisode && fps > protectiveFloor());
     }
 
     private int protectiveFloor() {
@@ -203,7 +204,7 @@ public final class AdaptiveFrameRate {
 
     private Adjustment protect(int fps, Window sample, long now) {
         if (before != null && fps > from) return revert(now, Effect.PROBE_REVERTED);
-        Window evidence = baseline.medianOr(sample);
+        Window evidence = before == null ? baseline.medianOr(sample) : before;
         if (evidence.costs().driver() != sample.costs().driver()) evidence = sample;
         return change(fps, Math.max(protectiveFloor(), step(fps, -1)), evidence, now, pressureReason, true);
     }
@@ -226,7 +227,9 @@ public final class AdaptiveFrameRate {
         if (settings.fixedFps() != 0 || verifying()) return hold(fps, Effect.NONE);
         baseline.observe(sample);
         if (limited || !baseline.full() || target >= fps || now < retryAfter) return hold(fps, Effect.NONE);
-        return change(fps, Math.max(step(fps, -1), target), baseline.median(), now, pressureReason, false);
+        var adjustment = change(fps, Math.max(step(fps, -1), target), baseline.median(), now, pressureReason, false);
+        budgetVerification = true;
+        return adjustment;
     }
 
     private Adjustment considerProbe(int fps, int externalCap, Window sample, long now, boolean allowProbe) {

@@ -127,8 +127,7 @@ final class SessionFrameRates {
         boolean allowProbe = pressure.level() == TrafficPressure.Level.NORMAL;
         if (limits.request() > 0 && request.verifying()) {
             if (pressure.local() && local.severe() && presentation.canProtect(limits.presentation())) {
-                request.cancelObservation();
-                cancelDecision();
+                preemptRequest(limits, changes);
             } else {
                 evaluateRequest(logicalId, pipeline, now, limits, changes, window, driver(pressure, false), allowProbe);
             }
@@ -138,6 +137,14 @@ final class SessionFrameRates {
         boolean adjusted = apply(logicalId, pipeline, Axis.PRESENTATION, limits.presentation(), adjustment, 0, changes);
         if (limits.request() > 0 && !adjusted && !presentation.verifying())
             evaluateRequest(logicalId, pipeline, now, limits, changes, window, driver(pressure, false), allowProbe);
+    }
+
+    private void preemptRequest(Limits limits, AdjustmentConsumer changes) {
+        request.cancelObservation();
+        cancelDecision();
+        if (decision == null || decision.budgetToken() <= 0 || limits.request() != decision.effectiveFps()) return;
+        var rollback = new Adjustment(decision.before(), Reason.PROBE_REVERTED, Effect.NONE);
+        if (changes.apply(false, rollback)) decision = decision.withResult(Result.CANCELLED, rollback.fps());
     }
 
     private static Bottleneck driver(Assessment pressure, boolean local) {

@@ -177,6 +177,31 @@ public class SessionFrameRatesTest {
         assertEquals(List.of(Reason.RECEIVE_DECODE_PRESSURE, Reason.LOCAL_RENDER_PRESSURE), h.adjustments);
     }
 
+    @Test public void localProtectionRestoresTheTentativeBudgetRateBeforeStartingAPresentationChange() {
+        var h = new Harness(30);
+        var action = new TrafficAction(1, TrafficAction.Kind.ADJUST_FPS, TrafficAction.Result.PENDING, "soft_budget",
+                30, 20, null, null, h.now.get());
+        for (int i = 0; i < 3; i++) {
+            h.collect(2, 0, 3, 0);
+            boolean admitted = h.rates.applyBudget(0, h.metrics.controlWindowAfter(0), h.pipeline.snapshot(), h.now.get(),
+                    action, new SessionFrameRates.Limits(30, 30, 30), h::adjust);
+            assertEquals(i == 2, admitted);
+        }
+        assertEquals(20, h.requestFps);
+        h.liveWindow(180, 190, 3, 0);
+        assertEquals(20, h.requestFps);
+        assertEquals(Result.VERIFYING, h.rates.decision().result());
+
+        h.liveWindow(2, 0, 35, h.now.get());
+        assertEquals(30, h.requestFps);
+        assertEquals(30, h.presentationFps);
+        assertEquals(Result.CANCELLED, h.rates.decision().result());
+        assertEquals(30, h.rates.decision().effectiveFps());
+        assertEquals(1, h.rates.decision().budgetToken());
+        h.liveWindow(2, 0, 35, h.now.get());
+        assertEquals(20, h.presentationFps);
+    }
+
     @Test public void fixedPresentationAndRejectedRateCommandsCannotCreateAVerifier() {
         var h = new Harness(30, QualitySettings.DEFAULT.withPresentationRate(30, 0));
         h.acceptRate = false;
