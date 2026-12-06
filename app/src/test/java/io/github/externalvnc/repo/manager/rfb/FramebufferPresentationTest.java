@@ -122,10 +122,10 @@ public class FramebufferPresentationTest {
         deferred.resize(16, 16);
         deferred.framebuffer.markValid(0, 0, 16, 16);
         deferred.commitPixel(1, 5);
-        deferred.framebuffer.reserveUncommittedPixels();
+        deferred.uncommitted = true;
         assertNull(deferred.presentation.capture(1, true));
         assertEquals(1, deferred.metrics.timings().snapshot(false).pixels().deferredCaptures());
-        deferred.framebuffer.clearUncommittedPixels();
+        deferred.uncommitted = false;
         deferred.presentation.updateFinished(1, true);
         deferred.presentation.updateFinished(0, false);
         assertEquals(List.of(true), deferred.signals);
@@ -133,10 +133,10 @@ public class FramebufferPresentationTest {
         var legacy = new Fixture(false);
         legacy.resize(16, 16);
         legacy.framebuffer.markValid(0, 0, 16, 16);
-        legacy.framebuffer.reserveUncommittedPixels();
+        legacy.uncommitted = true;
         assertTrue(legacy.presentation.requestSnapshot(1, owner(4)));
         assertNull(legacy.delivered);
-        legacy.framebuffer.clearUncommittedPixels();
+        legacy.uncommitted = false;
         assertEquals(owner(4), legacy.presentation.takeLegacySnapshot().identity());
     }
 
@@ -180,12 +180,12 @@ public class FramebufferPresentationTest {
     private static final class Fixture implements DesktopEvents {
         final boolean deferred;
         final AtomicLong clock = new AtomicLong(1);
-        final FramebufferState framebuffer = new FramebufferState();
+        final FramebufferState framebuffer = new FramebufferState(() -> uncommitted);
         final FramePipelineProgress pipeline = new FramePipelineProgress(1, clock::get);
         final SessionMetrics metrics = new SessionMetrics(clock::get);
         final FramebufferPresentation presentation;
         final List<Boolean> signals = new ArrayList<>();
-        boolean available = true, owned;
+        boolean available = true, owned, uncommitted;
         long availabilityChecks = Long.MAX_VALUE;
         int[] delivered;
 

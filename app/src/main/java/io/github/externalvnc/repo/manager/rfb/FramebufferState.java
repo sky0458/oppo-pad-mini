@@ -5,6 +5,7 @@ import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Reader-owned framebuffer pixels, validity coverage, generation and frame sequence.
@@ -20,22 +21,23 @@ public final class FramebufferState {
     public record FullSnapshot(long generation, long sequence, int width, int height, int[] pixels) { }
 
     private final ReentrantLock lock = new ReentrantLock(true);
+    private final BooleanSupplier uncommittedPixels;
     private volatile int width;
     private volatile int height;
     private volatile long generation;
     private long sequence;
     private int[] pixels;
     private FrameCoverage coverage;
-    private boolean tainted, updateInProgress;
+    private boolean tainted;
+
+    public FramebufferState() { this(() -> false); }
+
+    FramebufferState(BooleanSupplier uncommittedPixels) { this.uncommittedPixels = uncommittedPixels; }
 
     public void lock() { lock.lock(); }
     public void unlock() { lock.unlock(); }
 
-    void reserveUncommittedPixels() { updateInProgress = true; }
-
-    void clearUncommittedPixels() { updateInProgress = false; }
-
-    boolean updateInProgress() { return updateInProgress; }
+    boolean updateInProgress() { return uncommittedPixels.getAsBoolean(); }
 
     public boolean tryLock(long timeoutMs) throws InterruptedException {
         return lock.tryLock(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
@@ -101,7 +103,7 @@ public final class FramebufferState {
      * Caller MUST hold {@link #lock()} so pixel copy and sequence ordering remain atomic with updates.
      */
     public FullSnapshot snapshotFullLocked() {
-        if (updateInProgress || !isComplete()) return null;
+        if (updateInProgress() || !isComplete()) return null;
         int[] copy = pixels.clone();
         long seq = nextSequence();
         return new FullSnapshot(generation, seq, width, height, copy);

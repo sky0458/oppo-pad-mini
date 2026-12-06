@@ -32,6 +32,12 @@ import java.util.Collections;
  * Writes directly into the unified {@link FramebufferState} with zero duplicate framebuffer copy.
  */
 public final class ArdMvsDecoder implements RectangleDecoder {
+    @FunctionalInterface
+    public interface PayloadRead<T> { T read() throws IOException; }
+
+    /** A framed read operates on private wire buffers before the decoder accesses pixels. */
+    public interface ReadGate { <T> T read(PayloadRead<T> packet) throws IOException; }
+
     /** Optional lifecycle/metrics listener invoked at packet/lifecycle boundaries (never per tile). */
     public interface Listener {
         default void onQuantizationUpdated(int generation) { }
@@ -51,6 +57,7 @@ public final class ArdMvsDecoder implements RectangleDecoder {
     private final MvsPartialUpdateDecoder partialDecoder = new MvsPartialUpdateDecoder();
     private final MvsDecoderState state = new MvsDecoderState();
     private final Listener listener;
+    private final ReadGate readGate;
 
     private boolean closed;
 
@@ -59,7 +66,12 @@ public final class ArdMvsDecoder implements RectangleDecoder {
     }
 
     public ArdMvsDecoder(Listener listener) {
+        this(listener, null);
+    }
+
+    public ArdMvsDecoder(Listener listener, ReadGate readGate) {
         this.listener = listener == null ? NOOP_LISTENER : listener;
+        this.readGate = readGate;
     }
 
     @Override public int encodingId() { return EncodingId.ARD_MVS; }
@@ -75,7 +87,8 @@ public final class ArdMvsDecoder implements RectangleDecoder {
         long readStart = context.nowNanos();
         MvsPacketReader.Packet packet;
         try {
-            packet = context.readPayload(() -> packetReader.readPacket(in, header, context));
+            packet = readGate == null ? packetReader.readPacket(in, header, context)
+                    : readGate.read(() -> packetReader.readPacket(in, header, context));
         } catch (DecodeException error) {
             state.setPhase(MvsDecoderState.Phase.DESYNCED);
             listener.onStateUpdated(snapshot());

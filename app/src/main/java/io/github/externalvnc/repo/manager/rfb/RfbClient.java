@@ -133,7 +133,7 @@ public final class RfbClient implements RemoteConnection {
     private long appleActiveDisplayId = -1;
     private volatile List<RemoteDisplay> remoteDisplays = java.util.Collections.emptyList();
     private volatile int buttonMask;
-    private final FramebufferState framebuffer = new FramebufferState();
+    private final FramebufferState framebuffer;
     private final EncodingRegistry encodings = new EncodingRegistry();
     private PixelFormat pixelFormat = PixelFormat.RGB565_LE;
     private DecodeContext decodeContext;
@@ -174,6 +174,12 @@ public final class RfbClient implements RemoteConnection {
         this.password = password == null ? "" : password;
         this.authMode = authMode;
         this.listener = listener;
+        SessionMetrics provided = listener.metrics();
+        metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
+        FramePipelineProgress providedPipeline = listener.pipelineProgress();
+        pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
+        readerPixels = new ReaderFramebufferAccess(metrics, pipeline);
+        framebuffer = readerPixels.framebuffer();
         sessionIdentity = listener.sessionIdentity();
         resolutions = new RfbResolution(sessionIdentity, listener,
                 () -> !appleServer && allowsTrafficExperiment(TrafficExperiment.REMOTE_RESOLUTION));
@@ -183,16 +189,11 @@ public final class RfbClient implements RemoteConnection {
                 request -> enqueueOutbound(() -> sendNextRequest(request), false), System::nanoTime,
                 listener::onRecoveryRefreshEvent);
         this.dialer = dialer;
-        SessionMetrics provided = listener.metrics();
-        metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
-        FramePipelineProgress providedPipeline = listener.pipelineProgress();
-        pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
         displayRequests = new RfbDisplayRequests(sessionIdentity, pipeline, framebuffer::generation, writeLock,
                 () -> output, this::displayAllowed, task -> enqueueOutbound(task, false), timers,
                 error -> finish(error, TransportCloseReason.WATCHDOG), requests);
         presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
                 () -> ready.get() && !closing);
-        readerPixels = new ReaderFramebufferAccess(framebuffer, metrics, pipeline);
         progress = new SocketProgress(metrics, System::nanoTime);
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
@@ -320,9 +321,9 @@ public final class RfbClient implements RemoteConnection {
                 in, output, writeLock, authMode, username, password, listener);
         appleServer = hs.appleServer();
         pixelFormat = PixelFormat.forFastColor(fastColor);
-        RectangleDecodeDispatcher.registerDecoders(encodings, appleServer, listener, metrics);
+        RectangleDecodeDispatcher.registerDecoders(encodings, appleServer, listener, metrics, readerPixels);
         decodeContext = RectangleDecodeDispatcher.createContext(
-                pixelFormat, framebuffer, appleServer, pipeline, readerPixels);
+                pixelFormat, framebuffer, appleServer, pipeline);
         resize(hs.width(), hs.height());
         setPixelFormat();
         setEncodings();

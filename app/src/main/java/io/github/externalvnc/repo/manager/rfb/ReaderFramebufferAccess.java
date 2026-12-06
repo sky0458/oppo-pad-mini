@@ -2,21 +2,25 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.SessionMetrics;
-import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
+import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder;
 import java.io.IOException;
 
 /** Reader-only transaction. A framed payload may wait on the wire while the pixel lock is released. */
-final class ReaderFramebufferAccess implements DecodeContext.ReadGate {
+final class ReaderFramebufferAccess implements ArdMvsDecoder.ReadGate {
     private final FramebufferState framebuffer;
     private final SessionMetrics.FrameTimings timings;
     private final FramePipelineProgress pipeline;
     private long waitNs, lockedAt;
+    // Observed only through the framebuffer while its pixel lock is held.
+    private boolean uncommitted;
 
-    ReaderFramebufferAccess(FramebufferState framebuffer, SessionMetrics metrics, FramePipelineProgress pipeline) {
-        this.framebuffer = framebuffer;
+    ReaderFramebufferAccess(SessionMetrics metrics, FramePipelineProgress pipeline) {
+        framebuffer = new FramebufferState(() -> uncommitted);
         this.timings = metrics.timings();
         this.pipeline = pipeline;
     }
+
+    FramebufferState framebuffer() { return framebuffer; }
 
     void begin() {
         acquire();
@@ -24,7 +28,7 @@ final class ReaderFramebufferAccess implements DecodeContext.ReadGate {
 
     void rectangle(int index) {
         // Only the first rectangle's framed read can still expose the previous committed image.
-        if (index > 0) framebuffer.reserveUncommittedPixels();
+        uncommitted = index > 0;
     }
 
     void end(boolean parsed) {
@@ -32,11 +36,11 @@ final class ReaderFramebufferAccess implements DecodeContext.ReadGate {
             framebuffer.markTainted();
             pipeline.recordFramebufferTainted();
         }
-        framebuffer.clearUncommittedPixels();
+        uncommitted = false;
         release();
     }
 
-    @Override public <T> T read(DecodeContext.PayloadRead<T> packet) throws IOException {
+    @Override public <T> T read(ArdMvsDecoder.PayloadRead<T> packet) throws IOException {
         release();
         try {
             return packet.read();

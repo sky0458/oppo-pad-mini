@@ -37,7 +37,7 @@ final class RectangleDecodeDispatcher {
     private RectangleDecodeDispatcher() { }
 
     static void registerDecoders(EncodingRegistry encodings, boolean appleServer,
-                                 DesktopEvents listener, SessionMetrics metrics) {
+                                 DesktopEvents listener, SessionMetrics metrics, ArdMvsDecoder.ReadGate mvsReads) {
         encodings.register(new RawDecoder());
         encodings.register(new CopyRectDecoder());
         encodings.register(new ZlibDecoder());
@@ -75,12 +75,12 @@ final class RectangleDecodeDispatcher {
                 @Override public void onReleased() {
                     listener.onDiagnostic(LogLevel.DEBUG, "MVS", "MVS state released");
                 }
-            }));
+            }, mvsReads));
         }
     }
 
     static DecodeContext createContext(PixelFormat pixelFormat, FramebufferState framebuffer,
-                                       boolean appleServer, FramePipelineProgress pipeline, DecodeContext.ReadGate readGate) {
+                                       boolean appleServer, FramePipelineProgress pipeline) {
         return new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer,
                 new DecodeProgressObserver() {
                     @Override public void onRectangleStart(int encodingId, int rw, int rh,
@@ -105,7 +105,7 @@ final class RectangleDecodeDispatcher {
                     @Override public void onRectangleEnd() {
                         pipeline.rectangleProgress().end();
                     }
-                }, readGate);
+                });
     }
 
     static DecodeResult decodePixelRectangle(DataInputStream in, int x, int y, int w, int h,

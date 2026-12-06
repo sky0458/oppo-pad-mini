@@ -16,10 +16,9 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 public class ReaderFramebufferAccessTest {
-    private final FramebufferState framebuffer = new FramebufferState();
     private final FramePipelineProgress pipeline = new FramePipelineProgress(1, System::nanoTime);
-    private final ReaderFramebufferAccess reader = new ReaderFramebufferAccess(framebuffer,
-            new SessionMetrics(System::nanoTime), pipeline);
+    private final ReaderFramebufferAccess reader = new ReaderFramebufferAccess(new SessionMetrics(System::nanoTime), pipeline);
+    private final FramebufferState framebuffer = reader.framebuffer();
 
     @Test public void wireWaitReleasesPhysicalLockAndOnlyThePreviousCommitCanEscape() throws Exception {
         framebuffer.resize(32, 32);
