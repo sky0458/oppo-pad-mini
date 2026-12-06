@@ -1229,6 +1229,7 @@ public final class SessionService {
             generation = next;
             long now = clock.getAsLong();
             pipeline.recordGenerationChanged(next, now);
+            presentation.generationChanged();
             snapshotCoordinator.cancel();
             recoveryController.onGenerationChanged(epoch, next, now);
             postCurrent(() -> {

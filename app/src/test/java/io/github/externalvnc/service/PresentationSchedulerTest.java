@@ -10,9 +10,67 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 public class PresentationSchedulerTest {
+    @Test public void eightMillisecondCaptureFitsWithinTheThirtyFpsPeriod() {
+        Harness h = new Harness();
+        h.captureMs = 8;
+        h.duringCapture = () -> h.offer(h.target.lastCaptured + 1, false);
+        for (int frame = 1; frame <= 180; frame++) {
+            h.advanceTo(frame * 1_000L / 60);
+            h.offer(frame, false);
+            h.drain();
+        }
+        long count = h.target.starts.stream().filter(start -> start >= 1_000 && start < 3_000).count();
+        assertTrue("Expected 28–30 applies/s with 8 ms capture, observed " + count / 2.0
+                + " and first applies " + h.target.starts.subList(0, Math.min(8, h.target.starts.size())),
+                count >= 56 && count <= 60);
+        var sample = h.target.observations.get(7);
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(8), sample.capturedAt() - sample.capturedFrom());
+        assertTrue(sample.captureDue() < sample.deadline());
+        assertTrue(sample.appliedFrom() >= sample.deadline());
+        assertTrue(h.target.observations.stream().anyMatch(timing ->
+                timing.nextCaptureDue() > timing.appliedFrom()));
+    }
+
+    @Test public void fastAndVariableCapturesMaintainPacingAtSixtyAndNinetyFps() {
+        for (int fps : new int[]{60, 90}) {
+            Harness h = new Harness();
+            h.scheduler.limit(fps);
+            for (int frame = 1; frame <= 400; frame++) {
+                h.advanceTo(frame * 1_000L / 144);
+                h.captureMs = 2 + frame % 4;
+                h.offer(frame, false);
+                h.drain();
+            }
+            long count = h.target.starts.stream().filter(start -> start >= 750 && start < 2_750).count();
+            assertTrue("Applied " + count + " frames in two seconds at " + fps, count >= 2L * fps - 7);
+            assertTrue(count <= 2L * fps);
+            for (int i = 1; i < h.target.observations.size(); i++) {
+                var previous = h.target.observations.get(i - 1);
+                var current = h.target.observations.get(i);
+                assertTrue(current.appliedFrom() - previous.appliedFrom() >= current.interval());
+            }
+        }
+    }
+
+    @Test public void longCapturesCoalesceToLatestWithoutCatchingUp() {
+        Harness h = new Harness();
+        h.captureMs = 85;
+        int[] next = {2};
+        h.duringCapture = () -> {
+            for (int count = 0; count < 5 && next[0] <= 90; count++) h.offer(next[0]++, false);
+        };
+        h.offer(1, false);
+        h.advanceTo(2_000);
+        assertEquals(Integer.valueOf(90), h.target.frames.get(h.target.frames.size() - 1));
+        assertTrue(h.target.frames.size() < 22);
+        for (int i = 1; i < h.target.starts.size(); i++)
+            assertTrue(h.target.starts.get(i) - h.target.starts.get(i - 1) >= 85);
+    }
+
     @Test public void deliversLatestFrameWithinEveryFixedCapAndStaysIdle() {
         for (int cap : new int[]{5, 10, 20, 30}) {
             Harness h = new Harness();
@@ -80,11 +138,13 @@ public class PresentationSchedulerTest {
         h.advanceTo(350);
         assertEquals(List.of(1, 2, 3), h.target.frames);
         h.scheduler.limit(30);
+        h.scheduler.resume();
         h.offer(5, false);
         h.runTimer();
         h.worker.removeFirst().run();
         h.target.ready = false;
         h.scheduler.close();
+        assertEquals(4, h.target.released);
         h.ui.removeFirst().run();
         assertEquals(4, h.target.released);
         h.offer(6, true);
@@ -131,20 +191,22 @@ public class PresentationSchedulerTest {
     }
 
     private static final class Harness {
-        long timeMs = 1;
+        long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
+        long captureMs;
+        Runnable duringCapture = () -> { };
         boolean rejectWorker, rejectUi;
         final ArrayDeque<Runnable> worker = new ArrayDeque<>();
         final ArrayDeque<Runnable> ui = new ArrayDeque<>();
         final PriorityQueue<Wake> timers = new PriorityQueue<>(Comparator.comparingLong(Wake::at));
         final Target target = new Target(this);
         final PresentationScheduler<Integer> scheduler = new PresentationScheduler<>(
-                () -> timeMs * 1_000_000, this::schedule, work -> submit(rejectWorker, worker, work),
+                () -> timeNs, this::schedule, work -> submit(rejectWorker, worker, work),
                 work -> submit(rejectUi, ui, work), target);
 
         private record Wake(long at, Runnable task) { }
 
         Runnable schedule(long delayNs, Runnable task) {
-            var wake = new Wake(timeMs + (delayNs + 999_999) / 1_000_000, task);
+            var wake = new Wake(timeNs + delayNs, task);
             timers.add(wake);
             return () -> { }; // Model a cancelled callback that was already handed off.
         }
@@ -155,15 +217,16 @@ public class PresentationSchedulerTest {
         }
 
         void advanceTo(long end) {
-            while (!timers.isEmpty() && timers.peek().at() <= end) {
-                timeMs = Math.max(timeMs, timers.peek().at());
+            long endNs = TimeUnit.MILLISECONDS.toNanos(end);
+            while (!timers.isEmpty() && timers.peek().at() <= endNs) {
+                timeNs = Math.max(timeNs, timers.peek().at());
                 drain();
             }
-            timeMs = Math.max(timeMs, end);
+            timeNs = Math.max(timeNs, endNs);
         }
 
         void drain() {
-            while (!timers.isEmpty() && timers.peek().at() <= timeMs) {
+            while (!timers.isEmpty() && timers.peek().at() <= timeNs) {
                 runTimer();
                 while (!worker.isEmpty()) worker.removeFirst().run();
                 while (!ui.isEmpty()) ui.removeFirst().run();
@@ -182,8 +245,9 @@ public class PresentationSchedulerTest {
         final Harness h;
         final List<Integer> frames = new ArrayList<>();
         final List<Long> starts = new ArrayList<>();
+        final List<PresentationScheduler.Timing> observations = new ArrayList<>();
         boolean ready = true, lastAccepted, throwOnApply;
-        int latest, captures, released, failures;
+        int latest, lastCaptured, captures, released, failures;
         long due;
 
         Target(Harness h) { this.h = h; }
@@ -192,14 +256,17 @@ public class PresentationSchedulerTest {
             if (latest == 0) return null;
             captures++;
             int captured = latest;
+            lastCaptured = captured;
             latest = 0;
+            h.duringCapture.run();
+            h.timeNs += TimeUnit.MILLISECONDS.toNanos(h.captureMs);
             return captured;
         }
         @Override public void queued(Integer batch) { }
         @Override public boolean apply(Integer batch) {
             if (throwOnApply) throw new IllegalStateException();
             frames.add(batch);
-            starts.add(h.timeMs);
+            starts.add(TimeUnit.NANOSECONDS.toMillis(h.timeNs));
             return true;
         }
         @Override public void release(Integer batch, boolean applied) {
@@ -208,5 +275,6 @@ public class PresentationSchedulerTest {
         }
         @Override public void due(long atNs) { due = atNs; }
         @Override public void failed(RuntimeException error) { failures++; }
+        @Override public void observed(Integer batch, PresentationScheduler.Timing timing) { observations.add(timing); }
     }
 }

@@ -4,7 +4,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
-/** One wake and one materialized delivery. New pixels only mark work pending while an output is busy. */
+/** Coordinates one capture and its delivery against a monotonic presentation deadline. */
 final class PresentationScheduler<T> {
     interface Target<T> {
         boolean ready();
@@ -14,22 +14,50 @@ final class PresentationScheduler<T> {
         void release(T batch, boolean applied);
         void due(long atNs);
         void failed(RuntimeException error);
+        default void observed(T batch, Timing timing) { }
     }
 
     @FunctionalInterface interface Timer {
         Runnable schedule(long delayNs, Runnable wake);
     }
 
+    static final long UNSET = Long.MIN_VALUE;
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
+
+    record Timing(long available, long captureDue, long deadline, long capturedFrom, long capturedAt,
+                  long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval,
+                  boolean priority, boolean applied) { }
+
+    private record Slot(long available, long captureDue, long deadline, long interval, boolean priority) { }
+
+    /** All ownership transitions run under the scheduler monitor. UI callbacks retain only this token. */
+    private static final class Flight<T> {
+        final Slot slot;
+        long capturedFrom = UNSET, capturedAt = UNSET, enqueued = UNSET;
+        long appliedFrom = UNSET, appliedAt = UNSET;
+        boolean retired;
+        boolean resetPacing;
+        T batch;
+
+        Flight(Slot slot) { this.slot = slot; }
+
+        Timing timing(boolean applied, long nextCaptureDue) {
+            return new Timing(slot.available(), slot.captureDue(), slot.deadline(), capturedFrom, capturedAt,
+                    enqueued, appliedFrom, appliedAt, nextCaptureDue, slot.interval(), slot.priority(), applied);
+        }
+    }
+
     private final LongSupplier clock;
     private final Timer timer;
     private final Executor worker, ui;
     private final Target<T> target;
-    private boolean pending, priority, running, closed;
+    private boolean pending, priority, suspended, closed;
     private int limit = 30;
-    private long wakeId, lastDelivery = Long.MIN_VALUE, lastPriority = Long.MIN_VALUE;
+    private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
+    private long lastApplied = UNSET, lastPriority = UNSET;
     private Runnable cancelWake;
-    private T queued;
+    private Flight<T> active;
 
     PresentationScheduler(LongSupplier clock, Timer timer,
                           Executor worker, Executor ui, Target<T> target) {
@@ -42,132 +70,201 @@ final class PresentationScheduler<T> {
 
     synchronized void request(boolean urgent) {
         if (closed) return;
+        if (!pending) availableAt = clock.getAsLong();
         pending = true;
         priority |= urgent;
-        if (urgent) cancelTimer();
+        if (urgent && active == null) cancelTimer();
         arm();
     }
 
-    synchronized void limit(int fps) {
-        if (limit == fps || closed) return;
-        limit = Math.max(1, fps);
-        cancelTimer();
-        arm();
-    }
-
-    synchronized void suspend() {
-        cancelTimer();
-        target.due(0);
-    }
-
-    void close() {
-        T discarded;
+    void limit(int fps) {
+        Runnable discard;
         synchronized (this) {
-            closed = true;
-            suspend();
-            discarded = takeQueued();
+            int next = Math.max(1, fps);
+            if (limit == next || closed) return;
+            limit = next;
+            discard = invalidate(false);
         }
-        if (discarded != null) target.release(discarded, false);
+        if (discard != null) discard.run();
+    }
+
+    void suspend() { changeOutput(true, false); }
+
+    synchronized void resume() {
+        suspended = false;
+        request(true);
+    }
+
+    void reset() { changeOutput(false, false); }
+
+    void close() { changeOutput(true, true); }
+
+    private void changeOutput(boolean pause, boolean closing) {
+        Runnable discard;
+        synchronized (this) {
+            suspended |= pause;
+            closed |= closing;
+            discard = invalidate(true);
+        }
+        if (discard != null) discard.run();
+    }
+
+    // Called under the scheduler monitor. Release the detached lease outside it.
+    private Runnable invalidate(boolean resetPacing) {
+        cancelTimer();
+        if (resetPacing) {
+            lastApplied = UNSET;
+            preparationNs = 0;
+        }
+        var flight = active;
+        T batch = null;
+        if (flight != null) {
+            flight.retired = true;
+            flight.resetPacing |= resetPacing;
+            if (!pending) availableAt = flight.slot.available();
+            pending = !closed;
+            batch = takeBatch(flight);
+        }
+        target.due(0);
+        arm();
+        T discarded = batch;
+        return discarded == null ? null : () -> finish(flight, discarded, false);
     }
 
     private void arm() {
-        if (closed || running || cancelWake != null || !pending || !target.ready()) return;
+        if (closed || suspended || active != null || cancelWake != null || !pending || !target.ready()) return;
         long now = clock.getAsLong();
-        long interval = (1_000_000_000L + limit - 1) / limit;
-        long due = priorityEligible(now) ? now : Math.max(now, lastDelivery + interval);
+        long interval = interval();
+        boolean urgent = priority && (lastPriority == UNSET || now - lastPriority >= MIN_PRIORITY_INTERVAL_NS);
+        long deadline = urgent || lastApplied == UNSET ? now : Math.max(now, lastApplied + interval);
+        long preparation = Math.min(preparationNs, Math.min(interval, MAX_PREPARATION_NS));
+        long started = Math.max(now, deadline - preparation);
+        var slot = new Slot(availableAt, started, deadline, interval, urgent);
         long revision = ++wakeId;
-        target.due(due);
-        cancelWake = timer.schedule(due - now, () -> wake(revision));
+        nextCaptureDue = started;
+        target.due(deadline);
+        cancelWake = timer.schedule(started - now, () -> wake(revision, slot));
     }
 
-    private boolean priorityEligible(long now) {
-        return priority && now >= lastPriority + MIN_PRIORITY_INTERVAL_NS;
-    }
+    private long interval() { return (1_000_000_000L + limit - 1) / limit; }
 
     private void cancelTimer() {
         wakeId++;
         if (cancelWake != null) cancelWake.run();
         cancelWake = null;
+        nextCaptureDue = UNSET;
     }
 
-    private void wake(long revision) {
+    private void wake(long revision, Slot slot) {
+        Flight<T> flight;
         synchronized (this) {
-            if (revision != wakeId || closed) return;
+            if (revision != wakeId || closed || suspended) return;
             cancelWake = null;
-            if (!target.ready()) return;
-            running = true;
-            pending = false;
-            if (priorityEligible(clock.getAsLong())) lastPriority = clock.getAsLong();
-            priority = false;
-        }
-        try {
-            worker.execute(this::capture);
-        } catch (RuntimeException error) {
-            target.failed(error);
-            completed(0);
-        }
-    }
-
-    private void capture() {
-        T batch = null;
-        try {
-            if (readyForDelivery()) batch = target.capture();
-            if (batch != null && queue(batch)) {
-                submit();
+            nextCaptureDue = UNSET;
+            if (!target.ready()) {
+                target.due(0);
                 return;
             }
+            active = flight = new Flight<>(slot);
+            pending = priority = false;
+            if (slot.priority()) lastPriority = clock.getAsLong();
+        }
+        try {
+            worker.execute(() -> capture(flight));
         } catch (RuntimeException error) {
             target.failed(error);
+            finish(flight, null, false);
         }
-        if (batch != null) target.release(batch, false);
-        completed(0);
     }
 
-    private synchronized boolean queue(T batch) {
-        if (closed) return false;
-        target.queued(batch);
-        queued = batch;
+    private void capture(Flight<T> flight) {
+        T batch = null;
+        try {
+            if (ready(flight)) {
+                flight.capturedFrom = clock.getAsLong();
+                batch = target.capture();
+                flight.capturedAt = clock.getAsLong();
+            }
+            if (batch != null && prepareDelivery(flight, batch)) return;
+        } catch (RuntimeException error) {
+            flight.capturedAt = clock.getAsLong();
+            target.failed(error);
+        }
+        finish(flight, batch, false);
+    }
+
+    private boolean prepareDelivery(Flight<T> flight, T batch) {
+        synchronized (this) {
+            if (!ready(flight)) return false;
+            long observed = Math.min(MAX_PREPARATION_NS, flight.capturedAt - flight.slot.captureDue());
+            preparationNs = Math.max(observed, (3 * preparationNs + observed) / 4);
+            long delay = flight.slot.deadline() - clock.getAsLong();
+            if (delay > 0) cancelWake = timer.schedule(delay, () -> enqueue(flight));
+            flight.batch = batch;
+            if (delay > 0) return true;
+        }
+        enqueue(flight);
         return true;
     }
 
-    private synchronized T takeQueued() {
-        T batch = queued;
-        queued = null;
+    private void enqueue(Flight<T> flight) {
+        try {
+            synchronized (this) {
+                if (active != flight || flight.retired) return;
+                cancelWake = null;
+                flight.enqueued = clock.getAsLong();
+                target.queued(flight.batch);
+            }
+            ui.execute(() -> apply(flight));
+        } catch (RuntimeException error) {
+            target.failed(error);
+            T batch = takeBatch(flight);
+            if (batch != null) finish(flight, batch, false);
+        }
+    }
+
+    private synchronized T takeBatch(Flight<T> flight) {
+        T batch = flight.batch;
+        flight.batch = null;
         return batch;
     }
 
-    private void submit() {
-        try {
-            ui.execute(this::applyQueued);
-        } catch (RuntimeException error) {
-            T batch = takeQueued();
-            if (batch != null) target.release(batch, false);
-            target.failed(error);
-            completed(0);
-        }
-    }
-
-    private void applyQueued() {
-        T batch = takeQueued();
+    private void apply(Flight<T> flight) {
+        T batch = takeBatch(flight);
         if (batch == null) return;
-        long started = clock.getAsLong();
         boolean applied = false;
         try {
-            applied = readyForDelivery() && target.apply(batch);
+            if (ready(flight)) {
+                flight.appliedFrom = clock.getAsLong();
+                applied = target.apply(batch);
+            }
         } catch (RuntimeException error) {
             target.failed(error);
         } finally {
-            target.release(batch, applied);
-            completed(applied ? started : 0);
+            flight.appliedAt = clock.getAsLong();
+            finish(flight, batch, applied);
         }
     }
 
-    private synchronized boolean readyForDelivery() { return !closed && target.ready(); }
+    private synchronized boolean ready(Flight<T> flight) {
+        return active == flight && !flight.retired && !closed && !suspended && target.ready();
+    }
 
-    private synchronized void completed(long started) {
-        if (started > 0) lastDelivery = started;
-        running = false;
+    private void finish(Flight<T> flight, T batch, boolean applied) {
+        try {
+            if (batch != null) target.release(batch, applied);
+        } finally {
+            long next = complete(flight, applied);
+            target.observed(batch, flight.timing(applied, next));
+        }
+    }
+
+    private synchronized long complete(Flight<T> flight, boolean applied) {
+        if (active != flight) return UNSET;
+        if (applied && !flight.resetPacing) lastApplied = flight.appliedFrom;
+        active = null;
         target.due(0);
         arm();
+        return nextCaptureDue;
     }
 }

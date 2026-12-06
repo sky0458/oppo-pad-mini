@@ -19,7 +19,18 @@ import java.util.function.Supplier;
 /** Delivers leased pixels to the output that requested them, within the active transport epoch. */
 final class SessionPresentation implements PresentationScheduler.Target<SessionPresentation.Batch> {
     record Output(FrameDeliveryCoordinator delivery, long revision, long generation) { }
-    record Batch(Output output, FrameCapture capture, Frame frame) { }
+    static final class Batch {
+        final Output output;
+        final FrameCapture capture;
+        final Frame frame;
+        long enqueuedAt;
+
+        Batch(Output output, FrameCapture capture, Frame frame) {
+            this.output = output;
+            this.capture = capture;
+            this.frame = frame;
+        }
+    }
 
     private final PresentationScheduler<Batch> scheduler;
     private final LongSupplier clock;
@@ -58,10 +69,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     void request(boolean priority) { scheduler.request(priority); }
     void limit(int fps) { scheduler.limit(fps); }
     void suspend() { scheduler.suspend(); }
+    void generationChanged() { scheduler.reset(); }
 
     void visibility(boolean visible) {
-        if (visible) request(true);
-        else suspend();
+        suspend();
+        if (visible) scheduler.resume();
     }
     void close() { scheduler.close(); }
 
@@ -126,22 +138,23 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     }
 
     @Override public void queued(Batch batch) {
-        Frame frame = batch.frame();
-        pipeline.recordFrameEnqueued(frame.generation, frame.sequence, 1, frame.queuedAt(), clock.getAsLong());
-        metrics.renderQueue(1, frame.queuedAt());
+        Frame frame = batch.frame;
+        batch.enqueuedAt = clock.getAsLong();
+        pipeline.recordFrameEnqueued(frame.generation, frame.sequence, 1, batch.enqueuedAt, batch.enqueuedAt);
+        metrics.renderQueue(1, batch.enqueuedAt);
     }
 
     @Override public boolean apply(Batch batch) {
-        Frame frame = batch.frame();
-        if (!batch.output().equals(output.get()) || !accepts.test(frame)) return false;
-        metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - frame.queuedAt());
-        return batch.output().delivery().apply(frame);
+        Frame frame = batch.frame;
+        if (!batch.output.equals(output.get()) || !accepts.test(frame)) return false;
+        metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
+        return batch.output.delivery().apply(frame);
     }
 
     @Override public void release(Batch batch, boolean applied) {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);
-        batch.capture().finish(applied);
+        batch.capture.finish(applied);
     }
 
     @Override public void due(long atNs) { pipeline.recordPresentationDue(atNs); }
