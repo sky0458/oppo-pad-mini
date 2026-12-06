@@ -123,8 +123,11 @@ final class SessionDisplayController {
     }
 
     private boolean startSwitch(Target target, boolean automatic) {
-        if (automatic && !host.automaticAllowed()) return false;
-        if (!automatic) host.prepareManualSelection();
+        if (automatic) {
+            if (!host.automaticAllowed()) return false;
+        } else {
+            host.prepareManualSelection();
+        }
         var next = new DisplaySwitchCommand(host.identity(++nextCommand), target.displayId(), clock.getAsLong());
         session.releaseInput();
         if (!session.submitDisplaySwitch(next)) return false;
