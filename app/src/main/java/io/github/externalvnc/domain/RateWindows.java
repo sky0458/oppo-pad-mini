@@ -17,25 +17,21 @@ final class RateWindows {
     boolean full() { return size == COUNT; }
     void clear() { size = next = 0; }
 
-    void observe(Window window) {
+    boolean observe(Window window) {
         long start = window.startedAtNs();
-        if (start >= 0 && start == lastObservedNs) return;
+        if (start >= 0 && start == lastObservedNs) return true;
         lastObservedNs = start;
         if (!window.active()) {
             clear();
-            return;
+            return false;
         }
-        if (size > 0 && !window.comparable(windows[Math.floorMod(next - 1, COUNT)])) clear();
-        add(window);
-    }
-
-    void add(Window window) {
+        boolean comparable = size > 0 && window.comparable(windows[Math.floorMod(next - 1, COUNT)]);
+        if (!comparable) clear();
         windows[next] = window;
         next = (next + 1) % COUNT;
         size = Math.min(size + 1, COUNT);
+        return comparable;
     }
-
-    Window medianOr(Window fallback) { return full() ? median() : fallback; }
 
     Window median() {
         int pressure = 0;
@@ -54,7 +50,7 @@ final class RateWindows {
         for (Window window : windows) {
             if (window.costs().input() != input) input = InputDemand.UNKNOWN;
         }
-        return new Costs(latest.driver(), input, cost(Costs::lockMs), cost(Costs::lockMisses),
+        return new Costs(input, cost(Costs::lockMs), cost(Costs::lockMisses),
                 cost(Costs::copyMs), cost(Costs::allocationBytes), cost(Costs::amplification),
                 cost(Costs::applyMs), cost(Costs::drawMs), cost(Costs::decodeMs), cost(Costs::payloadMs), cost(Costs::inputMs));
     }

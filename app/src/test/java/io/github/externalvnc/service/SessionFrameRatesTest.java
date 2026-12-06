@@ -110,7 +110,7 @@ public class SessionFrameRatesTest {
         var pipeline = h.pipeline.snapshot();
         var assessment = io.github.externalvnc.domain.AdaptivePressurePolicy.assess(window.rates(), window.stages(),
                 pipeline, io.github.externalvnc.common.TrafficPressure.initial());
-        h.rates.afterTraffic(0, window, pipeline, assessment, h.now.get(), false, false,
+        h.rates.afterTraffic(0, SessionFrameRates.observation(window, pipeline, assessment), pipeline, h.now.get(), false, false,
                 new SessionFrameRates.Limits(h.presentationFps, h.requestFps, 0), h::adjust);
         assertFalse(h.rates.verifying());
         assertEquals(1, h.adjustments.size());
@@ -120,7 +120,7 @@ public class SessionFrameRatesTest {
         var h = new Harness(30);
         for (int i = 0; i < 4; i++) h.window(true, 125, 0, 3, 0);
         assertEquals(Result.VERIFYING, h.rates.decision().result());
-        h.rates.afterTraffic(0, h.metrics.controlWindowAfter(0), h.pipeline.snapshot(), null, h.now.get(),
+        h.rates.afterTraffic(0, null, h.pipeline.snapshot(), h.now.get(),
                 true, false, null, h::adjust);
         assertEquals(Result.CANCELLED, h.rates.decision().result());
         assertFalse(h.rates.verifying());
@@ -136,21 +136,21 @@ public class SessionFrameRatesTest {
                 30, 20, null, null, h.now.get());
         var apple = new SessionFrameRates.Limits(30, 0, 20);
         var standard = new SessionFrameRates.Limits(30, 30, 20);
-        assertFalse(h.rates.applyBudget(1, window, pipeline, h.now.get(), action, null, h::adjust));
-        assertFalse(h.rates.applyBudget(1, window, pipeline, h.now.get(), action, apple, h::adjust));
+        assertFalse(h.rates.applyBudget(1, observation(window, pipeline), pipeline, h.now.get(), action, null, h::adjust));
+        assertFalse(h.rates.applyBudget(1, observation(window, pipeline), pipeline, h.now.get(), action, apple, h::adjust));
 
         h.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, h.now.get());
-        assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        assertFalse(h.rates.applyBudget(1, observation(window, h.pipeline.snapshot()), h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
         assertTrue(h.adjustments.isEmpty());
         for (int i = 0; i < 2; i++) {
             h.window(false, 2, 0, 3, 0);
             window = h.metrics.controlWindowAfter(window.number());
-            assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+            assertFalse(h.rates.applyBudget(1, observation(window, h.pipeline.snapshot()), h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
         }
         h.window(false, 2, 0, 3, 0);
         window = h.metrics.controlWindowAfter(window.number());
-        assertTrue(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
-        assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        assertTrue(h.rates.applyBudget(1, observation(window, h.pipeline.snapshot()), h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        assertFalse(h.rates.applyBudget(1, observation(window, h.pipeline.snapshot()), h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
         assertEquals(20, h.requestFps);
         assertEquals(1, h.rates.decision().budgetToken());
         assertEquals(TrafficControlStatus.State.VERIFYING_RATE, TrafficActionCoordinator.displayedStatus(
@@ -183,7 +183,7 @@ public class SessionFrameRatesTest {
                 30, 20, null, null, h.now.get());
         for (int i = 0; i < 3; i++) {
             h.collect(2, 0, 3, 0);
-            boolean admitted = h.rates.applyBudget(0, h.metrics.controlWindowAfter(0), h.pipeline.snapshot(), h.now.get(),
+            boolean admitted = h.rates.applyBudget(0, observation(h.metrics.controlWindowAfter(0), h.pipeline.snapshot()), h.pipeline.snapshot(), h.now.get(),
                     action, new SessionFrameRates.Limits(30, 30, 30), h::adjust);
             assertEquals(i == 2, admitted);
         }
@@ -239,6 +239,31 @@ public class SessionFrameRatesTest {
                 TrafficControlStatus.initial(), null, h.rates).state());
     }
 
+    private static SessionFrameRates.Observation observation(SessionMetrics.ControlWindow window,
+                                                              FramePipelineProgress.Snapshot progress) {
+        var pressure = AdaptivePressurePolicy.assess(window.rates(), window.stages(), progress, TrafficPressure.initial());
+        return SessionFrameRates.observation(window, progress, pressure);
+    }
+
+    @Test public void rejectedBudgetAttemptLeavesTheSharedDecoderEvidenceAvailable() {
+        var h = new Harness(30);
+        for (int i = 0; i < 4; i++) {
+            h.collect(90, 15, 3, 0);
+            var pipeline = h.pipeline.snapshot();
+            var window = observation(h.metrics.controlWindowAfter(0), pipeline);
+            var ineffectiveBudget = new TrafficAction(1, TrafficAction.Kind.ADJUST_FPS, TrafficAction.Result.PENDING,
+                    "soft_budget", 30, 30, null, null, h.now.get());
+            var limits = new SessionFrameRates.Limits(h.presentationFps, h.requestFps, 30);
+            assertFalse(h.rates.applyBudget(0, window, pipeline, h.now.get(), ineffectiveBudget, limits, h::adjust));
+            h.rates.afterTraffic(0, window, pipeline, h.now.get(), false, true, limits, h::adjust);
+        }
+        assertEquals(20, h.requestFps);
+        assertEquals(io.github.externalvnc.common.FramePerformance.Bottleneck.DECODER_PRESSURE,
+                h.rates.decision().observation().trigger());
+        assertEquals(90, h.rates.decision().observation().beforeCost());
+        assertEquals(0, h.rates.decision().budgetToken());
+    }
+
     private static final class Harness {
         final AtomicLong now = new AtomicLong(SECOND);
         final SessionMetrics metrics = new SessionMetrics(now::get);
@@ -273,7 +298,7 @@ public class SessionFrameRatesTest {
             var window = metrics.controlWindowAfter(0);
             var progress = pipeline.snapshot();
             var pressure = AdaptivePressurePolicy.assess(window.rates(), window.stages(), progress, TrafficPressure.initial());
-            rates.afterTraffic(0, window, progress, pressure, now.get(), false, true,
+            rates.afterTraffic(0, SessionFrameRates.observation(window, progress, pressure), progress, now.get(), false, true,
                     new SessionFrameRates.Limits(presentationFps, requestFps, 30), this::adjust);
         }
 

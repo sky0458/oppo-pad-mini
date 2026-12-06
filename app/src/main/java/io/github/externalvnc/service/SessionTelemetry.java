@@ -43,6 +43,10 @@ final class SessionTelemetry {
         return new SessionService.AdaptiveStatus(pressure.primary(), pressure.secondary(), pressure.level(), decision);
     }
 
+    static void logAdaptiveRestriction(Logger log, AdaptiveRateDecision.Axis axis, AdaptiveRateDecision.Restriction restriction) {
+        log.log(LogLevel.INFO, "ADAPTIVE_LIMIT", "axis=" + axis + " restriction=" + (restriction == null ? "CLEARED" : restriction));
+    }
+
     static void logAdaptiveRate(Logger log, AdaptiveRateDecision decision) {
         String event = switch (decision.result()) {
             case VERIFYING -> "ADAPTIVE_ACTION";

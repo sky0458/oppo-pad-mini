@@ -63,40 +63,40 @@ public class AdaptiveFrameRateTest {
     }
 
     @Test public void lockReliefRequiresImprovedWaitOrMissesWithoutAdditionalMisses() {
-        var before = measured(costs(Bottleneck.FRAMEBUFFER_LOCK, 50, 6, 200, 1000), 30, 6000);
+        var before = measured(costs(50, 6, 200, 1000), 30, 6000);
         assertEquals(50, before.costs().metric(Bottleneck.FRAMEBUFFER_LOCK));
-        assertTrue(measured(costs(Bottleneck.UNKNOWN, 20, 6, 200, 1000), 30, 6000).relieves(before, true));
-        assertTrue(measured(costs(Bottleneck.UNKNOWN, 50, 2, 200, 1000), 30, 6000).relieves(before, true));
-        assertFalse(measured(costs(Bottleneck.UNKNOWN, 20, 7, 200, 1000), 30, 6000).relieves(before, true));
-        assertFalse(measured(costs(Bottleneck.UNKNOWN, 50, 6, 100, 1000), 30, 6000).relieves(before, true));
+        assertTrue(measured(costs(20, 6, 200, 1000), 30, 6000).relieves(before, true, Bottleneck.FRAMEBUFFER_LOCK));
+        assertTrue(measured(costs(50, 2, 200, 1000), 30, 6000).relieves(before, true, Bottleneck.FRAMEBUFFER_LOCK));
+        assertFalse(measured(costs(20, 7, 200, 1000), 30, 6000).relieves(before, true, Bottleneck.FRAMEBUFFER_LOCK));
+        assertFalse(measured(costs(50, 6, 100, 1000), 30, 6000).relieves(before, true, Bottleneck.FRAMEBUFFER_LOCK));
     }
 
     @Test public void copyReliefRequiresLowerCopyCostOrAllocationWithStableAmplification() {
-        var before = measured(costs(Bottleneck.COPY_PRESSURE, 50, 0, 200, 1000), 30, 6000);
-        assertTrue(measured(costs(Bottleneck.UNKNOWN, 20, 0, 200, 1000), 30, 6000).relieves(before, true));
-        assertTrue(measured(costs(Bottleneck.UNKNOWN, 50, 0, 100, 1000), 30, 6000).relieves(before, true));
-        assertFalse(measured(costs(Bottleneck.UNKNOWN, 20, 0, 100, 2000), 30, 6000).relieves(before, true));
-        assertFalse(measured(costs(Bottleneck.UNKNOWN, 50, 0, 200, 1000), 30, 6000).relieves(before, true));
+        var before = measured(costs(50, 0, 200, 1000), 30, 6000);
+        assertTrue(measured(costs(20, 0, 200, 1000), 30, 6000).relieves(before, true, Bottleneck.COPY_PRESSURE));
+        assertTrue(measured(costs(50, 0, 100, 1000), 30, 6000).relieves(before, true, Bottleneck.COPY_PRESSURE));
+        assertFalse(measured(costs(20, 0, 100, 2000), 30, 6000).relieves(before, true, Bottleneck.COPY_PRESSURE));
+        assertFalse(measured(costs(50, 0, 200, 1000), 30, 6000).relieves(before, true, Bottleneck.COPY_PRESSURE));
     }
 
     @Test public void verifiesTheTriggerEvenIfTheDominantStageChangesAndRecordsMissingInputEvidence() {
-        var after = measured(costs(Bottleneck.UNKNOWN, 20, 0, 200, 1000), 20, 4000);
+        var after = measured(costs(20, 0, 200, 1000), 20, 4000);
         for (var trigger : new Bottleneck[]{Bottleneck.DRAW_PRESSURE, Bottleneck.INPUT_PRESSURE, Bottleneck.DECODER_PRESSURE}) {
-            var before = measured(costs(trigger, 50, 0, 200, 1000), 30, 6000);
-            assertTrue(after.relieves(before, trigger == Bottleneck.DRAW_PRESSURE));
+            var before = measured(costs(50, 0, 200, 1000), 30, 6000);
+            assertTrue(after.relieves(before, trigger == Bottleneck.DRAW_PRESSURE, trigger));
             assertTrue(after.hasSafeguards(before));
         }
         assertFalse(after.hasSafeguards(new Window(30, 30, 50, 20, 20, -1, false)));
         assertFalse(new Window(30, 30, 50, 20, -1, -1, false).hasSafeguards(after));
-        var network = measured(costs(Bottleneck.NETWORK_WAIT, 50, 0, 200, 1000), 30, 6000);
-        var unchanged = costs(Bottleneck.UNKNOWN, 50, 0, 200, 1000);
-        assertTrue(measured(unchanged, 20, 4000).relieves(network, false));
-        assertFalse(measured(unchanged, 20, 6000).relieves(network, false));
-        assertFalse(measured(unchanged, 30, 4000).relieves(network, false));
+        var network = measured(costs(50, 0, 200, 1000), 30, 6000);
+        var unchanged = costs(50, 0, 200, 1000);
+        assertTrue(measured(unchanged, 20, 4000).relieves(network, false, Bottleneck.NETWORK_WAIT));
+        assertFalse(measured(unchanged, 20, 6000).relieves(network, false, Bottleneck.NETWORK_WAIT));
+        assertFalse(measured(unchanged, 30, 4000).relieves(network, false, Bottleneck.NETWORK_WAIT));
     }
 
-    private static Costs costs(Bottleneck trigger, long time, long misses, long bytes, long amplification) {
-        return new Costs(trigger, InputDemand.NONE, time, misses, time, bytes, amplification, time, time, time, time, time);
+    private static Costs costs(long time, long misses, long bytes, long amplification) {
+        return new Costs(InputDemand.NONE, time, misses, time, bytes, amplification, time, time, time, time, time);
     }
 
     private static Window measured(Costs costs, float requestRate, long receivedBytes) {
@@ -261,6 +261,26 @@ public class AdaptiveFrameRateTest {
         var policy = startReduction();
         Window later = new Window(60, 20, 50, 8, 4, 5, false, Load.UNKNOWN, 115, 0, -1);
         assertEquals(new Adjustment(30, Reason.PROBE_REVERTED, Effect.REGRESSED), verify(policy, 20, later, 8));
+    }
+
+    @Test public void aComparableSlowButActiveDesktopCanClearARestrictionWithoutRaisingFps() {
+        var policy = startReduction();
+        var same = new Window(60, 20, 50, 35, 40, 20, true);
+        assertEquals(Effect.UNCHANGED, verify(policy, 20, same, 8).effect());
+        assertEquals(io.github.externalvnc.common.AdaptiveRateDecision.Result.UNCHANGED, policy.restriction().result());
+        assertEquals(30, policy.restriction().before());
+        assertEquals(20, policy.restriction().attempted());
+        assertEquals(TimeUnit.SECONDS.toNanos(78), policy.restriction().retryAfterNs());
+        for (int second = 20; second < 90; second += 2) evaluate(policy, 30, UNKNOWN, second);
+        assertTrue(policy.limited());
+        var useful = new Window(18, 17, 50, 7, 5, 2, false);
+        for (int second = 90; second < 120; second += 2) {
+            assertEquals(30, evaluate(policy, 30, useful, second).fps());
+            assertTrue(policy.limited());
+        }
+        assertEquals(30, evaluate(policy, 30, useful, 120).fps());
+        assertFalse(policy.limited());
+        assertFalse(policy.verifying());
     }
 
     @Test public void severeInputRevertsAProbeBeforeTheCooldownHasElapsed() {

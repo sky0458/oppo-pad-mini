@@ -336,9 +336,10 @@ final class SessionTrafficOrchestrator {
         applyFpsIfChanged(targetFps, decision.fps(), decision.reason());
         TrafficAction action = eval.additionalAction();
         var previousRate = frameRates.decision();
+        var rateWindow = SessionFrameRates.observation(window, pipeSnap, assessment);
         boolean started = false;
         if (measuredRates && action.kind() == TrafficAction.Kind.ADJUST_FPS) {
-            started = frameRates.applyBudget(logicalId, window, pipeSnap, nowNs, action, currentLimits, host::applyMeasuredRate);
+            started = frameRates.applyBudget(logicalId, rateWindow, pipeSnap, nowNs, action, currentLimits, host::applyMeasuredRate);
             if (started) controller.budgetApplied(action.token(), frameRates.decision().effectiveFps(), nowNs);
             else {
                 controller.budgetRejected(action.token(), nowNs);
@@ -351,13 +352,14 @@ final class SessionTrafficOrchestrator {
             started = coordinator.activeToken() != null;
         }
         if (!started) {
-            frameRates.afterTraffic(logicalId, window, pipeSnap, assessment, nowNs, paused, canAdjustRates(nowNs),
+            frameRates.afterTraffic(logicalId, rateWindow, pipeSnap, nowNs, paused, canAdjustRates(nowNs),
                     currentLimits, host::applyMeasuredRate);
         }
         recordRateDecision(previousRate, nowNs);
     }
 
     private void recordRateDecision(AdaptiveRateDecision previous, long now) {
+        frameRates.reportRestrictions((axis, limit) -> SessionTelemetry.logAdaptiveRestriction(host::log, axis, limit));
         frameRates.reportChange(previous, decision -> {
             SessionTelemetry.logAdaptiveRate(host::log, decision);
             controller.budgetOutcome(decision.budgetToken(), decision.result().trafficResult(),

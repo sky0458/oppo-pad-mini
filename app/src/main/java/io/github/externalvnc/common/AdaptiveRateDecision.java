@@ -12,6 +12,9 @@ public record AdaptiveRateDecision(OperationIdentity identity, Axis axis, int be
                                 QualityAdjustmentReason reason, Result result, long budgetToken, int effectiveFps) {
         this(identity, axis, before, target, reason, result, budgetToken, effectiveFps, Observation.UNKNOWN);
     }
+    public record Restriction(Result result, FramePerformance.Bottleneck trigger, int before, int attempted,
+                              long sinceNs, long retryAfterNs, long comparableWorkNs) { }
+
     public enum Axis { PRESENTATION, REQUEST }
     public enum Result {
         VERIFYING, IMPROVED, UNCHANGED, REGRESSED, INSUFFICIENT_EVIDENCE, PROBE_ACCEPTED, PROBE_REVERTED, CANCELLED;

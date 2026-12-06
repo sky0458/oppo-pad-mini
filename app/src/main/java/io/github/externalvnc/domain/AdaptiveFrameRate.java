@@ -2,6 +2,8 @@ package io.github.externalvnc.domain;
 
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.AdaptiveRateDecision.Observation;
+import io.github.externalvnc.common.AdaptiveRateDecision.Restriction;
+import io.github.externalvnc.common.AdaptiveRateDecision.Result;
 import io.github.externalvnc.common.FramePerformance.Bottleneck;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
@@ -28,10 +30,10 @@ public final class AdaptiveFrameRate {
 
     public enum InputDemand { NONE, MEASURED, UNKNOWN }
 
-    public record Costs(Bottleneck driver, InputDemand input, long lockMs, long lockMisses, long copyMs,
+    public record Costs(InputDemand input, long lockMs, long lockMisses, long copyMs,
                         long allocationBytes, long amplification, long applyMs, long drawMs,
                         long decodeMs, long payloadMs, long inputMs) {
-        static final Costs LEGACY = new Costs(Bottleneck.UNKNOWN, InputDemand.UNKNOWN, -1, -1, -1,
+        static final Costs LEGACY = new Costs(InputDemand.UNKNOWN, -1, -1, -1,
                 -1, -1, -1, -1, -1, -1, -1);
 
         long metric(Bottleneck trigger) {
@@ -74,10 +76,6 @@ public final class AdaptiveFrameRate {
 
         boolean comparable(Window previous) {
             return active() && previous.active() && similar(workPerUpdate, previous.workPerUpdate);
-        }
-
-        Window evidenceWithCurrentTrigger(Window baseline) {
-            return baseline.costs.driver == costs.driver ? baseline : this;
         }
 
         boolean comparableSource(Window previous, boolean local) {
@@ -125,10 +123,10 @@ public final class AdaptiveFrameRate {
                     && less(load.receivedBytes(), previous.load.receivedBytes()));
         }
 
-        boolean relieves(Window before, boolean local) {
+        boolean relieves(Window before, boolean local, Bottleneck objective) {
             Costs base = before.costs;
             if (base == Costs.LEGACY) return local ? lowerCost(before) : lowerNetworkCost(before);
-            return switch (base.driver) {
+            return switch (objective) {
                 case FRAMEBUFFER_LOCK -> costs.lockMisses <= base.lockMisses
                         && (less(costs.lockMs, base.lockMs) || less(costs.lockMisses, base.lockMisses));
                 case COPY_PRESSURE -> costs.amplification <= Math.max(0, base.amplification) * 1.15
@@ -136,7 +134,7 @@ public final class AdaptiveFrameRate {
                 case NETWORK_WAIT -> less(costs.payloadMs, base.payloadMs)
                         || (load.requestFps() < before.load.requestFps() - 1
                         && less(load.receivedBytes(), before.load.receivedBytes()));
-                default -> less(costs.metric(base.driver), base.metric(base.driver));
+                default -> less(costs.metric(objective), base.metric(objective));
             };
         }
 
@@ -152,10 +150,11 @@ public final class AdaptiveFrameRate {
     private final boolean local;
     private final RateWindows baseline = new RateWindows(), followup = new RateWindows();
     private int pressureWindows, from, expectedFps;
-    private long stableSince, retryAfter, changedAt, previouslyChangedAt;
+    private long stableSince, changedAt, previouslyChangedAt;
     private Window before;
     private Observation observation = Observation.UNKNOWN;
-    private boolean limited, protectedInEpisode, previouslyProtected, protective, budgetVerification;
+    private Restriction restriction;
+    private boolean protectedInEpisode, previouslyProtected, protective, budgetVerification;
 
     public AdaptiveFrameRate(QualitySettings settings, Reason pressureReason) {
         this.settings = settings;
@@ -168,17 +167,32 @@ public final class AdaptiveFrameRate {
     }
 
     public Adjustment evaluate(int fps, int externalCap, Window sample, long now, boolean allowProbe) {
+        return evaluate(fps, externalCap, sample, now, allowProbe, Bottleneck.UNKNOWN);
+    }
+
+    public Adjustment evaluate(int fps, int externalCap, Window sample, long now, boolean allowProbe, Bottleneck driver) {
         if (settings.fixedFps() != 0) return hold(fps, Effect.NONE);
         if (before != null && fps != expectedFps) cancelObservation();
-        if (sample.severe() && canProtect(fps)) return protect(fps, sample, now);
+        if (sample.severe() && canProtect(fps)) return protect(fps, sample, now, driver);
         if (before != null) return verify(fps, sample, now);
-        baseline.observe(sample);
-        if (sample.pressured()) return reduce(fps, externalCap, sample, now);
+        observe(sample);
+        if (sample.pressured()) return reduce(fps, externalCap, sample, now, driver);
         return considerProbe(fps, externalCap, sample, now, allowProbe);
     }
 
     public boolean verifying() { return before != null; }
-    public boolean limited() { return limited; }
+    public boolean limited() { return restriction != null; }
+    public Restriction restriction() { return restriction; }
+    public void scopeChanged() {
+        cancelObservation();
+        restriction = null;
+        protectedInEpisode = false;
+        changedAt = 0;
+    }
+
+    private void observe(Window sample) {
+        if (!baseline.observe(sample)) stableSince = pressureWindows = 0;
+    }
     public Observation observation() { return observation; }
 
     public void cancelObservation() {
@@ -206,19 +220,18 @@ public final class AdaptiveFrameRate {
                 : Math.max(10, settings.mode().minimumFps);
     }
 
-    private Adjustment protect(int fps, Window sample, long now) {
+    private Adjustment protect(int fps, Window sample, long now, Bottleneck driver) {
         if (before != null && fps > from) return revert(now, Effect.PROBE_REVERTED);
-        Window evidence = sample.evidenceWithCurrentTrigger(before == null ? baseline.medianOr(sample) : before);
-        return change(fps, Math.max(protectiveFloor(), step(fps, -1)), evidence, now, pressureReason, true);
+        return change(fps, Math.max(protectiveFloor(), step(fps, -1)), sample, now, pressureReason, driver, true);
     }
 
-    private Adjustment reduce(int fps, int externalCap, Window sample, long now) {
+    private Adjustment reduce(int fps, int externalCap, Window sample, long now, Bottleneck driver) {
         stableSince = 0;
         int candidate = step(fps, -1);
         pressureWindows = canRelieveLoad(candidate, externalCap, sample) ? pressureWindows + 1 : 0;
-        if (limited || now < retryAfter || pressureWindows < 3 || !baseline.full()
+        if (limited() || pressureWindows < 3 || !baseline.full()
                 || fps <= settings.mode().minimumFps || now - changedAt < COOL_DOWN_NS) return hold(fps, Effect.NONE);
-        return change(fps, candidate, baseline.median(), now, pressureReason, false);
+        return change(fps, candidate, baseline.median(), now, pressureReason, driver, false);
     }
 
     private boolean canRelieveLoad(int candidate, int externalCap, Window sample) {
@@ -228,33 +241,30 @@ public final class AdaptiveFrameRate {
 
     public Adjustment limitForBudget(int fps, int target, Window sample, long now) {
         if (settings.fixedFps() != 0 || verifying()) return hold(fps, Effect.NONE);
-        baseline.observe(sample);
-        if (limited || !baseline.full() || target >= fps || now < retryAfter) return hold(fps, Effect.NONE);
-        var adjustment = change(fps, Math.max(step(fps, -1), target), baseline.median(), now, pressureReason, false);
+        observe(sample);
+        if (limited() || !baseline.full() || target >= fps) return hold(fps, Effect.NONE);
+        var adjustment = change(fps, Math.max(step(fps, -1), target), baseline.median(), now, pressureReason,
+                Bottleneck.NETWORK_WAIT, false);
         budgetVerification = true;
         return adjustment;
     }
 
     private Adjustment considerProbe(int fps, int externalCap, Window sample, long now, boolean allowProbe) {
         pressureWindows = 0;
-        if (!allowProbe || !supportsProbe(fps, sample)) {
+        if (!allowProbe || !sample.active() || sample.workFps() <= 0
+                || sample.timeP95Ms() < 0 || sample.freshnessMs() < 0) {
             stableSince = 0;
             return hold(fps, Effect.NONE);
         }
         if (stableSince == 0) stableSince = now;
-        if (now - stableSince < STABLE_NS || now < retryAfter || !baseline.full()) return hold(fps, Effect.NONE);
-        return probe(fps, externalCap, now);
-    }
-
-    private static boolean supportsProbe(int fps, Window sample) {
-        return sample.active() && sample.receiveFps() >= fps - 1 && sample.timeP95Ms() >= 0;
-    }
-
-    private Adjustment probe(int fps, int externalCap, long now) {
-        limited = protective = protectedInEpisode = false;
+        if (now - stableSince < STABLE_NS || !baseline.full()
+                || (limited() && now < restriction.retryAfterNs())) return hold(fps, Effect.NONE);
+        restriction = null;
+        protective = protectedInEpisode = false;
+        if (sample.receiveFps() < fps - 1) return hold(fps, Effect.NONE);
         int cap = externalCap > 0 ? Math.min(externalCap, settings.cap()) : settings.cap();
         int next = Math.min(step(fps, 1), floorRate(cap));
-        return next > fps ? change(fps, next, baseline.median(), now, Reason.RECOVERY_PROBE, false)
+        return next > fps ? change(fps, next, baseline.median(), now, Reason.RECOVERY_PROBE, Bottleneck.UNKNOWN, false)
                 : hold(fps, Effect.NONE);
     }
 
@@ -262,7 +272,7 @@ public final class AdaptiveFrameRate {
         long start = sample.startedAtNs() >= 0 ? sample.startedAtNs() : now - TimeUnit.SECONDS.toNanos(2);
         if (start - changedAt >= SETTLE_NS && before.hasSafeguards(sample)
                 && sample.comparableSource(before, local)) {
-            followup.add(sample);
+            followup.observe(sample);
         }
         if (followup.full()) return compare(fps, followup.median(), now);
         if (now - changedAt < VERIFY_NS) return hold(fps, Effect.NONE);
@@ -270,21 +280,20 @@ public final class AdaptiveFrameRate {
     }
 
     private Adjustment compare(int fps, Window sample, long now) {
-        observation = observeEffect(before, sample);
+        observation = observeEffect(before, sample, observation.trigger());
         if (fps > from) {
             if (sample.pressured() || sample.regressed(before) || sample.workFps() <= before.workFps() + 1)
                 return revert(now, Effect.PROBE_REVERTED);
             return finish(fps, Effect.PROBE_ACCEPTED);
         }
         if (sample.regressed(before)) return decideFailure(fps, sample, now, Effect.REGRESSED);
-        boolean improved = sample.relieves(before, local);
+        boolean improved = sample.relieves(before, local, observation.trigger());
         return improved ? finish(fps, Effect.IMPROVED) : decideFailure(fps, sample, now, Effect.UNCHANGED);
     }
 
     private Adjustment decideFailure(int fps, Window sample, long now, Effect effect) {
         if (!protective || !sample.severe() || effect == Effect.REGRESSED) return revert(now, effect);
-        limited = true;
-        retryAfter = now + RETRY_NS;
+        restrict(now, effect);
         return finish(fps, effect);
     }
 
@@ -294,17 +303,21 @@ public final class AdaptiveFrameRate {
     }
 
     private Adjustment revert(long now, Effect effect) {
-        limited = true;
-        retryAfter = now + RETRY_NS;
+        restrict(now, effect);
         int stable = from;
         finish(stable, effect);
         return new Adjustment(stable, Reason.PROBE_REVERTED, effect);
     }
 
-    private Adjustment change(int fps, int next, Window sample, long now, Reason reason, boolean emergency) {
+    private void restrict(long now, Effect effect) {
+        restriction = new Restriction(Result.valueOf(effect.name()), observation.trigger(), from, expectedFps, now,
+                now + RETRY_NS, STABLE_NS);
+    }
+
+    private Adjustment change(int fps, int next, Window sample, long now, Reason reason, Bottleneck driver, boolean emergency) {
         cancelObservation();
         before = sample;
-        observation = observeEffect(sample, null);
+        observation = observeEffect(sample, null, driver);
         from = fps;
         expectedFps = next;
         previouslyChangedAt = changedAt;
@@ -315,8 +328,7 @@ public final class AdaptiveFrameRate {
         return new Adjustment(next, reason, Effect.NONE);
     }
 
-    private static Observation observeEffect(Window baseline, Window after) {
-        Bottleneck trigger = baseline.costs.driver;
+    private static Observation observeEffect(Window baseline, Window after, Bottleneck trigger) {
         return new Observation(trigger, baseline.costs.metric(trigger), after == null ? -1 : after.costs.metric(trigger));
     }
 
