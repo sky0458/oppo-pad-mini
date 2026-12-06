@@ -26,6 +26,10 @@ final class FramebufferUpdateStats {
         }
     }
 
+    void finish(DesktopEvents listener, int parsedRectangles, int width, int height) {
+        finish(listener, parsedRectangles, width, height, System.nanoTime());
+    }
+
     void finish(DesktopEvents listener, int parsedRectangles, int width, int height, long now) {
         updates++;
         rectangles += parsedRectangles;

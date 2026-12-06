@@ -110,7 +110,7 @@ public class SessionFrameRatesTest {
         var pipeline = h.pipeline.snapshot();
         var assessment = io.github.externalvnc.domain.AdaptivePressurePolicy.assess(window.rates(), window.stages(),
                 pipeline, io.github.externalvnc.common.TrafficPressure.initial());
-        h.rates.afterTraffic(0, SessionFrameRates.observation(window, pipeline, assessment), pipeline, h.now.get(), false, false,
+        h.rates.afterTraffic(0, SessionFrameRates.Observation.from(window, pipeline, assessment), pipeline, h.now.get(), false, false,
                 new SessionFrameRates.Limits(h.presentationFps, h.requestFps, 0), h::adjust);
         assertFalse(h.rates.verifying());
         assertEquals(1, h.adjustments.size());
@@ -242,7 +242,7 @@ public class SessionFrameRatesTest {
     private static SessionFrameRates.Observation observation(SessionMetrics.ControlWindow window,
                                                               FramePipelineProgress.Snapshot progress) {
         var pressure = AdaptivePressurePolicy.assess(window.rates(), window.stages(), progress, TrafficPressure.initial());
-        return SessionFrameRates.observation(window, progress, pressure);
+        return SessionFrameRates.Observation.from(window, progress, pressure);
     }
 
     @Test public void rejectedBudgetAttemptLeavesTheSharedDecoderEvidenceAvailable() {
@@ -298,7 +298,7 @@ public class SessionFrameRatesTest {
             var window = metrics.controlWindowAfter(0);
             var progress = pipeline.snapshot();
             var pressure = AdaptivePressurePolicy.assess(window.rates(), window.stages(), progress, TrafficPressure.initial());
-            rates.afterTraffic(0, SessionFrameRates.observation(window, progress, pressure), progress, now.get(), false, true,
+            rates.afterTraffic(0, SessionFrameRates.Observation.from(window, progress, pressure), progress, now.get(), false, true,
                     new SessionFrameRates.Limits(presentationFps, requestFps, 30), this::adjust);
         }
 

@@ -18,7 +18,6 @@ public final class AdaptiveFrameRate {
     private static final long RETRY_NS = TimeUnit.SECONDS.toNanos(60);
     private static final long SETTLE_NS = TimeUnit.SECONDS.toNanos(4);
     private static final long VERIFY_NS = TimeUnit.SECONDS.toNanos(20);
-    private static final int[] RATES = FrameRate.values();
 
     public enum Effect { NONE, IMPROVED, UNCHANGED, REGRESSED, INSUFFICIENT_EVIDENCE, PROBE_ACCEPTED, PROBE_REVERTED }
     public record Load(long copiedBytes, long receivedBytes, float requestFps, long applyWorkNs) {
@@ -73,6 +72,8 @@ public final class AdaptiveFrameRate {
         }
 
         boolean active() { return receiveFps > 0 && workPerUpdate > 0; }
+
+        boolean supportsRecovery() { return active() && workFps > 0 && timeP95Ms >= 0 && freshnessMs >= 0; }
 
         boolean comparable(Window previous) {
             return active() && previous.active() && similar(workPerUpdate, previous.workPerUpdate);
@@ -222,12 +223,12 @@ public final class AdaptiveFrameRate {
 
     private Adjustment protect(int fps, Window sample, long now, Bottleneck driver) {
         if (before != null && fps > from) return revert(now, Effect.PROBE_REVERTED);
-        return change(fps, Math.max(protectiveFloor(), step(fps, -1)), sample, now, pressureReason, driver, true);
+        return change(fps, Math.max(protectiveFloor(), Bounds.step(fps, -1)), sample, now, pressureReason, driver, true);
     }
 
     private Adjustment reduce(int fps, int externalCap, Window sample, long now, Bottleneck driver) {
         stableSince = 0;
-        int candidate = step(fps, -1);
+        int candidate = Bounds.step(fps, -1);
         pressureWindows = canRelieveLoad(candidate, externalCap, sample) ? pressureWindows + 1 : 0;
         if (limited() || pressureWindows < 3 || !baseline.full()
                 || fps <= settings.mode().minimumFps || now - changedAt < COOL_DOWN_NS) return hold(fps, Effect.NONE);
@@ -243,7 +244,7 @@ public final class AdaptiveFrameRate {
         if (settings.fixedFps() != 0 || verifying()) return hold(fps, Effect.NONE);
         observe(sample);
         if (limited() || !baseline.full() || target >= fps) return hold(fps, Effect.NONE);
-        var adjustment = change(fps, Math.max(step(fps, -1), target), baseline.median(), now, pressureReason,
+        var adjustment = change(fps, Math.max(Bounds.step(fps, -1), target), baseline.median(), now, pressureReason,
                 Bottleneck.NETWORK_WAIT, false);
         budgetVerification = true;
         return adjustment;
@@ -251,21 +252,23 @@ public final class AdaptiveFrameRate {
 
     private Adjustment considerProbe(int fps, int externalCap, Window sample, long now, boolean allowProbe) {
         pressureWindows = 0;
-        if (!allowProbe || !sample.active() || sample.workFps() <= 0
-                || sample.timeP95Ms() < 0 || sample.freshnessMs() < 0) {
+        if (!allowProbe || !sample.supportsRecovery()) {
             stableSince = 0;
             return hold(fps, Effect.NONE);
         }
         if (stableSince == 0) stableSince = now;
-        if (now - stableSince < STABLE_NS || !baseline.full()
-                || (limited() && now < restriction.retryAfterNs())) return hold(fps, Effect.NONE);
+        if (!readyToReassess(now)) return hold(fps, Effect.NONE);
         restriction = null;
         protective = protectedInEpisode = false;
         if (sample.receiveFps() < fps - 1) return hold(fps, Effect.NONE);
-        int cap = externalCap > 0 ? Math.min(externalCap, settings.cap()) : settings.cap();
-        int next = Math.min(step(fps, 1), floorRate(cap));
+        int next = Bounds.probe(fps, externalCap, settings.cap());
         return next > fps ? change(fps, next, baseline.median(), now, Reason.RECOVERY_PROBE, Bottleneck.UNKNOWN, false)
                 : hold(fps, Effect.NONE);
+    }
+
+    private boolean readyToReassess(long now) {
+        return now - stableSince >= STABLE_NS && baseline.full()
+                && (restriction == null || now >= restriction.retryAfterNs());
     }
 
     private Adjustment verify(int fps, Window sample, long now) {
@@ -332,14 +335,23 @@ public final class AdaptiveFrameRate {
         return new Observation(trigger, baseline.costs.metric(trigger), after == null ? -1 : after.costs.metric(trigger));
     }
 
-    private static int step(int fps, int direction) {
-        int index = Arrays.binarySearch(RATES, fps);
-        return RATES[Math.max(0, Math.min(RATES.length - 1, index + direction))];
-    }
+    private static final class Bounds {
+        private static final int[] RATES = FrameRate.values();
 
-    private static int floorRate(int cap) {
-        int index = Arrays.binarySearch(RATES, cap);
-        return index >= 0 ? RATES[index] : RATES[Math.max(0, -index - 2)];
+        static int probe(int fps, int externalCap, int configuredCap) {
+            int cap = externalCap > 0 ? Math.min(externalCap, configuredCap) : configuredCap;
+            return Math.min(step(fps, 1), floorRate(cap));
+        }
+
+        private static int step(int fps, int direction) {
+            int index = Arrays.binarySearch(RATES, fps);
+            return RATES[Math.max(0, Math.min(RATES.length - 1, index + direction))];
+        }
+
+        private static int floorRate(int cap) {
+            int index = Arrays.binarySearch(RATES, cap);
+            return index >= 0 ? RATES[index] : RATES[Math.max(0, -index - 2)];
+        }
     }
 
     private static Adjustment hold(int fps, Effect effect) { return new Adjustment(fps, Reason.NONE, effect); }

@@ -1,5 +1,6 @@
 package io.github.externalvnc.repo.manager.rfb;
 
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import java.util.BitSet;
 
 /** Union of the pixels written since the last capture. Two reusable maps separate pending and leased damage. */
@@ -17,6 +18,16 @@ final class DamageTiles {
         this.width = width;
         written = new BitSet(width * height);
         rowBoundaries = new BitSet(height + 1);
+    }
+
+    void mark(DecodeResult result) {
+        if (result.tileWrites() != null) {
+            result.tileWrites().forEachRun(this::mark);
+        } else if (result.dirtyRects().isEmpty()) {
+            mark(result.x(), result.y(), result.width(), result.height());
+        } else {
+            for (var rect : result.dirtyRects()) mark(rect.x(), rect.y(), rect.width(), rect.height());
+        }
     }
 
     void mark(int x, int y, int w, int h) {

@@ -66,6 +66,10 @@ final class PixelBufferPool {
             active = new Ticket(reused.length, complete, reused);
             return active;
         }
+        return reserveNew(pixels, complete);
+    }
+
+    private Ticket reserveNew(int pixels, boolean complete) {
         int capacity = complete ? pixels : rounded(pixels);
         if ((long) capacity * Integer.BYTES > idleRetention && (long) pixels * Integer.BYTES <= idleRetention)
             capacity = pixels;

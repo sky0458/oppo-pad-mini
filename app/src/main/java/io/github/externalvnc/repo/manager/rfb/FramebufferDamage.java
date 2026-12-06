@@ -10,7 +10,6 @@ import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeoutException;
 
 /** Tracks changes before taking pixel copies. The framebuffer lock protects every copy. */
 final class FramebufferDamage {
@@ -44,6 +43,24 @@ final class FramebufferDamage {
             this.width = width;
             this.height = height;
         }
+
+        boolean fits(int pixels, boolean full) {
+            return ticket != null && ticket.complete == full && ticket.capacity >= pixels;
+        }
+
+        PatchPlanner.Plan reuseDense(PixelBufferPool buffers, SessionMetrics.FrameTimings timings) {
+            long started = System.nanoTime();
+            int written = tiles.pixels();
+            if (!planner.dense(written)) return null;
+            int length = width * height;
+            ticket = buffers.reuseFull(length);
+            if (ticket == null) return null;
+            var plan = planner.densePlan(written);
+            timings.planPixels(System.nanoTime() - started, plan.candidates(), 0);
+            timings.captureResources(buffers.resources());
+            timings.captureBuffer(length, length, true, true);
+            return plan;
+        }
     }
 
     FramebufferDamage() { this(Runtime.getRuntime().maxMemory()); }
@@ -75,25 +92,10 @@ final class FramebufferDamage {
     }
 
     void reserveGeometry(long bytes, SessionMetrics.FrameTimings timings) throws InterruptedIOException {
-        PixelResourceHandoff.Result admission;
-        try {
-            admission = handoff.acquire(this, () -> closed);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            var error = new InterruptedIOException("Framebuffer handoff interrupted");
-            error.initCause(interrupted);
-            throw error;
-        }
-        if (admission == PixelResourceHandoff.Result.CANCELLED) throw retired();
-        if (admission == PixelResourceHandoff.Result.TIMED_OUT) {
-            throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT,
-                    new TimeoutException("Previous framebuffer owners did not release within the handoff deadline"));
-        }
+        handoff.enter(this, () -> closed);
         if (!buffers.reserveGeometry(bytes)) throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT);
         timings.captureResources(buffers.resources());
     }
-
-    static InterruptedIOException retired() { return new InterruptedIOException("Framebuffer transport retired"); }
 
     void cancelGeometry() { buffers.cancelGeometry(); }
 
@@ -110,13 +112,7 @@ final class FramebufferDamage {
 
     synchronized void mark(DecodeResult result, long now) {
         if (closed || pending == null || !result.updatesPixels()) return;
-        if (result.tileWrites() != null) {
-            result.tileWrites().forEachRun(pending::mark);
-        } else if (result.dirtyRects().isEmpty()) {
-            pending.mark(result.x(), result.y(), result.width(), result.height());
-        } else {
-            for (var rect : result.dirtyRects()) pending.mark(rect.x(), rect.y(), rect.width(), rect.height());
-        }
+        pending.mark(result);
         if (pendingSince == 0 && !pending.empty()) pendingSince = now;
     }
 
@@ -134,19 +130,7 @@ final class FramebufferDamage {
 
     // With the framebuffer lock held, dense damage can reuse an already admitted full array.
     synchronized PatchPlanner.Plan prepareDense(Lease lease, SessionMetrics.FrameTimings timings) {
-        long started = System.nanoTime();
-        if (!current(lease)) return null;
-        int written = lease.tiles.pixels();
-        if (!lease.planner.dense(written)) return null;
-        int length = lease.width * lease.height;
-        var ticket = buffers.reuseFull(length);
-        if (ticket == null) return null;
-        lease.ticket = ticket;
-        var plan = lease.planner.densePlan(written);
-        timings.planPixels(System.nanoTime() - started, plan.candidates(), 0);
-        timings.captureResources(buffers.resources());
-        timings.captureBuffer(length, length, true, true);
-        return plan;
+        return current(lease) ? lease.reuseDense(buffers, timings) : null;
     }
 
     boolean prepare(Lease lease, PatchPlanner.Plan plan, SessionMetrics.FrameTimings timings) {
@@ -154,13 +138,9 @@ final class FramebufferDamage {
         int pixels = plan.pixels();
         boolean full = plan.cause().full();
         if (full) pixels = lease.width * lease.height;
-        if (!fitsTicket(lease.ticket, pixels, full) && !borrow(lease, pixels, full, timings)) return false;
+        if (!lease.fits(pixels, full) && !borrow(lease, pixels, full, timings)) return false;
         lease.regions = full ? null : prepareRegions(plan, lease.ticket.array);
         return true;
-    }
-
-    private static boolean fitsTicket(PixelBufferPool.Ticket ticket, int pixels, boolean full) {
-        return ticket != null && ticket.complete == full && ticket.capacity >= pixels;
     }
 
     private static List<FrameRegion> prepareRegions(PatchPlanner.Plan plan, int[] pixels) {
@@ -255,11 +235,12 @@ final class FramebufferDamage {
         boolean remaining;
         synchronized (this) {
             if (inFlight != lease) return;
+            // A failed apply restores its damage. Only newer work or an existing waiter wakes the output.
+            remaining = !closed && (!pending.empty() || waitingForLease);
             boolean current = !closed && generation == lease.generation;
             if (current) releaseTiles(lease, applied);
             discardPrepared(lease, current && poolVersion == lease.poolVersion);
             inFlight = null;
-            remaining = !closed && (!pending.empty() || waitingForLease);
             waitingForLease = false;
             releaseHandoff();
         }

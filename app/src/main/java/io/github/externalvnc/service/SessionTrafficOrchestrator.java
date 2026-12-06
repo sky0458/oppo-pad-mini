@@ -336,7 +336,7 @@ final class SessionTrafficOrchestrator {
         applyFpsIfChanged(targetFps, decision.fps(), decision.reason());
         TrafficAction action = eval.additionalAction();
         var previousRate = frameRates.decision();
-        var rateWindow = SessionFrameRates.observation(window, pipeSnap, assessment);
+        var rateWindow = SessionFrameRates.Observation.from(window, pipeSnap, assessment);
         boolean started = false;
         if (measuredRates && action.kind() == TrafficAction.Kind.ADJUST_FPS) {
             started = frameRates.applyBudget(logicalId, rateWindow, pipeSnap, nowNs, action, currentLimits, host::applyMeasuredRate);

@@ -50,7 +50,7 @@ final class FramebufferPresentation {
         long install(FramebufferState framebuffer, FramebufferDamage accumulator) throws InterruptedIOException {
             if (accumulator == null) return framebuffer.install(surface);
             synchronized (accumulator) {
-                if (accumulator.closed()) throw FramebufferDamage.retired();
+                if (accumulator.closed()) throw PixelResourceHandoff.retired();
                 long generation = framebuffer.install(surface);
                 accumulator.reset(generation, damage);
                 return generation;
@@ -70,7 +70,22 @@ final class FramebufferPresentation {
     // Protected by the framebuffer lock along with canonical pixel data.
     private FrameMetadata committedFrame;
     private long lastCapturedSequence;
-    private long baselineGeneration, baselineOutput;
+    private final Baseline lastBaseline = new Baseline();
+
+    private static final class Baseline {
+        private long generation, output;
+
+        Cause cause(long expectedGeneration, long expectedOutput, boolean required, boolean snapshot) {
+            if (snapshot) return Cause.RECOVERY_SNAPSHOT;
+            if (!required) return null;
+            return generation == expectedGeneration && output != expectedOutput ? Cause.OUTPUT_REBIND : Cause.INITIAL_BASELINE;
+        }
+
+        void captured(long nextGeneration, long nextOutput) {
+            generation = nextGeneration;
+            output = nextOutput;
+        }
+    }
 
     FramebufferPresentation(FramebufferState framebuffer, DesktopEvents listener, FramePipelineProgress pipeline,
                             SessionMetrics metrics, BooleanSupplier available) {
@@ -125,7 +140,7 @@ final class FramebufferPresentation {
             SnapshotRequest snapshot = pendingLocalSnapshot.get();
             boolean rebuilding = matchesSnapshot(snapshot);
             long output = pipeline.outputGeneration();
-            Cause reason = baselineCause(generation, output, baseline, rebuilding);
+            Cause reason = lastBaseline.cause(generation, output, baseline, rebuilding);
             lease = damage.reserve(generation, reason != null, rebuilding);
             if (lease == null) return null;
             var dense = reason == null ? damage.prepareDense(lease, metrics.timings()) : null;
@@ -149,10 +164,7 @@ final class FramebufferPresentation {
         for (int pass = 0; ; pass++) {
             Cause full = pass >= 2 ? Cause.CONCURRENT_DAMAGE_FALLBACK : reason;
             var plan = damage.plan(lease, full, metrics.timings());
-            if (!damage.prepare(lease, plan, metrics.timings())) {
-                if (damage.current(lease)) attempt.budgetDeferred();
-                return null;
-            }
+            if (!prepare(lease, plan, attempt)) return null;
             if (!attempt.acquire() || !canCapture(lease.generation) || pipeline.outputGeneration() != output) return null;
             var merge = damage.mergeCommitted(lease);
             if (merge == FramebufferDamage.Merge.RETIRED) return null;
@@ -161,6 +173,12 @@ final class FramebufferPresentation {
             metrics.timings().captureReplanned();
             attempt.unlock();
         }
+    }
+
+    private boolean prepare(FramebufferDamage.Lease lease, PatchPlanner.Plan plan, FramebufferCaptureLock attempt) {
+        if (damage.prepare(lease, plan, metrics.timings())) return true;
+        if (damage.current(lease)) attempt.budgetDeferred();
+        return false;
     }
 
     private FrameCapture copyCommitted(FramebufferDamage.Lease lease, PatchPlanner.Plan plan, boolean baseline,
@@ -190,20 +208,11 @@ final class FramebufferPresentation {
         long generation = meta.frameGeneration();
         lastCapturedSequence = meta.frameSequence();
         retry.delivered();
-        if (baseline) {
-            baselineGeneration = generation;
-            baselineOutput = output;
-        }
+        if (baseline) lastBaseline.captured(generation, output);
         if (snapshot != null) pendingLocalSnapshot.compareAndSet(snapshot, null);
         pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
         pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
         metrics.timings().framePublished();
-    }
-
-    private Cause baselineCause(long generation, long output, boolean baseline, boolean rebuilding) {
-        if (rebuilding) return Cause.RECOVERY_SNAPSHOT;
-        if (!baseline) return null;
-        return baselineGeneration == generation && baselineOutput != output ? Cause.OUTPUT_REBIND : Cause.INITIAL_BASELINE;
     }
 
     private boolean matchesSnapshot(SnapshotRequest snapshot) {

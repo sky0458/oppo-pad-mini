@@ -43,10 +43,10 @@ import static org.junit.Assert.*;
 /** End-to-end RFB protocol fixture without needing macOS or an Android device. */
 public class RfbClientProtocolTest {
     @Test public void rgb565DecoderPreservesPrimaryColorsAndGray() {
-        assertEquals(0xffff0000, RfbClient.decodeRgb565(0xf800));
-        assertEquals(0xff00ff00, RfbClient.decodeRgb565(0x07e0));
-        assertEquals(0xff0000ff, RfbClient.decodeRgb565(0x001f));
-        assertEquals(0xff7b7d7b, RfbClient.decodeRgb565(0x7bef));
+        assertEquals(0xffff0000, io.github.externalvnc.repo.manager.rfb.codec.PixelReader.decodeRgb565(0xf800));
+        assertEquals(0xff00ff00, io.github.externalvnc.repo.manager.rfb.codec.PixelReader.decodeRgb565(0x07e0));
+        assertEquals(0xff0000ff, io.github.externalvnc.repo.manager.rfb.codec.PixelReader.decodeRgb565(0x001f));
+        assertEquals(0xff7b7d7b, io.github.externalvnc.repo.manager.rfb.codec.PixelReader.decodeRgb565(0x7bef));
     }
 
     @Test public void applePushRestartsAfterTickleAndSameSizeDisplaySwitch() throws Exception {

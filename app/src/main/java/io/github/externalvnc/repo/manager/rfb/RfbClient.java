@@ -40,7 +40,6 @@ import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingRegistry;
 import io.github.externalvnc.repo.manager.rfb.codec.PixelFormat;
-import io.github.externalvnc.repo.manager.rfb.codec.PixelReader;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingNegotiator;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator;
 import java.io.BufferedInputStream;
@@ -980,10 +979,6 @@ public final class RfbClient implements RemoteConnection {
         return resized;
     }
 
-    static int decodeRgb565(int value) {
-        return PixelReader.decodeRgb565(value);
-    }
-
     private record UpdateOutcome(boolean needsResizeRefresh, boolean hadPixels, long generation, boolean first, int rectangles) { }
 
     private void afterFramebufferUpdate(UpdateOutcome outcome) {
@@ -991,7 +986,7 @@ public final class RfbClient implements RemoteConnection {
         else if (appleServer && outcome.first() && outcome.generation() > 1)
             requests.offer(RefreshReason.APPLE_REARM, outcome.generation());
         presentation.updateFinished(outcome.generation(), outcome.first());
-        updateStats.finish(listener, outcome.rectangles(), width, height, System.nanoTime());
+        updateStats.finish(listener, outcome.rectangles(), width, height);
     }
 
     /** Returns layout-change refresh flag and whether genuine pixel rectangles updated the framebuffer. */
@@ -1077,8 +1072,7 @@ public final class RfbClient implements RemoteConnection {
             metrics.timings().updateParsed();
             var snapshot = presentation.takeLegacySnapshot();
             boolean snapshotRequested = snapshot != null;
-            boolean completeTrusted = framebuffer.isComplete();
-            if ((hasPixels || snapshotRequested) && completeTrusted) {
+            if ((hasPixels || snapshotRequested) && framebuffer.isComplete()) {
                 waitingForSeedSince = 0;
                 if (hasPixels) onTrustedPixels(now);
                 if (initialBuffer != currentPixels || snapshotRequested) patches = null;
