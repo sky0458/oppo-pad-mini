@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.DamageTiles.Rect;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
@@ -27,6 +28,7 @@ final class FramebufferDamage {
     private boolean closed;
 
     private record Reservation(long lease, DamageTiles tiles) { }
+    private record Plan(List<Rect> rectangles, Cause cause) { }
 
     synchronized void reset(long next, int w, int h) {
         if (closed) return;
@@ -41,43 +43,48 @@ final class FramebufferDamage {
     }
 
     synchronized void mark(DecodeResult result, long now) {
-        if (result.dirtyRects().isEmpty()) {
-            mark(result.x(), result.y(), result.width(), result.height(), now);
-            return;
+        if (closed || pending == null || !result.updatesPixels()) return;
+        if (result.tileWrites() != null) {
+            result.tileWrites().forEachRun(pending::markWritten);
+            for (var bound : result.dirtyRects()) pending.markBounds(bound.x(), bound.y(), bound.width(), bound.height());
+        } else if (result.dirtyRects().isEmpty()) {
+            pending.mark(result.x(), result.y(), result.width(), result.height());
+        } else {
+            for (var rect : result.dirtyRects()) pending.mark(rect.x(), rect.y(), rect.width(), rect.height());
         }
-        for (var rect : result.dirtyRects()) mark(rect.x(), rect.y(), rect.width(), rect.height(), now);
-    }
-
-    private void mark(int x, int y, int w, int h, long now) {
-        if (closed || pending == null || w <= 0 || h <= 0) return;
-        pending.mark(x, y, w, h);
-        if (pendingSince == 0) pendingSince = now;
+        if (pendingSince == 0 && !pending.empty()) pendingSince = now;
     }
 
     synchronized int pendingPixels() { return pending == null ? 0 : pending.pixels(); }
 
     synchronized long pendingSince() { return pendingSince; }
 
-    FrameCapture capture(FramebufferState source, FrameMetadata metadata, boolean baseline,
+    FrameCapture capture(FramebufferState source, FrameMetadata metadata, Cause baseline,
                          boolean localSnapshot, SessionMetrics metrics, Runnable wake) {
-        Reservation reservation = reserve(source.generation(), baseline, localSnapshot);
+        Reservation reservation = reserve(source.generation(), baseline != null, localSnapshot);
         if (reservation == null) return null;
         long owner = reservation.lease();
         var regions = new ArrayList<FrameRegion>();
         long start = System.nanoTime();
         try {
-            if (baseline || fullArea(reservation.tiles().pixels()))
-                return fullCapture(source, metadata, baseline, metrics, owner, regions, start, wake);
-            List<Rect> rectangles = patches(reservation.tiles());
-            long pixels = rectangles.stream().mapToLong(Rect::pixels).sum();
+            DamageTiles tiles = reservation.tiles();
+            int actual = tiles == null ? 0 : tiles.writtenPixels();
+            if (baseline != null)
+                return fullCapture(source, metadata, baseline, actual, source.pixels().length, metrics, owner, start, wake);
+            if (fullArea(tiles.pixels())) {
+                Cause cause = fullArea(actual) ? Cause.DAMAGE_COVERAGE_THRESHOLD : Cause.DAMAGE_BOUNDING_EXPANSION;
+                return fullCapture(source, metadata, cause, actual, tiles.pixels(), metrics, owner, start, wake);
+            }
+            Plan plan = patches(tiles);
+            long pixels = plan.rectangles().stream().mapToLong(Rect::pixels).sum();
             if (fullArea(pixels))
-                return fullCapture(source, metadata, false, metrics, owner, regions, start, wake);
-            for (Rect rect : rectangles) {
-                int[] array = borrow(rect.pixels());
+                return fullCapture(source, metadata, Cause.PATCH_COUNT_OVERFLOW, actual, pixels, metrics, owner, start, wake);
+            for (Rect rect : plan.rectangles()) {
+                int[] array = borrow(rect.pixels(), metrics);
                 regions.add(new FrameRegion(rect.x(), rect.y(), rect.width(), rect.height(), array));
                 source.copyRegion(rect.x(), rect.y(), rect.width(), rect.height(), array);
             }
-            metrics.timings().recordPixelCopy(pixels, System.nanoTime() - start, false, false);
+            metrics.timings().capturePixels(plan.cause(), actual, pixels, pixels, System.nanoTime() - start);
             return new FrameCapture(metadata, width, height, null, List.copyOf(regions),
                     applied -> release(owner, metadata.frameGeneration(), regions, applied, wake));
         } catch (RuntimeException failure) {
@@ -88,13 +95,13 @@ final class FramebufferDamage {
 
     private boolean fullArea(long pixels) { return pixels * 4 >= (long) width * height * 3; }
 
-    private FrameCapture fullCapture(FramebufferState source, FrameMetadata metadata, boolean baseline,
-                                     SessionMetrics metrics, long owner, List<FrameRegion> regions, long start,
-                                     Runnable wake) {
+    private FrameCapture fullCapture(FramebufferState source, FrameMetadata metadata, Cause cause,
+                                     long actual, long planned, SessionMetrics metrics, long owner, long start, Runnable wake) {
         int[] image = source.pixels().clone();
-        metrics.timings().recordPixelCopy(image.length, System.nanoTime() - start, true, baseline);
+        metrics.timings().captureBuffer(image.length, true, false);
+        metrics.timings().capturePixels(cause, actual, planned, image.length, System.nanoTime() - start);
         return new FrameCapture(metadata, width, height, image, null,
-                applied -> release(owner, metadata.frameGeneration(), regions, applied, wake));
+                applied -> release(owner, metadata.frameGeneration(), List.of(), applied, wake));
     }
 
     private synchronized Reservation reserve(long expected, boolean baseline, boolean localSnapshot) {
@@ -137,7 +144,7 @@ final class FramebufferDamage {
         spare = borrowed;
     }
 
-    private List<Rect> patches(DamageTiles tiles) {
+    private Plan patches(DamageTiles tiles) {
         var patches = new ArrayList<Rect>();
         Rect run = null;
         for (int bit = tiles.next(0); bit >= 0; bit = tiles.next(bit + 1)) {
@@ -147,11 +154,11 @@ final class FramebufferDamage {
                 continue;
             }
             if (run != null) appendRun(patches, run);
-            if (patches.size() > MAX_PATCHES) return bands(tiles);
+            if (patches.size() > MAX_PATCHES) return new Plan(bands(tiles), Cause.BANDS);
             run = next;
         }
         if (run != null) appendRun(patches, run);
-        return patches.size() > MAX_PATCHES ? bands(tiles) : patches;
+        return patches.size() > MAX_PATCHES ? new Plan(bands(tiles), Cause.BANDS) : new Plan(patches, Cause.MERGED_PATCHES);
     }
 
     private static void appendRun(List<Rect> patches, Rect run) {
@@ -186,16 +193,18 @@ final class FramebufferDamage {
         return new Rect(x, y, Math.min(width, right * TILE) - x, Math.min(height, bottom * TILE) - y);
     }
 
-    private synchronized int[] borrow(int length) {
+    private synchronized int[] borrow(int length, SessionMetrics metrics) {
         var available = pool.iterator();
         while (available.hasNext()) {
             int[] array = available.next();
             if (array.length == length) {
                 available.remove();
                 pooledBytes -= length * Integer.BYTES;
+                metrics.timings().captureBuffer(length, false, true);
                 return array;
             }
         }
+        metrics.timings().captureBuffer(length, false, false);
         return new int[length];
     }
 

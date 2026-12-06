@@ -8,7 +8,9 @@ final class DamageTiles {
     private static final int MASK = 63;
     private final int columns;
     private final int rows;
+    private final int width;
     private final BitSet touched;
+    private final BitSet written;
     private final int[] bounds;
     private int pixels;
 
@@ -28,14 +30,35 @@ final class DamageTiles {
     }
 
     DamageTiles(int width, int height) {
+        this.width = width;
         columns = (width + SIZE - 1) / SIZE;
         rows = (height + SIZE - 1) / SIZE;
         int count = columns * rows;
         touched = new BitSet(count);
+        written = new BitSet(width * height);
         bounds = new int[count];
     }
 
     void mark(int x, int y, int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        markBounds(x, y, width, height);
+        markWritten(x, y, width, height);
+    }
+
+    void markWritten(int x, int y, int w, int h) {
+        if (w == width) {
+            written.set(y * width, (y + h) * width);
+        } else {
+            for (int line = y; line < y + h; line++) {
+                int from = line * width + x;
+                written.set(from, from + w);
+            }
+        }
+    }
+
+    int writtenPixels() { return written.cardinality(); }
+
+    void markBounds(int x, int y, int width, int height) {
         int right = x + width, bottom = y + height;
         for (int row = y / SIZE; row <= (bottom - 1) / SIZE; row++) {
             int top = row * SIZE;
@@ -48,6 +71,7 @@ final class DamageTiles {
     }
 
     void merge(DamageTiles other) {
+        written.or(other.written);
         for (int tile = other.next(0); tile >= 0; tile = other.next(tile + 1))
             add(tile, other.bounds[tile]);
     }
@@ -74,6 +98,7 @@ final class DamageTiles {
 
     void clear() {
         touched.clear();
+        written.clear();
         pixels = 0;
     }
 

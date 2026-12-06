@@ -194,7 +194,9 @@ public class FramebufferDamageTest {
             long now = System.nanoTime();
             var frame = FrameMetadata.trusted(1, pixels.generation(), pixels.nextSequence(),
                     now, now, true, false, true, 0);
-            return damage.capture(pixels, frame, baseline, snapshot, metrics, wakes::incrementAndGet);
+            var reason = snapshot ? io.github.externalvnc.common.PixelCopyStats.Cause.RECOVERY_SNAPSHOT
+                    : baseline ? io.github.externalvnc.common.PixelCopyStats.Cause.INITIAL_BASELINE : null;
+            return damage.capture(pixels, frame, reason, snapshot, metrics, wakes::incrementAndGet);
         } finally {
             pixels.unlock();
         }

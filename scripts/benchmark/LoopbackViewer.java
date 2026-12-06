@@ -2,6 +2,7 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
@@ -83,6 +84,11 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
 
     LoopbackViewer(String host, int port, QualitySettings quality, Executor reader,
                    Runnable onFrame, Consumer<BusinessException> failure, long applyDelayNs) throws Exception {
+        this(host, port, quality, reader, onFrame, failure, applyDelayNs, EncodingMode.AUTO);
+    }
+
+    LoopbackViewer(String host, int port, QualitySettings quality, Executor reader, Runnable onFrame,
+                   Consumer<BusinessException> failure, long applyDelayNs, EncodingMode encoding) throws Exception {
         this.applyDelayNs = applyDelayNs;
         var profile = new ConnectionProfile("bench", "bench", host, port, "", AuthMode.AUTO,
                 ConnectionMode.DIRECT, 0, 0);
@@ -102,7 +108,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
         });
         var preferences = new ViewerPreferences(new ViewerSettingsStore() {
             @Override public ViewerSettings read(ViewerSettings defaults) {
-                return defaults.withQuality(quality);
+                return defaults.withQuality(quality).withEncodingMode(encoding);
             }
             @Override public void save(ViewerSettings settings) { }
         });
@@ -126,6 +132,8 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                 (level, category, message) -> {
                     if (category.equals("FRAME_RECOVERY") && message.contains(" attempt="))
                         recoveryAttempts.incrementAndGet();
+                    if (category.equals("FRAME_PERFORMANCE") && Boolean.getBoolean("externalvnc.benchmark.pixelStats"))
+                        System.err.println(message);
                 }, failure);
         ui.submit(() -> {
             service.attach(new SessionService.Observer() {

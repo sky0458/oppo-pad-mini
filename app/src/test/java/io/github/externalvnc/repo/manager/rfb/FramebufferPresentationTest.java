@@ -14,6 +14,7 @@ import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
+import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
@@ -78,6 +79,19 @@ public class FramebufferPresentationTest {
         delta.finish(false);
         assertEquals(6, f.signals.size());
         assertFalse(f.presentation.requestSnapshot(1, owner(4)));
+    }
+
+    @Test public void newOutputUsesRebindReasonOnlyForAnExistingFramebuffer() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        f.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, 20);
+        f.presentation.capture(1, true).finish(true);
+        var reasons = f.metrics.timings().snapshot(false).pixels().copies();
+        assertEquals(List.of(Cause.INITIAL_BASELINE, Cause.OUTPUT_REBIND),
+                reasons.stream().map(stat -> stat.cause()).toList());
     }
 
     @Test public void aBusyReaderAndInterruptionDoNotLoseTheDeferredWake() throws Exception {
@@ -145,6 +159,7 @@ public class FramebufferPresentationTest {
         final AtomicLong clock = new AtomicLong(1);
         final FramebufferState framebuffer = new FramebufferState();
         final FramePipelineProgress pipeline = new FramePipelineProgress(1, clock::get);
+        final SessionMetrics metrics = new SessionMetrics(clock::get);
         final FramebufferPresentation presentation;
         final List<Boolean> signals = new ArrayList<>();
         boolean available = true, owned;
@@ -153,7 +168,7 @@ public class FramebufferPresentationTest {
 
         Fixture(boolean deferred) {
             this.deferred = deferred;
-            presentation = new FramebufferPresentation(framebuffer, this, pipeline, new SessionMetrics(clock::get),
+            presentation = new FramebufferPresentation(framebuffer, this, pipeline, metrics,
                     () -> available && availabilityChecks-- > 0);
         }
 

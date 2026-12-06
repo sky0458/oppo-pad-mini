@@ -14,6 +14,7 @@ package io.github.externalvnc.repo.manager.rfb.codec.ard.mvs;
 import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeEffect;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.codec.RectangleDecoder;
@@ -141,12 +142,12 @@ public final class ArdMvsDecoder implements RectangleDecoder {
                                 header.x(), header.y(), header.width(), header.height(),
                                 wireBytes, readNs, decodeNs, outcome.totalTiles());
                     }
-                    return DecodeResult.partialPixelUpdate(
-                            EncodingId.ARD_MVS,
+                    return new DecodeResult(
+                            EncodingId.ARD_MVS, DecodeEffect.PIXEL_UPDATE,
                             header.x(), header.y(), header.width(), header.height(),
                             wireBytes, readNs, decodeNs, 0L,
                             outcome.changedPixels(), outcome.dirtyRects(),
-                            outcome.totalTiles(), outcome.changedTiles());
+                            outcome.totalTiles(), outcome.changedTiles(), outcome.tileWrites());
                 }
                 default -> throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
                         "Unknown MVS update type 0x" + Integer.toHexString(packet.updateType()));

@@ -25,13 +25,16 @@ public final class SessionMetrics {
     };
     private static final int SLOT_OTHER = TRACKED_ENCODINGS.length - 1;
 
-    public enum Stage { PAYLOAD_READ, DECODE, LOCK_WAIT, LOCK_HELD, COPY, UI_QUEUE, DRAW, DECODE_TO_DRAW }
+    public enum Stage { PAYLOAD_READ, DECODE, LOCK_WAIT, LOCK_HELD, COPY, UI_QUEUE, DRAW, DECODE_TO_DRAW,
+        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT }
 
     public record Performance(long elapsedNs, long payloadP95Ms, long decodeP50Ms, long decodeP95Ms,
                               long decodeP99Ms, long lockWaitP95Ms, long lockHeldP95Ms, long copyP95Ms,
                               long uiQueueP95Ms, long drawP95Ms, long decodeToDrawP95Ms, long copyBytes,
                               long copyNs, int fullCopies, int baselineCopies, int committed, int published,
-                              long protocolUpdates, long decodedPixels, long applyWorkNs) { }
+                              long protocolUpdates, long decodedPixels, long applyWorkNs, PixelCopyStats pixels,
+                              long readerWaitP95Ms, long readerHeldP95Ms, long captureWaitP95Ms,
+                              long captureHeldP95Ms, long commitP95Ms) { }
 
     public record ControlWindow(long number, long startedAtNs, Sample rates, Performance stages) { }
 
@@ -81,6 +84,7 @@ public final class SessionMetrics {
                 apply = firstByte.clone(), wait = firstByte.clone(), send = firstByte.clone();
         final EncodingSlot[] encodings = new EncodingSlot[TRACKED_ENCODINGS.length];
         final int[][] stages = new int[Stage.values().length][LATENCY_MS.length];
+        final PixelCopyStats.Window pixels = new PixelCopyStats.Window();
         long copyBytes, copyNs, protocolUpdates, decodedPixels, applyWorkNs;
         int fullCopies, baselineCopies, committed, published;
 
@@ -94,6 +98,7 @@ public final class SessionMetrics {
             received = applied = drawn = requests = full = collapsed = input = inputPeak = renderPeak = 0;
             fullCopies = baselineCopies = committed = published = 0;
             copyBytes = copyNs = protocolUpdates = decodedPixels = applyWorkNs = 0;
+            pixels.reset();
             for (int[] histogram : new int[][]{firstByte, decode, apply, wait, send})
                 Arrays.fill(histogram, 0);
             for (int[] histogram : stages) Arrays.fill(histogram, 0);
@@ -122,6 +127,7 @@ public final class SessionMetrics {
             protocolUpdates += source.protocolUpdates;
             decodedPixels += source.decodedPixels;
             applyWorkNs += source.applyWorkNs;
+            pixels.merge(source.pixels);
             oldestRenderMs = Math.max(oldestRenderMs, source.oldestRenderMs);
             for (int i = 0; i < LATENCY_MS.length; i++) {
                 firstByte[i] += source.firstByte[i];
@@ -208,8 +214,14 @@ public final class SessionMetrics {
         record(bucket.firstByte, firstByteNs);
     }
 
+    public void decodedRectangle(int encodingId, long pixels, long payloadBytes,
+                                 long rawReferenceBytes, long readNs, long decodeNs) {
+        decodedRectangle(encodingId, pixels, payloadBytes, rawReferenceBytes, readNs, decodeNs, 0, 0);
+    }
+
     public synchronized void decodedRectangle(int encodingId, long pixels, long payloadBytes,
-                                              long rawReferenceBytes, long readNs, long decodeNs) {
+                                              long rawReferenceBytes, long readNs, long decodeNs,
+                                              int visitedTiles, int writtenTiles) {
         Bucket bucket = current();
         EncodingSlot slot = bucket.encodings[slotFor(encodingId)];
         slot.rects++;
@@ -220,6 +232,7 @@ public final class SessionMetrics {
         slot.decodeNs += Math.max(0L, decodeNs);
         record(slot.decodeHistogram, decodeNs);
         bucket.decodedPixels += Math.max(0L, pixels);
+        bucket.pixels.decodedTiles(visitedTiles, writtenTiles);
         record(bucket.stages[Stage.PAYLOAD_READ.ordinal()], readNs);
         record(bucket.stages[Stage.DECODE.ordinal()], decodeNs);
     }
@@ -240,13 +253,46 @@ public final class SessionMetrics {
 
         public void recordPixelCopy(long pixels, long durationNs, boolean fullCopy, boolean baseline) {
             synchronized (SessionMetrics.this) {
-                Bucket bucket = current();
-                bucket.copyBytes += pixels * Integer.BYTES;
-                bucket.copyNs += durationNs;
-                if (fullCopy) bucket.fullCopies++;
-                if (baseline) bucket.baselineCopies++;
-                record(bucket.stages[Stage.COPY.ordinal()], durationNs);
+                pixelCopy(current(), pixels, durationNs, fullCopy, baseline);
             }
+        }
+
+        public void capturePixels(PixelCopyStats.Cause cause, long actual, long planned, long pixels, long durationNs) {
+            synchronized (SessionMetrics.this) {
+                Bucket bucket = current();
+                pixelCopy(bucket, pixels, durationNs, cause.full(), cause.baseline());
+                bucket.pixels.capture(cause, actual, planned, pixels, durationNs);
+            }
+        }
+
+        public void recordLock(long waitNs, long heldNs, boolean reader) {
+            synchronized (SessionMetrics.this) {
+                Bucket bucket = current();
+                record(bucket.stages[Stage.LOCK_WAIT.ordinal()], waitNs);
+                record(bucket.stages[Stage.LOCK_HELD.ordinal()], heldNs);
+                record(bucket.stages[(reader ? Stage.READER_LOCK_WAIT : Stage.CAPTURE_LOCK_WAIT).ordinal()], waitNs);
+                record(bucket.stages[(reader ? Stage.READER_LOCK_HELD : Stage.CAPTURE_LOCK_HELD).ordinal()], heldNs);
+            }
+        }
+
+        public void captureLockMissed(long waitNs) {
+            synchronized (SessionMetrics.this) {
+                Bucket bucket = current();
+                bucket.pixels.lockMissed();
+                record(bucket.stages[Stage.CAPTURE_LOCK_WAIT.ordinal()], waitNs);
+            }
+        }
+
+        public void captureBuffer(int length, boolean full, boolean reused) {
+            synchronized (SessionMetrics.this) { current().pixels.buffer(length, full, reused); }
+        }
+
+        private static void pixelCopy(Bucket bucket, long pixels, long durationNs, boolean full, boolean baseline) {
+            bucket.copyBytes += pixels * Integer.BYTES;
+            bucket.copyNs += durationNs;
+            if (full) bucket.fullCopies++;
+            if (baseline) bucket.baselineCopies++;
+            record(bucket.stages[Stage.COPY.ordinal()], durationNs);
         }
 
         public void updateParsed() {
@@ -276,7 +322,10 @@ public final class SessionMetrics {
                     stagePercentile(total, Stage.COPY, 95), stagePercentile(total, Stage.UI_QUEUE, 95),
                     stagePercentile(total, Stage.DRAW, 95), stagePercentile(total, Stage.DECODE_TO_DRAW, 95),
                     total.copyBytes, total.copyNs, total.fullCopies, total.baselineCopies, total.committed,
-                    total.published, total.protocolUpdates, total.decodedPixels, total.applyWorkNs);
+                    total.published, total.protocolUpdates, total.decodedPixels, total.applyWorkNs, total.pixels.snapshot(),
+                    stagePercentile(total, Stage.READER_LOCK_WAIT, 95), stagePercentile(total, Stage.READER_LOCK_HELD, 95),
+                    stagePercentile(total, Stage.CAPTURE_LOCK_WAIT, 95), stagePercentile(total, Stage.CAPTURE_LOCK_HELD, 95),
+                    stagePercentile(total, Stage.PIXEL_COMMIT, 95));
         }
 
         private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {

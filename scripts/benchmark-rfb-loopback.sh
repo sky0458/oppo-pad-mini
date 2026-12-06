@@ -98,6 +98,21 @@ if [[ $baseline == --presentation-sample ]]; then
     done
     exit
 fi
+if [[ $baseline == --mvs-presentation ]]; then
+    if (( $# != 8 )); then
+        printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --mvs-presentation WIDTH HEIGHT CAP UPDATES OFFERED_FPS SCENE TRIALS' >&2
+        exit 2
+    fi
+    compile "$sources" "$scratch/mvs" viewer scripts/benchmark/{MvsBenchmark,MvsPipelineBenchmark}.java
+    printf '%s\n' 'trial,scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
+    for ((trial = 1; trial <= $8; trial++)); do
+        row=$(java -Xmx384m -XX:ActiveProcessorCount=2 -Dexternalvnc.benchmark.pixelStats=true \
+            -cp "$scratch/mvs" MvsPipelineBenchmark "$2" "$3" "$4" "$5" "$6" "$7")
+        printf '%d,%s\n' "$trial" "$row"
+    done
+    exit
+fi
+
 if [[ $baseline == --paced-smoke ]]; then
     compile "$sources" "$scratch/paced" viewer scripts/benchmark/PacedPresentationBenchmark.java
     java -Xmx256m -cp "$scratch/paced" PacedPresentationBenchmark

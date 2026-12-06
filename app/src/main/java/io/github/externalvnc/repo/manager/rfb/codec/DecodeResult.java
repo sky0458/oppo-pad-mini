@@ -13,7 +13,7 @@ import java.util.Objects;
 public record DecodeResult(int encodingId, DecodeEffect effect, int x, int y, int width, int height,
                            long payloadBytes, long readNs, long decodeNs, long rawReferenceBytes,
                            long affectedPixels, List<DirtyRect> dirtyRects,
-                           int tilesDecoded, int tilesChanged) {
+                           int tilesDecoded, int tilesChanged, TileWrites tileWrites) {
     /** Bounding box of one contiguous changed pixel sub-region inside the framebuffer. */
     public record DirtyRect(int x, int y, int width, int height) { }
 
@@ -28,6 +28,13 @@ public record DecodeResult(int encodingId, DecodeEffect effect, int x, int y, in
             for (DirtyRect rect : dirtyRects) copy.add(Objects.requireNonNull(rect));
             dirtyRects = Collections.unmodifiableList(copy);
         }
+    }
+
+    public DecodeResult(int encodingId, DecodeEffect effect, int x, int y, int width, int height,
+                        long payloadBytes, long readNs, long decodeNs, long rawReferenceBytes,
+                        long affectedPixels, List<DirtyRect> dirtyRects, int tilesDecoded, int tilesChanged) {
+        this(encodingId, effect, x, y, width, height, payloadBytes, readNs, decodeNs, rawReferenceBytes,
+                affectedPixels, dirtyRects, tilesDecoded, tilesChanged, null);
     }
 
     /** Legacy full-rectangle PIXEL_UPDATE constructor used by Raw, CopyRect, Zlib, ZRLE and ARD Thousands. */

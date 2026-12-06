@@ -169,7 +169,7 @@ final class RectangleDecodeDispatcher {
             pipeline.rectangleProgress().end();
         }
         metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
-                result.rawReferenceBytes(), result.readNs(), result.decodeNs());
+                result.rawReferenceBytes(), result.readNs(), result.decodeNs(), result.tilesDecoded(), result.tilesChanged());
         pipeline.recordObservedEncoding(EncodingId.name(encoding));
         return result;
     }

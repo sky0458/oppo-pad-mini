@@ -1101,8 +1101,7 @@ public final class RfbClient implements RemoteConnection {
             return new UpdateOutcome(resized, hasPixels, 0, false);
         } finally {
             framebuffer.unlock();
-            metrics.timings().recordStage(SessionMetrics.Stage.LOCK_WAIT, lockedAt - beforeLock);
-            metrics.timings().recordStage(SessionMetrics.Stage.LOCK_HELD, System.nanoTime() - lockedAt);
+            metrics.timings().recordLock(lockedAt - beforeLock, System.nanoTime() - lockedAt, true);
         }
     }
 

@@ -214,6 +214,8 @@ def coreModules = [
         'io.github.externalvnc.common.EncodingCapabilities',
         'io.github.externalvnc.common.OperationIdentity',
         'io.github.externalvnc.common.FrameMetadata',
+        'io.github.externalvnc.common.PixelCopyStats',
+        'io.github.externalvnc.repo.manager.rfb.codec.TileWrites',
         'io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator',
         'io.github.externalvnc.repo.manager.rfb.ApplePushController',
         'io.github.externalvnc.service.TrafficActionCoordinator',

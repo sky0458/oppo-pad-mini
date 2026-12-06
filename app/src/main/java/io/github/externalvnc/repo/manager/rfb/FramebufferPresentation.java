@@ -7,6 +7,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import java.util.List;
@@ -29,6 +30,7 @@ final class FramebufferPresentation {
     // Protected by the framebuffer lock along with canonical pixel data.
     private FrameMetadata committedFrame;
     private long lastCapturedSequence;
+    private long baselineGeneration, baselineOutput;
 
     FramebufferPresentation(FramebufferState framebuffer, DesktopEvents listener, FramePipelineProgress pipeline,
                             SessionMetrics metrics, BooleanSupplier available) {
@@ -85,7 +87,10 @@ final class FramebufferPresentation {
         long started = System.nanoTime();
         retryCapture.set(true);
         try {
-            if (!framebuffer.tryLock(40)) return null;
+            if (!framebuffer.tryLock(40)) {
+                metrics.timings().captureLockMissed(System.nanoTime() - started);
+                return null;
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return null;
@@ -96,8 +101,7 @@ final class FramebufferPresentation {
             return captureTrustedFrame(generation, baseline);
         } finally {
             framebuffer.unlock();
-            metrics.timings().recordStage(SessionMetrics.Stage.LOCK_WAIT, lockedAt - started);
-            metrics.timings().recordStage(SessionMetrics.Stage.LOCK_HELD, System.nanoTime() - lockedAt);
+            metrics.timings().recordLock(lockedAt - started, System.nanoTime() - lockedAt, false);
         }
     }
 
@@ -112,16 +116,28 @@ final class FramebufferPresentation {
                 ? FrameMetadata.trusted(0, generation, sequence, 0, now, true, false, false, 0)
                         .forSnapshot(snapshot.identity())
                 : committedFrame.publishedAt(sequence, now);
-        FrameCapture capture = damage.capture(framebuffer, meta, baseline || rebuilding, rebuilding, metrics,
+        long output = baseline ? pipeline.snapshot().outputGeneration() : 0;
+        Cause reason = baselineCause(generation, output, baseline, rebuilding);
+        FrameCapture capture = damage.capture(framebuffer, meta, reason, rebuilding, metrics,
                 () -> notifyPendingFrame(generation));
         if (capture != null) {
             lastCapturedSequence = sequence;
+            if (baseline) {
+                baselineGeneration = generation;
+                baselineOutput = output;
+            }
             if (rebuilding) pendingLocalSnapshot.compareAndSet(snapshot, null);
             pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, now);
             pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
             metrics.timings().framePublished();
         }
         return capture;
+    }
+
+    private Cause baselineCause(long generation, long output, boolean baseline, boolean rebuilding) {
+        if (rebuilding) return Cause.RECOVERY_SNAPSHOT;
+        if (!baseline) return null;
+        return baselineGeneration == generation && baselineOutput != output ? Cause.OUTPUT_REBIND : Cause.INITIAL_BASELINE;
     }
 
     private boolean matchesSnapshot(SnapshotRequest snapshot) {
@@ -147,6 +163,7 @@ final class FramebufferPresentation {
     }
 
     boolean commit(FrameMetadata meta, List<FrameRegion> patches, int[] pixels) {
+        long started = System.nanoTime();
         metrics.timings().frameCommitted();
         long generation = meta.frameGeneration();
         long sequence = meta.frameSequence();
@@ -156,10 +173,12 @@ final class FramebufferPresentation {
             committedFrame = meta;
             pipeline.recordTrustedFrameDecoded(generation, sequence, true, now);
             pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
+            metrics.timings().recordStage(SessionMetrics.Stage.PIXEL_COMMIT, System.nanoTime() - started);
             return first;
         }
         pipeline.recordValidatedFramePublished(generation, sequence, true, now);
         metrics.timings().framePublished();
+        metrics.timings().recordStage(SessionMetrics.Stage.PIXEL_COMMIT, System.nanoTime() - started);
         listener.onValidatedFrame(meta, framebuffer.width(), framebuffer.height(), patches, pixels, false);
         return false;
     }

@@ -14,6 +14,7 @@ package io.github.externalvnc.repo.manager.rfb.codec.ard.mvs;
 import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import io.github.externalvnc.repo.manager.rfb.codec.TileWrites;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -37,7 +38,7 @@ public final class MvsPartialUpdateDecoder {
     private long[] changedBits = new long[0];
 
     public record Outcome(int totalTiles, int changedTiles, int dctTiles,
-                          long changedPixels, List<DecodeResult.DirtyRect> dirtyRects) { }
+                          long changedPixels, List<DecodeResult.DirtyRect> dirtyRects, TileWrites tileWrites) { }
 
     public Outcome decode(byte[] data, int length, int x, int y, int width, int height,
                           FramebufferState framebuffer, MvsQuantizationTables quant,
@@ -175,22 +176,24 @@ public final class MvsPartialUpdateDecoder {
         bs.verifyEndMarker3(0x6d, 0x76, 0x73, "partial");
 
         if (changedTiles == 0) {
-            return new Outcome(totalTiles, 0, 0, 0L, Collections.emptyList());
+            return new Outcome(totalTiles, 0, 0, 0L, Collections.emptyList(), null);
         }
 
         // Mark ONLY actually changed tiles valid in FrameCoverage (never Skip tiles)
         List<DecodeResult.DirtyRect> dirtyRects;
+        TileWrites tileWrites = null;
         if (!stripOverflow) {
             for (DecodeResult.DirtyRect strip : stripScratch) {
                 framebuffer.markValid(strip.x(), strip.y(), strip.width(), strip.height());
             }
             dirtyRects = Collections.unmodifiableList(new ArrayList<>(stripScratch));
         } else {
-            markChangedTilesValid(framebuffer, x, y, width, height, tilesX, tilesY);
+            tileWrites = new TileWrites(x, y, width, height, changedBits);
+            tileWrites.forEachRun(framebuffer::markValid);
             dirtyRects = Collections.singletonList(new DecodeResult.DirtyRect(minX, minY, maxX - minX, maxY - minY));
         }
 
-        return new Outcome(totalTiles, changedTiles, dctTiles, changedPixels, dirtyRects);
+        return new Outcome(totalTiles, changedTiles, dctTiles, changedPixels, dirtyRects, tileWrites);
     }
 
     private boolean emitStrip(int sx, int sy, int sw, int sh) {
@@ -200,33 +203,6 @@ public final class MvsPartialUpdateDecoder {
         }
         stripScratch.add(new DecodeResult.DirtyRect(sx, sy, sw, sh));
         return false;
-    }
-
-    private void markChangedTilesValid(FramebufferState framebuffer, int x, int y,
-                                       int width, int height, int tilesX, int tilesY) {
-        for (int row = 0; row < tilesY; row++) {
-            int tileY = y + (row << 3);
-            int tileH = Math.min(8, y + height - tileY);
-            int runStart = -1;
-            int runEnd = -1;
-            int rowBase = row * tilesX;
-            for (int col = 0; col < tilesX; col++) {
-                int idx = rowBase + col;
-                boolean set = (changedBits[idx >>> 6] & (1L << (idx & 63))) != 0L;
-                if (set) {
-                    int tileX = x + (col << 3);
-                    int tileW = Math.min(8, x + width - tileX);
-                    if (runStart < 0) runStart = tileX;
-                    runEnd = tileX + tileW;
-                } else if (runStart >= 0) {
-                    framebuffer.markValid(runStart, tileY, runEnd - runStart, tileH);
-                    runStart = -1;
-                }
-            }
-            if (runStart >= 0) {
-                framebuffer.markValid(runStart, tileY, runEnd - runStart, tileH);
-            }
-        }
     }
 
     private void decodePartialDct(MvsTileBaseline.PhaseSlab slab, int slot,

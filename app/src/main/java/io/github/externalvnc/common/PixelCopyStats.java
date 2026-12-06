@@ -1,0 +1,106 @@
+package io.github.externalvnc.common;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** Pixel copy measurements paired within each capture, before aggregation into a sampling window. */
+public record PixelCopyStats(List<Copy> copies, long writtenPixels, long plannedPixels, long copiedPixels,
+                             long pairedCopiedPixels, long decodedTiles, long writtenTiles, long lockMisses,
+                             long arrayAllocations, long allocatedBytes, long fullAllocations, long fullReuses) {
+    public enum Cause {
+        INITIAL_BASELINE(true, true), RECOVERY_SNAPSHOT(true, true), OUTPUT_REBIND(true, true),
+        DAMAGE_COVERAGE_THRESHOLD(true, false), PATCH_COUNT_OVERFLOW(true, false), DAMAGE_BOUNDING_EXPANSION(true, false),
+        EXACT_PATCHES(false, false), MERGED_PATCHES(false, false), BANDS(false, false);
+
+        private final boolean full, baseline;
+
+        Cause(boolean full, boolean baseline) {
+            this.full = full;
+            this.baseline = baseline;
+        }
+
+        public boolean full() { return full; }
+        public boolean baseline() { return baseline; }
+    }
+
+    public record Copy(Cause cause, long count, long bytes, long nanos) { }
+
+    public PixelCopyStats { copies = List.copyOf(copies); }
+
+    public double amplification() { return writtenPixels == 0 ? -1 : pairedCopiedPixels / (double) writtenPixels; }
+
+    static final class Window {
+        private static final Cause[] CAUSES = Cause.values();
+        private final long[] counts = new long[CAUSES.length], bytes = counts.clone(), nanos = counts.clone();
+        private long written, planned, copied, pairedCopied, decodedTiles, writtenTiles, lockMisses;
+        private long arrays, allocated, fullAllocations, fullReuses;
+
+        void reset() {
+            Arrays.fill(counts, 0);
+            Arrays.fill(bytes, 0);
+            Arrays.fill(nanos, 0);
+            written = planned = copied = pairedCopied = decodedTiles = writtenTiles = lockMisses = 0;
+            arrays = allocated = fullAllocations = fullReuses = 0;
+        }
+
+        void merge(Window other) {
+            for (int i = 0; i < counts.length; i++) {
+                counts[i] += other.counts[i];
+                bytes[i] += other.bytes[i];
+                nanos[i] += other.nanos[i];
+            }
+            written += other.written;
+            planned += other.planned;
+            copied += other.copied;
+            pairedCopied += other.pairedCopied;
+            decodedTiles += other.decodedTiles;
+            writtenTiles += other.writtenTiles;
+            lockMisses += other.lockMisses;
+            arrays += other.arrays;
+            allocated += other.allocated;
+            fullAllocations += other.fullAllocations;
+            fullReuses += other.fullReuses;
+        }
+
+        void capture(Cause cause, long actual, long coverage, long pixels, long elapsedNs) {
+            int index = cause.ordinal();
+            counts[index]++;
+            bytes[index] += pixels * Integer.BYTES;
+            nanos[index] += elapsedNs;
+            planned += coverage;
+            copied += pixels;
+            if (!cause.baseline() && actual > 0) {
+                written += actual;
+                pairedCopied += pixels;
+            }
+        }
+
+        void decodedTiles(int visited, int changed) {
+            decodedTiles += visited;
+            writtenTiles += changed;
+        }
+
+        void lockMissed() { lockMisses++; }
+
+        void buffer(int length, boolean full, boolean reused) {
+            if (reused) {
+                if (full) fullReuses++;
+                return;
+            }
+            arrays++;
+            allocated += (long) length * Integer.BYTES;
+            if (full) fullAllocations++;
+        }
+
+        PixelCopyStats snapshot() {
+            var result = new ArrayList<Copy>();
+            for (Cause cause : CAUSES) {
+                int i = cause.ordinal();
+                if (counts[i] != 0) result.add(new Copy(cause, counts[i], bytes[i], nanos[i]));
+            }
+            return new PixelCopyStats(result, written, planned, copied, pairedCopied, decodedTiles, writtenTiles,
+                    lockMisses, arrays, allocated, fullAllocations, fullReuses);
+        }
+    }
+}

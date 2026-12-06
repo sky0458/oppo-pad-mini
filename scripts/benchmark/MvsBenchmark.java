@@ -293,6 +293,14 @@ public final class MvsBenchmark {
         };
     }
 
+    static byte[] framedFull(int totalTiles) throws Exception {
+        return step(0, 0, false, buildFullDct(totalTiles, true, false)).framedPacket();
+    }
+
+    static byte[] framedPartial(int totalTiles, int percentage, boolean chroma) throws Exception {
+        return step(0, 0, false, buildPartial(totalTiles, percentage, 0, 0, false, chroma, 1)).framedPacket();
+    }
+
     private static PacketStep step(int w, int h, boolean layoutSwitch, byte[] payload) throws Exception {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(payload.length + 4);
         DataOutputStream dos = new DataOutputStream(baos);
