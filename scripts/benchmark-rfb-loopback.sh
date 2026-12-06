@@ -38,7 +38,7 @@ compile() {
     else
         javac -d "$classes" "$root"/common/*.java "$root"/repo/*.java "$root"/domain/*.java "$root"/service/*.java \
             "${parts[@]}" "$harness" scripts/benchmark/LoopbackViewer.java scripts/benchmark/ApplePresentationBenchmark.java \
-            "${@:4}"
+            scripts/benchmark/StageTiming.java "${@:4}"
     fi
 }
 if [[ $baseline == --presentation || $baseline == --presentation-smoke ]]; then
@@ -98,16 +98,26 @@ if [[ $baseline == --presentation-sample ]]; then
     done
     exit
 fi
+timing_agent=()
+if [[ ${EXTERNALVNC_MVS_STAGE_TIMING:-false} == true ]]; then
+    asm_export=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED
+    mkdir -p "$scratch/agent"
+    javac --add-exports "$asm_export" -d "$scratch/agent" scripts/benchmark/StageTiming{,Agent}.java
+    printf '%s\n' 'Premain-Class: StageTimingAgent' > "$scratch/agent.mf"
+    jar --create --file "$scratch/agent.jar" --manifest "$scratch/agent.mf" -C "$scratch/agent" .
+    timing_agent=(--add-exports "$asm_export" "-javaagent:$scratch/agent.jar" -Dexternalvnc.benchmark.stageTiming=true)
+fi
+
 mvs_java() {
     local classes=$1
     shift
     java -Xmx"${EXTERNALVNC_MVS_HEAP_MIB:-384}m" -XX:ActiveProcessorCount=2 \
         -Dexternalvnc.benchmark.pixelStats=true -Dexternalvnc.benchmark.adaptive="${EXTERNALVNC_MVS_ADAPTIVE:-false}" \
         -Dexternalvnc.benchmark.pauseOutput="${EXTERNALVNC_MVS_PAUSE_OUTPUT:-false}" \
-        "${profiling[@]}" -cp "$classes" MvsPipelineBenchmark "$@"
+        "${profiling[@]}" "${timing_agent[@]}" -cp "$classes" MvsPipelineBenchmark "$@"
 }
 
-mvs_header='scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,array_allocations,allocated_bytes,protocol_updates,written_pixels,copy_bytes,wire_bytes,control_window_ns,plan_p95_ms,capture_wait_p95_ms,capture_held_p95_ms,reader_held_p95_ms,decode_p95_ms,decode_p99_ms,decode_to_draw_p95_ms,gc_collections,crc32,correct'
+mvs_header='scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,array_allocations,allocated_bytes,protocol_updates,written_pixels,copy_bytes,wire_bytes,control_window_ns,plan_p95_ms,capture_wait_p95_ms,capture_held_p95_ms,reader_held_p95_ms,decode_p95_ms,decode_p99_ms,decode_to_draw_p95_ms,gc_collections,crc32,correct,final_decode_to_apply_ms'
 
 if [[ $baseline == --mvs-presentation ]]; then
     if (( $# != 8 )); then

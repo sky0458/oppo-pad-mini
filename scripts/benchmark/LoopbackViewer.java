@@ -53,7 +53,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     private final java.util.concurrent.atomic.AtomicInteger recoveryAttempts = new java.util.concurrent.atomic.AtomicInteger();
 
     static final class Measurement {
-        private long startedAt = System.nanoTime(), firstApply, lastApply;
+        private long startedAt = System.nanoTime(), firstApply, lastApply, lastDecodedAt;
         private final List<Long> times = new ArrayList<>();
         private final List<Long> dispatchTimes = new ArrayList<>();
         private long bytes;
@@ -72,6 +72,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             }
             times.add(applyNs);
             lastApply = System.nanoTime();
+            lastDecodedAt = frame.decodedAtNs;
             if (firstApply == 0) firstApply = lastApply;
         }
 
@@ -84,6 +85,8 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             return String.format(java.util.Locale.ROOT, "%.3f,%d,%.3f,%d,%d,%.3f,%.3f",
                     elapsed, frames, activeFps, fullCopies, bytes, p95 / 1e6, tailMs);
         }
+
+        double finalDecodeToApplyMs() { return lastDecodedAt <= 0 ? -1 : (lastApply - lastDecodedAt) / 1e6; }
 
         String pipelineCsv() {
             // The counter snapshots share the same rolling ring only while the entire trial fits in it.
@@ -228,6 +231,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             measurement = new Measurement();
             measurement.before = transportMetrics.timings().snapshot(false);
             measurement.beforeWire = transportMetrics.totalRfbRxBytes();
+            StageTiming.begin();
         }).get(4, TimeUnit.SECONDS);
     }
 
@@ -239,6 +243,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             result.control = transportMetrics.timings().snapshot(true);
             result.afterWire = transportMetrics.totalRfbRxBytes();
             result.stoppedAt = System.nanoTime();
+            StageTiming.end();
             measurement = null;
             return result;
         }).get(4, TimeUnit.SECONDS);

@@ -154,8 +154,9 @@ public final class MvsPipelineBenchmark {
                 long actual = viewer.checksum();
                 check(actual == expected, "Final CRC " + actual + " differs from reference " + expected);
                 viewer.reportTelemetry(measurement);
-                System.out.printf("%s,%d,%d,%d,%d,%d,%s,%s,%d,PASS%n", scene, trace.width(), trace.height(),
-                        cap, offeredFps, updates, measurement.csv(lastPacketAt.get()), measurement.pipelineCsv(), actual);
+                System.out.printf(java.util.Locale.ROOT, "%s,%d,%d,%d,%d,%d,%s,%s,%d,PASS,%.3f%n", scene, trace.width(),
+                        trace.height(), cap, offeredFps, updates, measurement.csv(lastPacketAt.get()),
+                        measurement.pipelineCsv(), actual, measurement.finalDecodeToApplyMs());
             }
             accepted.get(5, TimeUnit.SECONDS);
         } finally {
