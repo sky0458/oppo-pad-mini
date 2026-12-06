@@ -1,8 +1,9 @@
 package io.github.externalvnc.repo.manager.rfb.codec;
 
+import io.github.externalvnc.repo.manager.rfb.FramebufferState;
+import java.io.IOException;
 import java.util.Objects;
 import java.util.function.LongSupplier;
-import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 
 /**
  * Per-transport context passed serially from the reader thread to each RectangleDecoder.
@@ -14,11 +15,17 @@ import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 public final class DecodeContext {
     public static final int STREAM_CHUNK_BYTES = 32 * 1024;
 
+    @FunctionalInterface
+    public interface PayloadRead<T> { T read() throws IOException; }
+
+    public interface ReadGate { <T> T read(PayloadRead<T> packet) throws IOException; }
+
     private final PixelFormat pixelFormat;
     private final FramebufferState framebuffer;
     private final LongSupplier clock;
     private final boolean appleServer;
     private final DecodeProgressObserver progress;
+    private final ReadGate readGate;
     private final byte[] compressedChunk = new byte[STREAM_CHUNK_BYTES];
     private final byte[] inflateChunk = new byte[STREAM_CHUNK_BYTES];
     private final byte[] flushScratch = new byte[32];
@@ -31,11 +38,17 @@ public final class DecodeContext {
 
     public DecodeContext(PixelFormat pixelFormat, FramebufferState framebuffer,
                          LongSupplier clock, boolean appleServer, DecodeProgressObserver progress) {
+        this(pixelFormat, framebuffer, clock, appleServer, progress, null);
+    }
+
+    public DecodeContext(PixelFormat pixelFormat, FramebufferState framebuffer,
+                         LongSupplier clock, boolean appleServer, DecodeProgressObserver progress, ReadGate readGate) {
         this.pixelFormat = Objects.requireNonNull(pixelFormat, "pixelFormat");
         this.framebuffer = Objects.requireNonNull(framebuffer, "framebuffer");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.appleServer = appleServer;
         this.progress = progress == null ? DecodeProgressObserver.NONE : progress;
+        this.readGate = readGate;
     }
 
     public PixelFormat pixelFormat() { return pixelFormat; }
@@ -43,6 +56,11 @@ public final class DecodeContext {
     public long nowNanos() { return clock.getAsLong(); }
     public boolean appleServer() { return appleServer; }
     public DecodeProgressObserver progress() { return progress; }
+
+    /** The supplied operation may use private wire buffers but must never inspect or mutate pixels. */
+    public <T> T readPayload(PayloadRead<T> packet) throws IOException {
+        return readGate == null ? packet.read() : readGate.read(packet);
+    }
 
     /** Fixed 32 KiB chunk buffer for streaming compressed input from the RFB socket. */
     public byte[] compressedChunk() { return compressedChunk; }

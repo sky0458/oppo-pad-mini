@@ -117,6 +117,29 @@ public class FramebufferPresentationTest {
         delivered.finish(true);
     }
 
+    @Test public void incompleteMessageDefersCaptureAndLegacySnapshotUntilReaderCommits() throws Exception {
+        var deferred = new Fixture(true);
+        deferred.resize(16, 16);
+        deferred.framebuffer.markValid(0, 0, 16, 16);
+        deferred.commitPixel(1, 5);
+        deferred.framebuffer.setUpdateInProgress(true);
+        assertNull(deferred.presentation.capture(1, true));
+        assertEquals(1, deferred.metrics.timings().snapshot(false).pixels().deferredCaptures());
+        deferred.framebuffer.setUpdateInProgress(false);
+        deferred.presentation.updateFinished(1, true);
+        deferred.presentation.updateFinished(0, false);
+        assertEquals(List.of(true), deferred.signals);
+
+        var legacy = new Fixture(false);
+        legacy.resize(16, 16);
+        legacy.framebuffer.markValid(0, 0, 16, 16);
+        legacy.framebuffer.setUpdateInProgress(true);
+        assertTrue(legacy.presentation.requestSnapshot(1, owner(4)));
+        assertNull(legacy.delivered);
+        legacy.framebuffer.setUpdateInProgress(false);
+        assertEquals(owner(4), legacy.presentation.takeLegacySnapshot().identity());
+    }
+
     @Test public void legacySnapshotUsesIsolatedStorageAndOnlyQueuesWhileTheOwnerIsStillLive() throws Exception {
         var f = new Fixture(false);
         assertFalse(f.presentation.deferred());

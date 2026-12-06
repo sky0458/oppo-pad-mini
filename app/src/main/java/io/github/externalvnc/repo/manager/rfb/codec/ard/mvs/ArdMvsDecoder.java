@@ -75,7 +75,7 @@ public final class ArdMvsDecoder implements RectangleDecoder {
         long readStart = context.nowNanos();
         MvsPacketReader.Packet packet;
         try {
-            packet = packetReader.readPacket(in, header, context);
+            packet = context.readPayload(() -> packetReader.readPacket(in, header, context));
         } catch (DecodeException error) {
             state.setPhase(MvsDecoderState.Phase.DESYNCED);
             listener.onStateUpdated(snapshot());

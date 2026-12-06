@@ -25,7 +25,7 @@ compile() {
     if [[ -f "$rfb/ApplePushController.java" ]]; then
         parts+=("$rfb/ApplePushController.java")
     fi
-    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java FramebufferDamage.java FramebufferPresentation.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
+    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
         if [[ -f "$rfb/$extra_rfb" ]]; then
             parts+=("$rfb/$extra_rfb")
         fi
@@ -106,7 +106,13 @@ if [[ $baseline == --mvs-presentation ]]; then
     compile "$sources" "$scratch/mvs" viewer scripts/benchmark/{MvsBenchmark,MvsPipelineBenchmark}.java
     printf '%s\n' 'trial,scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
     for ((trial = 1; trial <= $8; trial++)); do
-        row=$(java -Xmx384m -XX:ActiveProcessorCount=2 -Dexternalvnc.benchmark.pixelStats=true \
+        profiling=()
+        if [[ -n ${EXTERNALVNC_MVS_JFR_DIR:-} ]]; then
+            mkdir -p -- "$EXTERNALVNC_MVS_JFR_DIR"
+            profiling+=("-XX:StartFlightRecording=filename=$EXTERNALVNC_MVS_JFR_DIR/mvs-$trial.jfr,settings=profile,dumponexit=true"
+                        -Xlog:jfr+startup=off)
+        fi
+        row=$(java -Xmx384m -XX:ActiveProcessorCount=2 -Dexternalvnc.benchmark.pixelStats=true "${profiling[@]}" \
             -cp "$scratch/mvs" MvsPipelineBenchmark "$2" "$3" "$4" "$5" "$6" "$7")
         printf '%d,%s\n' "$trial" "$row"
     done

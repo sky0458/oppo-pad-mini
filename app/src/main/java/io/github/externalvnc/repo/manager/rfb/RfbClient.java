@@ -80,6 +80,7 @@ public final class RfbClient implements RemoteConnection {
     private final SessionMetrics metrics;
     private final FramePipelineProgress pipeline;
     private final FramebufferPresentation presentation;
+    private final ReaderFramebufferAccess readerPixels;
     private final SocketProgress progress;
     private final Object writeLock = new Object();
     private final AtomicBoolean active = new AtomicBoolean();
@@ -191,6 +192,7 @@ public final class RfbClient implements RemoteConnection {
                 error -> finish(error, TransportCloseReason.WATCHDOG), requests);
         presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
                 () -> ready.get() && !closing);
+        readerPixels = new ReaderFramebufferAccess(framebuffer, metrics, pipeline);
         progress = new SocketProgress(metrics, System::nanoTime);
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
@@ -320,7 +322,7 @@ public final class RfbClient implements RemoteConnection {
         pixelFormat = PixelFormat.forFastColor(fastColor);
         RectangleDecodeDispatcher.registerDecoders(encodings, appleServer, listener, metrics);
         decodeContext = RectangleDecodeDispatcher.createContext(
-                pixelFormat, framebuffer, appleServer, pipeline);
+                pixelFormat, framebuffer, appleServer, pipeline, readerPixels);
         resize(hs.width(), hs.height());
         setPixelFormat();
         setEncodings();
@@ -982,14 +984,12 @@ public final class RfbClient implements RemoteConnection {
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
-        long beforeLock = System.nanoTime();
-        framebuffer.lock();
-        long lockedAt = System.nanoTime();
+        readerPixels.begin();
+        boolean parsed = false;
         try {
             updateStats.begin();
             boolean resized = false;
-            List<FrameRegion> patches = !presentation.deferred() && framebuffer.isComplete() && listener.usesFrameRegions()
-                    ? new ArrayList<>() : null;
+            List<FrameRegion> patches = presentation.legacyPatches();
             int[] initialBuffer = framebuffer.pixels();
             int[] lastPixelBuffer = null;
             int[] targetPixelBuffer = null;
@@ -998,6 +998,7 @@ public final class RfbClient implements RemoteConnection {
             long framePixelDecodedAtNs = 0L;
             boolean pixelMessageStarted = false;
             for (int i = 0; i < count; i++) {
+                readerPixels.rectangle(i);
                 int x = in.readUnsignedShort(), y = in.readUnsignedShort();
                 int w = in.readUnsignedShort(), h = in.readUnsignedShort();
                 int encoding = in.readInt();
@@ -1046,19 +1047,7 @@ public final class RfbClient implements RemoteConnection {
                     lastPixelBuffer = currentPixels;
                     dirtyPixels += result.pixelCount();
                     presentation.mark(result, framePixelDecodedAtNs);
-                    if (patches != null) {
-                        List<DecodeResult.DirtyRect> dirtyRects = result.dirtyRects();
-                        if (initialBuffer != currentPixels || dirtyRects.isEmpty()
-                                || patches.size() + dirtyRects.size() > 128
-                                || dirtyPixels > currentPixels.length) {
-                            patches = null;
-                        } else {
-                            for (DecodeResult.DirtyRect dirty : dirtyRects) {
-                                patches.add(framebuffer.snapshotRegion(
-                                        dirty.x(), dirty.y(), dirty.width(), dirty.height()));
-                            }
-                        }
-                    }
+                    patches = presentation.appendLegacyPatches(patches, result, initialBuffer == currentPixels, dirtyPixels);
                 }
             }
             int[] currentPixels = framebuffer.pixels();
@@ -1097,13 +1086,14 @@ public final class RfbClient implements RemoteConnection {
                 if (!hasPixels && snapshotRequested) meta = meta.forSnapshot(snapshot.identity());
                 boolean first = presentation.commit(meta, patches, currentPixels);
                 boolean deferred = presentation.deferred();
+                parsed = true;
                 return new UpdateOutcome(resized && (!deferred || !hasPixels),
                         hasPixels, deferred ? meta.frameGeneration() : 0, first);
             }
+            parsed = true;
             return new UpdateOutcome(resized, hasPixels, 0, false);
         } finally {
-            framebuffer.unlock();
-            metrics.timings().recordLock(lockedAt - beforeLock, System.nanoTime() - lockedAt, true);
+            readerPixels.end(parsed);
         }
     }
 

@@ -291,6 +291,10 @@ public final class SessionMetrics {
             synchronized (SessionMetrics.this) { current().pixels.poolIdle(bytes); }
         }
 
+        public void captureDeferred() {
+            synchronized (SessionMetrics.this) { current().pixels.captureDeferred(); }
+        }
+
         private static void pixelCopy(Bucket bucket, long pixels, long durationNs, boolean full, boolean baseline) {
             bucket.copyBytes += pixels * Integer.BYTES;
             bucket.copyNs += durationNs;

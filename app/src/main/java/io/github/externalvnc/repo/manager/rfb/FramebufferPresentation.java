@@ -10,6 +10,7 @@ import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -46,7 +47,7 @@ final class FramebufferPresentation {
         SnapshotRequest request = new SnapshotRequest(generation, identity);
         if (!canPublishSnapshot(request)) return false;
         if (deferred()) {
-            pendingLocalSnapshot.accumulateAndGet(request, FramebufferPresentation::latestSnapshot);
+            if (!deferSnapshot(request)) return false;
             listener.onFrameAvailable(framebuffer.generation(), true);
             return true;
         }
@@ -57,27 +58,34 @@ final class FramebufferPresentation {
             Thread.currentThread().interrupt();
             return false;
         }
-        if (!acquired) {
-            if (!canPublishSnapshot(request)) return false;
-            pendingLocalSnapshot.accumulateAndGet(request, FramebufferPresentation::latestSnapshot);
-            return true;
-        }
+        if (!acquired) return deferSnapshot(request);
         try {
-            if (!canPublishSnapshot(request)) return false;
-            FramebufferState.FullSnapshot snap = framebuffer.snapshotFullLocked();
-            if (snap == null) return false;
-            long now = pipeline.nowNs();
-            pipeline.recordValidatedFramePublished(snap.generation(), snap.sequence(), true, now);
-            listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC",
-                    "Local frame snapshot published gen=" + snap.generation()
-                            + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
-            FrameMetadata meta = FrameMetadata.trusted(0L, snap.generation(), snap.sequence(), 0L, now,
-                    true, false, false, 0L);
-            listener.onValidatedFrame(meta.forSnapshot(request.identity()), snap.width(), snap.height(), null, snap.pixels(), true);
-            return true;
+            return publishLegacySnapshot(request);
         } finally {
             framebuffer.unlock();
         }
+    }
+
+    private boolean deferSnapshot(SnapshotRequest request) {
+        if (!canPublishSnapshot(request)) return false;
+        pendingLocalSnapshot.accumulateAndGet(request, FramebufferPresentation::latestSnapshot);
+        return true;
+    }
+
+    private boolean publishLegacySnapshot(SnapshotRequest request) {
+        if (framebuffer.updateInProgress()) return deferSnapshot(request);
+        if (!canPublishSnapshot(request)) return false;
+        FramebufferState.FullSnapshot snap = framebuffer.snapshotFullLocked();
+        if (snap == null) return false;
+        long now = pipeline.nowNs();
+        pipeline.recordValidatedFramePublished(snap.generation(), snap.sequence(), true, now);
+        listener.onDiagnostic(LogLevel.DEBUG, "FRAME_SYNC",
+                "Local frame snapshot published gen=" + snap.generation()
+                        + " seq=" + snap.sequence() + " size=" + snap.width() + "x" + snap.height());
+        FrameMetadata meta = FrameMetadata.trusted(0L, snap.generation(), snap.sequence(), 0L, now,
+                true, false, false, 0L);
+        listener.onValidatedFrame(meta.forSnapshot(request.identity()), snap.width(), snap.height(), null, snap.pixels(), true);
+        return true;
     }
 
     boolean deferred() { return damage != null; }
@@ -96,8 +104,12 @@ final class FramebufferPresentation {
             return null;
         }
         long lockedAt = System.nanoTime();
-        retryCapture.set(false);
         try {
+            if (framebuffer.updateInProgress()) {
+                metrics.timings().captureDeferred();
+                return null;
+            }
+            retryCapture.set(false);
             return captureTrustedFrame(generation, baseline);
         } finally {
             framebuffer.unlock();
@@ -190,6 +202,22 @@ final class FramebufferPresentation {
         if (deferred()) damage.mark(result, decodedAtNs);
     }
 
+    List<FrameRegion> legacyPatches() {
+        return !deferred() && framebuffer.isComplete() && listener.usesFrameRegions() ? new ArrayList<>() : null;
+    }
+
+    List<FrameRegion> appendLegacyPatches(List<FrameRegion> patches, DecodeResult result,
+                                          boolean sameGeometry, long dirtyPixels) {
+        if (patches == null) return null;
+        List<DecodeResult.DirtyRect> dirtyRects = result.dirtyRects();
+        if (!sameGeometry || dirtyRects.isEmpty() || patches.size() + dirtyRects.size() > 128
+                || dirtyPixels > framebuffer.pixels().length) return null;
+        for (DecodeResult.DirtyRect dirty : dirtyRects) {
+            patches.add(framebuffer.snapshotRegion(dirty.x(), dirty.y(), dirty.width(), dirty.height()));
+        }
+        return patches;
+    }
+
     SnapshotRequest takeLegacySnapshot() {
         if (deferred()) return null;
         SnapshotRequest request = pendingLocalSnapshot.getAndSet(null);
@@ -197,7 +225,8 @@ final class FramebufferPresentation {
     }
 
     void updateFinished(long generation, boolean first) {
-        if (generation > 0 || retryCapture.getAndSet(false))
+        boolean waiting = retryCapture.getAndSet(false);
+        if (generation > 0 || waiting)
             listener.onFrameAvailable(framebuffer.generation(), first);
     }
 

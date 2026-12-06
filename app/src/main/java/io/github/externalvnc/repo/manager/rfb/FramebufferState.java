@@ -10,8 +10,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * Reader-owned framebuffer pixels, validity coverage, generation and frame sequence.
  * Initial zeroes are never publishable until every pixel of the current generation is valid.
  *
- * <p>Short-lived {@link #lock()} guards framebuffer mutations (resize and active update decoding)
- * against on-demand L2 local snapshots without ever holding the lock while idle waiting on TCP.
+ * <p>The pixel lock guards framebuffer mutations and copies. An update in progress may release
+ * the lock during isolated wire reads while the publication fence still protects the whole message.
  */
 public final class FramebufferState {
     public static final int MAX_PIXELS = 16_777_216;
@@ -26,10 +26,14 @@ public final class FramebufferState {
     private long sequence;
     private int[] pixels;
     private FrameCoverage coverage;
-    private boolean tainted;
+    private boolean tainted, updateInProgress;
 
     public void lock() { lock.lock(); }
     public void unlock() { lock.unlock(); }
+
+    void setUpdateInProgress(boolean active) { updateInProgress = active; }
+
+    boolean updateInProgress() { return updateInProgress; }
 
     public boolean tryLock(long timeoutMs) throws InterruptedException {
         return lock.tryLock(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
@@ -95,7 +99,7 @@ public final class FramebufferState {
      * Caller MUST hold {@link #lock()} so pixel copy and sequence ordering remain atomic with updates.
      */
     public FullSnapshot snapshotFullLocked() {
-        if (!isComplete() || pixels == null || width <= 0 || height <= 0) return null;
+        if (updateInProgress || !isComplete()) return null;
         int[] copy = pixels.clone();
         long seq = nextSequence();
         return new FullSnapshot(generation, seq, width, height, copy);

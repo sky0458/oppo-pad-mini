@@ -109,10 +109,7 @@ public final class RemoteSession {
         return whenReady(connection -> connection.captureFrame(generation, baseline), null);
     }
 
-    public void trimFrameBuffers() {
-        RemoteConnection connection = transport;
-        if (connection != null) connection.trimFrameBuffers();
-    }
+    public void trimFrameBuffers() { forReady(RemoteConnection::trimFrameBuffers); }
     private RemoteConnection readyTransport() { return ready ? transport : null; }
     public boolean resize(int w, int h) { return whenReady(connection -> connection.requestDesktopResize(w, h), false); }
     public boolean canResize() { return whenReady(RemoteConnection::supportsRemoteResize, false); }
@@ -157,7 +154,8 @@ public final class RemoteSession {
     }
     public boolean requestAppleRegionSubscription(int x, int y, int w, int h, boolean authorized,
                                                   long baselineBps, double baselineFps) {
-        return ready && transport.requestAppleRegionSubscription(x, y, w, h, authorized, baselineBps, baselineFps);
+        return whenReady(connection -> connection.requestAppleRegionSubscription(
+                x, y, w, h, authorized, baselineBps, baselineFps), false);
     }
     public boolean rollbackApplePush(String reason) {
         return whenReady(connection -> connection.rollbackApplePush(reason), false);

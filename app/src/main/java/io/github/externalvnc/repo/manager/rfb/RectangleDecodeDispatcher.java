@@ -80,7 +80,7 @@ final class RectangleDecodeDispatcher {
     }
 
     static DecodeContext createContext(PixelFormat pixelFormat, FramebufferState framebuffer,
-                                       boolean appleServer, FramePipelineProgress pipeline) {
+                                       boolean appleServer, FramePipelineProgress pipeline, DecodeContext.ReadGate readGate) {
         return new DecodeContext(pixelFormat, framebuffer, System::nanoTime, appleServer,
                 new DecodeProgressObserver() {
                     @Override public void onRectangleStart(int encodingId, int rw, int rh,
@@ -105,7 +105,7 @@ final class RectangleDecodeDispatcher {
                     @Override public void onRectangleEnd() {
                         pipeline.rectangleProgress().end();
                     }
-                });
+                }, readGate);
     }
 
     static DecodeResult decodePixelRectangle(DataInputStream in, int x, int y, int w, int h,
