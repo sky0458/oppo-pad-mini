@@ -301,6 +301,11 @@ public final class MvsBenchmark {
         return step(0, 0, false, buildPartial(totalTiles, percentage, 0, 0, false, chroma, 1)).framedPacket();
     }
 
+    static byte[] framedPartial(int totalTiles, java.util.function.IntPredicate changed, boolean chroma) throws Exception {
+        return step(0, 0, false, buildPartial(totalTiles, 1, 0, 0, false, chroma, 1,
+                tile -> changed.test(tile) ? 0 : 100)).framedPacket();
+    }
+
     private static PacketStep step(int w, int h, boolean layoutSwitch, byte[] payload) throws Exception {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(payload.length + 4);
         DataOutputStream dos = new DataOutputStream(baos);
@@ -391,11 +396,18 @@ public final class MvsBenchmark {
 
     private static byte[] buildPartial(int totalTiles, int dctPct, int cachePct, int matchPct,
                                        boolean hasMatchOnOddTiles, boolean withChromaAc, int cacheHotSet) {
+        return buildPartial(totalTiles, dctPct, cachePct, matchPct, hasMatchOnOddTiles, withChromaAc,
+                cacheHotSet, tile -> (tile * 37) % 100);
+    }
+
+    private static byte[] buildPartial(int totalTiles, int dctPct, int cachePct, int matchPct,
+                                       boolean hasMatchOnOddTiles, boolean withChromaAc, int cacheHotSet,
+                                       java.util.function.IntUnaryOperator placement) {
         int hotMod = Math.max(1, Math.min(cacheHotSet, Math.max(1, totalTiles / 5)));
         BitWriter clean = new BitWriter();
         int maxCacheSlot = Math.max(1, Math.min(hotMod, 64000));
         for (int i = 0; i < totalTiles; i++) {
-            int bucket = (i * 37) % 100;
+            int bucket = placement.applyAsInt(i);
             if (hasMatchOnOddTiles && (i & 1) == 1) {
                 if (bucket < matchPct) {
                     clean.writeBits(2, 2); // Partial Match

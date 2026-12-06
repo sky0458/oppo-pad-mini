@@ -27,7 +27,9 @@ import java.util.zip.CRC32;
 public final class MvsPipelineBenchmark {
     private static final int END_PIXEL = 0xffff00ff;
 
-    private record Trace(int width, int height, byte[] full, byte[] even, byte[] odd) {
+    private record Trace(int width, int height, byte[] full, byte[][] updates) {
+        byte[] update(int index) { return updates[index % updates.length]; }
+
         long checksum(int updates) throws Exception {
             FramebufferState frame = new FramebufferState();
             frame.resize(width, height);
@@ -35,7 +37,10 @@ public final class MvsPipelineBenchmark {
             var context = new DecodeContext(PixelFormat.RGB565_LE, frame, System::nanoTime, true);
             try (var decoder = new ArdMvsDecoder()) {
                 decoder.decode(input(full), rectangle, context);
-                decoder.decode(input((updates & 1) == 1 ? even : odd), rectangle, context);
+                // These updates write absolute DCT values against the same Full baseline and use only Skip otherwise.
+                // The last complete cycle touches every position written by any earlier cycle.
+                for (int i = Math.max(0, updates - this.updates.length); i < updates; i++)
+                    decoder.decode(input(update(i)), rectangle, context);
             }
             int[] pixels = frame.pixels();
             pixels[0] = END_PIXEL;
@@ -59,16 +64,44 @@ public final class MvsPipelineBenchmark {
         int cap = Integer.parseInt(args[2]), updates = Integer.parseInt(args[3]);
         int offeredFps = Integer.parseInt(args[4]);
         String scene = args[5];
-        int percentage = switch (scene) {
+        var trace = trace(width, height, scene);
+        run(trace, cap, updates, offeredFps, scene);
+    }
+
+    private static Trace trace(int width, int height, String scene) throws Exception {
+        int columns = (width + 7) / 8, rows = (height + 7) / 8;
+        int tiles = columns * rows;
+        var full = MvsBenchmark.framedFull(tiles);
+        int uniform = switch (scene) {
             case "sparse" -> 1;
             case "dense" -> 100;
             case "idle" -> 0;
+            default -> -1;
+        };
+        if (uniform >= 0) return new Trace(width, height, full, new byte[][] {
+                MvsBenchmark.framedPartial(tiles, uniform, true), MvsBenchmark.framedPartial(tiles, uniform, false)});
+        byte[][] partials = new byte[12][];
+        for (int phase = 0; phase < partials.length; phase++) {
+            int index = phase;
+            partials[phase] = MvsBenchmark.framedPartial(tiles,
+                    tile -> changed(scene, columns, rows, index, tile), (phase & 1) == 0);
+        }
+        return new Trace(width, height, full, partials);
+    }
+
+    private static boolean changed(String scene, int cols, int rows, int phase, int tile) {
+        int x = tile % cols, y = tile / cols;
+        int hash = tile * 0x9e3779b9 + (phase / 2) * 0x61c88647;
+        int scatter = (hash ^ (hash >>> 13)) & 1023;
+        return switch (scene) {
+            case "fragmented" -> scatter < 10 + phase;
+            case "ide" -> x < cols / 3 && (y + phase) % 12 < 2;
+            case "browser" -> x >= cols / 6 && x < cols * 5 / 6 && (y + phase * 3) % 35 < 6;
+            case "drag" -> x >= phase && x < phase + cols / 3 && y >= phase && y < phase + rows / 4;
+            case "mixed" -> scatter < 4 || (x < cols / 3 && (y + phase) % 12 == 0)
+                    || (phase % 4 == 2 && x >= phase && x < cols / 4 && y < rows / 5);
             default -> throw new IllegalArgumentException("Unknown workload " + scene);
         };
-        int tiles = ((width + 7) / 8) * ((height + 7) / 8);
-        var trace = new Trace(width, height, MvsBenchmark.framedFull(tiles),
-                MvsBenchmark.framedPartial(tiles, percentage, true), MvsBenchmark.framedPartial(tiles, percentage, false));
-        run(trace, cap, updates, offeredFps, scene);
     }
 
     private static void run(Trace trace, int cap, int updates, int offeredFps, String scene) throws Exception {
@@ -94,7 +127,7 @@ public final class MvsPipelineBenchmark {
                     long began = System.nanoTime();
                     for (int ordinal = 0; ordinal < updates; ordinal++) {
                         await(began + ordinal * 1_000_000_000L / offeredFps);
-                        mvs(out, trace.width(), trace.height(), (ordinal & 1) == 0 ? trace.even() : trace.odd());
+                        mvs(out, trace.width(), trace.height(), trace.update(ordinal));
                     }
                     end(out);
                     lastPacketAt.set(System.nanoTime());
@@ -108,6 +141,10 @@ public final class MvsPipelineBenchmark {
                 check(firstFrame.await(10, TimeUnit.SECONDS), "MVS full baseline timed out " + failure.get());
                 viewer.startMeasurement();
                 start.countDown();
+                if (Boolean.getBoolean("externalvnc.benchmark.pauseOutput")) {
+                    java.util.concurrent.CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS)
+                            .execute(() -> viewer.blockOutputFor(250));
+                }
                 check(lastPacket.await(45L + updates / offeredFps, TimeUnit.SECONDS), "MVS peer did not finish");
                 long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
                 while (viewer.pixel(0) != END_PIXEL && failure.get() == null && System.nanoTime() < limit)
@@ -117,8 +154,8 @@ public final class MvsPipelineBenchmark {
                 long actual = viewer.checksum();
                 check(actual == expected, "Final CRC " + actual + " differs from reference " + expected);
                 viewer.reportTelemetry(measurement);
-                System.out.printf("%s,%d,%d,%d,%d,%d,%s,%d,PASS%n", scene, trace.width(), trace.height(),
-                        cap, offeredFps, updates, measurement.csv(lastPacketAt.get()), actual);
+                System.out.printf("%s,%d,%d,%d,%d,%d,%s,%s,%d,PASS%n", scene, trace.width(), trace.height(),
+                        cap, offeredFps, updates, measurement.csv(lastPacketAt.get()), measurement.pipelineCsv(), actual);
             }
             accepted.get(5, TimeUnit.SECONDS);
         } finally {

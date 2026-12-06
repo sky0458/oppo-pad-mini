@@ -7,6 +7,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
+import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.SavedPasswords;
@@ -48,6 +49,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     private int[] image;
     private long binding;
     private Measurement measurement;
+    private volatile SessionMetrics transportMetrics;
     private final java.util.concurrent.atomic.AtomicInteger recoveryAttempts = new java.util.concurrent.atomic.AtomicInteger();
 
     static final class Measurement {
@@ -58,6 +60,8 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
         private int fullCopies;
         private final Gc startGc = Gc.sample();
         private Gc endGc;
+        private SessionMetrics.Performance before, after, control;
+        private long beforeWire, afterWire, stoppedAt;
 
         private void add(SessionService.Frame frame, long applyNs) {
             if (frame.pixels != null) {
@@ -79,6 +83,21 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             double tailMs = Math.max(0, lastApply - finalPacketNs) / 1e6;
             return String.format(java.util.Locale.ROOT, "%.3f,%d,%.3f,%d,%d,%.3f,%.3f",
                     elapsed, frames, activeFps, fullCopies, bytes, p95 / 1e6, tailMs);
+        }
+
+        String pipelineCsv() {
+            // The counter snapshots share the same rolling ring only while the entire trial fits in it.
+            boolean paired = stoppedAt - startedAt < java.util.concurrent.TimeUnit.SECONDS.toNanos(16);
+            long allocationCount = paired ? after.pixels().arrayAllocations() - before.pixels().arrayAllocations() : -1;
+            long allocated = paired ? after.pixels().allocatedBytes() - before.pixels().allocatedBytes() : -1;
+            long updates = paired ? after.protocolUpdates() - before.protocolUpdates() : -1;
+            long written = paired ? after.pixels().writtenPixels() - before.pixels().writtenPixels() : -1;
+            long copied = paired ? after.copyBytes() - before.copyBytes() : -1;
+            return String.format(java.util.Locale.ROOT, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                    allocationCount, allocated, updates, written, copied, afterWire - beforeWire,
+                    control.elapsedNs(), control.planP95Ms(), control.captureWaitP95Ms(), control.captureHeldP95Ms(),
+                    control.readerHeldP95Ms(), control.decodeP95Ms(), control.decodeP99Ms(),
+                    control.decodeToDrawP95Ms(), endGc.collections() - startGc.collections());
         }
 
         private static long p95(List<Long> durations) {
@@ -139,8 +158,10 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             }
             @Override public void save(ViewerSettings settings) { }
         });
-        var remote = new RemoteSession((p, username, password, auth, events) ->
-                new RfbClient(p.host, p.port, username, password, auth, events));
+        var remote = new RemoteSession((p, username, password, auth, events) -> {
+            transportMetrics = events.metrics();
+            return new RfbClient(p.host, p.port, username, password, auth, events);
+        });
         Executor trackedReader = task -> reader.execute(() -> {
             try {
                 task.run();
@@ -203,13 +224,21 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     }
 
     void startMeasurement() throws Exception {
-        ui.submit(() -> { measurement = new Measurement(); }).get(4, TimeUnit.SECONDS);
+        ui.submit(() -> {
+            measurement = new Measurement();
+            measurement.before = transportMetrics.timings().snapshot(false);
+            measurement.beforeWire = transportMetrics.totalRfbRxBytes();
+        }).get(4, TimeUnit.SECONDS);
     }
 
     Measurement stopMeasurement() throws Exception {
         return ui.submit(() -> {
             Measurement result = measurement;
             result.endGc = Gc.sample();
+            result.after = transportMetrics.timings().snapshot(false);
+            result.control = transportMetrics.timings().snapshot(true);
+            result.afterWire = transportMetrics.totalRfbRxBytes();
+            result.stoppedAt = System.nanoTime();
             measurement = null;
             return result;
         }).get(4, TimeUnit.SECONDS);

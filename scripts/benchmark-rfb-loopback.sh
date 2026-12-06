@@ -25,7 +25,7 @@ compile() {
     if [[ -f "$rfb/ApplePushController.java" ]]; then
         parts+=("$rfb/ApplePushController.java")
     fi
-    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
+    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferCaptureLock.java CaptureRetry.java LegacyFramebufferDelivery.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
         if [[ -f "$rfb/$extra_rfb" ]]; then
             parts+=("$rfb/$extra_rfb")
         fi
@@ -103,10 +103,11 @@ mvs_java() {
     shift
     java -Xmx"${EXTERNALVNC_MVS_HEAP_MIB:-384}m" -XX:ActiveProcessorCount=2 \
         -Dexternalvnc.benchmark.pixelStats=true -Dexternalvnc.benchmark.adaptive="${EXTERNALVNC_MVS_ADAPTIVE:-false}" \
+        -Dexternalvnc.benchmark.pauseOutput="${EXTERNALVNC_MVS_PAUSE_OUTPUT:-false}" \
         "${profiling[@]}" -cp "$classes" MvsPipelineBenchmark "$@"
 }
 
-mvs_header='scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
+mvs_header='scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,array_allocations,allocated_bytes,protocol_updates,written_pixels,copy_bytes,wire_bytes,control_window_ns,plan_p95_ms,capture_wait_p95_ms,capture_held_p95_ms,reader_held_p95_ms,decode_p95_ms,decode_p99_ms,decode_to_draw_p95_ms,gc_collections,crc32,correct'
 
 if [[ $baseline == --mvs-presentation ]]; then
     if (( $# != 8 )); then
@@ -149,6 +150,33 @@ if [[ $baseline == --mvs-compare ]]; then
         for version in "${order[@]}"; do
             printf 'version=%s sha=%s trial=%s\n' "$version" "${revisions[$version]}" "$trial" >&2
             row=$(mvs_java "$scratch/$version/classes" "$4" "$5" "$6" "$7" "$8" "$9")
+            printf '%s,%s,%d,%s\n' "$version" "${revisions[$version]}" "$trial" "$row"
+        done
+    done
+    exit
+fi
+
+if [[ $baseline == --mvs-de ]]; then
+    if (( $# != 9 )); then
+        printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --mvs-de BASELINE WIDTH HEIGHT CAP UPDATES OFFERED_FPS SCENE TRIALS' >&2
+        exit 2
+    fi
+    git diff --quiet HEAD -- "$sources"
+    declare -A revisions=( [D]="$(git rev-parse "$2^{commit}")" [E]="$(git rev-parse HEAD)" )
+    for version in D E; do
+        mkdir -p -- "$scratch/$version"
+        git archive "${revisions[$version]}" "$sources" | tar -x -C "$scratch/$version"
+        compile "$scratch/$version/$sources" "$scratch/$version/classes" viewer \
+            scripts/benchmark/{MvsBenchmark,MvsPipelineBenchmark}.java
+    done
+    profiling=()
+    printf 'version,revision,trial,%s\n' "$mvs_header"
+    for ((trial = 1; trial <= $9; trial++)); do
+        order=(D E)
+        if (( trial % 2 == 0 )); then order=(E D); fi
+        for version in "${order[@]}"; do
+            printf 'version=%s sha=%s trial=%s\n' "$version" "${revisions[$version]}" "$trial" >&2
+            row=$(mvs_java "$scratch/$version/classes" "$3" "$4" "$5" "$6" "$7" "$8")
             printf '%s,%s,%d,%s\n' "$version" "${revisions[$version]}" "$trial" "$row"
         done
     done

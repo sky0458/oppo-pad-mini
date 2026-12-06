@@ -34,6 +34,7 @@ public final class RfbLoopbackBenchmark {
     private final AtomicInteger keyUps = new AtomicInteger(), pointerMoves = new AtomicInteger();
     private final AtomicInteger pixelMessages = new AtomicInteger();
     private int previousMessages, previousApplied;
+    private long nextResourceSample;
     private final AtomicLongArray submitted = new AtomicLongArray(KEYS);
     private final List<Long> keyDelays = Collections.synchronizedList(new ArrayList<>());
     private final CountDownLatch seed = new CountDownLatch(1);
@@ -178,6 +179,7 @@ public final class RfbLoopbackBenchmark {
                 Thread.sleep(1000);
                 start = System.nanoTime();
                 end = start + TimeUnit.MILLISECONDS.toNanos(durationMs);
+                nextResourceSample = start + TimeUnit.MINUTES.toNanos(1);
                 for (int i = 0; i < keys; i++) {
                     long next = start + i * TimeUnit.MILLISECONDS.toNanos(durationMs / KEYS);
                     awaitViewerTime(next);
@@ -223,6 +225,14 @@ public final class RfbLoopbackBenchmark {
                 throw new IllegalStateException("Screen stopped updating while new pixel messages arrived");
             previousMessages = offered;
             previousApplied = applied;
+            long now = System.nanoTime();
+            if (now >= nextResourceSample) {
+                nextResourceSample += TimeUnit.MINUTES.toNanos(1);
+                var heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+                System.out.printf("soakSeconds=%d pixelUpdates=%d applied=%d heapUsed=%d heapMax=%d threads=%d%n",
+                        TimeUnit.NANOSECONDS.toSeconds(now - start), offered, applied, heap.getUsed(), heap.getMax(),
+                        ManagementFactory.getThreadMXBean().getThreadCount());
+            }
         }
     }
 
