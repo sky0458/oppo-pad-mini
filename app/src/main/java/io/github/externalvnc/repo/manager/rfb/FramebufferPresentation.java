@@ -127,13 +127,19 @@ final class FramebufferPresentation {
             long output = pipeline.outputGeneration();
             Cause reason = baselineCause(generation, output, baseline, rebuilding);
             lease = damage.reserve(generation, reason != null, rebuilding);
-            attempt.unlock();
-            if (lease != null) capture = captureLatest(lease, attempt, reason, baseline, output, rebuilding ? snapshot : null);
+            if (lease == null) return null;
+            var dense = reason == null ? damage.prepareDense(lease, metrics.timings()) : null;
+            if (dense != null) capture = copyCommitted(lease, dense, baseline, output, null);
+            else {
+                attempt.unlock();
+                capture = captureLatest(lease, attempt, reason, baseline, output, rebuilding ? snapshot : null);
+            }
             return capture;
         } finally {
-            attempt.close();
+            attempt.unlock();
             if (lease != null && capture == null) damage.release(lease, false, metrics.timings(),
                     attempt.deferred() ? null : () -> notifyPendingFrame(framebuffer.generation()));
+            attempt.close();
         }
     }
 

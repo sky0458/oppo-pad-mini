@@ -76,6 +76,13 @@ final class PixelBufferPool {
         return active;
     }
 
+    synchronized Ticket reuseFull(int pixels) {
+        if (closed || active != null || full == null || full.length != pixels) return null;
+        active = new Ticket(pixels, true, full);
+        full = null;
+        return active;
+    }
+
     private int[] reusable(int pixels, boolean complete) {
         if (complete) {
             int[] result = full;

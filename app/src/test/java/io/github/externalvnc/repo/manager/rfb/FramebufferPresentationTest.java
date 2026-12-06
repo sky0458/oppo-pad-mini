@@ -83,6 +83,49 @@ public class FramebufferPresentationTest {
         assertFalse(f.presentation.requestSnapshot(1, owner(4)));
     }
 
+    @Test public void finalDamageSurvivesExhaustedTimersUntilTheReaderLeavesItsTransaction() throws Exception {
+        var f = new Fixture(true);
+        f.resize(16, 16);
+        f.framebuffer.markValid(0, 0, 16, 16);
+        f.commitPixel(1, 7);
+        f.presentation.capture(1, true).finish(true);
+        f.commitPixel(2, 29);
+        f.uncommitted = true;
+        for (int retry = 0; retry < 3; retry++) {
+            assertNull(f.presentation.capture(1, false));
+            f.timers.remove().run();
+        }
+        assertNull(f.presentation.capture(1, false));
+        assertTrue(f.timers.isEmpty());
+        f.uncommitted = false;
+        f.presentation.updateFinished(0, false);
+        assertEquals(4, f.signals.size());
+        var delivered = f.presentation.capture(1, false);
+        assertEquals(29, delivered.regions().get(0).argb[0]);
+        delivered.finish(true);
+        assertNull(f.presentation.capture(1, false));
+        assertTrue(f.timers.isEmpty());
+    }
+
+    @Test public void denseCaptureReusesAFullArrayWithoutASecondLockAcquisition() throws Exception {
+        var f = new Fixture(true);
+        f.resize(16, 16);
+        f.framebuffer.markValid(0, 0, 16, 16);
+        f.commitPixel(1, 7);
+        var first = f.presentation.capture(1, true);
+        first.finish(true);
+        f.presentation.mark(new DecodeResult(EncodingId.RAW, 0, 0, 16, 16, 512, 0, 0, 256), 5);
+        f.commitPixel(2, 29);
+        long before = f.availabilityChecks;
+        var delivered = f.presentation.capture(1, false);
+        assertEquals(3, before - f.availabilityChecks);
+        assertTrue(first.pixels() == delivered.pixels());
+        assertEquals(29, delivered.pixels()[0]);
+        delivered.finish(true);
+        assertNull(f.presentation.capture(1, false));
+        assertEquals(1, f.metrics.timings().snapshot(false).pixels().arrayAllocations());
+    }
+
     @Test public void newOutputUsesRebindReasonOnlyForAnExistingFramebuffer() throws Exception {
         var f = new Fixture(true);
         f.resize(64, 64);
@@ -325,6 +368,7 @@ public class FramebufferPresentationTest {
         final SessionMetrics metrics = new SessionMetrics(clock::get);
         final FramebufferPresentation presentation;
         final List<Boolean> signals = new ArrayList<>();
+        final java.util.ArrayDeque<Runnable> timers = new java.util.ArrayDeque<>();
         boolean available = true, owned;
         long availabilityChecks = Long.MAX_VALUE;
         Runnable checkAvailability = () -> { };
@@ -337,7 +381,7 @@ public class FramebufferPresentationTest {
                 checkAvailability.run();
                 if (allows) availabilityChecks--;
                 return allows;
-            });
+            }, timers::add);
         }
 
         void resize(int w, int h) throws Exception {

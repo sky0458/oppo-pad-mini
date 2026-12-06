@@ -132,6 +132,23 @@ final class FramebufferDamage {
         return plan;
     }
 
+    // With the framebuffer lock held, dense damage can reuse an already admitted full array.
+    synchronized PatchPlanner.Plan prepareDense(Lease lease, SessionMetrics.FrameTimings timings) {
+        long started = System.nanoTime();
+        if (!current(lease)) return null;
+        int written = lease.tiles.pixels();
+        if (!lease.planner.dense(written)) return null;
+        int length = lease.width * lease.height;
+        var ticket = buffers.reuseFull(length);
+        if (ticket == null) return null;
+        lease.ticket = ticket;
+        var plan = lease.planner.densePlan(written);
+        timings.planPixels(System.nanoTime() - started, plan.candidates(), 0);
+        timings.captureResources(buffers.resources());
+        timings.captureBuffer(length, length, true, true);
+        return plan;
+    }
+
     boolean prepare(Lease lease, PatchPlanner.Plan plan, SessionMetrics.FrameTimings timings) {
         if (!current(lease)) return false;
         int pixels = plan.pixels();

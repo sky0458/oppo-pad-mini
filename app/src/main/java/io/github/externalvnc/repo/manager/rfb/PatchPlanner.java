@@ -30,12 +30,16 @@ final class PatchPlanner {
     }
 
     Plan plan(DamageTiles writes, int actual) {
-        if (actual * 4L >= framePixels * 3L) return full(Cause.DAMAGE_COVERAGE_THRESHOLD, actual, 1);
+        if (dense(actual)) return densePlan(actual);
         Plan exact = exact(writes, actual);
         if (exact != null && exact.rectangles().size() == 1) return exact;
         accumulateGrids(writes);
         return select(exact, bestGrid());
     }
+
+    boolean dense(int pixels) { return pixels * 4L >= framePixels * 3L; }
+
+    Plan densePlan(int pixels) { return full(Cause.DAMAGE_COVERAGE_THRESHOLD, pixels, 1); }
 
     private Grid bestGrid() {
         Grid best = vertical.cost() < grid.cost() ? vertical : grid;
