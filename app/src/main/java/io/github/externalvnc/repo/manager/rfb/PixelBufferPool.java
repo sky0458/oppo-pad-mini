@@ -4,10 +4,9 @@ import io.github.externalvnc.common.PixelCopyStats.Resources;
 
 /** Accounts for canonical storage and one capture ticket, including storage reserved before allocation. */
 final class PixelBufferPool {
-    private static final long MAX_IDLE_FULL_BYTES = 48L * 1024 * 1024;
-    private static final long MAX_IDLE_PATCH_BYTES = 12L * 1024 * 1024;
+    private static final long MAX_IDLE_BUFFER_BYTES = 48L * 1024 * 1024;
 
-    private final long limit, fullRetention, patchRetention;
+    private final long limit, idleRetention;
     private int[] full, patch;
     private Ticket active;
     private long canonical, nextCanonical, retiredCanonical;
@@ -31,8 +30,7 @@ final class PixelBufferPool {
 
     PixelBufferPool(long heapBytes) {
         limit = heapBytes / 8 * 5;
-        fullRetention = Math.min(MAX_IDLE_FULL_BYTES, heapBytes / 6);
-        patchRetention = Math.min(MAX_IDLE_PATCH_BYTES, heapBytes / 16);
+        idleRetention = Math.min(MAX_IDLE_BUFFER_BYTES, heapBytes / 6);
     }
 
     /** Called on the Reader before a new canonical surface is allocated. */
@@ -68,6 +66,8 @@ final class PixelBufferPool {
             return active;
         }
         int capacity = complete ? pixels : rounded(pixels);
+        if ((long) capacity * Integer.BYTES > idleRetention && (long) pixels * Integer.BYTES <= idleRetention)
+            capacity = pixels;
         if (!fits((long) capacity * Integer.BYTES)) clearIdle();
         if (!fits((long) capacity * Integer.BYTES)) capacity = pixels;
         if (!fits((long) capacity * Integer.BYTES)) return null;
@@ -100,12 +100,9 @@ final class PixelBufferPool {
     synchronized void release(Ticket ticket, boolean retain) {
         if (active != ticket || ticket == null) return;
         active = null;
-        if (!retain || ticket.retired || ticket.array == null) return;
-        if (ticket.complete) {
-            if (ticket.bytes() <= fullRetention) full = ticket.array;
-        } else if (ticket.bytes() <= patchRetention) {
-            patch = ticket.array;
-        }
+        if (!retain || ticket.retired || ticket.array == null || ticket.bytes() > idleRetention) return;
+        if (ticket.complete) full = ticket.array;
+        else patch = ticket.array;
     }
 
     synchronized void clearIdle() { full = patch = null; }

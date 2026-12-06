@@ -176,15 +176,17 @@ public class MvsProtocolIntegrationTest {
     @Test public void slowSecondRectangleCannotPublishDuringOutputRebindOrResize() throws Exception {
         verifySplitUpdate(false, SplitEnd.COMPLETE);
         verifySplitUpdate(true, SplitEnd.COMPLETE);
+        verifySplitUpdate(false, SplitEnd.SET_DISPLAY);
     }
 
     @Test public void eofInvalidMarkerAndCloseRetireAnIncompleteUpdate() throws Exception {
         verifySplitUpdate(false, SplitEnd.EOF);
         verifySplitUpdate(false, SplitEnd.INVALID_MARKER);
+        verifySplitUpdate(false, SplitEnd.READ_TIMEOUT);
         verifySplitUpdate(false, SplitEnd.CLOSE);
     }
 
-    private enum SplitEnd { COMPLETE, EOF, INVALID_MARKER, CLOSE }
+    private enum SplitEnd { COMPLETE, SET_DISPLAY, EOF, INVALID_MARKER, READ_TIMEOUT, CLOSE }
 
     private static void verifySplitUpdate(boolean resize, SplitEnd end) throws Exception {
         var pipeline = new FramePipelineProgress(1, System::nanoTime);
@@ -207,7 +209,8 @@ public class MvsProtocolIntegrationTest {
                 @Override public void onDisconnected() { }
                 @Override public void onDiagnostic(LogLevel level, String message) { }
             };
-            try (var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, listener)) {
+            var dialer = end == SplitEnd.READ_TIMEOUT ? timeoutDialer() : new TcpDialer(null);
+            try (var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, listener, dialer)) {
                 client.setEncodingMode(EncodingMode.ARD_MVS_PREFERRED);
                 var reader = worker.submit(client::runBlocking);
                 try {
@@ -228,26 +231,36 @@ public class MvsProtocolIntegrationTest {
                     pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, System.nanoTime());
                     assertNull(client.captureFrame(generation, true));
                     assertEquals(1, metrics.timings().snapshot(false).pixels().deferredCaptures());
+                    boolean selecting = end == SplitEnd.SET_DISPLAY;
+                    if (selecting) assertTrue(client.selectAppleDisplay(202L));
                     if (end == SplitEnd.CLOSE) client.close();
                     finishPayload.countDown();
-                    if (end == SplitEnd.COMPLETE) {
-                        awaitCondition(() -> pipeline.snapshot().latestValidFrameSequence() > seq);
+                    if (end == SplitEnd.COMPLETE || selecting) {
+                        long expected = selecting ? 2 : generation;
+                        awaitCondition(() -> {
+                            var progress = pipeline.snapshot();
+                            return progress.generation() == expected && progress.latestValidFrameSequence() > seq;
+                        });
                         if (resize) {
                             assertNull(client.captureFrame(generation, true)); // Held by the old output.
                             original.finish(false);
                         }
-                        var finalFrame = client.captureFrame(generation, true);
+                        var finalFrame = client.captureFrame(expected, true);
                         assertNotNull(finalFrame);
-                        assertEquals(generation, finalFrame.metadata().frameGeneration());
-                        assertEquals(0xffffffff, finalFrame.pixels()[0]);
-                        assertEquals(resize ? 0xffffffff : GRAY, finalFrame.pixels()[finalFrame.pixels().length - 1]);
+                        assertEquals(expected, finalFrame.metadata().frameGeneration());
+                        int expectedFirst = selecting ? 0xff0000ff : 0xffffffff;
+                        assertEquals(expectedFirst, finalFrame.pixels()[0]);
+                        assertEquals(resize || selecting ? expectedFirst : GRAY,
+                                finalFrame.pixels()[finalFrame.pixels().length - 1]);
                         original.finish(false); // An old or repeated acknowledgement cannot retire the new lease.
-                        assertNull(client.captureFrame(generation, true));
+                        assertNull(client.captureFrame(expected, true));
                         finalFrame.finish(true);
                     } else {
                         reader.get(5, TimeUnit.SECONDS);
                         assertNull(client.captureFrame(generation, true));
                         if (end != SplitEnd.CLOSE) assertNotNull(failure.get());
+                        if (end == SplitEnd.READ_TIMEOUT)
+                            assertTrue(failure.get().getCause() instanceof java.net.SocketTimeoutException);
                     }
                 } finally {
                     finishPayload.countDown();
@@ -263,6 +276,19 @@ public class MvsProtocolIntegrationTest {
         }
     }
 
+    private static TcpDialer timeoutDialer() {
+        return new TcpDialer(new TcpDialer.NetworkAccess() {
+            @Override public InetAddress[] resolve(String host) { return new InetAddress[]{InetAddress.getLoopbackAddress()}; }
+            @Override public Socket openSocket(InetAddress address) {
+                return new Socket() {
+                    @Override public synchronized void setSoTimeout(int timeout) throws java.net.SocketException {
+                        super.setSoTimeout(timeout == 0 ? 1200 : timeout);
+                    }
+                };
+            }
+        });
+    }
+
     private static Void splitPeer(ServerSocket server, boolean resize, SplitEnd end, CountDownLatch sendUpdate,
                                   CountDownLatch finishPayload) throws Exception {
         try (Socket socket = server.accept()) {
@@ -271,7 +297,9 @@ public class MvsProtocolIntegrationTest {
             var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             handshake(in, out, true, 16, 8);
             readAppleInitialRequest(in);
-            out.writeByte(0); out.writeByte(0); out.writeShort(1);
+            boolean selecting = end == SplitEnd.SET_DISPLAY;
+            out.writeByte(0); out.writeByte(0); out.writeShort(selecting ? 2 : 1);
+            if (selecting) writeAppleDisplayInfo2(out, 16, 8, 101, 101, 202);
             writeMvsRect(out, 0, 0, 16, 8, full16x8Gray());
             out.flush();
             assertTrue(sendUpdate.await(5, TimeUnit.SECONDS));
@@ -292,12 +320,33 @@ public class MvsProtocolIntegrationTest {
             out.flush();
             assertTrue(finishPayload.await(5, TimeUnit.SECONDS));
             if (end == SplitEnd.EOF || end == SplitEnd.CLOSE) return null;
-            if (end == SplitEnd.INVALID_MARKER) skip[skip.length - 2] ^= (byte) 0xff;
-            out.write(skip, 1, skip.length - 1);
-            out.flush();
+            if (end != SplitEnd.READ_TIMEOUT) {
+                if (selecting) assertSetDisplay(in, 202);
+                if (end == SplitEnd.INVALID_MARKER) skip[skip.length - 2] ^= (byte) 0xff;
+                out.write(skip, 1, skip.length - 1);
+                if (selecting) sendSelectedDisplay(out);
+                out.flush();
+            }
             while (in.read() != -1) { }
         }
         return null;
+    }
+
+    private static void assertSetDisplay(DataInputStream input, int expected) throws IOException {
+        assertEquals(0x0d, input.readUnsignedByte());
+        assertEquals(0, input.readUnsignedByte());
+        assertEquals(0, input.readUnsignedShort());
+        assertEquals(expected, input.readInt());
+    }
+
+    private static void sendSelectedDisplay(DataOutputStream out) throws IOException {
+        out.writeByte(0); out.writeByte(0); out.writeShort(2);
+        writeAppleDisplayInfo2(out, 16, 8, 202, 101, 202);
+        out.writeInt(0); out.writeShort(16); out.writeShort(8); out.writeInt(EncodingId.RAW);
+        for (int p = 0; p < 16 * 8; p++) {
+            out.writeByte(0x1f);
+            out.writeByte(0);
+        }
     }
 
     private static void awaitCondition(BooleanSupplier ready) throws InterruptedException {
@@ -993,21 +1042,27 @@ public class MvsProtocolIntegrationTest {
     }
 
     private static void writeAppleDisplayInfo2(DataOutputStream out, int w, int h, int activeId) throws IOException {
+        writeAppleDisplayInfo2(out, w, h, activeId, activeId);
+    }
+
+    private static void writeAppleDisplayInfo2(DataOutputStream out, int w, int h, int activeId, int... displays) throws IOException {
         out.writeShort(0); out.writeShort(0); out.writeShort(w); out.writeShort(h);
         out.writeInt(EncodingId.ARD_DISPLAY_INFO_2);
-        out.writeShort(20 + 56);
+        out.writeShort(20 + 56 * displays.length);
         out.writeShort(1); out.writeInt(0);
         out.writeShort(w); out.writeShort(h);
         out.writeInt(activeId);
         out.writeInt(0);
-        out.writeShort(1);
-        out.writeDouble(1); out.writeDouble(1);
-        out.writeInt(activeId);
-        for (int g = 0; g < 2; g++) {
-            out.writeShort(0); out.writeShort(0); out.writeShort(h); out.writeShort(w);
+        out.writeShort(displays.length);
+        for (int display : displays) {
+            out.writeDouble(1); out.writeDouble(1);
+            out.writeInt(display);
+            for (int g = 0; g < 2; g++) {
+                out.writeShort(0); out.writeShort(0); out.writeShort(h); out.writeShort(w);
+            }
+            out.writeInt(1);
+            out.write(new byte[16]);
         }
-        out.writeInt(1);
-        out.write(new byte[16]);
     }
 
     private static ProfileStore singleProfileStore(ConnectionProfile profile) {

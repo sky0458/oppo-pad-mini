@@ -122,8 +122,8 @@ final class FramebufferPresentation {
     private FrameCapture captureLatest(FramebufferDamage.Lease lease, FramebufferCaptureLock attempt, Cause reason,
                                        boolean baseline, long output, SnapshotRequest snapshot) {
         // Two optimistic plans, then one admitted full snapshot if new geometry-compatible writes keep arriving.
-        for (int pass = 0; pass <= 2; pass++) {
-            Cause full = pass == 2 ? Cause.CONCURRENT_DAMAGE_FALLBACK : reason;
+        for (int pass = 0; ; pass++) {
+            Cause full = pass >= 2 ? Cause.CONCURRENT_DAMAGE_FALLBACK : reason;
             var plan = damage.plan(lease, full, metrics.timings());
             if (!damage.prepare(lease, plan, metrics.timings())) {
                 attempt.budgetDeferred();
@@ -135,7 +135,6 @@ final class FramebufferPresentation {
             metrics.timings().captureReplanned();
             attempt.unlock();
         }
-        return null;
     }
 
     private FrameCapture copyCommitted(FramebufferDamage.Lease lease, PatchPlanner.Plan plan, boolean baseline,

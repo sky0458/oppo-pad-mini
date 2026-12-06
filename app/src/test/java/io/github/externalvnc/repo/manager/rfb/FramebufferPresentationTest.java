@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.BusinessException;
@@ -92,6 +93,88 @@ public class FramebufferPresentationTest {
         var reasons = f.metrics.timings().snapshot(false).pixels().copies();
         assertEquals(List.of(Cause.INITIAL_BASELINE, Cause.OUTPUT_REBIND),
                 reasons.stream().map(stat -> stat.cause()).toList());
+    }
+
+    @Test public void replansGrowingDamageAndFallsBackOnceWithTheLatestCommittedPixels() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        f.commitPixel(2, 29);
+        long initialCheck = f.availabilityChecks;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks == initialCheck - 2) f.commitPixel(3, 10, 31);
+            if (f.availabilityChecks == initialCheck - 3) f.commitPixel(4, 20, 37);
+        };
+
+        var latest = f.presentation.capture(1, false);
+        assertEquals(4, latest.metadata().frameSequence());
+        assertEquals(29, latest.pixels()[0]);
+        assertEquals(31, latest.pixels()[10]);
+        assertEquals(37, latest.pixels()[20]);
+        latest.finish(true);
+        assertNull(f.presentation.capture(1, false));
+        var stats = f.metrics.timings().snapshot(false).pixels();
+        assertEquals(2, stats.replans());
+        assertEquals(1, stats.copies().stream().filter(copy -> copy.cause() == Cause.CONCURRENT_DAMAGE_FALLBACK)
+                .findFirst().orElseThrow().count());
+    }
+
+    @Test public void overlappingOutputChangeAbortsAPlanWithoutConsumingItsDamage() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        f.commitPixel(2, 29);
+        long initialCheck = f.availabilityChecks;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks == initialCheck - 2)
+                f.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, f.clock.incrementAndGet());
+        };
+        assertNull(f.presentation.capture(1, false));
+        var seed = f.presentation.capture(1, true);
+        assertEquals(29, seed.pixels()[0]);
+        seed.finish(true);
+        assertNull(f.presentation.capture(1, false));
+    }
+
+    @Test public void trimWakesDeferredCaptureAndLeavesTheCurrentPixelsAvailable() throws Exception {
+        var f = new Fixture(true);
+        assertEquals(BusinessException.Code.PROTOCOL_ERROR,
+                assertThrows(BusinessException.class, () -> f.resize(0, 16)).code());
+        f.resize(16, 16);
+        f.framebuffer.markValid(0, 0, 16, 16);
+        f.commitPixel(1, 17);
+        f.presentation.trimBuffers();
+        assertTrue(f.signals.isEmpty());
+        f.uncommitted = true;
+        assertNull(f.presentation.capture(1, true));
+        f.uncommitted = false;
+        f.presentation.trimBuffers();
+        assertEquals(List.of(false), f.signals);
+        var frame = f.presentation.capture(1, true);
+        assertEquals(17, frame.pixels()[0]);
+        frame.finish(true);
+        new Fixture(false).presentation.trimBuffers();
+    }
+
+    @Test public void legacyPatchesFallBackWhenTheirGeometryOrCostIsUnsuitable() throws Exception {
+        var f = new Fixture(false);
+        f.resize(16, 16);
+        f.framebuffer.markValid(0, 0, 16, 16);
+        f.commitPixel(1, 17);
+        var patch = new DecodeResult(EncodingId.RAW, 0, 0, 1, 1, 2, 0, 0, 2);
+        var empty = DecodeResult.noPixelChange(EncodingId.ARD_MVS, 0, 0, 16, 16, 2, 0, 0, 4);
+        var patches = new ArrayList<FrameRegion>();
+        assertNull(f.presentation.appendLegacyPatches(patches, patch, false, 1));
+        assertNull(f.presentation.appendLegacyPatches(patches, empty, true, 1));
+        assertNull(f.presentation.appendLegacyPatches(patches, patch, true, 257));
+        f.presentation.appendLegacyPatches(patches, patch, true, 1);
+        assertEquals(17, patches.get(0).argb[0]);
+        var many = java.util.Collections.nCopies(128, patches.get(0));
+        assertNull(f.presentation.appendLegacyPatches(many, patch, true, 128));
     }
 
     @Test public void aBusyReaderAndInterruptionDoNotLoseTheDeferredWake() throws Exception {
@@ -188,12 +271,15 @@ public class FramebufferPresentationTest {
         final List<Boolean> signals = new ArrayList<>();
         boolean available = true, owned;
         long availabilityChecks = Long.MAX_VALUE;
+        Runnable checkAvailability = () -> { };
         int[] delivered;
 
         Fixture(boolean deferred) {
             this.deferred = deferred;
-            presentation = new FramebufferPresentation(framebuffer, this, pipeline, metrics,
-                    () -> available && availabilityChecks-- > 0);
+            presentation = new FramebufferPresentation(framebuffer, this, pipeline, metrics, () -> {
+                checkAvailability.run();
+                return available && availabilityChecks-- > 0;
+            });
         }
 
         void resize(int w, int h) throws Exception {
@@ -202,9 +288,13 @@ public class FramebufferPresentationTest {
         }
 
         boolean commitPixel(long sequence, int color) {
-            framebuffer.pixels()[0] = color;
+            return commitPixel(sequence, 0, color);
+        }
+
+        boolean commitPixel(long sequence, int x, int color) {
+            framebuffer.pixels()[x] = color;
             long now = clock.incrementAndGet();
-            presentation.mark(new DecodeResult(EncodingId.RAW, 0, 0, 1, 1, 2, 0, 0, 2), now);
+            presentation.mark(new DecodeResult(EncodingId.RAW, x, 0, 1, 1, 2, 0, 0, 2), now);
             while (framebuffer.sequence() < sequence) framebuffer.nextSequence();
             var meta = FrameMetadata.trusted(1, framebuffer.generation(), sequence, now, now, true, false, true, 0);
             return presentation.commit(meta, null, framebuffer.pixels());

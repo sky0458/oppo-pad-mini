@@ -29,10 +29,35 @@ public class PixelBufferPoolTest {
         assertEquals(0, pool.resources().idleBytes());
         assertThrows(IllegalStateException.class, () -> pool.materialized(first, array));
 
-        var oversized = pool.reserve(32 * 1024, false);
+        var nearLimit = pool.reserve(43_680, false);
+        assertEquals(43_680, nearLimit.capacity);
+        pool.release(nearLimit, false);
+        var oversized = pool.reserve(48 * 1024, false);
         materialize(pool, oversized);
         pool.release(oversized, true);
         assertEquals(0, pool.resources().idleBytes());
+    }
+
+    @Test public void admitsReusableLargePartialStorageAlongsideTheCompleteBaselineAt256MiB() {
+        var pool = new PixelBufferPool(256L * 1024 * 1024);
+        int pixels = 3840 * 2160;
+        long canonicalBytes = 4L * pixels;
+        assertTrue(pool.reserveGeometry(canonicalBytes));
+        pool.commitGeometry(canonicalBytes);
+        var baseline = pool.reserve(pixels, true);
+        materialize(pool, baseline);
+        pool.release(baseline, true);
+
+        var patch = pool.reserve(4 * 1024 * 1024, false);
+        int[] storage = materialize(pool, patch);
+        pool.release(patch, true);
+        assertEquals(canonicalBytes + patch.bytes(), pool.resources().idleBytes());
+
+        var next = pool.reserve(patch.capacity - 640, false);
+        assertSame(storage, next.reused);
+        assertTrue(pool.resources().canonicalBytes() + pool.resources().idleBytes() + pool.resources().leasedBytes()
+                <= pool.resources().budgetBytes());
+        pool.release(next, true);
     }
 
     @Test public void resizeAccountsForPendingAndRetiredStorageUntilBothOwnersRelease() {

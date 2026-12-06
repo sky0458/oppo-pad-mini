@@ -156,7 +156,8 @@ final class FramebufferDamage {
     private boolean borrow(Lease lease, int length, boolean full, SessionMetrics.FrameTimings timings) {
         synchronized (this) {
             if (closed || lease.generation != generation) return false;
-            buffers.release(lease.ticket, false);
+            boolean retain = lease.ticket != null && lease.ticket.complete != full && lease.poolVersion == poolVersion;
+            buffers.release(lease.ticket, retain);
             lease.ticket = buffers.reserve(length, full);
         }
         timings.captureResources(buffers.resources());
