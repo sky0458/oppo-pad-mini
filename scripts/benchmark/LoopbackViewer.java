@@ -16,6 +16,7 @@ import io.github.externalvnc.repo.ProfileStore;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 import io.github.externalvnc.repo.manager.rfb.RfbClient;
 import io.github.externalvnc.service.SessionService;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -42,6 +43,8 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
         private final List<Long> dispatchTimes = new ArrayList<>();
         private long bytes;
         private int fullCopies;
+        private final Gc startGc = Gc.sample();
+        private Gc endGc;
 
         private void add(SessionService.Frame frame, long applyNs) {
             if (frame.pixels != null) {
@@ -68,6 +71,17 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
         private static long p95(List<Long> durations) {
             durations.sort(Long::compare);
             return durations.isEmpty() ? -1 : durations.get((int) Math.ceil(durations.size() * .95) - 1);
+        }
+    }
+
+    private record Gc(long collections, long pauseMillis) {
+        static Gc sample() {
+            long collections = 0, millis = 0;
+            for (var collector : ManagementFactory.getGarbageCollectorMXBeans()) {
+                collections += Math.max(0, collector.getCollectionCount());
+                millis += Math.max(0, collector.getCollectionTime());
+            }
+            return new Gc(collections, millis);
         }
     }
 
@@ -149,7 +163,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                     long elapsed = System.nanoTime() - started;
                     if (measurement != null) measurement.add(frame, elapsed);
                     service.frameApplied(frame, elapsed);
-                    service.frameDrawn(frame.epoch, frame.generation, frame.sequence);
+                    service.frameDrawn(frame.epoch, frame.generation, frame.sequence, -1, frame.decodedAtNs);
                     service.focus(true);
                     onFrame.run();
                 }
@@ -180,6 +194,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     Measurement stopMeasurement() throws Exception {
         return ui.submit(() -> {
             Measurement result = measurement;
+            result.endGc = Gc.sample();
             measurement = null;
             return result;
         }).get(4, TimeUnit.SECONDS);
@@ -190,19 +205,24 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             var status = service.transportStatus();
             var rates = status.sample();
             var performance = service.framePerformance();
+            if (performance == null) return "No periodic frame sample before trace completion";
             var timing = performance.stages();
             return String.format(java.util.Locale.ROOT,
                     "receiveFps=%.2f applyFps=%.2f drawFps=%.2f presentationCap=%d requestTarget=%d"
                     + " requests=%d sampleSec=%.3f decodeP95Ms=%d applyP95Ms=%d drawP95Ms=%d"
                     + " uiDispatchP95Ms=%.3f copyBytes=%d fullCopies=%d mbPerMin=%.4f inputQueueP95Ms=%d"
-                    + " decodeToDrawP95Ms=%d recoveries=%d reconnects=%d applyWorkMs=%.3f wireBytes=%d",
+                    + " decodeToDrawP95Ms=%d recoveries=%d reconnects=%d applyWorkMs=%.3f wireBytes=%d"
+                    + " gcCollections=%d gcTimeMs=%d heapLiveBytes=%d heapLimitBytes=%d",
                     rates.receiveFps(), rates.applyFps(), rates.drawFps(), service.presentationLimit(),
                     service.requestFps(), rates.requests(), rates.elapsedNs() / 1e9,
                     timing.decodeP95Ms(), rates.applyP95Ms(), timing.drawP95Ms(),
                     Measurement.p95(sampled.dispatchTimes) / 1e6, timing.copyBytes(), timing.fullCopies(),
                     status.traffic().estimatedMbPerMin(), rates.inputWaitP95Ms(), timing.decodeToDrawP95Ms(),
                     recoveryAttempts.get(), status.epoch() - 1,
-                    sampled.times.stream().mapToLong(Long::longValue).sum() / 1e6, status.traffic().sessionTotalBytes());
+                    sampled.times.stream().mapToLong(Long::longValue).sum() / 1e6, status.traffic().sessionTotalBytes(),
+                    sampled.endGc.collections() - sampled.startGc.collections(),
+                    sampled.endGc.pauseMillis() - sampled.startGc.pauseMillis(),
+                    performance.liveHeapBytes(), performance.heapBudgetBytes());
         }).get(4, TimeUnit.SECONDS);
         System.err.println(report);
     }

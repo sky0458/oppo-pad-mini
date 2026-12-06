@@ -98,13 +98,23 @@ if [[ $baseline == --presentation-sample ]]; then
     done
     exit
 fi
+mvs_java() {
+    local classes=$1
+    shift
+    java -Xmx"${EXTERNALVNC_MVS_HEAP_MIB:-384}m" -XX:ActiveProcessorCount=2 \
+        -Dexternalvnc.benchmark.pixelStats=true -Dexternalvnc.benchmark.adaptive="${EXTERNALVNC_MVS_ADAPTIVE:-false}" \
+        "${profiling[@]}" -cp "$classes" MvsPipelineBenchmark "$@"
+}
+
+mvs_header='scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
+
 if [[ $baseline == --mvs-presentation ]]; then
     if (( $# != 8 )); then
         printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --mvs-presentation WIDTH HEIGHT CAP UPDATES OFFERED_FPS SCENE TRIALS' >&2
         exit 2
     fi
     compile "$sources" "$scratch/mvs" viewer scripts/benchmark/{MvsBenchmark,MvsPipelineBenchmark}.java
-    printf '%s\n' 'trial,scene,width,height,cap,offered_fps,offered,seconds,applied,active_fps,full_surface_copies,surface_copy_bytes,apply_p95_ms,final_delivery_ms,crc32,correct'
+    printf 'trial,%s\n' "$mvs_header"
     for ((trial = 1; trial <= $8; trial++)); do
         profiling=()
         if [[ -n ${EXTERNALVNC_MVS_JFR_DIR:-} ]]; then
@@ -112,9 +122,35 @@ if [[ $baseline == --mvs-presentation ]]; then
             profiling+=("-XX:StartFlightRecording=filename=$EXTERNALVNC_MVS_JFR_DIR/mvs-$trial.jfr,settings=profile,dumponexit=true"
                         -Xlog:jfr+startup=off)
         fi
-        row=$(java -Xmx384m -XX:ActiveProcessorCount=2 -Dexternalvnc.benchmark.pixelStats=true "${profiling[@]}" \
-            -cp "$scratch/mvs" MvsPipelineBenchmark "$2" "$3" "$4" "$5" "$6" "$7")
+        row=$(mvs_java "$scratch/mvs" "$2" "$3" "$4" "$5" "$6" "$7")
         printf '%d,%s\n' "$trial" "$row"
+    done
+    exit
+fi
+
+if [[ $baseline == --mvs-compare ]]; then
+    if (( $# != 10 )); then
+        printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --mvs-compare BASELINE CHECKPOINT WIDTH HEIGHT CAP UPDATES OFFERED_FPS SCENE TRIALS' >&2
+        exit 2
+    fi
+    git diff --quiet HEAD -- "$sources"
+    declare -A revisions=( [A]="$(git rev-parse "$2^{commit}")" [B]="$(git rev-parse "$3^{commit}")" [C]="$(git rev-parse HEAD)" )
+    for version in A B C; do
+        mkdir -p -- "$scratch/$version"
+        git archive "${revisions[$version]}" "$sources" | tar -x -C "$scratch/$version"
+        compile "$scratch/$version/$sources" "$scratch/$version/classes" viewer \
+            scripts/benchmark/{MvsBenchmark,MvsPipelineBenchmark}.java
+    done
+    profiling=()
+    printf 'version,revision,trial,%s\n' "$mvs_header"
+    orders=('A B C' 'B C A' 'C A B')
+    for ((trial = 1; trial <= ${10}; trial++)); do
+        read -r -a order <<< "${orders[$(((trial - 1) % 3))]}"
+        for version in "${order[@]}"; do
+            printf 'version=%s sha=%s trial=%s\n' "$version" "${revisions[$version]}" "$trial" >&2
+            row=$(mvs_java "$scratch/$version/classes" "$4" "$5" "$6" "$7" "$8" "$9")
+            printf '%s,%s,%d,%s\n' "$version" "${revisions[$version]}" "$trial" "$row"
+        done
     done
     exit
 fi
