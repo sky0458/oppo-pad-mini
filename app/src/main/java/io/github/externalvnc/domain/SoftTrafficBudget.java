@@ -55,7 +55,11 @@ final class SoftTrafficBudget {
                 action.fromFps(), fps, null, null, nowNs);
     }
 
-    void rolledBack() { cap = previousCap; }
+    boolean rollback(long token, TrafficAction action, int effectiveFps) {
+        if (token <= 0 || token != action.token() || effectiveFps < action.fromFps()) return false;
+        cap = previousCap;
+        return true;
+    }
 
     boolean observe(TrafficEstimate traffic, double limit, int maximum, long now) {
         if (limit <= 0 || traffic == null || !traffic.isValidSample()) {

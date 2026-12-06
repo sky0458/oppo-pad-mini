@@ -1,6 +1,7 @@
 package io.github.externalvnc.domain;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 
 import io.github.externalvnc.common.TrafficAction;
@@ -16,6 +17,9 @@ public class SoftTrafficBudgetTest {
         budget.plan(first);
         budget.applied(1, 30, 0);
         assertEquals(30, budget.cap());
+        assertFalse(budget.rollback(0, first, 60));
+        assertFalse(budget.rollback(2, first, 60));
+        assertFalse(budget.rollback(1, first, 30));
 
         var next = proposal(2, 30, 20);
         var previous = TrafficAction.none();

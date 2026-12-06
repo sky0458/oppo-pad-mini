@@ -160,8 +160,7 @@ public final class AdaptiveTrafficController {
     }
 
     public synchronized void budgetOutcome(long token, Result result, String detail, int effectiveFps, long nowNs) {
-        if (token > 0 && token == lastAction.token() && effectiveFps >= lastAction.fromFps()) {
-            softBudget.rolledBack();
+        if (softBudget.rollback(token, lastAction, effectiveFps)) {
             fpsController.updateExternalFpsCap(softBudget.cap());
         }
         recordActionOutcome(token, result, detail, nowNs);
