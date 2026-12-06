@@ -81,7 +81,8 @@ if [[ $baseline == --soak ]]; then
         exit 2
     fi
     compile "$sources" "$scratch/soak" viewer
-    java -Xmx256m -cp "$scratch/soak" LoopbackViewer 30 0 0 "$2" "$3" "$4"
+    java -Xmx256m -Dexternalvnc.benchmark.pixelStats="${EXTERNALVNC_SOAK_PIXEL_STATS:-false}" \
+        -cp "$scratch/soak" LoopbackViewer 30 0 0 "$2" "$3" "$4"
     exit
 fi
 

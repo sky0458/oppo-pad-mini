@@ -77,6 +77,24 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertEquals(List.of(1L), server.writes);
     }
 
+    @Test public void initialSelectionCompletesWhenLayoutEvidenceIsDispatchedAfterTheAppliedBaseline() {
+        server.apple = true;
+        synced = false;
+        controller.initialize(true);
+        controller.layouts(List.of(ONE, TWO), true);
+        assertEquals(List.of(1L), server.writes);
+        sentEvents.remove(0).run();
+
+        controller.baselineApplied(++generation);
+        assertEquals(FIRST, displayed.pending());
+        controller.observe(generation, 1L);
+
+        assertEquals(FIRST, displayed.selected());
+        assertTrue(displayed.selectedOnServer());
+        assertFalse(controller.pending());
+        assertEquals(List.of(1L), server.writes);
+    }
+
     @Test public void appleLayoutStartsSelectionBeforeTheFirstTrustedFrame() {
         server.apple = true;
         synced = false;

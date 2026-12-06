@@ -149,7 +149,8 @@ final class SessionDisplayController {
     }
 
     void observe(long generation, Long active) {
-        if (navigation.observe(new Target(active), generation)) waitForBaseline();
+        // Reader layout evidence and the UI's baseline acknowledgement can arrive in either order.
+        if (navigation.observe(new Target(active), generation) && !completeSelection(lastApplied)) waitForBaseline();
     }
 
     private void onSent(DisplaySwitchCommand sent) {
