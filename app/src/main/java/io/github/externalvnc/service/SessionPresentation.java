@@ -10,6 +10,8 @@ import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.service.SessionService.Frame;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.ObjLongConsumer;
 import java.util.function.LongSupplier;
@@ -32,6 +34,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
     }
 
+    record Trace(BooleanSupplier enabled, ObjLongConsumer<String> log) { }
+
     private final PresentationScheduler<Batch> scheduler;
     private final LongSupplier clock;
     private final RemoteSession session;
@@ -45,12 +49,14 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     private final FrameSnapshotCoordinator snapshots;
     private final FrameRecoveryController recovery;
     private final ObjLongConsumer<Frame> onSync;
+    private final Trace trace;
+    private final AtomicInteger traceRemaining = new AtomicInteger(256);
 
     SessionPresentation(LongSupplier clock, PresentationScheduler.Timer timer, Executor worker, Executor ui,
                         RemoteSession session, FrameSyncCoordinator frameSync, SessionMetrics metrics,
                         FramePipelineProgress pipeline, OperationIdentity.SessionIdentity identity, Supplier<Output> output,
                         FrameSnapshotCoordinator snapshots, FrameRecoveryController recovery, ObjLongConsumer<Frame> onSync,
-                        Predicate<Frame> accepts, Consumer<RuntimeException> failure) {
+                        Predicate<Frame> accepts, Consumer<RuntimeException> failure, Trace trace) {
         this.clock = clock;
         this.session = session;
         this.frameSync = frameSync;
@@ -63,11 +69,15 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         this.snapshots = snapshots;
         this.recovery = recovery;
         this.onSync = onSync;
+        this.trace = trace;
         scheduler = new PresentationScheduler<>(clock, timer, worker, ui, this);
     }
 
     void request(boolean priority) { scheduler.request(priority); }
-    void limit(int fps) { scheduler.limit(fps); }
+    void limit(int fps) {
+        metrics.timings().presentationTarget(fps);
+        scheduler.limit(fps);
+    }
     void suspend() { scheduler.suspend(); }
     void generationChanged() { scheduler.reset(); }
 
@@ -119,6 +129,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - decodedAtNs);
         pipeline.recordFrameDrawn(generation, sequence, now);
         recovery.onFrameDrawn(identity.transportEpoch(), generation, outputRevision, sequence, now);
+        if (takeTrace()) trace.log().accept("sequence=" + sequence + " output=" + outputRevision
+                + " drawAtNs=" + now + " drawDurationNs=" + drawNs + " decodedAtNs=" + decodedAtNs, generation);
     }
 
     @Override public boolean ready() { return output.get() != null; }
@@ -155,6 +167,21 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);
         batch.capture.finish(applied);
+    }
+
+    @Override public void observed(Batch batch, PresentationScheduler.Timing timing) {
+        metrics.timings().presentationAttempt(batch != null, timing.startDelay(), timing.captureTime(),
+                timing.appliedInterval(), timing.overrun(), timing.skippedSlots());
+        if (!takeTrace()) return;
+        long generation = batch != null ? batch.frame.generation : pipeline.snapshot().generation();
+        String frame = batch == null ? "sequence=0" : "sequence=" + batch.frame.sequence
+                + " output=" + batch.output.revision() + " decodedAtNs=" + batch.frame.decodedAtNs;
+        trace.log().accept(frame + " " + timing, generation);
+    }
+
+    private boolean takeTrace() {
+        if (!trace.enabled().getAsBoolean() || traceRemaining.get() <= 0) return false;
+        return traceRemaining.getAndDecrement() > 0;
     }
 
     @Override public void due(long atNs) { pipeline.recordPresentationDue(atNs); }

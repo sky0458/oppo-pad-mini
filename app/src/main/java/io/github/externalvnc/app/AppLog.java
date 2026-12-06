@@ -16,6 +16,8 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -41,6 +43,7 @@ public final class AppLog {
 
     private static final int MAX_FILE_BYTES = 512 * 1024;
     private static final int ORDINARY_TASK_LIMIT = 512;
+    private static final int SESSION_TIMES_LIMIT = 16;
     private static final DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
     private static final DateTimeFormatter FILE_TIME = DateTimeFormatter
             .ofPattern("yyyyMMdd-HHmmss", Locale.ROOT);
@@ -60,8 +63,11 @@ public final class AppLog {
     private final File directory;
     private final Consumer<IOException> writeFailure;
     private final AppBuildInfo build;
+    private final Instant runStarted = Instant.now();
     private final String runId = UUID.randomUUID().toString();
     private final String buildFields;
+    private final Map<Long, SessionTimes> sessionTimes = new LinkedHashMap<>();
+    private long latestSession, rotations, evictedSegments, clearCount;
     private final Semaphore ordinarySlots = new Semaphore(ORDINARY_TASK_LIMIT);
     private final AtomicInteger dropped = new AtomicInteger();
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
@@ -130,6 +136,7 @@ public final class AppLog {
 
     private synchronized void append(Instant time, LogLevel level, String category,
                                      DiagnosticContext context, String message) throws IOException {
+        if ("CONNECT".equals(category)) recordSessionTimes(context, message, time);
         String line = TIME.format(time) + " [" + level + "] [" + category + "] @v1 " + buildFields
                 + " runId=" + runId + " session=" + context.sessionId() + " epoch=" + context.epoch()
                 + " generation=" + context.frameGeneration() + " | " + redact(message) + "\n";
@@ -139,6 +146,33 @@ public final class AppLog {
         File current = file(0);
         if (current.length() + bytes.length > MAX_FILE_BYTES) rotate();
         Files.write(current.toPath(), bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    private record SessionTimes(Instant started, Instant connected, long epoch) { }
+
+    private void recordSessionTimes(DiagnosticContext context, String message, Instant time) {
+        long session = context.sessionId();
+        if (message.startsWith("event=SESSION_START")) {
+            latestSession = session;
+            sessionTimes.put(session, new SessionTimes(time, null, 0));
+            if (sessionTimes.size() > SESSION_TIMES_LIMIT) sessionTimes.remove(sessionTimes.keySet().iterator().next());
+        } else if (message.startsWith("event=TRANSPORT_CONNECTED")) {
+            var recorded = sessionTimes.get(session);
+            if (recorded != null) sessionTimes.put(session, new SessionTimes(recorded.started(), time, context.epoch()));
+        }
+    }
+
+    private static String timeField(Instant time) { return time == null ? AppBuildInfo.UNKNOWN : TIME.format(time); }
+
+    private String sessionSummary(Selection selection) {
+        long requested = selection.context().sessionId();
+        long session = requested > 0 ? requested : latestSession;
+        var recorded = sessionTimes.get(session);
+        if (recorded == null) return "\nSession Start: " + AppBuildInfo.UNKNOWN;
+        return "\nSession Timing ID: " + session
+                + "\nSession Start: " + timeField(recorded.started())
+                + "\nLatest Connection: " + timeField(recorded.connected())
+                + "\nLatest Connection Epoch: " + recorded.epoch();
     }
 
     public String exportName() {
@@ -168,6 +202,7 @@ public final class AppLog {
     private synchronized void clearRetained() throws IOException {
         for (int generation = 2; generation >= 0; generation--) Files.deleteIfExists(file(generation).toPath());
         dropped.set(0);
+        clearCount++;
         append(Instant.now(), LogLevel.INFO, "LOG", DiagnosticContext.APP, "event=LOGS_CLEARED");
     }
 
@@ -206,7 +241,11 @@ public final class AppLog {
         if (exportedAt == null) return snapshot.contents.toString();
         return build.diagnosticSummary()
                 + "\nExport Scope: " + selection.scope() + "\nExport Time: " + TIME.format(exportedAt)
-                + "\nRun ID: " + runId + "\nLog Time Range: " + snapshot.timeRange()
+                + "\nRun ID: " + runId + "\nApp Run Start: " + TIME.format(runStarted)
+                + "\nLog Time Range: " + snapshot.timeRange() + sessionSummary(selection)
+                + "\nRun Start Record Retained In Export: " + snapshot.runStartRetained
+                + "\nRotations This Run: " + rotations + "\nEvicted Segments This Run: " + evictedSegments
+                + "\nClears This Run: " + clearCount
                 + "\nMixed Builds: " + (snapshot.builds.size() > 1)
                 + "\nLegacy Records: " + snapshot.legacy + "\nDropped This Run: " + dropped.get()
                 + "\n\n" + snapshot.contents;
@@ -217,7 +256,7 @@ public final class AppLog {
         private final StringBuilder contents = new StringBuilder();
         private final Set<String> builds = new HashSet<>();
         private String first, last;
-        private boolean legacy;
+        private boolean legacy, runStartRetained;
 
         Snapshot(Selection selection) { this.selection = selection; }
 
@@ -235,6 +274,8 @@ public final class AppLog {
             if (identified.matches()) {
                 if (includes(identified)) {
                     builds.add(identified.group(3));
+                    if (runId.equals(identified.group(4)) && line.contains(" | event=APP_START"))
+                        runStartRetained = true;
                     appendLine(identified.group(1), line);
                 }
             } else if (selection.scope() == Scope.ALL_HISTORY) {
@@ -270,12 +311,15 @@ public final class AppLog {
     }
 
     private void rotate() throws IOException {
+        boolean evicting = file(1).isFile() && file(2).isFile();
         for (int generation = 1; generation >= 0; generation--) {
             File source = file(generation);
             if (source.exists()) {
                 Files.move(source.toPath(), file(generation + 1).toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         }
+        rotations++;
+        if (evicting) evictedSegments++;
     }
 
     public static String safeFailure(BusinessException failure) {

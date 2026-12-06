@@ -11,7 +11,7 @@ import java.util.function.LongSupplier;
 /** Combines Reader, lease and timer wakes for the current transport. */
 final class CaptureRetry {
     private final AtomicBoolean waiting = new AtomicBoolean();
-    private final AtomicBoolean armed = new AtomicBoolean();
+    private final AtomicBoolean armed = new AtomicBoolean(), exhausted = new AtomicBoolean();
     private final AtomicInteger timerWakes = new AtomicInteger();
     private final AtomicLong deferredSince = new AtomicLong(-1);
     private final Consumer<Runnable> timer;
@@ -37,7 +37,11 @@ final class CaptureRetry {
 
     void deferred() {
         deferredSince.compareAndSet(-1, now.getAsLong());
-        if (timerWakes.get() >= 3 || !armed.compareAndSet(false, true)) return;
+        if (timerWakes.get() >= 3) {
+            if (exhausted.compareAndSet(false, true)) timings.captureRetryExhausted();
+            return;
+        }
+        if (!armed.compareAndSet(false, true)) return;
         timer.accept(this::timedWake);
     }
 
@@ -48,7 +52,10 @@ final class CaptureRetry {
         if (wake) notify.run();
     }
 
-    void readerFinished() { timerWakes.set(0); }
+    void readerFinished() {
+        timerWakes.set(0);
+        exhausted.set(false);
+    }
 
     void woke() {
         long start = deferredSince.get();

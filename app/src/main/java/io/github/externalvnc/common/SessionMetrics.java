@@ -26,7 +26,7 @@ public final class SessionMetrics {
     private static final int SLOT_OTHER = TRACKED_ENCODINGS.length - 1;
 
     public enum Stage { PAYLOAD_READ, DECODE, LOCK_WAIT, LOCK_HELD, COPY, UI_QUEUE, DRAW, DECODE_TO_DRAW,
-        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT, PIXEL_PLAN }
+        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT, PIXEL_PLAN, CAPTURE_START_DELAY, CAPTURE_DURATION, PRESENTATION_INTERVAL }
 
     public record Performance(long elapsedNs, long payloadP95Ms, long decodeP50Ms, long decodeP95Ms,
                               long decodeP99Ms, long lockWaitP95Ms, long lockHeldP95Ms, long copyP95Ms,
@@ -34,7 +34,12 @@ public final class SessionMetrics {
                               long copyNs, int fullCopies, int baselineCopies, int committed, int published,
                               long protocolUpdates, long decodedPixels, long applyWorkNs, PixelCopyStats pixels,
                               long readerWaitP95Ms, long readerHeldP95Ms, long captureWaitP95Ms,
-                              long captureHeldP95Ms, long commitP95Ms, long planP95Ms, long planWorkNs) { }
+                              long captureHeldP95Ms, long commitP95Ms, long planP95Ms, long planWorkNs,
+                              Presentation presentation) { }
+
+    public record Presentation(int targetFps, float captureFps, float applyFps, float drawFps, int attempts,
+                               long schedulingDelayP95Ms, long captureP95Ms, long intervalP95Ms,
+                               int deadlineMisses, long skippedSlots, int captureRetryExhaustions) { }
 
     public record ControlWindow(long number, long startedAtNs, Sample rates, Performance stages) { }
 
@@ -87,6 +92,8 @@ public final class SessionMetrics {
         final PixelCopyStats.Window pixels = new PixelCopyStats.Window();
         long copyBytes, copyNs, protocolUpdates, decodedPixels, applyWorkNs, planWorkNs;
         int fullCopies, baselineCopies, committed, published;
+        int captures, captureAttempts, deadlineMisses, captureRetryExhaustions;
+        long skippedSlots;
 
         Bucket() {
             Arrays.setAll(encodings, ignored -> new EncodingSlot());
@@ -97,6 +104,8 @@ public final class SessionMetrics {
             rx = tx = dirty = oldestRenderMs = 0;
             received = applied = drawn = requests = full = collapsed = input = inputPeak = renderPeak = 0;
             fullCopies = baselineCopies = committed = published = 0;
+            captures = captureAttempts = deadlineMisses = captureRetryExhaustions = 0;
+            skippedSlots = 0;
             copyBytes = copyNs = protocolUpdates = decodedPixels = applyWorkNs = planWorkNs = 0;
             pixels.reset();
             for (int[] histogram : new int[][]{firstByte, decode, apply, wait, send})
@@ -124,6 +133,11 @@ public final class SessionMetrics {
             baselineCopies += source.baselineCopies;
             committed += source.committed;
             published += source.published;
+            captures += source.captures;
+            captureAttempts += source.captureAttempts;
+            deadlineMisses += source.deadlineMisses;
+            captureRetryExhaustions += source.captureRetryExhaustions;
+            skippedSlots += source.skippedSlots;
             protocolUpdates += source.protocolUpdates;
             decodedPixels += source.decodedPixels;
             applyWorkNs += source.applyWorkNs;
@@ -150,6 +164,7 @@ public final class SessionMetrics {
     private final long start;
     private final Bucket[] buckets = new Bucket[WINDOWS];
     private int renderDepth, inputDepth;
+    private int presentationTarget = 30;
     private long oldestRender, oldestInput;
     private long newestDrawGeneration = -1, newestDrawSequence = -1;
     private long totalRfbRxBytes, totalRfbTxBytes;
@@ -321,6 +336,28 @@ public final class SessionMetrics {
             synchronized (SessionMetrics.this) { current().pixels.retryWake(delayNs); }
         }
 
+        public void captureRetryExhausted() {
+            synchronized (SessionMetrics.this) { current().captureRetryExhaustions++; }
+        }
+
+        public void presentationTarget(int target) {
+            synchronized (SessionMetrics.this) { presentationTarget = target; }
+        }
+
+        public void presentationAttempt(boolean captured, long startDelayNs, long captureNs, long intervalNs,
+                                        long overrunNs, long skippedSlots) {
+            synchronized (SessionMetrics.this) {
+                Bucket bucket = current();
+                if (captured) bucket.captures++;
+                if (startDelayNs >= 0) bucket.captureAttempts++;
+                if (overrunNs > 0) bucket.deadlineMisses++;
+                bucket.skippedSlots += skippedSlots;
+                record(bucket.stages[Stage.CAPTURE_START_DELAY.ordinal()], startDelayNs);
+                record(bucket.stages[Stage.CAPTURE_DURATION.ordinal()], captureNs);
+                record(bucket.stages[Stage.PRESENTATION_INTERVAL.ordinal()], intervalNs);
+            }
+        }
+
         public void planPixels(long durationNs, int candidates, int patches) {
             synchronized (SessionMetrics.this) {
                 Bucket bucket = current();
@@ -353,11 +390,11 @@ public final class SessionMetrics {
         public Performance snapshot(boolean latestWindow) {
             synchronized (SessionMetrics.this) {
                 long elapsed = clock.getAsLong() - start, interval = elapsed / WINDOW_NS;
-                return performance(aggregate(latestWindow, interval), windowDuration(latestWindow, elapsed, interval));
+                return performance(aggregate(latestWindow, interval), windowDuration(latestWindow, elapsed, interval), presentationTarget);
             }
         }
 
-        private static Performance performance(Bucket total, long duration) {
+        private static Performance performance(Bucket total, long duration, int target) {
             return new Performance(duration,
                     stagePercentile(total, Stage.PAYLOAD_READ, 95), stagePercentile(total, Stage.DECODE, 50),
                     stagePercentile(total, Stage.DECODE, 95), stagePercentile(total, Stage.DECODE, 99),
@@ -368,7 +405,16 @@ public final class SessionMetrics {
                     total.published, total.protocolUpdates, total.decodedPixels, total.applyWorkNs, total.pixels.snapshot(),
                     stagePercentile(total, Stage.READER_LOCK_WAIT, 95), stagePercentile(total, Stage.READER_LOCK_HELD, 95),
                     stagePercentile(total, Stage.CAPTURE_LOCK_WAIT, 95), stagePercentile(total, Stage.CAPTURE_LOCK_HELD, 95),
-                    stagePercentile(total, Stage.PIXEL_COMMIT, 95), stagePercentile(total, Stage.PIXEL_PLAN, 95), total.planWorkNs);
+                    stagePercentile(total, Stage.PIXEL_COMMIT, 95), stagePercentile(total, Stage.PIXEL_PLAN, 95),
+                    total.planWorkNs, presentation(total, duration, target));
+        }
+
+        private static Presentation presentation(Bucket total, long duration, int target) {
+            float rate = duration >= WINDOW_NS ? 1e9f / duration : 0;
+            return new Presentation(target, total.captures * rate, total.applied * rate, total.drawn * rate,
+                    total.captureAttempts, stagePercentile(total, Stage.CAPTURE_START_DELAY, 95),
+                    stagePercentile(total, Stage.CAPTURE_DURATION, 95), stagePercentile(total, Stage.PRESENTATION_INTERVAL, 95),
+                    total.deadlineMisses, total.skippedSlots, total.captureRetryExhaustions);
         }
 
         private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {
@@ -443,7 +489,7 @@ public final class SessionMetrics {
         refreshPeaks(interval);
         Bucket total = aggregate(true, interval);
         return new ControlWindow(interval, start + (interval - 1) * WINDOW_NS,
-                sample(total, now, WINDOW_NS), FrameTimings.performance(total, WINDOW_NS));
+                sample(total, now, WINDOW_NS), FrameTimings.performance(total, WINDOW_NS, presentationTarget));
     }
 
     private Sample sample(Bucket total, long now, long duration) {

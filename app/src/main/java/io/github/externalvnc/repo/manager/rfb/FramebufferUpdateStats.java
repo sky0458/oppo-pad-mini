@@ -3,12 +3,15 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import java.util.concurrent.TimeUnit;
 
-/** Reader-only counters for the current FramebufferUpdate. */
+/** Reader-only counters for parsed framebuffer messages in a bounded reporting interval. */
 final class FramebufferUpdateStats {
-    private int count, raw, zlib, zrle, thousands, mvs, copy, resize;
+    private static final long REPORT_INTERVAL_NS = TimeUnit.SECONDS.toNanos(2);
+    private long nextReport;
+    private int updates, rectangles, raw, zlib, zrle, thousands, mvs, copy, resize;
 
-    void begin() { raw = zlib = zrle = thousands = mvs = copy = resize = 0; }
+    private void reset() { updates = rectangles = raw = zlib = zrle = thousands = mvs = copy = resize = 0; }
     void resized() { resize++; }
 
     void pixelRectangle(int encoding) {
@@ -23,11 +26,14 @@ final class FramebufferUpdateStats {
         }
     }
 
-    void finish(DesktopEvents listener, int rectangles, int width, int height) {
-        count++;
-        if (count <= 8 || count % 60 == 0 || resize > 0)
-            listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdate #" + count + " rects=" + rectangles
-                    + " raw=" + raw + " zlib=" + zlib + " zrle=" + zrle + " ard1002=" + thousands
-                    + " ard1011=" + mvs + " copy=" + copy + " desktopSize=" + resize + " size=" + width + "x" + height);
+    void finish(DesktopEvents listener, int parsedRectangles, int width, int height, long now) {
+        updates++;
+        rectangles += parsedRectangles;
+        if (nextReport != 0 && now < nextReport && resize == 0) return;
+        listener.onDiagnostic(LogLevel.DEBUG, "FramebufferUpdates updates=" + updates + " rects=" + rectangles
+                + " raw=" + raw + " zlib=" + zlib + " zrle=" + zrle + " ard1002=" + thousands
+                + " ard1011=" + mvs + " copy=" + copy + " desktopSize=" + resize + " size=" + width + "x" + height);
+        nextReport = now + REPORT_INTERVAL_NS;
+        reset();
     }
 }

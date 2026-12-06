@@ -984,13 +984,14 @@ public final class RfbClient implements RemoteConnection {
         return PixelReader.decodeRgb565(value);
     }
 
-    private record UpdateOutcome(boolean needsResizeRefresh, boolean hadPixels, long generation, boolean first) { }
+    private record UpdateOutcome(boolean needsResizeRefresh, boolean hadPixels, long generation, boolean first, int rectangles) { }
 
     private void afterFramebufferUpdate(UpdateOutcome outcome) {
         if (outcome.needsResizeRefresh()) requests.offer(RefreshReason.DESKTOP_RESIZE, framebuffer.generation());
         else if (appleServer && outcome.first() && outcome.generation() > 1)
             requests.offer(RefreshReason.APPLE_REARM, outcome.generation());
         presentation.updateFinished(outcome.generation(), outcome.first());
+        updateStats.finish(listener, outcome.rectangles(), width, height, System.nanoTime());
     }
 
     /** Returns layout-change refresh flag and whether genuine pixel rectangles updated the framebuffer. */
@@ -1001,7 +1002,6 @@ public final class RfbClient implements RemoteConnection {
         readerPixels.begin();
         boolean parsed = false;
         try {
-            updateStats.begin();
             boolean resized = false;
             List<FrameRegion> patches = presentation.legacyPatches();
             int[] initialBuffer = framebuffer.pixels();
@@ -1074,7 +1074,6 @@ public final class RfbClient implements RemoteConnection {
             }
             listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
                     TimeUnit.NANOSECONDS.toMillis(elapsed), count);
-            updateStats.finish(listener, count, width, height);
             metrics.timings().updateParsed();
             var snapshot = presentation.takeLegacySnapshot();
             boolean snapshotRequested = snapshot != null;
@@ -1102,10 +1101,10 @@ public final class RfbClient implements RemoteConnection {
                 boolean deferred = presentation.deferred();
                 parsed = true;
                 return new UpdateOutcome(resized && (!deferred || !hasPixels),
-                        hasPixels, deferred ? meta.frameGeneration() : 0, first);
+                        hasPixels, deferred ? meta.frameGeneration() : 0, first, count);
             }
             parsed = true;
-            return new UpdateOutcome(resized, hasPixels, 0, false);
+            return new UpdateOutcome(resized, hasPixels, 0, false, count);
         } finally {
             readerPixels.end(parsed);
         }

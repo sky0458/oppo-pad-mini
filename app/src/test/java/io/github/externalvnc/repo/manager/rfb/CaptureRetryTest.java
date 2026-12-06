@@ -35,6 +35,8 @@ public class CaptureRetryTest {
         retry.deferred();
         assertTrue(tasks.isEmpty());
         assertEquals(3, wakes.get());
+        retry.deferred();
+        assertEquals(1, metrics.timings().snapshot(false).presentation().captureRetryExhaustions());
 
         retry.readerFinished();
         assertTrue(retry.consume());

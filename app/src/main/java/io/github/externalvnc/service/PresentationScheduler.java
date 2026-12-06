@@ -26,10 +26,16 @@ final class PresentationScheduler<T> {
     private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
 
     record Timing(long available, long captureDue, long deadline, long capturedFrom, long capturedAt,
-                  long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval,
-                  boolean priority, boolean applied) { }
+                  long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval, long previousApply,
+                  boolean priority, boolean applied) {
+        long startDelay() { return capturedFrom == UNSET ? -1 : capturedFrom - captureDue; }
+        long captureTime() { return capturedAt == UNSET ? -1 : capturedAt - capturedFrom; }
+        long appliedInterval() { return applied && previousApply != UNSET ? appliedFrom - previousApply : -1; }
+        long overrun() { return applied && !priority ? Math.max(0, appliedFrom - deadline) : 0; }
+        long skippedSlots() { return overrun() / interval; }
+    }
 
-    private record Slot(long available, long captureDue, long deadline, long interval, boolean priority) { }
+    private record Slot(long available, long captureDue, long deadline, long interval, long previousApply, boolean priority) { }
 
     /** All ownership transitions run under the scheduler monitor. UI callbacks retain only this token. */
     private static final class Flight<T> {
@@ -44,7 +50,7 @@ final class PresentationScheduler<T> {
 
         Timing timing(boolean applied, long nextCaptureDue) {
             return new Timing(slot.available(), slot.captureDue(), slot.deadline(), capturedFrom, capturedAt,
-                    enqueued, appliedFrom, appliedAt, nextCaptureDue, slot.interval(), slot.priority(), applied);
+                    enqueued, appliedFrom, appliedAt, nextCaptureDue, slot.interval(), slot.previousApply(), slot.priority(), applied);
         }
     }
 
@@ -139,7 +145,7 @@ final class PresentationScheduler<T> {
         long deadline = urgent || lastApplied == UNSET ? now : Math.max(now, lastApplied + interval);
         long preparation = Math.min(preparationNs, Math.min(interval, MAX_PREPARATION_NS));
         long started = Math.max(now, deadline - preparation);
-        var slot = new Slot(availableAt, started, deadline, interval, urgent);
+        var slot = new Slot(availableAt, started, deadline, interval, lastApplied, urgent);
         long revision = ++wakeId;
         nextCaptureDue = started;
         target.due(deadline);

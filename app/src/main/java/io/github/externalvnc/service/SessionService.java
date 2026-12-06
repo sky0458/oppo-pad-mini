@@ -115,6 +115,8 @@ public final class SessionService {
     @FunctionalInterface public interface DiagnosticLog {
         void accept(LogLevel level, String category, String message);
 
+        default boolean frameTraceEnabled() { return false; }
+
         default void accept(LogLevel level, String category, DiagnosticContext context,
                             boolean essential, String message) {
             accept(level, category, "session=" + context.sessionId() + " epoch=" + context.epoch() + " " + message);
@@ -1154,7 +1156,10 @@ public final class SessionService {
                     snapshotCoordinator, recoveryController, SessionService.this::frameSynchronized,
                     SessionService.this::acceptsFrame, problem ->
                             postCurrent(() -> logFailure.accept(diagnosticContext(),
-                                    new BusinessException(Code.RENDER_FAILED, problem))));
+                                    new BusinessException(Code.RENDER_FAILED, problem))),
+                    new SessionPresentation.Trace(log::frameTraceEnabled, (message, frameGeneration) ->
+                            log.accept(LogLevel.DEBUG, "FRAME_TRACE", new DiagnosticContext(id, epoch, frameGeneration),
+                                    false, message)));
             presentation.limit(presentationLimit());
         }
 

@@ -31,6 +31,9 @@ public class PresentationSchedulerTest {
         assertEquals(TimeUnit.MILLISECONDS.toNanos(8), sample.capturedAt() - sample.capturedFrom());
         assertTrue(sample.captureDue() < sample.deadline());
         assertTrue(sample.appliedFrom() >= sample.deadline());
+        assertEquals(sample.capturedFrom() - sample.captureDue(), sample.startDelay());
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(8), sample.captureTime());
+        assertTrue(sample.appliedInterval() >= sample.interval());
         assertTrue(h.target.observations.stream().anyMatch(timing ->
                 timing.nextCaptureDue() > timing.appliedFrom()));
     }
@@ -69,6 +72,7 @@ public class PresentationSchedulerTest {
         assertTrue(h.target.frames.size() < 22);
         for (int i = 1; i < h.target.starts.size(); i++)
             assertTrue(h.target.starts.get(i) - h.target.starts.get(i - 1) >= 85);
+        assertTrue(h.target.observations.stream().anyMatch(timing -> timing.skippedSlots() >= 1));
     }
 
     @Test public void deliversLatestFrameWithinEveryFixedCapAndStaysIdle() {
