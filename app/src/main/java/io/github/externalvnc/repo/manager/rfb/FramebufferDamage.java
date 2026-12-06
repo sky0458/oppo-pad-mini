@@ -6,38 +6,46 @@ import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
 /** Tracks changes before taking pixel copies. The framebuffer lock protects every copy. */
 final class FramebufferDamage {
-    private static final int MAX_POOL_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_POOL_ARRAYS = 32;
-    private static final int MAX_PATCH_BYTES = 256 * 1024;
-
-    private final ArrayDeque<int[]> pool = new ArrayDeque<>();
-    private DamageTiles pending, spare, borrowed;
+    private final PixelBufferPool buffers;
+    private DamageTiles pending, spare;
     private PatchPlanner planner;
-    private int pooledBytes;
-    private int width, height;
-    private long generation, lease, nextLease;
-    private long pendingSince, borrowedSince;
+    private long generation, poolVersion, pendingSince;
+    private Lease inFlight;
     private boolean closed;
 
-    private record Reservation(long lease, DamageTiles tiles, PatchPlanner planner) { }
+    private static final class Lease {
+        final long generation, poolVersion, since;
+        final DamageTiles tiles;
+        final PatchPlanner planner;
+        int[] full;
+        List<FrameRegion> regions;
+
+        Lease(long generation, long poolVersion, long since, DamageTiles tiles, PatchPlanner planner) {
+            this.generation = generation;
+            this.poolVersion = poolVersion;
+            this.since = since;
+            this.tiles = tiles;
+            this.planner = planner;
+        }
+    }
+
+    FramebufferDamage() { this(Runtime.getRuntime().maxMemory()); }
+
+    FramebufferDamage(long heapBytes) { buffers = new PixelBufferPool(heapBytes); }
 
     synchronized void reset(long next, int w, int h) {
         if (closed) return;
         generation = next;
-        width = w;
-        height = h;
         pending = new DamageTiles(w, h);
         spare = new DamageTiles(w, h);
         planner = new PatchPlanner(w, h);
         pendingSince = 0;
-        pool.clear();
-        pooledBytes = 0;
+        trimBuffers();
     }
 
     synchronized void mark(DecodeResult result, long now) {
@@ -58,111 +66,121 @@ final class FramebufferDamage {
 
     FrameCapture capture(FramebufferState source, FrameMetadata metadata, Cause baseline,
                          boolean localSnapshot, SessionMetrics metrics, Runnable wake) {
-        Reservation reservation = reserve(source.generation(), baseline != null, localSnapshot);
-        if (reservation == null) return null;
-        long owner = reservation.lease();
-        var regions = new ArrayList<FrameRegion>();
-        long start = System.nanoTime();
+        Lease lease = reserve(source.generation(), baseline != null, localSnapshot);
+        if (lease == null) return null;
+        boolean handedOff = false;
         try {
-            DamageTiles tiles = reservation.tiles();
-            int actual = tiles == null ? 0 : tiles.pixels();
-            if (baseline != null)
-                return fullCapture(source, metadata, baseline, actual, source.pixels().length, metrics, owner, start, wake);
-            PatchPlanner.Plan plan = reservation.planner().plan(tiles, actual);
-            if (plan.cause().full())
-                return fullCapture(source, metadata, plan.cause(), actual, plan.pixels(), metrics, owner, start, wake);
-            for (var rect : plan.rectangles()) {
-                int[] array = borrow(rect.pixels(), metrics);
-                regions.add(new FrameRegion(rect.x(), rect.y(), rect.width(), rect.height(), array));
-                source.copyRegion(rect.x(), rect.y(), rect.width(), rect.height(), array);
-            }
-            metrics.timings().capturePixels(plan.cause(), actual, plan.pixels(), plan.pixels(), System.nanoTime() - start);
-            return new FrameCapture(metadata, width, height, null, List.copyOf(regions),
-                    applied -> release(owner, metadata.frameGeneration(), regions, applied, wake));
-        } catch (RuntimeException failure) {
-            release(owner, metadata.frameGeneration(), regions, false, wake);
-            throw failure;
+            copy(source, lease, baseline, metrics.timings());
+            var capture = new FrameCapture(metadata, source.width(), source.height(), lease.full, lease.regions,
+                    applied -> release(lease, applied, metrics.timings(), wake));
+            handedOff = true;
+            return capture;
+        } finally {
+            if (!handedOff) release(lease, false, metrics.timings(), wake);
         }
     }
 
-    private FrameCapture fullCapture(FramebufferState source, FrameMetadata metadata, Cause cause,
-                                     long actual, long planned, SessionMetrics metrics, long owner, long start, Runnable wake) {
-        int[] image = source.pixels().clone();
-        metrics.timings().captureBuffer(image.length, true, false);
-        metrics.timings().capturePixels(cause, actual, planned, image.length, System.nanoTime() - start);
-        return new FrameCapture(metadata, width, height, image, null,
-                applied -> release(owner, metadata.frameGeneration(), List.of(), applied, wake));
+    private void copy(FramebufferState source, Lease lease, Cause baseline, SessionMetrics.FrameTimings timings) {
+        long planning = System.nanoTime();
+        int actual = lease.tiles == null ? 0 : lease.tiles.pixels();
+        var plan = baseline == null ? lease.planner.plan(lease.tiles, actual)
+                : new PatchPlanner.Plan(baseline, source.pixels().length, List.of());
+        long started = System.nanoTime();
+        timings.recordStage(SessionMetrics.Stage.PIXEL_PLAN, started - planning);
+        int copied;
+        if (plan.cause().full()) {
+            int[] canonical = source.pixels();
+            lease.full = borrow(canonical.length, true, timings);
+            System.arraycopy(canonical, 0, lease.full, 0, canonical.length);
+            copied = canonical.length;
+        } else {
+            copyRegions(source, lease, plan, timings);
+            copied = plan.pixels();
+        }
+        timings.capturePixels(plan.cause(), actual, plan.pixels(), copied, System.nanoTime() - started);
     }
 
-    private synchronized Reservation reserve(long expected, boolean baseline, boolean localSnapshot) {
-        if (closed || pending == null || generation != expected || lease != 0
+    private void copyRegions(FramebufferState source, Lease lease, PatchPlanner.Plan plan,
+                             SessionMetrics.FrameTimings timings) {
+        lease.regions = new ArrayList<>(plan.rectangles().size());
+        for (var rect : plan.rectangles()) {
+            int[] array = borrow(rect.pixels(), false, timings);
+            lease.regions.add(new FrameRegion(rect.x(), rect.y(), rect.width(), rect.height(), array));
+            source.copyRegion(rect.x(), rect.y(), rect.width(), rect.height(), array);
+        }
+        lease.regions = List.copyOf(lease.regions);
+    }
+
+    private int[] borrow(int length, boolean full, SessionMetrics.FrameTimings timings) {
+        int[] array;
+        synchronized (this) { array = buffers.take(length, full); }
+        if (array != null) {
+            timings.captureBuffer(length, full, true);
+            return array;
+        }
+        array = new int[length];
+        timings.captureBuffer(length, full, false);
+        return array;
+    }
+
+    private synchronized Lease reserve(long expected, boolean baseline, boolean localSnapshot) {
+        if (closed || pending == null || generation != expected || inFlight != null
                 || (!baseline && pending.empty())) return null;
+        Lease lease = new Lease(generation, poolVersion, pendingSince,
+                localSnapshot ? null : pending, planner);
         if (!localSnapshot) {
-            borrowed = pending;
             pending = spare;
             spare = null;
-            borrowedSince = pendingSince;
             pendingSince = 0L;
         }
-        lease = ++nextLease;
-        return new Reservation(lease, borrowed, planner);
+        inFlight = lease;
+        return lease;
     }
 
-    private void release(long owner, long expected, List<FrameRegion> regions, boolean applied, Runnable wake) {
+    private void release(Lease lease, boolean applied, SessionMetrics.FrameTimings timings, Runnable wake) {
         boolean remaining;
+        int idle;
         synchronized (this) {
-            if (lease != owner) return;
-            if (!closed && generation == expected) {
-                releaseTiles(applied);
-                for (FrameRegion region : regions) recycle(region.argb);
+            if (inFlight != lease) return;
+            if (!closed && generation == lease.generation) {
+                releaseTiles(lease, applied);
+                if (poolVersion == lease.poolVersion) recycle(lease);
             }
-            borrowed = null;
-            borrowedSince = 0;
-            lease = 0;
+            inFlight = null;
             remaining = !closed && !pending.empty();
+            idle = buffers.idleBytes();
         }
+        timings.capturePoolIdle(idle);
         if (remaining) wake.run();
     }
 
-    private void releaseTiles(boolean applied) {
-        if (borrowed == null) return;
-        if (!applied && !borrowed.empty()) {
-            pending.merge(borrowed);
-            pendingSince = pendingSince == 0 ? borrowedSince : Math.min(pendingSince, borrowedSince);
+    private void recycle(Lease lease) {
+        if (lease.full != null) buffers.recycle(lease.full, true);
+        if (lease.regions != null) {
+            for (FrameRegion region : lease.regions) buffers.recycle(region.argb, false);
         }
-        borrowed.clear();
-        spare = borrowed;
     }
 
-    private synchronized int[] borrow(int length, SessionMetrics metrics) {
-        var available = pool.iterator();
-        while (available.hasNext()) {
-            int[] array = available.next();
-            if (array.length == length) {
-                available.remove();
-                pooledBytes -= length * Integer.BYTES;
-                metrics.timings().captureBuffer(length, false, true);
-                return array;
-            }
+    private void releaseTiles(Lease lease, boolean applied) {
+        if (lease.tiles == null) return;
+        if (!applied && !lease.tiles.empty()) {
+            pending.merge(lease.tiles);
+            pendingSince = pendingSince == 0 ? lease.since : Math.min(pendingSince, lease.since);
         }
-        metrics.timings().captureBuffer(length, false, false);
-        return new int[length];
+        lease.tiles.clear();
+        spare = lease.tiles;
     }
 
-    private void recycle(int[] array) {
-        int bytes = array.length * Integer.BYTES;
-        if (bytes > MAX_PATCH_BYTES || pooledBytes + bytes > MAX_POOL_BYTES || pool.size() >= MAX_POOL_ARRAYS)
-            return;
-        pool.addLast(array);
-        pooledBytes += bytes;
+    synchronized void trimBuffers() {
+        poolVersion++;
+        buffers.clear();
     }
 
     synchronized void close() {
         closed = true;
         pending = spare = null;
         planner = null;
-        pool.clear();
-        pooledBytes = 0;
+        trimBuffers();
         pendingSince = 0L;
     }
 }

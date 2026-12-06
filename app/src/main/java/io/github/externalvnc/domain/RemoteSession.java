@@ -108,6 +108,11 @@ public final class RemoteSession {
     public FrameCapture captureFrame(long generation, boolean baseline) {
         return whenReady(connection -> connection.captureFrame(generation, baseline), null);
     }
+
+    public void trimFrameBuffers() {
+        RemoteConnection connection = transport;
+        if (connection != null) connection.trimFrameBuffers();
+    }
     private RemoteConnection readyTransport() { return ready ? transport : null; }
     public boolean resize(int w, int h) { return whenReady(connection -> connection.requestDesktopResize(w, h), false); }
     public boolean canResize() { return whenReady(RemoteConnection::supportsRemoteResize, false); }

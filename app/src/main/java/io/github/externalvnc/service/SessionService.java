@@ -1013,6 +1013,7 @@ public final class SessionService {
     }
 
     public void releaseInput() { session.releaseInput(); }
+    public void trimFrameBuffers() { session.trimFrameBuffers(); }
     public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
     public void move(int x, int y) { pointerInput.move(x, y); }
     public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }

@@ -871,6 +871,8 @@ public final class RfbClient implements RemoteConnection {
         return presentation.capture(generation, baseline);
     }
 
+    @Override public void trimFrameBuffers() { presentation.trimBuffers(); }
+
     private void resize(int w, int h) throws IOException {
         framebuffer.lock();
         try {

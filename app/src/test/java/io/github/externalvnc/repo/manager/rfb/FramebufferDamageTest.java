@@ -124,18 +124,57 @@ public class FramebufferDamageTest {
     }
 
     @Test public void poolCapsAtThirtyTwoArraysAndRejectsDifferentGeneration() throws Exception {
-        resize(4096, 64);
-        for (int x = 0; x < 4096; x += 64) edit(x, 0, 1, 1, 99, 10);
+        resize(8192, 64);
+        for (int x = 0; x < 8192; x += 128) edit(x, 0, 1, 1, 99, 10);
         var first = capture(false, false);
         assertEquals(64, first.regions().size());
         first.finish(true);
-        for (int x = 0; x < 4096; x += 64) edit(x, 0, 1, 1, 77, 20);
+        for (int x = 0; x < 8192; x += 128) edit(x, 0, 1, 1, 77, 20);
         var second = capture(false, false);
         assertSame(first.regions().get(31).argb, second.regions().get(31).argb);
         assertNotSame(first.regions().get(32).argb, second.regions().get(32).argb);
         second.finish(true);
         pixels.resize(640, 480); // owner advances before this generation binds to the accumulator.
         assertNull(capture(true, false));
+    }
+
+    @Test public void fullArrayReturnsOnceAndAnInflightTrimPreventsRetention() throws Exception {
+        resize(128, 96);
+        edit(0, 0, 128, 96, 10, 10);
+        var first = capture(true, false);
+        assertNull(capture(true, false));
+        first.finish(true);
+        edit(0, 0, 128, 96, 20, 20);
+        var second = capture(false, false);
+        assertSame(first.pixels(), second.pixels());
+        first.finish(false);
+        assertNull(capture(true, false));
+        damage.trimBuffers();
+        second.finish(false);
+        var third = capture(false, false);
+        assertNotSame(second.pixels(), third.pixels());
+        assertEquals(20, third.pixels()[0]);
+        third.finish(true);
+        var stats = metrics.timings().snapshot(false).pixels();
+        assertEquals(2, stats.fullAllocations());
+        assertEquals(1, stats.fullReuses());
+        assertEquals(128 * 96 * Integer.BYTES, stats.peakLeasedBytes());
+        assertEquals(stats.peakLeasedBytes(), stats.peakIdleBytes());
+    }
+
+    @Test public void resizeRejectsFullLeaseEvenWhenNewDimensionsHaveIdenticalLength() throws Exception {
+        resize(64, 48);
+        var first = capture(true, false);
+        resize(48, 64);
+        assertNull(capture(true, false));
+        first.finish(true);
+        var second = capture(true, false);
+        assertNotSame(first.pixels(), second.pixels());
+        second.finish(true);
+        damage.trimBuffers();
+        var third = capture(true, false);
+        assertNotSame(second.pixels(), third.pixels());
+        third.finish(true);
     }
 
     @Test public void mergesAdjacentTileEdgesWithoutFillingGaps() throws Exception {

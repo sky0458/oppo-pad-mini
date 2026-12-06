@@ -26,7 +26,7 @@ public final class SessionMetrics {
     private static final int SLOT_OTHER = TRACKED_ENCODINGS.length - 1;
 
     public enum Stage { PAYLOAD_READ, DECODE, LOCK_WAIT, LOCK_HELD, COPY, UI_QUEUE, DRAW, DECODE_TO_DRAW,
-        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT }
+        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT, PIXEL_PLAN }
 
     public record Performance(long elapsedNs, long payloadP95Ms, long decodeP50Ms, long decodeP95Ms,
                               long decodeP99Ms, long lockWaitP95Ms, long lockHeldP95Ms, long copyP95Ms,
@@ -34,7 +34,7 @@ public final class SessionMetrics {
                               long copyNs, int fullCopies, int baselineCopies, int committed, int published,
                               long protocolUpdates, long decodedPixels, long applyWorkNs, PixelCopyStats pixels,
                               long readerWaitP95Ms, long readerHeldP95Ms, long captureWaitP95Ms,
-                              long captureHeldP95Ms, long commitP95Ms) { }
+                              long captureHeldP95Ms, long commitP95Ms, long planP95Ms) { }
 
     public record ControlWindow(long number, long startedAtNs, Sample rates, Performance stages) { }
 
@@ -287,6 +287,10 @@ public final class SessionMetrics {
             synchronized (SessionMetrics.this) { current().pixels.buffer(length, full, reused); }
         }
 
+        public void capturePoolIdle(int bytes) {
+            synchronized (SessionMetrics.this) { current().pixels.poolIdle(bytes); }
+        }
+
         private static void pixelCopy(Bucket bucket, long pixels, long durationNs, boolean full, boolean baseline) {
             bucket.copyBytes += pixels * Integer.BYTES;
             bucket.copyNs += durationNs;
@@ -325,7 +329,7 @@ public final class SessionMetrics {
                     total.published, total.protocolUpdates, total.decodedPixels, total.applyWorkNs, total.pixels.snapshot(),
                     stagePercentile(total, Stage.READER_LOCK_WAIT, 95), stagePercentile(total, Stage.READER_LOCK_HELD, 95),
                     stagePercentile(total, Stage.CAPTURE_LOCK_WAIT, 95), stagePercentile(total, Stage.CAPTURE_LOCK_HELD, 95),
-                    stagePercentile(total, Stage.PIXEL_COMMIT, 95));
+                    stagePercentile(total, Stage.PIXEL_COMMIT, 95), stagePercentile(total, Stage.PIXEL_PLAN, 95));
         }
 
         private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {

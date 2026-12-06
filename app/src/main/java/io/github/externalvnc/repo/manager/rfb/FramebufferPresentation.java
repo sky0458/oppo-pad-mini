@@ -120,18 +120,21 @@ final class FramebufferPresentation {
         Cause reason = baselineCause(generation, output, baseline, rebuilding);
         FrameCapture capture = damage.capture(framebuffer, meta, reason, rebuilding, metrics,
                 () -> notifyPendingFrame(generation));
-        if (capture != null) {
-            lastCapturedSequence = sequence;
-            if (baseline) {
-                baselineGeneration = generation;
-                baselineOutput = output;
-            }
-            if (rebuilding) pendingLocalSnapshot.compareAndSet(snapshot, null);
-            pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, now);
-            pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
-            metrics.timings().framePublished();
-        }
+        if (capture != null) captured(meta, baseline, output, rebuilding ? snapshot : null);
         return capture;
+    }
+
+    private void captured(FrameMetadata meta, boolean baseline, long output, SnapshotRequest snapshot) {
+        long generation = meta.frameGeneration();
+        lastCapturedSequence = meta.frameSequence();
+        if (baseline) {
+            baselineGeneration = generation;
+            baselineOutput = output;
+        }
+        if (snapshot != null) pendingLocalSnapshot.compareAndSet(snapshot, null);
+        pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
+        pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
+        metrics.timings().framePublished();
     }
 
     private Cause baselineCause(long generation, long output, boolean baseline, boolean rebuilding) {
@@ -206,5 +209,9 @@ final class FramebufferPresentation {
 
     void close() {
         if (deferred()) damage.close();
+    }
+
+    void trimBuffers() {
+        if (deferred()) damage.trimBuffers();
     }
 }

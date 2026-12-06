@@ -7,7 +7,8 @@ import java.util.List;
 /** Pixel copy measurements paired within each capture, before aggregation into a sampling window. */
 public record PixelCopyStats(List<Copy> copies, long writtenPixels, long plannedPixels, long copiedPixels,
                              long pairedCopiedPixels, long decodedTiles, long writtenTiles, long lockMisses,
-                             long arrayAllocations, long allocatedBytes, long fullAllocations, long fullReuses) {
+                             long arrayAllocations, long allocatedBytes, long fullAllocations, long fullReuses,
+                             long peakIdleBytes, long peakLeasedBytes) {
     public enum Cause {
         INITIAL_BASELINE(true, true), RECOVERY_SNAPSHOT(true, true), OUTPUT_REBIND(true, true),
         DAMAGE_COVERAGE_THRESHOLD(true, false), PATCH_COUNT_OVERFLOW(true, false), DAMAGE_BOUNDING_EXPANSION(true, false),
@@ -35,6 +36,7 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
         private final long[] counts = new long[CAUSES.length], bytes = counts.clone(), nanos = counts.clone();
         private long written, planned, copied, pairedCopied, decodedTiles, writtenTiles, lockMisses;
         private long arrays, allocated, fullAllocations, fullReuses;
+        private long peakIdle, peakLeased;
 
         void reset() {
             Arrays.fill(counts, 0);
@@ -42,6 +44,7 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
             Arrays.fill(nanos, 0);
             written = planned = copied = pairedCopied = decodedTiles = writtenTiles = lockMisses = 0;
             arrays = allocated = fullAllocations = fullReuses = 0;
+            peakIdle = peakLeased = 0;
         }
 
         void merge(Window other) {
@@ -61,6 +64,8 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
             allocated += other.allocated;
             fullAllocations += other.fullAllocations;
             fullReuses += other.fullReuses;
+            peakIdle = Math.max(peakIdle, other.peakIdle);
+            peakLeased = Math.max(peakLeased, other.peakLeased);
         }
 
         void capture(Cause cause, long actual, long coverage, long pixels, long elapsedNs) {
@@ -70,6 +75,7 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
             nanos[index] += elapsedNs;
             planned += coverage;
             copied += pixels;
+            peakLeased = Math.max(peakLeased, pixels * Integer.BYTES);
             if (!cause.baseline() && actual > 0) {
                 written += actual;
                 pairedCopied += pixels;
@@ -82,6 +88,8 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
         }
 
         void lockMissed() { lockMisses++; }
+
+        void poolIdle(int bytes) { peakIdle = Math.max(peakIdle, bytes); }
 
         void buffer(int length, boolean full, boolean reused) {
             if (reused) {
@@ -100,7 +108,7 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
                 if (counts[i] != 0) result.add(new Copy(cause, counts[i], bytes[i], nanos[i]));
             }
             return new PixelCopyStats(result, written, planned, copied, pairedCopied, decodedTiles, writtenTiles,
-                    lockMisses, arrays, allocated, fullAllocations, fullReuses);
+                    lockMisses, arrays, allocated, fullAllocations, fullReuses, peakIdle, peakLeased);
         }
     }
 }

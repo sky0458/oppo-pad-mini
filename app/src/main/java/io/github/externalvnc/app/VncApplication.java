@@ -87,6 +87,16 @@ public final class VncApplication extends Application {
 
     public AppBuildInfo buildInfo() { return buildInfo; }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (sessions != null) sessions.trimFrameBuffers();
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (sessions != null) sessions.trimFrameBuffers();
+    }
+
     public ProfileService profiles() { return profiles; }
 
     public SessionService sessions() { return sessions; }
