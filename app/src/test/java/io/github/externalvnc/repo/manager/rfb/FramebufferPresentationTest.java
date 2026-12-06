@@ -83,6 +83,16 @@ public class FramebufferPresentationTest {
         assertFalse(f.presentation.requestSnapshot(1, owner(4)));
     }
 
+    @Test public void retirementBetweenSnapshotChecksCannotEnqueueAnOwnedSnapshot() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 7);
+        f.availabilityChecks = 1;
+        assertFalse(f.presentation.requestSnapshot(1, owner(3)));
+        assertTrue(f.signals.isEmpty());
+    }
+
     @Test public void finalDamageSurvivesExhaustedTimersUntilTheReaderLeavesItsTransaction() throws Exception {
         var f = new Fixture(true);
         f.resize(16, 16);
@@ -163,6 +173,64 @@ public class FramebufferPresentationTest {
         assertEquals(2, stats.replans());
         assertEquals(1, stats.copies().stream().filter(copy -> copy.cause() == Cause.CONCURRENT_DAMAGE_FALLBACK)
                 .findFirst().orElseThrow().count());
+    }
+
+    @Test public void aPlanDeferredAfterReservationRestoresTheDamageBeforeSchedulingItsRetry() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        f.commitPixel(2, 29);
+        long firstCaptureCheck = f.availabilityChecks - 1;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks == firstCaptureCheck) f.uncommitted = true;
+        };
+        assertNull(f.presentation.capture(1, false));
+        assertEquals(1, f.timers.size());
+        assertEquals(1, f.metrics.timings().snapshot(false).pixels().deferredCaptures());
+        f.uncommitted = false;
+        f.timers.remove().run();
+        var finalPixels = f.presentation.capture(1, false);
+        assertEquals(29, finalPixels.regions().get(0).argb[0]);
+        finalPixels.finish(true);
+        assertNull(f.presentation.capture(1, false));
+    }
+
+    @Test public void losingTheTransportAfterTheLastCaptureCheckPreventsPublication() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        long sequence = f.pipeline.snapshot().publishedSequence();
+        f.commitPixel(2, 29);
+        long lastCaptureCheck = f.availabilityChecks - 2;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks == lastCaptureCheck) f.available = false;
+        };
+        assertNull(f.presentation.capture(1, false));
+        assertEquals(sequence, f.pipeline.snapshot().publishedSequence());
+        assertTrue(f.signals.isEmpty());
+        assertEquals(0, f.metrics.timings().snapshot(false).pixels().resources().leasedBytes());
+    }
+
+    @Test public void losingOutputDuringCopyKeepsTheFinalPixelsForTheNewOutput() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        f.commitPixel(2, 29);
+        long finalCopyCheck = f.availabilityChecks - 3;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks == finalCopyCheck)
+                f.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, f.clock.incrementAndGet());
+        };
+        assertNull(f.presentation.capture(1, false));
+        var seed = f.presentation.capture(1, true);
+        assertEquals(29, seed.pixels()[0]);
+        seed.finish(true);
     }
 
     @Test public void overlappingOutputChangeAbortsAPlanWithoutConsumingItsDamage() throws Exception {

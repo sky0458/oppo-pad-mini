@@ -48,6 +48,8 @@ public class SessionServiceTest {
     private final Map<String, String> passwords = new HashMap<>();
     private final List<BusinessException> errors = new ArrayList<>();
     private final List<String> lifecycle = new CopyOnWriteArrayList<>();
+    private final List<String> frameTrace = new CopyOnWriteArrayList<>();
+    private volatile boolean traceEnabled;
     private final SessionService service = createService(new RemoteSession((profile, user, pass, mode, events) ->
             new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader);
 
@@ -82,7 +84,13 @@ public class SessionServiceTest {
                     time.nanos::get, () -> .5, time::schedule);
         }
         return new SessionService(session, new SavedProfiles(profileStore), new SavedPasswords(passwordStore),
-                settings, executor, ui::add, (level, message) -> {}, errors::add);
+                settings, executor, ui::add, new SessionService.DiagnosticLog() {
+                    @Override public boolean frameTraceEnabled() { return traceEnabled; }
+
+                    @Override public void accept(io.github.externalvnc.common.LogLevel level, String category, String message) {
+                        if ("FRAME_TRACE".equals(category)) frameTrace.add(message);
+                    }
+                }, error -> errors.add(error));
     }
 
     private void profile(String id, int port, String username, AuthMode mode) {
@@ -114,6 +122,40 @@ public class SessionServiceTest {
             if (update != null) update.run();
         }
         assertTrue("Timed out waiting for session callback", condition.getAsBoolean());
+    }
+
+    @Test public void diagnosticTraceLinksRealCaptureAndDrawAndStopsAtTheTransportLimit() throws Exception {
+        try (var server = new LoopbackDesktop()) {
+            traceEnabled = true;
+            var applied = new java.util.concurrent.atomic.AtomicReference<SessionService.Frame>();
+            service.attach(new SessionService.Observer() {
+                @Override public void onState(SessionService.State state) { }
+                @Override public void onCursor(int x, int y) { }
+                @Override public void onDisplaysChanged() { }
+
+                @Override public void onFrame(SessionService.Frame frame) {
+                    service.frameApplied(frame, TimeUnit.MILLISECONDS.toNanos(1));
+                    service.frameDrawn(frame.epoch, frame.generation, frame.sequence, 1_000_000, frame.decodedAtNs);
+                    applied.set(frame);
+                }
+            });
+            profile("profile", server.port(), "", AuthMode.AUTO);
+            service.start("profile", null);
+            dispatchUntil(() -> applied.get() != null);
+            var seed = applied.get();
+            assertTrue(frameTrace.stream().anyMatch(line -> line.contains("sequence=" + seed.sequence)
+                    && line.contains("captureDue=")));
+            assertTrue(frameTrace.stream().anyMatch(line -> line.contains("sequence=" + seed.sequence)
+                    && line.contains("drawAtNs=")));
+
+            service.expectDraws(true);
+            dispatchUntil(() -> frameTrace.stream().anyMatch(line -> line.contains("sequence=0")
+                    && line.contains("captureDue=")));
+            for (int subsequentDraw = 1; subsequentDraw <= 270; subsequentDraw++) {
+                service.frameDrawn(seed.epoch, seed.generation, seed.sequence + subsequentDraw);
+            }
+            assertEquals(256, frameTrace.size());
+        }
     }
 
     @Test public void rebindStaticDesktopUsesOneLoginAndReleasesInputInWireOrder() throws Exception {

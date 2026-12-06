@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.AuthMode;
@@ -79,6 +80,32 @@ public class PixelResourceHandoffTest {
         assertEquals(PixelResourceHandoff.Result.TIMED_OUT, handoff.acquire(next, () -> false));
         handoff.release(first);
         assertEquals(PixelResourceHandoff.Result.ADMITTED, handoff.acquire(next, () -> false));
+    }
+
+    @Test public void admissionReportsTypedTimeoutCancellationAndInterruption() throws Exception {
+        var handoff = new PixelResourceHandoff(0);
+        var occupied = new Object();
+        var next = new Object();
+        handoff.enter(occupied, () -> false);
+        var timeout = assertThrows(BusinessException.class, () -> handoff.enter(next, () -> false));
+        assertEquals(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, timeout.code());
+        assertTrue(timeout.getCause() instanceof java.util.concurrent.TimeoutException);
+        assertThrows(java.io.InterruptedIOException.class, () -> handoff.enter(next, () -> true));
+        handoff.release(occupied);
+        handoff.cancelled();
+        handoff.enter(next, () -> false);
+
+        var waiting = new PixelResourceHandoff();
+        waiting.enter(occupied, () -> false);
+        Thread.currentThread().interrupt();
+        try {
+            var interrupted = assertThrows(java.io.InterruptedIOException.class, () -> waiting.enter(next, () -> false));
+            assertTrue(interrupted.getCause() instanceof InterruptedException);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            waiting.release(occupied);
+        }
     }
 
     @Test public void cancellationWakesAReaderWithoutGivingItTheBudget() throws Exception {

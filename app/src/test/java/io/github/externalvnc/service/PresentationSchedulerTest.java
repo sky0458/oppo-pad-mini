@@ -174,6 +174,79 @@ public class PresentationSchedulerTest {
         assertEquals(List.of(1, 2, 3), h.target.frames);
     }
 
+    @Test public void oldUiWakeCanRunBeforeTheReplacementCaptureFinishes() {
+        Harness h = new Harness();
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.scheduler.reset();
+        h.offer(2, false);
+        h.runTimer();
+        h.ui.removeFirst().run();
+        assertTrue(h.target.frames.isEmpty());
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        assertEquals(List.of(2), h.target.frames);
+        assertEquals(2, h.target.released);
+    }
+
+    @Test public void capChangeRetiresAnEarlyBatchEvenIfItsCancelledDeadlineCallbackRunsDuringRelease() {
+        Harness h = new Harness();
+        h.captureMs = 10;
+        h.offer(1, false);
+        h.drain();
+        h.captureMs = 0;
+        h.offer(2, false);
+        h.advanceTo(35);
+        assertEquals(2, h.target.captures);
+        assertTrue(h.ui.isEmpty());
+        h.target.duringRelease = h.timers.remove().task();
+        h.scheduler.limit(60);
+        h.target.duringRelease = () -> { };
+        h.offer(3, false);
+        h.advanceTo(70);
+        assertEquals(List.of(1, 3), h.target.frames);
+        assertEquals(3, h.target.released);
+    }
+
+    @Test public void uiSubmissionFailureAfterCloseDoesNotReleaseAnAlreadyDiscardedLease() {
+        Harness h = new Harness();
+        h.beforeUiSubmission = h.scheduler::close;
+        h.rejectUi = true;
+        h.offer(1, false);
+        h.drain();
+        assertEquals(1, h.target.failures);
+        assertEquals(1, h.target.released);
+        assertTrue(h.target.frames.isEmpty());
+    }
+
+    @Test public void errorsAndCapChangesDuringCaptureLeaveExactlyOneOwnerForTheLatestBatch() {
+        Harness h = new Harness();
+        h.duringCapture = () -> {
+            throw new IllegalStateException("capture failed");
+        };
+        h.offer(1, false);
+        h.drain();
+        assertEquals(1, h.target.failures);
+
+        h.duringCapture = () -> {
+            h.scheduler.limit(20);
+            h.offer(3, false);
+            h.duringCapture = () -> { };
+        };
+        h.offer(2, false);
+        h.drain();
+        assertEquals(List.of(3), h.target.frames);
+        assertEquals(2, h.target.released);
+
+        h.target.throwOnQueue = true;
+        h.offer(4, false);
+        h.advanceTo(100);
+        assertEquals(2, h.target.failures);
+        assertEquals(3, h.target.released);
+        assertEquals(List.of(3), h.target.frames);
+    }
+
     @Test public void emptyOrRejectedWorkCannotLeaveTheSchedulerBusy() {
         Harness h = new Harness();
         h.target.ready = false;
@@ -195,6 +268,9 @@ public class PresentationSchedulerTest {
         h.rejectWorker = true;
         h.offer(4, false);
         h.advanceTo(3);
+        var rejectedWorker = h.target.observations.get(h.target.observations.size() - 1);
+        assertEquals(-1, rejectedWorker.startDelay());
+        assertEquals(-1, rejectedWorker.captureTime());
         h.rejectWorker = false;
         h.rejectUi = true;
         h.offer(5, false);
@@ -215,6 +291,7 @@ public class PresentationSchedulerTest {
         long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
         long captureMs;
         Runnable duringCapture = () -> { };
+        Runnable beforeUiSubmission = () -> { };
         boolean rejectWorker, rejectUi;
         final ArrayDeque<Runnable> worker = new ArrayDeque<>();
         final ArrayDeque<Runnable> ui = new ArrayDeque<>();
@@ -222,7 +299,10 @@ public class PresentationSchedulerTest {
         final Target target = new Target(this);
         final PresentationScheduler<Integer> scheduler = new PresentationScheduler<>(
                 () -> timeNs, this::schedule, work -> submit(rejectWorker, worker, work),
-                work -> submit(rejectUi, ui, work), target);
+                work -> {
+                    beforeUiSubmission.run();
+                    submit(rejectUi, ui, work);
+                }, target);
 
         private record Wake(long at, Runnable task) { }
 
@@ -267,9 +347,10 @@ public class PresentationSchedulerTest {
         final List<Integer> frames = new ArrayList<>();
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
-        boolean ready = true, lastAccepted, throwOnApply;
+        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue;
         int latest, lastCaptured, captures, released, failures;
         long due;
+        Runnable duringRelease = () -> { };
 
         Target(Harness h) { this.h = h; }
         @Override public boolean ready() { return ready; }
@@ -283,7 +364,9 @@ public class PresentationSchedulerTest {
             h.timeNs += TimeUnit.MILLISECONDS.toNanos(h.captureMs);
             return captured;
         }
-        @Override public void queued(Integer batch) { }
+        @Override public void queued(Integer batch) {
+            if (throwOnQueue) throw new IllegalStateException("queue failed");
+        }
         @Override public boolean apply(Integer batch) {
             if (throwOnApply) throw new IllegalStateException();
             frames.add(batch);
@@ -293,6 +376,7 @@ public class PresentationSchedulerTest {
         @Override public void release(Integer batch, boolean applied) {
             lastAccepted = applied;
             released++;
+            duringRelease.run();
         }
         @Override public void due(long atNs) { due = atNs; }
         @Override public void failed(RuntimeException error) { failures++; }
