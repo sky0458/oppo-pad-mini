@@ -1,7 +1,7 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -69,6 +69,8 @@ jobs:
           bash scripts/benchmark-rfb-loopback.sh --paced-smoke | tee "$RUNNER_TEMP/standard-presentation.log"
           bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 90 60 sparse 1 \
             | tee "$RUNNER_TEMP/mvs-presentation.csv"
+          bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 120 60 fragmented 1 \
+            | tee "$RUNNER_TEMP/mvs-fragmented-presentation.csv"
       - name: Upload quality and test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -88,6 +90,7 @@ jobs:
             ${{ runner.temp }}/apple-presentation.csv
             ${{ runner.temp }}/standard-presentation.log
             ${{ runner.temp }}/mvs-presentation.csv
+            ${{ runner.temp }}/mvs-fragmented-presentation.csv
             app/build/outputs/apk/debug/output-metadata.json
           if-no-files-found: warn
       - name: Upload development APK

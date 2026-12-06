@@ -138,6 +138,7 @@ gradle --no-daemon :app:qualityGate :app:assembleDebug
 
 开发包位于 `app/build/outputs/apk/debug/app-debug.apk`。质量门禁涵盖单元、协议回环、Robolectric 窗口、架构检查、静态分析和核心模块覆盖率。测试 APK 的固定签名流程和实机检查见对应版本验收指南。
 
+- v0.18.1 像素资源与调档稳定性 · [设计](docs/v0.18.1-design.md) · [基准](docs/v0.18.1-benchmark.md) · [验证](docs/v0.18.1-validation.md) · [实机验收](docs/v0.18.1-device-acceptance.md)
 - v0.18.0 像素流水线 · [设计](docs/v0.18.0-pixel-pipeline.md) · [基准](docs/v0.18.0-benchmark.md) · [验证](docs/v0.18.0-validation.md) · [实机验收](docs/v0.18.0-device-acceptance.md)
 - v0.17.0 自适应引擎 · [基准](docs/v0.17.0-benchmark.md) · [验证](docs/v0.17.0-validation.md) · [实机验收](docs/v0.17.0-device-acceptance.md)
 - v0.16.1 交互与诊断 · [会话设计](docs/v0.16.1-interaction-design.md) · [分辨率验证](docs/v0.16.1-resolution-validation.md) · [验收](docs/v0.16.1-validation.md)

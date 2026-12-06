@@ -315,6 +315,30 @@ public class SessionServiceTest {
         }
     }
 
+    @Test public void outputMemoryExhaustionFailsOnceAndDoesNotScheduleAnAutomaticRetry() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            ManualTime time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((profile, user, pass, mode, events) ->
+                    new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            Output output = new Output();
+            viewer.attach(output);
+            viewer.start("one", null);
+            dispatchUntil(() -> output.frame != null);
+
+            var oldFrame = output.frame;
+            viewer.frameMemoryLimit(oldFrame, new OutOfMemoryError("loopback output budget"));
+            assertEquals(SessionService.State.FAILED, viewer.state());
+            assertEquals(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, viewer.failure().code());
+            var failure = viewer.failure();
+            viewer.frameMemoryLimit(oldFrame, new OutOfMemoryError("retired output"));
+            time.advance(360_000);
+            assertSame(failure, viewer.failure());
+            assertEquals(1, server.authentications.get());
+            assertEquals(0, lifecycle.stream().filter(message -> message.contains("event=RETRY_PLAN ")).count());
+        }
+    }
+
     @Test public void cancelClosesSocketWaitingForAuthenticationAndPreventsFurtherRetries() throws Exception {
         try (LoopbackDesktop server = new LoopbackDesktop()) {
             ManualTime time = new ManualTime();
