@@ -31,6 +31,7 @@
     <string name="error_protocol">VNC 服务端返回了无法处理的数据，请检查服务端兼容性。</string>
     <string name="error_display">无法打开外接显示窗口，请检查 HDMI 和系统显示设置。</string>
     <string name="error_render">远端画面绘制失败，可在应用反馈中导出日志。</string>
+    <string name="error_framebuffer_memory">当前远端画面所需内存超过设备预算。可以缩小远端画面后重新连接。</string>
     <string name="error_log_read">无法读取诊断日志，请重试。</string>
     <string name="error_log_copy">无法复制诊断日志，请尝试导出。</string>
     <string name="error_log_export">无法导出诊断日志，请重新选择保存位置。</string>

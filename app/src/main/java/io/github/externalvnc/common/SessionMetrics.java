@@ -285,7 +285,15 @@ public final class SessionMetrics {
         }
 
         public void captureBuffer(int length, boolean full, boolean reused) {
-            synchronized (SessionMetrics.this) { current().pixels.buffer(length, full, reused); }
+            captureBuffer(length, length, full, reused);
+        }
+
+        public void captureBuffer(int length, int used, boolean full, boolean reused) {
+            synchronized (SessionMetrics.this) { current().pixels.buffer(length, used, full, reused); }
+        }
+
+        public void captureResources(PixelCopyStats.Resources resources) {
+            synchronized (SessionMetrics.this) { current().pixels.resources(resources, clock.getAsLong()); }
         }
 
         public void capturePoolIdle(int bytes) {

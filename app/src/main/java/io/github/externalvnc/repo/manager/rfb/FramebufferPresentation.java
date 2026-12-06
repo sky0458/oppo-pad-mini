@@ -1,6 +1,7 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
@@ -10,6 +11,7 @@ import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -131,7 +133,7 @@ final class FramebufferPresentation {
         long output = baseline ? pipeline.snapshot().outputGeneration() : 0;
         Cause reason = baselineCause(generation, output, baseline, rebuilding);
         FrameCapture capture = damage.capture(framebuffer, meta, reason, rebuilding, metrics,
-                () -> notifyPendingFrame(generation));
+                () -> notifyPendingFrame(framebuffer.generation()));
         if (capture != null) captured(meta, baseline, output, rebuilding ? snapshot : null);
         return capture;
     }
@@ -225,6 +227,7 @@ final class FramebufferPresentation {
     }
 
     void updateFinished(long generation, boolean first) {
+        if (damage != null) damage.readerFinished(metrics.timings());
         boolean waiting = retryCapture.getAndSet(false);
         if (generation > 0 || waiting)
             listener.onFrameAvailable(framebuffer.generation(), first);
@@ -234,6 +237,20 @@ final class FramebufferPresentation {
         pendingLocalSnapshot.set(null);
         committedFrame = null;
         if (deferred()) damage.reset(generation, width, height);
+    }
+
+    long resize(int width, int height) throws DecodeException {
+        int pixels = FramebufferState.checkedPixels(width, height);
+        if (damage != null) damage.reserveGeometry((long) pixels * Integer.BYTES, metrics.timings());
+        try {
+            long generation = framebuffer.resize(width, height);
+            reset(generation, width, height);
+            return generation;
+        } catch (OutOfMemoryError exhausted) {
+            throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted);
+        } finally {
+            if (damage != null) damage.cancelGeometry();
+        }
     }
 
     void close() {

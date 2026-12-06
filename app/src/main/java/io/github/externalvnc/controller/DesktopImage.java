@@ -31,7 +31,7 @@ final class DesktopImage {
             rebuildOnNextSeed = false;
         } else {
             for (FrameRegion region : frame.regions)
-                bitmap.setPixels(region.argb, 0, region.width, region.x, region.y, region.width, region.height);
+                bitmap.setPixels(region.argb, region.offset, region.stride, region.x, region.y, region.width, region.height);
         }
         frameEpoch = frame.epoch;
         frameGeneration = frame.generation;

@@ -239,7 +239,7 @@ public class FrameRecoveryIntegrationTest {
                     && canvasWidth == frame.width && canvasHeight == frame.height) {
                 for (FrameRegion r : frame.regions) {
                     for (int row = 0; row < r.height; row++) {
-                        System.arraycopy(r.argb, row * r.width,
+                        System.arraycopy(r.argb, r.offset + row * r.stride,
                                 canvas, (r.y + row) * canvasWidth + r.x, r.width);
                     }
                 }

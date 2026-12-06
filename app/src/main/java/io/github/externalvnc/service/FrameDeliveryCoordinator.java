@@ -43,7 +43,8 @@ final class FrameDeliveryCoordinator {
 
     SessionService.Frame prepare(long epoch, FrameCapture capture) {
         FrameMetadata meta = capture.metadata();
-        int stored = capture.pixels() == null ? 0 : capture.pixels().length;
+        int stored = capture.pixels() == null ? capture.regions().stream().mapToInt(FrameRegion::pixelCount).sum()
+                : capture.pixels().length;
         return new SessionService.Frame(epoch, meta.frameGeneration(), meta.frameSequence(), capture.width(),
                 capture.height(), capture.pixels(), capture.regions(), clock.getAsLong(), stored,
                 meta.decodedAtNs(), meta.publishedAtNs(), capture.pixels() != null,
@@ -77,7 +78,7 @@ final class FrameDeliveryCoordinator {
             return;
         }
         int dirty = regions == null ? (framebuffer == null ? 0 : framebuffer.length)
-                : regions.stream().mapToInt(region -> region.argb.length).sum();
+                : regions.stream().mapToInt(FrameRegion::pixelCount).sum();
         int fbLen = framebuffer == null ? dirty : framebuffer.length;
         boolean overloaded = frames.size() >= 4 || storedPixels + dirty > fbLen;
         long now = clock.getAsLong();
@@ -86,7 +87,7 @@ final class FrameDeliveryCoordinator {
             frames.clear();
             FrameRegion only = fullRegions && regions != null && regions.size() == 1 ? regions.get(0) : null;
             int[] seed = only != null && only.x == 0 && only.y == 0 && only.width == w && only.height == h
-                    ? only.argb : (pixelsOwned ? framebuffer : framebuffer.clone());
+                    && only.isPackedArray() ? only.argb : (pixelsOwned ? framebuffer : framebuffer.clone());
             frames.add(new SessionService.Frame(epoch, gen, sequence, w, h, seed, null,
                     now, seed.length,
                     meta.decodedAtNs(), meta.publishedAtNs(), true,

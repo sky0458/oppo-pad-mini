@@ -90,6 +90,7 @@ final class Ui {
             case PROTOCOL_ERROR -> R.string.error_protocol;
             case DISPLAY_FAILED -> R.string.error_display;
             case RENDER_FAILED -> R.string.error_render;
+            case FRAMEBUFFER_MEMORY_LIMIT -> R.string.error_framebuffer_memory;
             case LOG_READ -> R.string.error_log_read;
             case LOG_COPY -> R.string.error_log_copy;
             case LOG_EXPORT -> R.string.error_log_export;

@@ -59,7 +59,7 @@ public class FramebufferDamageTest {
         var next = capture(false, false);
         assertEquals(2, next.regions().size());
         assertEquals(17, next.regions().get(0).argb[0]);
-        assertEquals(29, next.regions().get(1).argb[0]);
+        assertEquals(29, capturedPixel(next, 65, 65));
         next.finish(true);
 
         edit(33, 33, 1, 1, 37, 25);
@@ -123,16 +123,18 @@ public class FramebufferDamageTest {
         assertEquals(0, damage.pendingSince());
     }
 
-    @Test public void poolCapsAtThirtyTwoArraysAndRejectsDifferentGeneration() throws Exception {
+    @Test public void fragmentedBatchSharesAReusableArrayAndRejectsDifferentGeneration() throws Exception {
         resize(8192, 64);
         for (int x = 0; x < 8192; x += 128) edit(x, 0, 1, 1, 99, 10);
         var first = capture(false, false);
         assertEquals(64, first.regions().size());
+        for (var region : first.regions()) assertSame(first.regions().get(0).argb, region.argb);
         first.finish(true);
         for (int x = 0; x < 8192; x += 128) edit(x, 0, 1, 1, 77, 20);
         var second = capture(false, false);
         assertSame(first.regions().get(31).argb, second.regions().get(31).argb);
-        assertNotSame(first.regions().get(32).argb, second.regions().get(32).argb);
+        for (int x = 0; x < 8192; x += 128) assertEquals(77, capturedPixel(second, x, 0));
+        assertEquals(1, metrics.timings().snapshot(false).pixels().arrayAllocations());
         second.finish(true);
         pixels.resize(640, 480); // owner advances before this generation binds to the accumulator.
         assertNull(capture(true, false));
@@ -188,7 +190,7 @@ public class FramebufferDamageTest {
         assertEquals(20, frame.regions().get(0).width);
         assertEquals(7, frame.regions().get(0).height);
         assertEquals(67, frame.regions().get(1).y);
-        assertEquals(140, frame.regions().get(1).argb.length);
+        assertEquals(140, frame.regions().get(1).pixelCount());
         frame.finish(true);
     }
 
@@ -217,7 +219,7 @@ public class FramebufferDamageTest {
     private static int capturedPixel(FrameCapture capture, int x, int y) {
         for (var region : capture.regions()) {
             if (x >= region.x && x < region.x + region.width && y >= region.y && y < region.y + region.height) {
-                return region.argb[(y - region.y) * region.width + x - region.x];
+                return region.argb[region.offset + (y - region.y) * region.stride + x - region.x];
             }
         }
         throw new AssertionError("Missing pixel " + x + "," + y);

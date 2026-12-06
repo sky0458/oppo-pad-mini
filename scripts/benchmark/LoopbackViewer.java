@@ -4,6 +4,7 @@ import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.ViewerSettings;
@@ -28,6 +29,18 @@ import java.util.function.Consumer;
 
 /** Real session and transport feeding a JVM pixel surface from the serialized output executor. */
 final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
+    private static final java.lang.invoke.VarHandle REGION_OFFSET = regionField("offset");
+    private static final java.lang.invoke.VarHandle REGION_STRIDE = regionField("stride");
+
+    private static java.lang.invoke.VarHandle regionField(String name) {
+        try {
+            return java.lang.invoke.MethodHandles.publicLookup().findVarHandle(FrameRegion.class, name, int.class);
+        } catch (NoSuchFieldException baseline) {
+            return null;
+        } catch (IllegalAccessException error) {
+            throw new ExceptionInInitializerError(error);
+        }
+    }
     private final ExecutorService ui = Executors.newSingleThreadExecutor();
     private final SessionService service;
     private final CountDownLatch readerFinished = new CountDownLatch(1);
@@ -51,7 +64,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                 fullCopies++;
                 bytes += (long) Integer.BYTES * frame.pixels.length;
             } else {
-                for (var region : frame.regions) bytes += (long) Integer.BYTES * region.argb.length;
+                for (var region : frame.regions) bytes += (long) Integer.BYTES * region.width * region.height;
             }
             times.add(applyNs);
             lastApply = System.nanoTime();
@@ -180,8 +193,10 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             return;
         }
         for (var region : frame.regions) {
+            int offset = REGION_OFFSET == null ? 0 : (int) REGION_OFFSET.get(region);
+            int stride = REGION_STRIDE == null ? region.width : (int) REGION_STRIDE.get(region);
             for (int row = 0; row < region.height; row++) {
-                System.arraycopy(region.argb, row * region.width, image,
+                System.arraycopy(region.argb, offset + row * stride, image,
                         (region.y + row) * frame.width + region.x, region.width);
             }
         }

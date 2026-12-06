@@ -871,7 +871,12 @@ public final class RfbClient implements RemoteConnection {
     @Override public boolean supportsFrameCapture() { return presentation.deferred(); }
 
     @Override public FrameCapture captureFrame(long generation, boolean baseline) {
-        return presentation.capture(generation, baseline);
+        try {
+            return presentation.capture(generation, baseline);
+        } catch (BusinessException error) {
+            finish(error);
+            return null;
+        }
     }
 
     @Override public void trimFrameBuffers() { presentation.trimBuffers(); }
@@ -881,11 +886,10 @@ public final class RfbClient implements RemoteConnection {
         try {
             long nextGeneration;
             try {
-                nextGeneration = framebuffer.resize(w, h);
+                nextGeneration = presentation.resize(w, h);
             } catch (DecodeException error) {
                 throw protocolError(error.getMessage(), error);
             }
-            presentation.reset(nextGeneration, w, h);
             long now = System.nanoTime();
             synchronized (this) {
                 width = w;

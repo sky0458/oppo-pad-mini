@@ -1,34 +1,91 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
 public class PixelBufferPoolTest {
-    @Test public void idleFullSlotRespectsHeapBudgetAndExactLength() {
+    @Test public void patchCapacityIsSharedAcrossSizesAndTrimEvictsIdleStorage() {
         var pool = new PixelBufferPool(1024 * 1024);
-        int[] fits = new int[32 * 1024];
-        pool.recycle(new int[fits.length + 1], true);
-        assertNull(pool.take(fits.length + 1, true));
-        pool.recycle(fits, true);
-        assertEquals(128 * 1024, pool.idleBytes());
-        assertNull(pool.take(fits.length - 1, true));
-        assertEquals(0, pool.idleBytes());
-        pool.recycle(fits, true);
-        assertSame(fits, pool.take(fits.length, true));
-        assertNull(pool.take(fits.length, true));
+        var first = pool.reserve(100, false);
+        assertEquals(128, first.capacity);
+        assertEquals(512, pool.resources().reservedBytes());
+        assertNull(pool.reserve(60, false));
+        int[] array = materialize(pool, first);
+        assertEquals(512, pool.resources().leasedBytes());
+        pool.release(first, true);
+        assertEquals(512, pool.resources().idleBytes());
+        var smaller = pool.reserve(80, false);
+        assertSame(array, smaller.reused);
+        pool.release(first, false);
+        assertEquals(512, pool.resources().leasedBytes());
+        pool.release(smaller, true);
+        pool.clearIdle();
+        assertEquals(0, pool.resources().idleBytes());
+        assertThrows(IllegalStateException.class, () -> pool.materialized(first, array));
+
+        var oversized = pool.reserve(32 * 1024, false);
+        materialize(pool, oversized);
+        pool.release(oversized, true);
+        assertEquals(0, pool.resources().idleBytes());
     }
 
-    @Test public void patchBytesAreBoundedIndependentOfTheNumberOfSlots() {
+    @Test public void resizeAccountsForPendingAndRetiredStorageUntilBothOwnersRelease() {
+        var pool = new PixelBufferPool(1024 * 1024);
+        assertFalse(pool.reserveGeometry(600_000));
+        assertTrue(pool.reserveGeometry(180_000));
+        assertEquals(180_000, pool.resources().reservedBytes());
+        pool.commitGeometry(180_000);
+        var old = pool.reserve(40_000, true);
+        materialize(pool, old);
+        assertFalse(pool.reserveGeometry(321_000));
+        assertTrue(pool.reserveGeometry(290_000));
+        pool.commitGeometry(290_000);
+        assertEquals(340_000, pool.resources().retiredBytes());
+        pool.release(old, true);
+        assertEquals(0, pool.resources().idleBytes());
+        assertNull(pool.reserve(72_500, true));
+        pool.readerFinished();
+        var fresh = pool.reserve(72_500, true);
+        materialize(pool, fresh);
+        pool.release(fresh, true);
+        assertEquals(0, pool.resources().idleBytes()); // Above the idle retention allowance.
+        assertTrue(pool.reserveGeometry(1_000));
+        pool.cancelGeometry();
+        assertEquals(0, pool.resources().reservedBytes());
+        pool.close();
+        assertEquals(290_000, pool.resources().retiredBytes());
+    }
+
+    @Test public void combinedDesktopFitsAt256MiBAndFullRetentionRequiresTheSameShape() {
         var pool = new PixelBufferPool(256L * 1024 * 1024);
-        int[] patch = new int[64 * 1024];
-        pool.recycle(new int[patch.length + 1], false);
-        for (int i = 0; i < 9; i++) pool.recycle(new int[patch.length], false);
-        assertEquals(2 * 1024 * 1024, pool.idleBytes());
-        assertNull(pool.take(patch.length - 1, false));
-        pool.clear();
-        assertEquals(0, pool.idleBytes());
+        int combinedPixels = 4740 * 2160;
+        assertTrue(pool.reserveGeometry(4L * combinedPixels));
+        pool.commitGeometry(4L * combinedPixels);
+        var ticket = pool.reserve(combinedPixels, true);
+        assertEquals(combinedPixels, ticket.capacity);
+        assertEquals(4L * combinedPixels, pool.resources().reservedBytes());
+        pool.release(ticket, false);
+
+        var normal = pool.reserve(200, true);
+        int[] stored = materialize(pool, normal);
+        pool.release(normal, true);
+        var reused = pool.reserve(200, true);
+        assertSame(stored, reused.reused);
+        pool.release(reused, true);
+        var newShape = pool.reserve(199, true);
+        assertNull(newShape.reused);
+        pool.release(newShape, true);
+    }
+
+    private static int[] materialize(PixelBufferPool pool, PixelBufferPool.Ticket ticket) {
+        int[] array = new int[ticket.capacity];
+        pool.materialized(ticket, array);
+        return array;
     }
 }

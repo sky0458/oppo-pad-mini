@@ -58,16 +58,23 @@ public final class FramebufferState {
 
     /** Replaces the framebuffer buffer and advances generation. */
     public long resize(int nextWidth, int nextHeight) throws DecodeException {
+        int count = checkedPixels(nextWidth, nextHeight);
+        int[] storage = new int[count];
+        FrameCoverage validity = new FrameCoverage(nextWidth, nextHeight);
+        pixels = storage;
+        coverage = validity;
+        width = nextWidth;
+        height = nextHeight;
+        tainted = false;
+        return ++generation;
+    }
+
+    static int checkedPixels(int nextWidth, int nextHeight) throws DecodeException {
         if (nextWidth < 1 || nextHeight < 1 || (long) nextWidth * nextHeight > MAX_PIXELS) {
             throw new DecodeException(DecodeException.Reason.INVALID_BOUNDS, EncodingId.DESKTOP_SIZE,
                     "Invalid framebuffer " + nextWidth + "x" + nextHeight);
         }
-        width = nextWidth;
-        height = nextHeight;
-        pixels = new int[nextWidth * nextHeight];
-        coverage = new FrameCoverage(nextWidth, nextHeight);
-        tainted = false;
-        return ++generation;
+        return nextWidth * nextHeight;
     }
 
     public boolean containsRect(int x, int y, int w, int h) {
@@ -126,8 +133,12 @@ public final class FramebufferState {
     }
 
     void copyRegion(int x, int y, int w, int h, int[] destination) {
+        copyRegion(x, y, w, h, destination, 0);
+    }
+
+    void copyRegion(int x, int y, int w, int h, int[] destination, int offset) {
         for (int row = 0; row < h; row++) {
-            System.arraycopy(pixels, (y + row) * width + x, destination, row * w, w);
+            System.arraycopy(pixels, (y + row) * width + x, destination, offset + row * w, w);
         }
     }
 }
