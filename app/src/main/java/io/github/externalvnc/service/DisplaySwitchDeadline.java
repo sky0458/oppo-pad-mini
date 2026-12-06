@@ -14,6 +14,7 @@ final class DisplaySwitchDeadline {
     private final LongSupplier clock;
     private Runnable cancel;
     private long revision;
+    private boolean waitingForBaseline;
 
     DisplaySwitchDeadline(SessionService.DelayScheduler scheduler, LongSupplier clock) {
         this.scheduler = scheduler;
@@ -43,6 +44,21 @@ final class DisplaySwitchDeadline {
         cancel = scheduler.schedule(delayMs, () -> {
             if (token == revision) expired.run();
         });
+    }
+
+    static boolean safelySent(DisplaySwitchCommand command) {
+        return command != null && command.wire().phase() == Phase.SENT;
+    }
+
+    void waitForBaseline(DisplaySwitchCommand command, boolean layoutObserved, long timeoutMs, Runnable expired) {
+        if (waitingForBaseline || !layoutObserved || !safelySent(command)) return;
+        waitingForBaseline = true;
+        arm(timeoutMs, expired);
+    }
+
+    void reset() {
+        stop();
+        waitingForBaseline = false;
     }
 
     void stop() {

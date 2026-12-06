@@ -68,77 +68,40 @@ public final class TrafficPressureEvaluator {
         last = TrafficPressure.initial();
     }
 
-    /** Evaluates one completed 2-second window together with live pipeline and rectangle progress. */
-    public TrafficPressure evaluate(SessionMetrics.Sample sample,
-                                    EncodingStatistics encodingStats,
-                                    TransportProgress transportProgress,
-                                    FramePipelineProgress.Snapshot pipeline,
-                                    int targetFps,
-                                    long nowNs) {
-        if (sample == null || sample.elapsedNs() <= 0L) {
-            last = new TrafficPressure(Type.UNKNOWN, Level.NORMAL, TrafficPressureReason.INSUFFICIENT_SAMPLES,
-                    false, false, false, false, 0, 0, false, false, nowNs);
-            return last;
-        }
+    record Signal(Level level, TrafficPressureReason reason) { }
 
-        double periodMs = 1000.0 / Math.max(1, targetFps);
+    /** Compatibility entry for callers that have sample rates and transport progress only. */
+    public TrafficPressure evaluate(SessionMetrics.Sample sample, EncodingStatistics encodingStats,
+                                    TransportProgress transportProgress, FramePipelineProgress.Snapshot pipeline,
+                                    int targetFps, long nowNs) {
+        return track(raw(sample, encodingStats, transportProgress, pipeline, targetFps, targetFps, nowNs), nowNs);
+    }
+
+    public AdaptivePressurePolicy.Assessment assess(SessionMetrics.ControlWindow window, EncodingStatistics encodings,
+                                                     TransportProgress progress, FramePipelineProgress.Snapshot pipeline,
+                                                     int requestFps, int presentationFps, long nowNs) {
+        var rates = window.rates();
+        var raw = raw(rates, encodings, progress, pipeline, requestFps, presentationFps, nowNs);
+        var detailed = AdaptivePressurePolicy.assess(rates, window.stages(), pipeline, raw, requestFps, presentationFps);
+        return detailed.withTraffic(track(detailed.traffic(), nowNs));
+    }
+
+    private TrafficPressure raw(SessionMetrics.Sample sample, EncodingStatistics encodingStats, TransportProgress progress,
+                                FramePipelineProgress.Snapshot pipeline, int requestFps, int presentationFps, long now) {
+        if (sample == null || sample.elapsedNs() <= 0L)
+            return signal(Type.UNKNOWN, Level.NORMAL, TrafficPressureReason.INSUFFICIENT_SAMPLES, now);
+        double requestPeriod = 1000.0 / Math.max(1, requestFps);
+        double presentationPeriod = 1000.0 / Math.max(1, presentationFps);
         RectangleProgress.Snapshot rect = pipeline == null ? null : pipeline.rectangle();
+        boolean decoding = rect != null && rect.active() && rect.payloadCompleted();
+        Signal network = NetworkPressure.assess(sample, progress, rect, requestPeriod, decoding, config);
+        Level decoder = decoder(sample, encodingStats, rect, decoding, requestPeriod);
+        Signal render = drawLag(pipeline, render(sample, presentationPeriod));
+        return combine(network, decoder, render, input(sample), sample, rect, now);
+    }
 
-        // --- 1. Network pressure (explicitly never triggered by low RX Mbps or post-payload CPU decode!) ---
-        Level networkLevel = Level.NORMAL;
-        TrafficPressureReason networkReason = TrafficPressureReason.NONE;
-        boolean rectReceivingPayload = rect != null && rect.active() && !rect.payloadCompleted();
-        boolean rectPureDecoding = rect != null && rect.active() && rect.payloadCompleted();
-        if (rectReceivingPayload) {
-            if (rect.isBoundedStalled(config.networkStallTimeoutNs(),
-                    config.maxLargeMessageExtensionNs(), config.minActiveBytesPerSec())) {
-                networkLevel = Level.CRITICAL;
-                networkReason = TrafficPressureReason.MICRO_PROGRESS_TRICKLE;
-            } else {
-                long elapsedMs = rect.receiveElapsedMs();
-                long etaMs = rect.estimatedRemainingMs();
-                if (elapsedMs >= 4_000L || etaMs >= 4_000L) {
-                    networkLevel = Level.SEVERE;
-                    networkReason = TrafficPressureReason.LARGE_RECTANGLE_RECEIVING;
-                } else if (elapsedMs >= 1_000L || etaMs >= 1_000L) {
-                    networkLevel = Level.MODERATE;
-                    networkReason = TrafficPressureReason.LARGE_RECTANGLE_RECEIVING;
-                } else if (elapsedMs >= Math.max(2.0 * periodMs, 200.0) || etaMs >= 400L) {
-                    networkLevel = Level.LIGHT;
-                    networkReason = TrafficPressureReason.LARGE_RECTANGLE_RECEIVING;
-                }
-            }
-        }
-        if (transportProgress != null && transportProgress.messageAgeMs() > 0L && !rectPureDecoding) {
-            long msgAge = transportProgress.messageAgeMs();
-            long readAge = transportProgress.readAgeMs();
-            if (readAge >= 5_000L) {
-                networkLevel = max(networkLevel, Level.CRITICAL);
-                networkReason = TrafficPressureReason.MICRO_PROGRESS_TRICKLE;
-            } else if (msgAge >= 3_000L && sample.rxBytes() > 0L) {
-                networkLevel = max(networkLevel, Level.SEVERE);
-                if (networkReason == TrafficPressureReason.NONE) networkReason = TrafficPressureReason.SLOW_NETWORK_PROGRESS;
-            } else if (msgAge >= 800L && sample.rxBytes() > 0L) {
-                networkLevel = max(networkLevel, Level.MODERATE);
-                if (networkReason == TrafficPressureReason.NONE) networkReason = TrafficPressureReason.SLOW_NETWORK_PROGRESS;
-            } else if (msgAge > Math.max(1.5 * periodMs, 150.0) && sample.rxBytes() > 0L) {
-                networkLevel = max(networkLevel, Level.LIGHT);
-                if (networkReason == TrafficPressureReason.NONE) networkReason = TrafficPressureReason.SLOW_NETWORK_PROGRESS;
-            }
-        }
-        if (transportProgress != null && transportProgress.writeBlockedMs() >= 250L) {
-            Level writeLvl = transportProgress.writeBlockedMs() >= 2_000L ? Level.SEVERE : Level.MODERATE;
-            networkLevel = max(networkLevel, writeLvl);
-            if (networkReason == TrafficPressureReason.NONE) networkReason = TrafficPressureReason.SLOW_NETWORK_PROGRESS;
-        }
-        if (sample.firstByteP90Ms() >= 250L && sample.received() >= 2) {
-            Level fbLvl = sample.firstByteP90Ms() >= 1_500L ? Level.SEVERE
-                    : sample.firstByteP90Ms() >= 500L ? Level.MODERATE : Level.LIGHT;
-            networkLevel = max(networkLevel, fbLvl);
-            if (networkReason == TrafficPressureReason.NONE) networkReason = TrafficPressureReason.SLOW_NETWORK_PROGRESS;
-        }
-
-        // --- 2. Pure decoder pressure (FR-10 / BUG-10: NEVER subtract unrelated percentiles!) ---
+    private static Level decoder(SessionMetrics.Sample sample, EncodingStatistics encodingStats,
+                                 RectangleProgress.Snapshot rect, boolean rectPureDecoding, double periodMs) {
         Level decoderLevel = Level.NORMAL;
         long pureDecodeMs = encodingStats != null && encodingStats.overallDecodeP95Ms() >= 0L
                 ? encodingStats.overallDecodeP95Ms()
@@ -154,7 +117,10 @@ public final class TrafficPressureEvaluator {
             else if (pureDecodeMs >= Math.max(1.1 * periodMs, 35.0)) decoderLevel = Level.LIGHT;
         }
 
-        // --- 3. Local render pressure ---
+        return decoderLevel;
+    }
+
+    private static Signal render(SessionMetrics.Sample sample, double periodMs) {
         Level renderLevel = Level.NORMAL;
         TrafficPressureReason renderReason = TrafficPressureReason.NONE;
         boolean agePressure = sample.renderPeak() >= 3
@@ -169,6 +135,12 @@ public final class TrafficPressureEvaluator {
             renderLevel = sample.applyP90Ms() > 1.5 * periodMs ? Level.MODERATE : Level.LIGHT;
             renderReason = TrafficPressureReason.APPLY_OR_DRAW_LAG;
         }
+        return new Signal(renderLevel, renderReason);
+    }
+
+    private static Signal drawLag(FramePipelineProgress.Snapshot pipeline, Signal initial) {
+        Level renderLevel = initial.level();
+        TrafficPressureReason renderReason = initial.reason();
         if (pipeline != null && pipeline.outputVisible() && !pipeline.outputSwitching()) {
             long drawLagMs = pipeline.appliedSequence() > pipeline.drawnSequence()
                     ? pipeline.ageMs(pipeline.drawLagSinceNs()) : -1L;
@@ -181,7 +153,10 @@ public final class TrafficPressureEvaluator {
             }
         }
 
-        // --- 4. Input backlog pressure ---
+        return new Signal(renderLevel, renderReason);
+    }
+
+    private static Level input(SessionMetrics.Sample sample) {
         Level inputLevel = Level.NORMAL;
         if (sample.inputAgeMs() >= 1_000L || sample.inputWaitP95Ms() >= 1_000L) {
             inputLevel = Level.CRITICAL;
@@ -193,62 +168,58 @@ public final class TrafficPressureEvaluator {
             inputLevel = Level.LIGHT;
         }
 
-        boolean net = networkLevel != Level.NORMAL;
-        boolean dec = decoderLevel != Level.NORMAL;
-        boolean ren = renderLevel != Level.NORMAL;
-        boolean inp = inputLevel != Level.NORMAL;
-        int stressedCount = (net ? 1 : 0) + (dec ? 1 : 0) + (ren ? 1 : 0) + (inp ? 1 : 0);
+        return inputLevel;
+    }
 
-        // Static desktop or quiet high-compression desktop: zero stress!
-        if (stressedCount == 0) {
-            consecutiveStressedWindows = 0;
-            if (sample.received() == 0 && sample.inputDepth() == 0 && (rect == null || !rect.active())) {
-                // Static desktop stays cleanly NORMAL without inflating upgrade probes needlessly,
-                // yet still counts as stable if we were waiting to confirm stability.
-                if (stableSinceNs == 0L) stableSinceNs = nowNs;
-                consecutiveStableWindows++;
-                boolean upgradeReady = consecutiveStableWindows >= config.stableConfirmWindows()
-                        && nowNs - stableSinceNs >= config.upgradeStableWindowNs();
-                last = new TrafficPressure(Type.NONE, Level.NORMAL, TrafficPressureReason.STATIC_OR_IDLE,
-                        false, false, false, false, 0, consecutiveStableWindows, false, upgradeReady, nowNs);
-                return last;
-            }
-            if (stableSinceNs == 0L) stableSinceNs = nowNs;
-            consecutiveStableWindows++;
-            boolean upgradeReady = consecutiveStableWindows >= config.stableConfirmWindows()
-                    && nowNs - stableSinceNs >= config.upgradeStableWindowNs();
-            last = new TrafficPressure(Type.NONE, Level.NORMAL, TrafficPressureReason.NONE,
-                    false, false, false, false, 0, consecutiveStableWindows, false, upgradeReady, nowNs);
+    private static TrafficPressure combine(Signal network, Level decoder, Signal render, Level input,
+                                           SessionMetrics.Sample sample, RectangleProgress.Snapshot rect, long now) {
+        boolean net = network.level() != Level.NORMAL;
+        boolean dec = decoder != Level.NORMAL;
+        boolean ren = render.level() != Level.NORMAL;
+        boolean inp = input != Level.NORMAL;
+        int count = (net ? 1 : 0) + (dec ? 1 : 0) + (ren ? 1 : 0) + (inp ? 1 : 0);
+        if (count == 0) return quiet(sample, rect, now);
+        Level level = max(max(network.level(), decoder), max(render.level(), input));
+        Type type = AdaptivePressurePolicy.dominantType(count, inp, net, dec);
+        TrafficPressureReason reason = switch (type) {
+            case MIXED_PRESSURE -> TrafficPressureReason.MULTI_DIMENSION_STRESS;
+            case INPUT_PRESSURE -> TrafficPressureReason.INPUT_QUEUE_BACKLOG;
+            case NETWORK_PRESSURE -> network.reason();
+            case DECODER_PRESSURE -> TrafficPressureReason.DECODE_LATENCY_HIGH;
+            default -> render.reason();
+        };
+        return new TrafficPressure(type, level, reason, net, dec, ren, inp, 0, 0, false, false, now);
+    }
+
+    private static TrafficPressure quiet(SessionMetrics.Sample sample, RectangleProgress.Snapshot rect, long now) {
+        boolean idle = sample.received() == 0 && sample.inputDepth() == 0 && (rect == null || !rect.active());
+        return signal(Type.NONE, Level.NORMAL, idle ? TrafficPressureReason.STATIC_OR_IDLE : TrafficPressureReason.NONE, now);
+    }
+
+    private static TrafficPressure signal(Type type, Level level, TrafficPressureReason reason, long now) {
+        return new TrafficPressure(type, level, reason, false, false, false, false, 0, 0, false, false, now);
+    }
+
+    private TrafficPressure track(TrafficPressure pressure, long now) {
+        if (pressure.type() == Type.UNKNOWN) {
+            last = pressure;
             return last;
         }
-
-        consecutiveStableWindows = 0;
-        stableSinceNs = 0L;
-        consecutiveStressedWindows++;
-        Level overallLevel = max(max(networkLevel, decoderLevel), max(renderLevel, inputLevel));
-        Type type;
-        TrafficPressureReason primaryReason;
-        if (stressedCount >= 2) {
-            type = Type.MIXED_PRESSURE;
-            primaryReason = TrafficPressureReason.MULTI_DIMENSION_STRESS;
-        } else if (inp) {
-            type = Type.INPUT_PRESSURE;
-            primaryReason = TrafficPressureReason.INPUT_QUEUE_BACKLOG;
-        } else if (net) {
-            type = Type.NETWORK_PRESSURE;
-            primaryReason = networkReason;
-        } else if (dec) {
-            type = Type.DECODER_PRESSURE;
-            primaryReason = TrafficPressureReason.DECODE_LATENCY_HIGH;
+        if (pressure.isStressed()) {
+            consecutiveStableWindows = 0;
+            stableSinceNs = 0L;
+            consecutiveStressedWindows++;
         } else {
-            type = Type.RENDER_PRESSURE;
-            primaryReason = renderReason;
+            consecutiveStressedWindows = 0;
+            if (stableSinceNs == 0L) stableSinceNs = now;
+            consecutiveStableWindows++;
         }
-        boolean degradeConfirmed = consecutiveStressedWindows >= config.degradeConfirmWindows()
-                || overallLevel == Level.CRITICAL;
-
-        last = new TrafficPressure(type, overallLevel, primaryReason, net, dec, ren, inp,
-                consecutiveStressedWindows, 0, degradeConfirmed, false, nowNs);
+        boolean degrade = consecutiveStressedWindows >= config.degradeConfirmWindows() || pressure.level() == Level.CRITICAL;
+        boolean upgrade = consecutiveStableWindows >= config.stableConfirmWindows()
+                && now - stableSinceNs >= config.upgradeStableWindowNs();
+        last = new TrafficPressure(pressure.type(), pressure.level(), pressure.primaryReason(),
+                pressure.networkStressed(), pressure.decoderStressed(), pressure.renderStressed(), pressure.inputStressed(),
+                consecutiveStressedWindows, consecutiveStableWindows, degrade, upgrade, now);
         return last;
     }
 

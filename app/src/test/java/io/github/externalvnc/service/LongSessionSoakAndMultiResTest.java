@@ -103,6 +103,13 @@ public class LongSessionSoakAndMultiResTest {
                     DisplayScopeStatus.initial(), null, null,
                     EncodingMode.COMPATIBLE, currentFps, false, now);
             int nextFps = eval.fpsDecision().fps();
+            var action = eval.additionalAction();
+            if (action.kind() == io.github.externalvnc.common.TrafficAction.Kind.ADJUST_FPS) {
+                nextFps = action.toFps();
+                traffic.budgetApplied(action.token(), nextFps, now);
+                traffic.recordActionOutcome(action.token(), io.github.externalvnc.common.TrafficAction.Result.EFFECTIVE,
+                        "modelled_response", now);
+            }
             if (heavy && traffic.softBudgetFpsCap() > 0 && nextFps > currentFps) {
                 overBudgetUpwardOscillations++;
             }

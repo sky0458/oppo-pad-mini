@@ -98,21 +98,18 @@ public class SoftBudgetRegressionTest {
         drainUi(ui);
         assertEquals(FrameSyncState.SYNCED, svc.frameSync());
 
-        // Under 5s (first 4s): traffic estimator is still COLLECTING -> no premature soft-budget downgrade
+        long expectedBytes = 0;
+        // Under 5s the estimate is still collecting.
         for (int s = 0; s < 4; s++) {
-            ev.metrics().read(500_000); // 30 MB/min
-            ev.metrics().received(5_000_000L, 5_000_000L, 10);
-            ev.metrics().applied(2_000_000L);
+            expectedBytes += budgetSample(ev, lastFps.get());
             clock.addAndGet(SEC);
             runScheduled(scheduled, ui);
         }
         assertEquals("Must not trigger soft budget before 5s valid window", 30, lastFps.get());
 
-        // Advance to 10s (valid 5s-20s sliding ring + 2 consecutive confirmed windows over 5 MB/min)
-        for (int s = 0; s < 6; s++) {
-            ev.metrics().read(500_000); // 30 MB/min >> 5 MB/min
-            ev.metrics().received(5_000_000L, 5_000_000L, 10);
-            ev.metrics().applied(2_000_000L);
+        // The budget controller also needs three comparable active request windows.
+        for (int s = 0; s < 10; s++) {
+            expectedBytes += budgetSample(ev, lastFps.get());
             clock.addAndGet(SEC);
             runScheduled(scheduled, ui);
         }
@@ -125,18 +122,28 @@ public class SoftBudgetRegressionTest {
         // Verify NO immediate snap-back oscillation over the next 20s while smooth & still above budget!
         int fpsAfterStep = lastFps.get();
         for (int s = 0; s < 20; s++) {
-            ev.metrics().read(500_000);
-            for (int f = 0; f < 10; f++) {
-                ev.metrics().received(3_000_000L, 3_000_000L, 10);
-                ev.metrics().applied(2_000_000L);
-            }
+            expectedBytes += budgetSample(ev, lastFps.get());
             clock.addAndGet(SEC);
             runScheduled(scheduled, ui);
             assertTrue("RT-02: FPS must never oscillate back upward while soft budget cap is active; got "
                     + lastFps.get() + " > " + fpsAfterStep, lastFps.get() <= fpsAfterStep);
         }
-        assertTrue("Cumulative session bytes must remain accurately recorded",
-                svc.transportStatus().traffic().sessionRxBytes() >= 15_000_000L);
+        assertEquals(expectedBytes, svc.transportStatus().traffic().sessionRxBytes());
+    }
+
+    private static long budgetSample(DesktopEvents events, int responses) {
+        var metrics = events.metrics();
+        metrics.inputStarted(2_000_000L);
+        metrics.inputStarted(2_000_000L);
+        for (int i = 0; i < responses; i++) {
+            metrics.requested(false);
+            metrics.read(17_000);
+            metrics.received(3_000_000L, 3_000_000L, 10);
+            metrics.applied(2_000_000L);
+            metrics.decodedRectangle(0, 256, 17_000, 512, 1_000_000L, 2_000_000L);
+            metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, 4_000_000L);
+        }
+        return responses * 17_000L;
     }
 
     @Test public void rt02_softBudgetFpsCapBlocksRecoveryProbeUntilSustainedUnderBudgetOrUserChange() {
@@ -155,6 +162,9 @@ public class SoftBudgetRegressionTest {
                 null, null, EncodingMode.COMPATIBLE, 30, false, 12 * SEC);
         assertEquals(TrafficAction.Kind.ADJUST_FPS, w2.additionalAction().kind());
         assertEquals(20, w2.additionalAction().toFps());
+        assertEquals(0, ctrl.softBudgetFpsCap());
+        ctrl.budgetApplied(w2.additionalAction().token(), 20, 12 * SEC);
+        ctrl.recordActionOutcome(w2.additionalAction().token(), TrafficAction.Result.EFFECTIVE, "observed", 14 * SEC);
         assertEquals(20, ctrl.softBudgetFpsCap());
 
         // Now feed 15 completely smooth windows at 9.2 MB/min (under 10 MB/min, but ABOVE 85% hysteresis = 8.5)

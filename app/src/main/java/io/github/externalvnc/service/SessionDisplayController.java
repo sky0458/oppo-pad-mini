@@ -10,6 +10,7 @@ import io.github.externalvnc.common.RemoteDisplayAdvice;
 import io.github.externalvnc.domain.RemoteDisplayNavigation;
 import io.github.externalvnc.domain.RemoteSession;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.function.LongSupplier;
 
 /** Serializes remote selection on the owning session's UI dispatcher. */
@@ -37,15 +38,20 @@ final class SessionDisplayController {
     private final Host host;
     private final DisplaySwitchDeadline deadline;
     private final LongSupplier clock;
+    private final Executor ui;
     private DisplaySwitchCommand command;
     private long nextCommand, lastApplied;
-    private boolean initialPending, initialize, waitingForBaseline;
+    private boolean initialPending, initialize;
+    private final SessionTelemetry.Logger log;
 
-    SessionDisplayController(RemoteSession session, Host host, SessionService.DelayScheduler delays, LongSupplier clock) {
+    SessionDisplayController(RemoteSession session, Host host, SessionService.DelayScheduler delays,
+                             LongSupplier clock, Executor ui, SessionTelemetry.Logger log) {
         this.session = session;
         this.host = host;
         deadline = new DisplaySwitchDeadline(delays, clock);
         this.clock = clock;
+        this.ui = ui;
+        this.log = log;
     }
 
     void initialize(boolean enabled) {
@@ -128,6 +134,7 @@ final class SessionDisplayController {
         initialPending = false;
         host.selectionStarted(target.displayId(), automatic);
         deadline.watch(next, this::failSwitch);
+        next.whenSent(() -> ui.execute(() -> onSent(next)));
         publish();
         return true;
     }
@@ -142,29 +149,45 @@ final class SessionDisplayController {
     }
 
     void observe(long generation, Long active) {
-        if (navigation.observe(new Target(active), generation) && mayHaveSent() && !waitingForBaseline) {
-            waitingForBaseline = true;
-            deadline.arm(BASELINE_TIMEOUT_MS, () -> failSwitch(true));
-        }
+        if (navigation.observe(new Target(active), generation)) waitForBaseline();
+    }
+
+    private void onSent(DisplaySwitchCommand sent) {
+        if (sent != command) return;
+        completeSelection(lastApplied);
+        waitForBaseline();
+    }
+
+    private void waitForBaseline() {
+        deadline.waitForBaseline(command, navigation.awaitingBaseline(), BASELINE_TIMEOUT_MS, () -> failSwitch(true));
     }
 
     void baselineApplied(long generation) {
-        lastApplied = generation;
-        if (navigation.confirmedBy(generation) && mayHaveSent()) {
-            Target queued = navigation.complete(generation);
-            retireCommand();
-            apply();
-            if (queued != null && !queued.equals(snapshot().selected())) request(queued, false);
-        } else if (navigation.reconcile(generation, !initialPending)) {
+        lastApplied = Math.max(lastApplied, generation);
+        if (!completeSelection(generation)) followAppliedLayout(generation);
+        Crop crop = navigation.crop();
+        if (!pending() && crop != null && !crop.fits(session.frameWidth(), session.frameHeight()))
+            select(Target.ALL, null, false);
+    }
+
+    private boolean completeSelection(long generation) {
+        if (!DisplaySwitchDeadline.safelySent(command) || !navigation.confirmedBy(generation)) return false;
+        Target queued = navigation.complete(generation);
+        SessionTelemetry.logDisplayCompletion(log, command, generation);
+        retireCommand();
+        apply();
+        if (queued != null) request(queued, false);
+        return true;
+    }
+
+    private void followAppliedLayout(long generation) {
+        if (navigation.reconcile(generation, !initialPending)) {
             deadline.stop();
             advice.cancel();
             apply();
         } else {
             selectInitial();
         }
-        Crop crop = navigation.crop();
-        if (!pending() && crop != null && !crop.fits(session.frameWidth(), session.frameHeight()))
-            select(Target.ALL, null, false);
     }
 
     private void selectInitial() {
@@ -196,22 +219,20 @@ final class SessionDisplayController {
     private void publish() { host.publish(snapshot()); }
 
     void outputChanged() {
+        lastApplied = 0;
         if (command != null && command.cancelQueued()) failSwitch(false);
     }
 
     private void abandonTarget() {
         command.cancelQueued();
-        failSwitch(mayHaveSent());
-    }
-
-    private boolean mayHaveSent() {
-        return command != null && command.mayHaveReachedServer();
+        failSwitch(command.mayHaveReachedServer());
     }
 
     private void failSwitch(boolean mayHaveChanged) {
+        boolean safelySent = DisplaySwitchDeadline.safelySent(command);
         retireCommand();
         if (mayHaveChanged) {
-            navigation.fail();
+            navigation.fail(safelySent);
             if (host.synchronizedOutput() && navigation.reconcile(lastApplied, false)) apply();
             else deadline.arm(BASELINE_TIMEOUT_MS, host::recoverUnconfirmed);
         } else {
@@ -222,9 +243,8 @@ final class SessionDisplayController {
     }
 
     private void retireCommand() {
-        deadline.stop();
+        deadline.reset();
         command = null;
-        waitingForBaseline = false;
     }
 
 }

@@ -96,6 +96,23 @@ public class AdaptivePressurePolicyTest {
         assertEquals(Level.SEVERE, mixed.level());
     }
 
+    @Test public void requestAndPresentationBudgetsUseTheirOwnCadenceAndShareTheSamePressure() {
+        showOutput(false);
+        recordFrames(4, 38, 35);
+        for (int i = 0; i < 3; i++) metrics.timings().recordStage(SessionMetrics.Stage.LOCK_WAIT, 18 * MS);
+        advance();
+        var window = metrics.controlWindowAfter(0);
+        var evaluator = new TrafficPressureEvaluator();
+        var requestFast = evaluator.assess(window, null, null, pipeline.snapshot(), 60, 10, now.get());
+        assertFalse(requestFast.local());
+        var outputFast = evaluator.assess(window, null, null, pipeline.snapshot(), 10, 60, now.get());
+        assertEquals(Bottleneck.FRAMEBUFFER_LOCK, outputFast.primary());
+        assertTrue(outputFast.traffic().renderStressed());
+        assertFalse(outputFast.traffic().decoderStressed());
+        assertFalse(outputFast.request());
+        assertTrue(outputFast.local());
+    }
+
     private void showOutput(boolean switching) {
         pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, switching, now.get());
     }

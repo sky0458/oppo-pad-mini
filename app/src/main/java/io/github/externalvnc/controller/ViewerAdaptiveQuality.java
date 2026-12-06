@@ -42,10 +42,20 @@ final class ViewerAdaptiveQuality {
                     context.getText(ViewerPerformanceDiagnostics.label(status.secondary()))));
         }
         appendDecision(text, status.latest());
-        if (traffic != null && traffic.state() == TrafficControlStatus.State.PAUSED_BY_RECOVERY
-                && (status.latest() == null || status.latest().result() != AdaptiveRateDecision.Result.VERIFYING))
-            text.append('\n').append(context.getText(R.string.traffic_sidebar_paused_recovery));
+        if (traffic != null) appendState(text, traffic.state());
         renderAdvice(sessions.remoteDisplayAdvice());
+    }
+
+    private void appendState(StringBuilder text, TrafficControlStatus.State state) {
+        int label = switch (state) {
+            case PAUSED_BY_RECOVERY -> R.string.traffic_sidebar_paused_recovery;
+            case PAUSED_BY_OUTPUT -> R.string.traffic_sidebar_paused_output;
+            case PAUSED_BY_REMOTE_CONTROL -> R.string.traffic_sidebar_paused_remote;
+            case CONTROL_LIMIT_REACHED -> R.string.traffic_sidebar_control_limit;
+            case COOLDOWN -> R.string.traffic_sidebar_cooldown;
+            default -> 0;
+        };
+        if (label != 0) text.append('\n').append(context.getText(label));
     }
 
     private void appendDecision(StringBuilder text, AdaptiveRateDecision decision) {

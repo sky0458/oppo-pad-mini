@@ -32,6 +32,13 @@ final class SessionTelemetry {
 
     private SessionTelemetry() { }
 
+    static void logDisplayCompletion(Logger log, io.github.externalvnc.common.DisplaySwitchCommand action, long generation) {
+        var wire = action.wire();
+        log.log(LogLevel.DEBUG, "DISPLAY_SCOPE", "action=DISPLAY_SWITCH_COMPLETE token="
+                + action.identity().operationToken() + " claimedNs=" + wire.claimedAtNs() + " sentNs=" + wire.sinceNs()
+                + " layoutGeneration=" + generation + " appliedGeneration=" + generation);
+    }
+
     static SessionService.AdaptiveStatus adaptiveStatus(Assessment pressure, AdaptiveRateDecision decision) {
         return new SessionService.AdaptiveStatus(pressure.primary(), pressure.secondary(), pressure.level(), decision);
     }

@@ -27,6 +27,7 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
 
     private final Desktop server = new Desktop();
     private final List<Runnable> timers = new ArrayList<>();
+    private final List<Runnable> sentEvents = new ArrayList<>();
     private final List<Long> durations = new ArrayList<>();
     private final SessionDisplayController controller;
     private boolean connected = true, synced = true, push, automatic;
@@ -45,7 +46,7 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
             timers.add(work);
             durations.add(delay);
             return () -> { };
-        }, () -> nowNs);
+        }, () -> nowNs, sentEvents::add, (level, category, message) -> { });
         controller.newSession();
         controller.newTransport();
     }
@@ -216,7 +217,57 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
         assertFalse(controller.pending());
     }
 
-    @Test public void uncertainSendRetainsInputFenceUntilActualPixelsArrive() {
+    @Test public void pixelsArrivingBeforeFlushDoNotReleaseTheNextSwitch() {
+        server.apple = true;
+        server.delayWrite = true;
+        controller.layouts(List.of(ONE, TWO, THREE), true);
+        assertTrue(controller.request(SECOND, false));
+        DisplaySwitchCommand command = server.command;
+        assertTrue(server.claim(command));
+        assertTrue(controller.step(1));
+        controller.observe(++generation, 2L);
+        controller.baselineApplied(generation);
+        assertTrue(controller.pending());
+        assertEquals(SECOND, displayed.pending());
+        assertSame(command, server.command);
+        assertTrue(sentEvents.isEmpty());
+
+        assertTrue(command.flushed(nowNs));
+        assertTrue(controller.pending());
+        sentEvents.remove(0).run();
+        assertEquals(SECOND, displayed.selected());
+        assertEquals(THIRD, displayed.pending());
+        assertNotSame(command, server.command);
+    }
+
+    @Test public void lateWireNotificationCannotAdvanceARetiredTransport() {
+        server.apple = true;
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(controller.request(SECOND, false));
+        assertEquals(1, sentEvents.size());
+        controller.newTransport();
+        sentEvents.remove(0).run();
+        assertFalse(controller.pending());
+    }
+
+    @Test public void flushCannotReusePixelsAppliedToTheRetiredOutput() {
+        server.apple = true;
+        server.delayWrite = true;
+        controller.layouts(List.of(ONE, TWO), true);
+        assertTrue(controller.request(SECOND, false));
+        assertTrue(server.claim(server.command));
+        controller.observe(++generation, 2L);
+        controller.baselineApplied(generation);
+        controller.outputChanged();
+        assertTrue(server.command.flushed(nowNs));
+        sentEvents.remove(0).run();
+        assertTrue(controller.pending());
+        controller.baselineApplied(generation);
+        assertEquals(SECOND, displayed.selected());
+        assertFalse(controller.pending());
+    }
+
+    @Test public void uncertainSendRetainsInputFenceUntilTransportRetires() {
         server.apple = true;
         server.delayWrite = true;
         controller.layouts(List.of(ONE, TWO), true);
@@ -233,7 +284,9 @@ public class SessionDisplayControllerTest implements SessionDisplayController.Ho
 
         controller.observe(++generation, 1L);
         controller.baselineApplied(generation);
-        assertEquals(FIRST, displayed.selected());
+        assertTrue(controller.pending());
+        assertFalse(controller.step(1));
+        controller.newTransport();
         assertFalse(controller.pending());
     }
 

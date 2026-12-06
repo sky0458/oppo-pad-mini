@@ -244,6 +244,9 @@ public class AdaptiveTrafficControllerTest {
         evaluate(controller, trafficEstimate(10), null, null, 30, 10);
         var down = evaluate(controller, trafficEstimate(10), null, null, 30, 12);
         assertEquals(Kind.ADJUST_FPS, down.additionalAction().kind());
+        assertEquals(0, controller.softBudgetFpsCap());
+        controller.budgetApplied(down.additionalAction().token(), 20, 12 * SEC);
+        controller.recordActionOutcome(down.additionalAction().token(), Result.EFFECTIVE, "observed", 14 * SEC);
         assertEquals(20, controller.softBudgetFpsCap());
         for (int second : new int[]{15, 20, 25, 30, 35}) {
             evaluate(controller, trafficEstimate(1), null, null, 20, second);
@@ -252,13 +255,48 @@ public class AdaptiveTrafficControllerTest {
         evaluate(controller, trafficEstimate(1), null, null, 20, 55);
         assertEquals(0, controller.softBudgetFpsCap());
         evaluate(controller, trafficEstimate(10), null, null, 30, 70);
-        evaluate(controller, trafficEstimate(10), null, null, 30, 72);
+        var later = evaluate(controller, trafficEstimate(10), null, null, 30, 72);
+        controller.budgetApplied(later.additionalAction().token(), 20, 72 * SEC);
         assertTrue(controller.softBudgetFpsCap() > 0);
         controller.updatePreferences(prefs.withSoftBudgetMbPerMin(12));
         assertEquals(0, controller.softBudgetFpsCap());
         assertEquals(12, controller.preferences().softBudgetMbPerMin(), 0);
         controller.updatePreferences(null);
         assertFalse(controller.preferences().hasSoftBudget());
+    }
+
+    @Test public void rejectedAndRetiredBudgetProposalsLeaveTheAppliedCeilingAlone() {
+        var prefs = TrafficControlPreferences.defaults().withSoftBudgetMbPerMin(5);
+        var ctrl = new AdaptiveTrafficController(QualitySettings.DEFAULT, 30, prefs);
+        ctrl.useMeasuredFpsControl();
+        evaluate(ctrl, trafficEstimate(24), null, null, 30, 10);
+        var first = evaluate(ctrl, trafficEstimate(24), null, null, 30, 12).additionalAction();
+        var prior = ctrl.status(false);
+        assertEquals(Kind.ADJUST_FPS, first.kind());
+        ctrl.budgetApplied(first.token(), 0, 12 * SEC);
+        assertEquals(0, ctrl.softBudgetFpsCap());
+        assertEquals(prior, ctrl.status(false));
+
+        var noChange = evaluate(ctrl, trafficEstimate(24), null, null, 30, 13).additionalAction();
+        ctrl.budgetApplied(noChange.token(), 30, 13 * SEC);
+        assertEquals(0, ctrl.softBudgetFpsCap());
+
+        var applied = evaluate(ctrl, trafficEstimate(24), null, null, 30, 14).additionalAction();
+        ctrl.budgetApplied(first.token(), 20, 14 * SEC);
+        assertEquals(0, ctrl.softBudgetFpsCap());
+        ctrl.budgetApplied(applied.token(), 20, 14 * SEC);
+        assertEquals(TrafficControlStatus.State.VERIFYING_RATE, ctrl.status(false).state());
+        assertEquals(20, ctrl.softBudgetFpsCap());
+        ctrl.budgetOutcome(applied.token(), Result.UNCONFIRMED, "rolled_back", 30, 34 * SEC);
+        assertEquals(0, ctrl.softBudgetFpsCap());
+        assertEquals(Result.UNCONFIRMED, ctrl.status(false).lastAction().result());
+
+        evaluate(ctrl, trafficEstimate(24), null, null, 30, 36);
+        var retired = evaluate(ctrl, trafficEstimate(24), null, null, 30, 38).additionalAction();
+        assertEquals(Kind.ADJUST_FPS, retired.kind());
+        ctrl.updatePreferences(prefs.withSoftBudgetMbPerMin(0));
+        ctrl.budgetApplied(retired.token(), 20, 38 * SEC);
+        assertEquals(0, ctrl.softBudgetFpsCap());
     }
 
     @Test public void transportPushOrDisplayVerificationHoldsFpsEvenWithoutOwnedPolicyAction() {

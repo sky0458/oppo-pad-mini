@@ -17,7 +17,7 @@ public final class RemoteDisplayNavigation {
     private List<Long> order = List.of();
     private Target preferred, selected = Target.ALL, pending, queued, observed;
     private Crop crop;
-    private boolean serverSelection, unconfirmed;
+    private boolean serverSelection, unconfirmed, requireNewTransport;
     private long submittedGeneration, evidenceGeneration, observedGeneration, uncertainGeneration;
 
     public DisplaySelection snapshot() {
@@ -43,6 +43,7 @@ public final class RemoteDisplayNavigation {
         crop = null;
         serverSelection = false;
         unconfirmed = false;
+        requireNewTransport = false;
         clearPending();
     }
 
@@ -118,12 +119,14 @@ public final class RemoteDisplayNavigation {
     }
 
     public boolean confirmedBy(long generation) {
-        return pending != null && generation == evidenceGeneration && generation > submittedGeneration;
+        return awaitingBaseline() && generation == evidenceGeneration;
     }
+
+    public boolean awaitingBaseline() { return pending != null && evidenceGeneration > submittedGeneration; }
 
     public Target complete(long generation) {
         if (!confirmedBy(generation)) return null;
-        Target next = queued;
+        Target next = pending.equals(queued) ? null : queued;
         select(pending, null, true);
         clearPending();
         return next;
@@ -137,15 +140,20 @@ public final class RemoteDisplayNavigation {
     }
 
     public void fail() {
+        fail(true);
+    }
+
+    public void fail(boolean safelySent) {
         uncertainGeneration = submittedGeneration;
         cancel();
         unconfirmed = true;
+        requireNewTransport = !safelySent;
     }
 
     public void cancel() { clearPending(); }
 
     public boolean reconcile(long generation, boolean followServer) {
-        if (observed == null || generation != observedGeneration || !valid(observed)) return false;
+        if (requireNewTransport || observed == null || generation != observedGeneration || !valid(observed)) return false;
         if (unconfirmed ? generation <= uncertainGeneration
                 : !followServer || !serverSelection || pending != null || crop != null || selected.equals(observed)) {
             return false;

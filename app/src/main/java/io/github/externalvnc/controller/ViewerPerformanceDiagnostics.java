@@ -41,6 +41,7 @@ final class ViewerPerformanceDiagnostics {
             case IDLE -> R.string.quality_idle;
             case NETWORK_WAIT -> R.string.frame_performance_network;
             case DECODER_PRESSURE -> R.string.frame_performance_decode;
+            case FRAMEBUFFER_LOCK -> R.string.frame_performance_lock;
             case COPY_PRESSURE -> R.string.frame_performance_copying;
             case UI_APPLY_PRESSURE -> R.string.frame_performance_applying;
             case DRAW_PRESSURE -> R.string.frame_performance_drawing;

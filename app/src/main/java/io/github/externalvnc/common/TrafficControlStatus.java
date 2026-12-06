@@ -24,9 +24,13 @@ public record TrafficControlStatus(
         PRESSURE_DETECTED,
         ADJUSTING,
         VERIFYING,
+        VERIFYING_RATE,
         ROLLING_BACK,
         PAUSED_BY_RECOVERY,
-        COOLDOWN
+        PAUSED_BY_OUTPUT,
+        PAUSED_BY_REMOTE_CONTROL,
+        COOLDOWN,
+        CONTROL_LIMIT_REACHED
     }
 
     public TrafficControlStatus {
@@ -56,11 +60,22 @@ public record TrafficControlStatus(
     }
 
     public TrafficControlStatus withPausedByRecovery(boolean paused) {
-        if (!paused) return this;
+        return withState(paused ? State.PAUSED_BY_RECOVERY : null);
+    }
+
+    public TrafficControlStatus withState(State next) {
+        if (next == null || next == state) return this;
         return new TrafficControlStatus(
-                State.PAUSED_BY_RECOVERY, pressure, applePush, displayScope, lastAction,
+                next, pressure, applePush, displayScope, lastAction,
                 softBudgetMbPerMin, softBudgetExceededUnreachable, autoEncodingEnabled,
                 weakNetSingleDisplayEnabled, experimentalApplePushEnabled,
                 experimentalEncodingSwitchEnabled, serverLimitsFurtherOptimization);
+    }
+
+    public TrafficControlStatus withApplePush(TrafficControlMode.ApplePushStatus next) {
+        if (applePush.equals(next)) return this;
+        return new TrafficControlStatus(state, pressure, next, displayScope, lastAction, softBudgetMbPerMin,
+                softBudgetExceededUnreachable, autoEncodingEnabled, weakNetSingleDisplayEnabled,
+                experimentalApplePushEnabled, experimentalEncodingSwitchEnabled, serverLimitsFurtherOptimization);
     }
 }

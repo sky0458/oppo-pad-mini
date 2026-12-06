@@ -222,7 +222,7 @@ public final class SessionService {
         this.logFailure = logFailure;
         this.clock = clock;
         this.delays = delays;
-        displays = new SessionDisplayController(session, new DisplayActions(), delays, clock);
+        displays = new SessionDisplayController(session, new DisplayActions(), delays, clock, ui, this::diagnostic);
         pointerInput = new SessionPointerInput(session, displayScope, this::acceptsInput, () -> current.cursor.position());
         statusPulse = new SessionPulse(1000, delays, this::active, this::tick);
         recoveryPulse = new SessionPulse(TimeUnit.NANOSECONDS.toMillis(healthMonitor.config().checkIntervalNs()),
@@ -659,11 +659,10 @@ public final class SessionService {
 
     public TrafficControlStatus trafficControlStatus() {
         Events activeEvents = current;
-        boolean paused = TrafficActionCoordinator.shouldPauseAutoTraffic(
+        return trafficOrchestrator.status(TrafficActionCoordinator.pauseReason(
                 state == State.CONNECTED && activeEvents != null,
                 activeEvents != null && activeEvents.manualReconnect,
-                outputState.switching() || displays.pending(), frameSync.sync(), recoveryStatus);
-        return trafficOrchestrator.status(paused);
+                outputState.visible(), outputState.switching(), displays.pending(), frameSync.sync(), recoveryStatus));
     }
 
     public record AdaptiveStatus(FramePerformance.Bottleneck primary, FramePerformance.Bottleneck secondary,

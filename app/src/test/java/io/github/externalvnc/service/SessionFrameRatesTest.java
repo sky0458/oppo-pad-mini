@@ -10,9 +10,13 @@ import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficAction;
+import io.github.externalvnc.common.TrafficControlPreferences;
+import io.github.externalvnc.common.TrafficControlStatus;
+import io.github.externalvnc.common.TrafficPressure;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
+import io.github.externalvnc.domain.AdaptivePressurePolicy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -30,12 +34,12 @@ public class SessionFrameRatesTest {
         assertEquals(20, h.requestFps);
         assertEquals(List.of(Reason.RECEIVE_DECODE_PRESSURE), h.adjustments);
 
-        for (int i = 0; i < 4; i++) h.window(true, 2, 0, 37, h.now.get() - SECOND);
+        for (int i = 0; i < 6; i++) h.window(true, 2, 0, 37, 0);
         assertEquals(30, h.presentationFps);
         assertEquals(20, h.requestFps);
         assertTrue(h.effects.contains(Effect.IMPROVED));
 
-        for (int i = 0; i < 4; i++) h.window(true, 2, 0, 37, h.now.get() - SECOND);
+        for (int i = 0; i < 4; i++) h.window(true, 2, 0, 37, 0);
         assertEquals(20, h.presentationFps);
         assertEquals(List.of(Reason.RECEIVE_DECODE_PRESSURE, Reason.LOCAL_RENDER_PRESSURE), h.adjustments);
     }
@@ -61,7 +65,7 @@ public class SessionFrameRatesTest {
         for (int i = 0; i < 3; i++) h.window(true, 175, 125, 2, h.now.get());
         assertEquals(List.of(Reason.LOCAL_RENDER_PRESSURE), h.adjustments);
         assertEquals(20, h.presentationFps);
-        for (int i = 0; i < 4; i++) h.window(true, 175, 125, 2, 0);
+        for (int i = 0; i < 7; i++) h.window(true, 175, 125, 2, 0);
         assertTrue(h.effects.contains(Effect.IMPROVED));
         assertEquals(0, h.requestFps);
     }
@@ -128,13 +132,76 @@ public class SessionFrameRatesTest {
         h.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, h.now.get());
         assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
         assertTrue(h.adjustments.isEmpty());
+        for (int i = 0; i < 2; i++) {
+            h.window(false, 2, 0, 3, 0);
+            window = h.metrics.controlWindowAfter(window.number());
+            assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
+        }
         h.window(false, 2, 0, 3, 0);
-
         window = h.metrics.controlWindowAfter(window.number());
         assertTrue(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
         assertFalse(h.rates.applyBudget(1, window, h.pipeline.snapshot(), h.now.get(), action, standard, h::adjust));
         assertEquals(20, h.requestFps);
         assertEquals(1, h.rates.decision().budgetToken());
+        assertEquals(TrafficControlStatus.State.VERIFYING_RATE, TrafficActionCoordinator.displayedStatus(
+                TrafficControlStatus.initial(), null, h.rates).state());
+        var oldBudget = TrafficControlPreferences.defaults().withSoftBudgetMbPerMin(20);
+        h.rates.preferenceChanged(null, oldBudget);
+        h.rates.preferenceChanged(oldBudget, oldBudget);
+        assertTrue(h.rates.verifying());
+        h.rates.preferenceChanged(oldBudget, oldBudget.withSoftBudgetMbPerMin(0));
+        assertEquals(Result.CANCELLED, h.rates.decision().result());
+    }
+
+    @Test public void severeUiBacklogPreemptsRequestVerificationWithAnAdaptiveOutput() {
+        var h = new Harness(30);
+        for (int i = 0; i < 4; i++) h.liveWindow(125, 0, 3, 0);
+        assertTrue(h.rates.verifying());
+        h.rates.preferenceChanged(TrafficControlPreferences.defaults(), TrafficControlPreferences.defaults()
+                .withSoftBudgetMbPerMin(20));
+        assertTrue(h.rates.verifying());
+        h.liveWindow(2, 0, 35, h.now.get());
+        assertEquals(Result.CANCELLED, h.rates.decision().result());
+        h.liveWindow(2, 0, 35, h.now.get());
+        assertEquals(20, h.presentationFps);
+        assertEquals(List.of(Reason.RECEIVE_DECODE_PRESSURE, Reason.LOCAL_RENDER_PRESSURE), h.adjustments);
+    }
+
+    @Test public void fixedPresentationAndRejectedRateCommandsCannotCreateAVerifier() {
+        var h = new Harness(30, QualitySettings.DEFAULT.withPresentationRate(30, 0));
+        h.acceptRate = false;
+        for (int i = 0; i < 4; i++) h.liveWindow(125, 0, 3, 0);
+        assertFalse(h.rates.verifying());
+        assertTrue(h.adjustments.isEmpty());
+        h.acceptRate = true;
+        for (int i = 0; i < 3; i++) h.liveWindow(125, 0, 3, 0);
+        assertTrue(h.rates.verifying());
+        h.liveWindow(2, 0, 35, h.now.get());
+        assertEquals(Result.VERIFYING, h.rates.decision().result());
+        assertEquals(30, h.presentationFps);
+
+        var local = new Harness(0);
+        local.acceptRate = false;
+        for (int i = 0; i < 4; i++) local.liveWindow(2, 0, 38, 0);
+        assertFalse(local.rates.verifying());
+        assertTrue(local.adjustments.isEmpty());
+        assertEquals(20, new SessionFrameRates.Limits(30, 30, 0, 20).presentationBudget());
+    }
+
+    @Test public void actualRollbackIsReportedWithItsRestoredRateAndHasAnObservableControlLimit() {
+        var h = new Harness(0);
+        assertFalse(new SessionFrameRates().controlLimited());
+        assertFalse(h.rates.controlLimited());
+        for (int i = 0; i < 4; i++) h.liveWindow(2, 0, 38, 0);
+        assertEquals(20, h.presentationFps);
+        h.freshnessMs = 130;
+        for (int i = 0; i < 6; i++) h.liveWindow(2, 0, 4, 0);
+        assertEquals(30, h.presentationFps);
+        assertEquals(30, h.rates.decision().effectiveFps());
+        assertEquals(Result.REGRESSED, h.rates.decision().result());
+        assertTrue(h.rates.controlLimited());
+        assertEquals(TrafficControlStatus.State.CONTROL_LIMIT_REACHED, TrafficActionCoordinator.displayedStatus(
+                TrafficControlStatus.initial(), null, h.rates).state());
     }
 
     private static final class Harness {
@@ -146,16 +213,39 @@ public class SessionFrameRatesTest {
         final List<Effect> effects = new ArrayList<>();
         int presentationFps = 30;
         int requestFps;
+        long drawn;
+        long freshnessMs = 5;
+        boolean acceptRate = true;
 
         Harness(int requestFps) {
+            this(requestFps, QualitySettings.DEFAULT);
+        }
+
+        Harness(int requestFps, QualitySettings settings) {
             this.requestFps = requestFps;
             pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false, now.get());
-            rates.reset(QualitySettings.DEFAULT, 0);
+            rates.reset(settings, 0);
         }
 
         void window(boolean enabled, long decode, long payload, long apply, long due) {
+            collect(decode, payload, apply, due);
+            evaluate(enabled);
+        }
+
+        void liveWindow(long decode, long payload, long apply, long due) {
+            collect(decode, payload, apply, due);
+            var window = metrics.controlWindowAfter(0);
+            var progress = pipeline.snapshot();
+            var pressure = AdaptivePressurePolicy.assess(window.rates(), window.stages(), progress, TrafficPressure.initial());
+            rates.afterTraffic(0, window, progress, pressure, now.get(), false, true,
+                    new SessionFrameRates.Limits(presentationFps, requestFps, 30), this::adjust);
+        }
+
+        private void collect(long decode, long payload, long apply, long due) {
             if (decode >= 0) {
-                for (int i = 0; i < 80; i++) {
+                int updates = requestFps > 0 ? requestFps * 2 : 80;
+                for (int i = 0; i < 3; i++) metrics.inputStarted(2 * MS);
+                for (int i = 0; i < updates; i++) {
                     metrics.received(2 * MS, 2 * MS, 20);
                     if (requestFps > 0) {
                         metrics.requested(false);
@@ -164,13 +254,14 @@ public class SessionFrameRatesTest {
                     metrics.decodedRectangle(0, 100, 200, 200, payload * MS, decode * MS);
                     if (apply >= 0 && i < presentationFps * 2) {
                         metrics.applied(apply * MS);
+                        metrics.drawn(1, ++drawn);
                         metrics.timings().recordStage(SessionMetrics.Stage.DRAW, 2 * MS);
+                        metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, freshnessMs * MS);
                     }
                 }
             }
             pipeline.recordPresentationDue(due);
             now.addAndGet(2 * SECOND);
-            evaluate(enabled);
         }
 
         void evaluate(boolean enabled) {
@@ -180,7 +271,7 @@ public class SessionFrameRatesTest {
 
         boolean adjust(boolean local, Adjustment change) {
             effects.add(change.effect());
-            if (change.fps() == (local ? presentationFps : requestFps)) return false;
+            if (!acceptRate || change.fps() == (local ? presentationFps : requestFps)) return false;
             if (local) presentationFps = change.fps();
             else requestFps = change.fps();
             adjustments.add(change.reason());

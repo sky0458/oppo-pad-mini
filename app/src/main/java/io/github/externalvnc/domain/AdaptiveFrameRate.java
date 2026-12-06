@@ -1,17 +1,19 @@
 package io.github.externalvnc.domain;
 
 import io.github.externalvnc.common.FrameRate;
+import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
-/** Adjusts one control at a time and compares completed windows with similar work per update. */
+/** One local or request-rate controller on the serialized session dispatcher. */
 public final class AdaptiveFrameRate {
     private static final long COOL_DOWN_NS = TimeUnit.SECONDS.toNanos(8);
     private static final long STABLE_NS = TimeUnit.SECONDS.toNanos(30);
     private static final long RETRY_NS = TimeUnit.SECONDS.toNanos(60);
-    private static final long VERIFY_NS = TimeUnit.SECONDS.toNanos(12);
+    private static final long SETTLE_NS = TimeUnit.SECONDS.toNanos(4);
+    private static final long VERIFY_NS = TimeUnit.SECONDS.toNanos(20);
     private static final int[] RATES = FrameRate.values();
 
     public enum Effect { NONE, IMPROVED, UNCHANGED, REGRESSED, INSUFFICIENT_EVIDENCE, PROBE_ACCEPTED, PROBE_REVERTED }
@@ -21,71 +23,86 @@ public final class AdaptiveFrameRate {
             this(copiedBytes, receivedBytes, requestFps, -1);
         }
     }
-    public record Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms,
-                         long queueP95Ms, long inputP95Ms, boolean pressured, Load load) {
+
+    public record Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms, long queueP95Ms,
+                         long inputP95Ms, boolean pressured, Load load, long freshnessMs, long lockMs,
+                         long startedAtNs) {
+        public Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms,
+                      long queueP95Ms, long inputP95Ms, boolean pressured, Load load) {
+            this(receiveFps, workFps, workPerUpdate, timeP95Ms, queueP95Ms, inputP95Ms, pressured, load, queueP95Ms, -1, -1);
+        }
+
         public Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms,
                       long queueP95Ms, long inputP95Ms, boolean pressured) {
             this(receiveFps, workFps, workPerUpdate, timeP95Ms, queueP95Ms, inputP95Ms, pressured, Load.UNKNOWN);
         }
 
-        boolean severe() {
-            return pressured && (timeP95Ms >= 150 || queueP95Ms >= 180 || inputP95Ms >= 80);
+        public boolean severe() {
+            return pressured && (inputP95Ms >= 80 || queueP95Ms >= 180 || timeP95Ms >= 150 || freshnessMs >= 240);
         }
 
-        boolean comparable(Window other) {
-            if (workPerUpdate <= 0 || other.workPerUpdate <= 0) return false;
-            double ratio = workPerUpdate / (double) other.workPerUpdate;
+        boolean active() { return receiveFps > 0 && workPerUpdate > 0; }
+
+        boolean comparable(Window previous) {
+            return active() && previous.active() && similar(workPerUpdate, previous.workPerUpdate);
+        }
+
+        boolean comparableSource(Window previous, boolean local) {
+            if (!comparable(previous)) return false;
+            if (local || load.requestFps() < 0 || previous.load.requestFps() < 0)
+                return similar(receiveFps, previous.receiveFps);
+            return requestedAndAnswered() && previous.requestedAndAnswered() && similarPayload(previous);
+        }
+
+        boolean hasSafeguards() { return inputP95Ms >= 0 && freshnessMs >= 0; }
+
+        boolean regressed(Window previous) {
+            return inputP95Ms > Math.max(10, previous.inputP95Ms) + 10
+                    || freshnessMs > Math.max(25, previous.freshnessMs * 1.25) + 10;
+        }
+
+        private boolean requestedAndAnswered() {
+            return load.requestFps() > 0 && receiveFps >= .75f * load.requestFps();
+        }
+
+        private boolean similarPayload(Window previous) {
+            return load.receivedBytes() > 0 && previous.load.receivedBytes() > 0
+                    && similar(load.receivedBytes() / (double) receiveFps, previous.load.receivedBytes() / (double) previous.receiveFps);
+        }
+
+        private static boolean similar(double now, double before) {
+            double ratio = now / before;
             return ratio >= .8 && ratio <= 1.25;
         }
 
-        boolean lowerCost(Window before) {
-            return !inputRegressed(before) && (less(timeP95Ms, before.timeP95Ms) || less(queueP95Ms, before.queueP95Ms)
-                    || less(load.copiedBytes(), before.load.copiedBytes())
-                    || less(load.applyWorkNs(), before.load.applyWorkNs()));
+        boolean lowerCost(Window previous) {
+            return !regressed(previous) && (less(timeP95Ms, previous.timeP95Ms)
+                    || less(queueP95Ms, previous.queueP95Ms) || less(lockMs, previous.lockMs)
+                    || less(load.copiedBytes(), previous.load.copiedBytes())
+                    || less(load.applyWorkNs(), previous.load.applyWorkNs()));
         }
 
-        private boolean inputRegressed(Window before) {
-            return inputP95Ms > Math.max(10, before.inputP95Ms) + 10;
-        }
-
-        private boolean comparableSource(Window before, boolean local) {
-            if (!comparable(before) || receiveFps <= 0 || before.receiveFps <= 0) return false;
-            if (local || load.requestFps() < 0 || before.load.requestFps() < 0) {
-                double relativeRate = receiveFps / before.receiveFps;
-                return relativeRate >= .8 && relativeRate <= 1.25;
-            }
-            return requestsHaveResponses(this) && requestsHaveResponses(before) && similarPayload(before);
-        }
-
-        private static boolean requestsHaveResponses(Window window) {
-            return window.load.requestFps() > 0 && window.receiveFps >= .75f * window.load.requestFps();
-        }
-
-        private boolean similarPayload(Window before) {
-            if (load.receivedBytes() <= 0 || before.load.receivedBytes() <= 0) return false;
-            double ratio = (load.receivedBytes() / (double) receiveFps)
-                    / (before.load.receivedBytes() / (double) before.receiveFps);
-            return ratio >= .8 && ratio <= 1.25;
-        }
-
-        private boolean lowerNetworkCost(Window before) {
-            return !inputRegressed(before) && (less(timeP95Ms, before.timeP95Ms) || less(queueP95Ms, before.queueP95Ms)
-                    || (load.requestFps() < before.load.requestFps() - 1
-                    && less(load.receivedBytes(), before.load.receivedBytes())));
+        boolean lowerNetworkCost(Window previous) {
+            return less(timeP95Ms, previous.timeP95Ms) || less(queueP95Ms, previous.queueP95Ms)
+                    || (load.requestFps() < previous.load.requestFps() - 1
+                    && less(load.receivedBytes(), previous.load.receivedBytes()));
         }
 
         private static boolean less(long after, long before) {
-            return after >= 0 && before > 0 && after * 10 < before * 9;
+            return after >= 0 && before > 0 && after < before * .9;
         }
     }
+
     public record Adjustment(int fps, Reason reason, Effect effect) { }
 
     private final QualitySettings settings;
     private final Reason pressureReason;
     private final boolean local;
+    private final RateWindows baseline = new RateWindows(), followup = new RateWindows();
     private int pressureWindows, from, expectedFps;
-    private long stableSince, retryAfter, changedAt;
+    private long stableSince, retryAfter, changedAt, previouslyChangedAt;
     private Window before;
+    private boolean limited, protectedInEpisode, previouslyProtected, protective;
 
     public AdaptiveFrameRate(QualitySettings settings, Reason pressureReason) {
         this.settings = settings;
@@ -99,89 +116,137 @@ public final class AdaptiveFrameRate {
 
     public Adjustment evaluate(int fps, int externalCap, Window sample, long now, boolean allowProbe) {
         if (settings.fixedFps() != 0) return hold(fps, Effect.NONE);
-        if (before != null) {
-            if (fps == expectedFps) return verify(fps, sample, now);
-            before = null; // The traffic budget or the user superseded this change.
-        }
-        if (sample.pressured()) {
-            stableSince = 0;
-            if (now >= retryAfter) pressureWindows++;
-            if ((pressureWindows >= 3 || sample.severe()) && fps > settings.mode().minimumFps
-                    && now - changedAt >= COOL_DOWN_NS) {
-                return change(fps, step(fps, -1), sample, now, pressureReason);
-            }
-            return hold(fps, Effect.NONE);
-        }
-        if (allowProbe) return considerProbe(fps, externalCap, sample, now);
-        cancelObservation();
-        return hold(fps, Effect.NONE);
+        if (before != null && fps != expectedFps) cancelObservation();
+        if (sample.severe() && canProtect(fps)) return protect(fps, sample, now);
+        if (before != null) return verify(fps, sample, now);
+        baseline.observe(sample);
+        if (sample.pressured()) return reduce(fps, sample, now);
+        return considerProbe(fps, externalCap, sample, now, allowProbe);
     }
 
     public boolean verifying() { return before != null; }
+    public boolean limited() { return limited; }
 
     public void cancelObservation() {
         before = null;
         stableSince = 0;
         pressureWindows = 0;
+        baseline.clear();
+        followup.clear();
+    }
+
+    public void rejectAdjustment() {
+        cancelObservation();
+        changedAt = previouslyChangedAt;
+        protectedInEpisode = previouslyProtected;
+    }
+
+    public boolean canProtect(int fps) {
+        if (settings.fixedFps() != 0) return false;
+        return (before != null && fps > from) || (!protectedInEpisode && fps > protectiveFloor());
+    }
+
+    private int protectiveFloor() {
+        return settings.mode() == QualityMode.WEAK_NETWORK ? settings.mode().minimumFps
+                : Math.max(10, settings.mode().minimumFps);
+    }
+
+    private Adjustment protect(int fps, Window sample, long now) {
+        if (before != null && fps > from) return revert(now, Effect.PROBE_REVERTED);
+        Window evidence = before == null ? baseline.medianOr(sample) : before;
+        return change(fps, Math.max(protectiveFloor(), step(fps, -1)), evidence, now, pressureReason, true);
+    }
+
+    private Adjustment reduce(int fps, Window sample, long now) {
+        stableSince = 0;
+        pressureWindows = sample.active() ? pressureWindows + 1 : 0;
+        if (limited || now < retryAfter || pressureWindows < 3 || !baseline.full()
+                || fps <= settings.mode().minimumFps || now - changedAt < COOL_DOWN_NS) return hold(fps, Effect.NONE);
+        return change(fps, step(fps, -1), baseline.median(), now, pressureReason, false);
     }
 
     public Adjustment limitForBudget(int fps, int target, Window sample, long now) {
-        if (settings.fixedFps() != 0 || verifying() || target >= fps || now < retryAfter) return hold(fps, Effect.NONE);
-        return change(fps, Math.max(step(fps, -1), target), sample, now, pressureReason);
+        if (settings.fixedFps() != 0 || verifying()) return hold(fps, Effect.NONE);
+        baseline.observe(sample);
+        if (limited || !baseline.full() || target >= fps || now < retryAfter) return hold(fps, Effect.NONE);
+        return change(fps, Math.max(step(fps, -1), target), baseline.median(), now, pressureReason, false);
     }
 
-    private Adjustment considerProbe(int fps, int externalCap, Window sample, long now) {
+    private Adjustment considerProbe(int fps, int externalCap, Window sample, long now, boolean allowProbe) {
         pressureWindows = 0;
+        if (!allowProbe || !supportsProbe(fps, sample)) {
+            stableSince = 0;
+            return hold(fps, Effect.NONE);
+        }
+        if (stableSince == 0) stableSince = now;
+        if (now - stableSince < STABLE_NS || now < retryAfter || !baseline.full()) return hold(fps, Effect.NONE);
+        return probe(fps, externalCap, now);
+    }
+
+    private static boolean supportsProbe(int fps, Window sample) {
+        return sample.active() && sample.receiveFps() >= fps - 1 && sample.timeP95Ms() >= 0;
+    }
+
+    private Adjustment probe(int fps, int externalCap, long now) {
+        limited = protective = protectedInEpisode = false;
         int cap = externalCap > 0 ? Math.min(externalCap, settings.cap()) : settings.cap();
         int next = Math.min(step(fps, 1), floorRate(cap));
-        if (sample.receiveFps() < fps - 1 || sample.timeP95Ms() < 0) {
-            stableSince = 0;
-        } else if (stableSince == 0) {
-            stableSince = now;
-        } else if (now >= retryAfter && now - stableSince >= STABLE_NS && next > fps) {
-            return change(fps, next, sample, now, Reason.RECOVERY_PROBE);
-        }
-        return hold(fps, Effect.NONE);
+        return next > fps ? change(fps, next, baseline.median(), now, Reason.RECOVERY_PROBE, false)
+                : hold(fps, Effect.NONE);
     }
 
     private Adjustment verify(int fps, Window sample, long now) {
-        if (now - changedAt < COOL_DOWN_NS) return hold(fps, Effect.NONE);
-        if (!sample.comparableSource(before, local)) {
-            if (now - changedAt < VERIFY_NS) return hold(fps, Effect.NONE);
-            if (fps > from) return revertProbe(now, Effect.INSUFFICIENT_EVIDENCE);
-            return finish(fps, now, Effect.INSUFFICIENT_EVIDENCE, false);
+        long start = sample.startedAtNs() >= 0 ? sample.startedAtNs() : now - TimeUnit.SECONDS.toNanos(2);
+        if (start - changedAt >= SETTLE_NS && before.hasSafeguards() && sample.hasSafeguards()
+                && sample.comparableSource(before, local)) {
+            followup.add(sample);
         }
-        if (fps > from) return verifyProbe(fps, sample, now);
-        if (sample.inputRegressed(before)) return finish(fps, now, Effect.REGRESSED, false);
+        if (followup.full()) return compare(fps, followup.median(), now);
+        if (now - changedAt < VERIFY_NS) return hold(fps, Effect.NONE);
+        return decideFailure(fps, sample, now, Effect.INSUFFICIENT_EVIDENCE);
+    }
+
+    private Adjustment compare(int fps, Window sample, long now) {
+        if (fps > from) {
+            if (sample.pressured() || sample.regressed(before) || sample.workFps() <= before.workFps() + 1)
+                return revert(now, Effect.PROBE_REVERTED);
+            return finish(fps, Effect.PROBE_ACCEPTED);
+        }
+        if (sample.regressed(before)) return decideFailure(fps, sample, now, Effect.REGRESSED);
         boolean improved = local ? sample.lowerCost(before) : sample.lowerNetworkCost(before);
-        return finish(fps, now, improved ? Effect.IMPROVED : Effect.UNCHANGED, improved);
+        return improved ? finish(fps, Effect.IMPROVED) : decideFailure(fps, sample, now, Effect.UNCHANGED);
     }
 
-    private Adjustment verifyProbe(int fps, Window sample, long now) {
-        if (sample.pressured() || sample.inputRegressed(before)
-                || sample.workFps() <= before.workFps() + 1) return revertProbe(now, Effect.PROBE_REVERTED);
-        return finish(fps, now, Effect.PROBE_ACCEPTED, true);
+    private Adjustment decideFailure(int fps, Window sample, long now, Effect effect) {
+        if (!protective || !sample.severe() || effect == Effect.REGRESSED) return revert(now, effect);
+        limited = true;
+        retryAfter = now + RETRY_NS;
+        return finish(fps, effect);
     }
 
-    private Adjustment finish(int fps, long now, Effect effect, boolean improved) {
-        before = null;
-        stableSince = 0;
-        if (!improved) retryAfter = now + RETRY_NS;
+    private Adjustment finish(int fps, Effect effect) {
+        cancelObservation();
         return hold(fps, effect);
     }
 
-    private Adjustment revertProbe(long now, Effect effect) {
-        finish(from, now, effect, false);
-        return new Adjustment(from, Reason.PROBE_REVERTED, effect);
+    private Adjustment revert(long now, Effect effect) {
+        limited = true;
+        retryAfter = now + RETRY_NS;
+        int stable = from;
+        finish(stable, effect);
+        return new Adjustment(stable, Reason.PROBE_REVERTED, effect);
     }
 
-    private Adjustment change(int fps, int next, Window sample, long now, Reason reason) {
+    private Adjustment change(int fps, int next, Window sample, long now, Reason reason, boolean emergency) {
+        cancelObservation();
         before = sample;
         from = fps;
         expectedFps = next;
+        previouslyChangedAt = changedAt;
+        previouslyProtected = protectedInEpisode;
         changedAt = now;
-        stableSince = 0;
-        pressureWindows = 0;
+        protective = emergency;
+        protectedInEpisode |= emergency;
         return new Adjustment(next, reason, Effect.NONE);
     }
 
@@ -195,7 +260,5 @@ public final class AdaptiveFrameRate {
         return index >= 0 ? RATES[index] : RATES[Math.max(0, -index - 2)];
     }
 
-    private static Adjustment hold(int fps, Effect effect) {
-        return new Adjustment(fps, Reason.NONE, effect);
-    }
+    private static Adjustment hold(int fps, Effect effect) { return new Adjustment(fps, Reason.NONE, effect); }
 }

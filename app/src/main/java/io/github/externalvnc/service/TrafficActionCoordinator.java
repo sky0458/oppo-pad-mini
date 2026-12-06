@@ -4,6 +4,10 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
+import io.github.externalvnc.common.SessionMetrics;
+import io.github.externalvnc.common.TrafficControlMode.ApplePushStatus;
+import io.github.externalvnc.common.TrafficControlStatus;
+import io.github.externalvnc.common.TrafficControlStatus.State;
 
 /**
  * Service-layer arbitration and fencing coordinator between frame recovery, user controls, and
@@ -44,6 +48,34 @@ final class TrafficActionCoordinator {
     private long encodingSwitchGeneration;
 
     boolean canBegin(boolean paused) { return !paused && !hasActiveAction(); }
+
+    static int requestBudget(ApplePushStatus push, int requestFps, SessionMetrics.Sample sample) {
+        return push.isApplePush() ? Math.max(1, Math.round(sample.receiveFps())) : requestFps;
+    }
+
+    synchronized TaskToken encodingAction(long token, long logical, long epoch) {
+        return activeToken != null && activeToken.operationType() == OperationType.ENCODING_SWITCH
+                && activeToken.trafficActionToken() == token && owns(activeToken, logical, epoch) ? activeToken : null;
+    }
+
+    static TrafficControlStatus displayedStatus(TrafficControlStatus base, State pause, SessionFrameRates rates) {
+        if (pause != null) return base.withState(pause);
+        if (base.state() == State.VERIFYING) return base.withState(State.PAUSED_BY_REMOTE_CONTROL);
+        if (rates.verifying()) return base.withState(State.VERIFYING_RATE);
+        return rates.controlLimited() ? base.withState(State.CONTROL_LIMIT_REACHED) : base;
+    }
+
+    static State controlHold(State pause, SessionFrameRates rates) {
+        if (pause != null) return pause;
+        return rates.verifying() ? State.VERIFYING_RATE : null;
+    }
+
+    static State pauseReason(boolean connected, boolean reconnecting, boolean visible, boolean outputChanging,
+                            boolean remoteChanging, FrameSyncState sync, FrameRecoveryStatus recovery) {
+        if (connected && (!visible || outputChanging)) return State.PAUSED_BY_OUTPUT;
+        if (remoteChanging) return State.PAUSED_BY_REMOTE_CONTROL;
+        return shouldPauseAutoTraffic(connected, reconnecting, false, sync, recovery) ? State.PAUSED_BY_RECOVERY : null;
+    }
 
     static boolean requestApplePush(io.github.externalvnc.common.TrafficAction action,
                                     io.github.externalvnc.common.SessionMetrics.Sample sample, boolean authorized,
