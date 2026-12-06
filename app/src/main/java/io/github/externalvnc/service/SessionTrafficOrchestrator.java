@@ -336,16 +336,19 @@ final class SessionTrafficOrchestrator {
         applyFpsIfChanged(targetFps, decision.fps(), decision.reason());
         TrafficAction action = eval.additionalAction();
         var previousRate = frameRates.decision();
+        boolean started = false;
         if (measuredRates && action.kind() == TrafficAction.Kind.ADJUST_FPS) {
-            var limits = host.measuredLimits(requestBudgetCap());
-            boolean applied = frameRates.applyBudget(logicalId, window, pipeSnap, nowNs, action, limits, host::applyMeasuredRate);
-            controller.budgetApplied(action.token(), applied ? frameRates.decision().effectiveFps() : 0, nowNs);
+            started = frameRates.applyBudget(logicalId, window, pipeSnap, nowNs, action, currentLimits, host::applyMeasuredRate);
+            if (started) controller.budgetApplied(action.token(), frameRates.decision().effectiveFps(), nowNs);
+            else controller.budgetRejected(action.token(), nowNs);
         } else if (action.isActionable() && coordinator.canBegin(paused)) {
             executeTrafficAction(action, pressureSample, nowNs,
                     logicalId, epoch, frameGeneration, outputGeneration, targetFps, TrafficExperiment.admit(prefs, experiments), session);
-        } else {
+            started = coordinator.activeToken() != null;
+        }
+        if (!started) {
             frameRates.afterTraffic(logicalId, window, pipeSnap, assessment, nowNs, paused, canAdjustRates(nowNs),
-                    host.measuredLimits(requestBudgetCap()), host::applyMeasuredRate);
+                    currentLimits, host::applyMeasuredRate);
         }
         recordRateDecision(previousRate, nowNs);
     }

@@ -1003,11 +1003,28 @@ public class FaultInjectionCombinationTest {
         assertTrue(rig.traffic.canAdjustRates(rig.now + 60 * SEC));
     }
 
+    @Test public void rejectedRequestBudgetDoesNotStarveLocalPresentation() {
+        var rig = new TrafficRig(TrafficControlPreferences.defaults().withSoftBudgetMbPerMin(5));
+        rig.target = 30;
+        rig.measured = true;
+        rig.traffic.useMeasuredRates();
+        rig.start(false);
+        rig.pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false, rig.now);
+        for (int i = 0; i < 12 && rig.presentation == 30; i++) rig.budgetPressureWindow();
+        assertTrue(rig.refusedRequests > 0);
+        assertEquals(20, rig.presentation);
+        assertEquals(30, rig.target);
+        assertEquals(0, rig.traffic.requestBudgetCap());
+    }
+
     private static final class TrafficRig implements SessionTrafficOrchestrator.Host {
         long now = SEC;
         int target = 5, intervals, paced, rollbacks, displayRequests;
         boolean outputSwitching, allowExperiments = true, allowInterval = true, allowAutomaticEncoding = true;
         boolean acceptPush = true, acceptDisplay = true, acceptEncoding = true;
+        boolean measured;
+        int presentation = 30, refusedRequests;
+        long drawSequence;
         EncodingCapabilities encoding;
         long encodingToken;
         int cancelledEncoding;
@@ -1074,6 +1091,22 @@ public class FaultInjectionCombinationTest {
                     metrics.decodedRectangle(EncodingId.ZRLE, 4096, 2100, 8192, 0, 3_000_000);
                 }
             }
+            completeWindow();
+        }
+
+        void budgetPressureWindow() {
+            metrics.read(2_000_000);
+            for (int i = 0; i < 60; i++) {
+                metrics.requested(false);
+                metrics.received(2_000_000, 2_000_000, 50);
+                metrics.decodedRectangle(EncodingId.RAW, 4096, 8192, 8192, 1_000_000, 2_000_000);
+                metrics.drawn(1, ++drawSequence);
+                metrics.timings().recordLock(24_000_000, 2_000_000, false);
+            }
+            completeWindow();
+        }
+
+        private void completeWindow() {
             now += 2 * SEC;
             traffic.evaluateWindow(now, 1, 1, 1, 1, true, false, outputSwitching,
                     FrameSyncState.SYNCED, null, metrics, pipeline,
@@ -1093,6 +1126,17 @@ public class FaultInjectionCombinationTest {
         }
 
         @Override public void applyTargetFps(int fps, Reason reason) { target = fps; }
+        @Override public SessionFrameRates.Limits measuredLimits(int requestBudget) {
+            return measured ? new SessionFrameRates.Limits(presentation, target, requestBudget) : null;
+        }
+        @Override public boolean applyMeasuredRate(boolean local, io.github.externalvnc.domain.AdaptiveFrameRate.Adjustment change) {
+            if (local && presentation != change.fps()) {
+                presentation = change.fps();
+                return true;
+            }
+            if (!local && target != change.fps()) refusedRequests++;
+            return false;
+        }
         @Override public boolean selectAutoAppleDisplay(Long id) {
             displayRequests++;
             if (acceptDisplay) displays.onSwitchRequested(id, true, now);

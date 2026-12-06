@@ -10,11 +10,15 @@ final class RateWindows {
     private static final int COUNT = 3;
     private final Window[] windows = new Window[COUNT];
     private int size, next;
+    private long lastObservedNs = -1;
 
     boolean full() { return size == COUNT; }
     void clear() { size = next = 0; }
 
     void observe(Window window) {
+        long start = window.startedAtNs();
+        if (start >= 0 && start == lastObservedNs) return;
+        lastObservedNs = start;
         if (!window.active()) {
             clear();
             return;

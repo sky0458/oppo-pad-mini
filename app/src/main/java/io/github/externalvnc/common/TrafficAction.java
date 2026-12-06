@@ -32,6 +32,7 @@ public record TrafficAction(
         NONE,
         PENDING,
         VERIFYING,
+        REJECTED,
         EFFECTIVE,
         ROLLED_BACK,
         UNCONFIRMED,

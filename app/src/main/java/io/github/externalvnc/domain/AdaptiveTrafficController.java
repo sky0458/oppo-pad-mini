@@ -78,9 +78,9 @@ public final class AdaptiveTrafficController {
         TrafficControlPreferences prev = preferences;
         preferences = next == null ? TrafficControlPreferences.defaults() : next;
         softBudget.invalidate();
+        softBudget.resetRefusal();
         boolean budgetDisabled = !preferences.hasSoftBudget();
         boolean budgetRaised = prev.hasSoftBudget()
-                && preferences.hasSoftBudget()
                 && preferences.softBudgetMbPerMin() > prev.softBudgetMbPerMin();
         if (budgetDisabled || budgetRaised) {
             softBudgetUnreachable = false;
@@ -155,6 +155,10 @@ public final class AdaptiveTrafficController {
         recordActionOutcome(token, Result.VERIFYING, action.detail(), nowNs);
     }
 
+    public synchronized void budgetRejected(long token, long nowNs) {
+        lastAction = softBudget.rejected(token, nowNs, lastAction);
+    }
+
     public synchronized void budgetOutcome(long token, Result result, String detail, int effectiveFps, long nowNs) {
         if (token > 0 && token == lastAction.token() && effectiveFps >= lastAction.fromFps()) {
             softBudget.rolledBack();
@@ -169,6 +173,7 @@ public final class AdaptiveTrafficController {
         }
         verifyingAction = false;
         softBudget.invalidate();
+        softBudget.resetRefusal();
         softBudget.pause();
         state = State.PAUSED_BY_RECOVERY;
     }
@@ -278,7 +283,7 @@ public final class AdaptiveTrafficController {
     }
 
     private Evaluation planAction(AdaptiveQualityController.Decision fpsDecision, AdaptiveTrafficPolicy.Plan plan, long nowNs) {
-        TrafficAction action = plan.action();
+        TrafficAction action = softBudget.eligible(plan.action(), nowNs);
         if (action.kind() == Kind.ADJUST_FPS) {
             action = action.withToken(budget.nextToken(), nowNs);
             softBudget.plan(action);

@@ -10,19 +10,37 @@ import java.util.concurrent.TimeUnit;
 final class SoftTrafficBudget {
     private static final int[] RATES = FrameRate.values();
     private static final long RELEASE_NS = TimeUnit.SECONDS.toNanos(40);
+    private static final long REFUSAL_NS = TimeUnit.SECONDS.toNanos(6);
     private TrafficAction planned = TrafficAction.none();
+    private TrafficAction refused = TrafficAction.none();
     private int cap, previousCap, over, under;
     private long underSince;
 
     int cap() { return cap; }
     void plan(TrafficAction action) { planned = action; }
     void invalidate() { planned = TrafficAction.none(); }
+    void resetRefusal() { refused = TrafficAction.none(); }
     void pause() { over = 0; }
 
     void clear() {
         cap = previousCap = 0;
         resetWindows();
         invalidate();
+        resetRefusal();
+    }
+
+    TrafficAction eligible(TrafficAction candidate, long now) {
+        boolean cooling = candidate.kind() == TrafficAction.Kind.ADJUST_FPS
+                && refused.fromFps() == candidate.fromFps() && refused.toFps() == candidate.toFps()
+                && now - refused.timestampNs() < REFUSAL_NS;
+        return cooling ? TrafficAction.none() : candidate;
+    }
+
+    TrafficAction rejected(long token, long nowNs, TrafficAction previous) {
+        if (token <= 0 || planned.token() != token) return previous;
+        refused = planned.withResult(TrafficAction.Result.REJECTED, "request_rate_not_admitted", nowNs);
+        invalidate();
+        return refused;
     }
 
     TrafficAction applied(long token, int fps, long nowNs) {
@@ -47,9 +65,11 @@ final class SoftTrafficBudget {
         double observed = traffic.estimatedMbPerMin();
         if (observed > limit) {
             under = 0;
-            return ++over >= 2;
+            over = Math.min(2, over + 1);
+            return over == 2;
         }
         over = 0;
+        resetRefusal();
         if (cap > 0 && observed <= limit * .85) {
             if (under++ == 0) underSince = now;
             if (under >= 5 && now - underSince >= RELEASE_NS) {
