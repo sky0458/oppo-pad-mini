@@ -25,7 +25,7 @@ compile() {
     if [[ -f "$rfb/ApplePushController.java" ]]; then
         parts+=("$rfb/ApplePushController.java")
     fi
-    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferCaptureLock.java CaptureRetry.java LegacyFramebufferDelivery.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
+    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java PixelResourceHandoff.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferCaptureLock.java CaptureRetry.java LegacyFramebufferDelivery.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
         if [[ -f "$rfb/$extra_rfb" ]]; then
             parts+=("$rfb/$extra_rfb")
         fi

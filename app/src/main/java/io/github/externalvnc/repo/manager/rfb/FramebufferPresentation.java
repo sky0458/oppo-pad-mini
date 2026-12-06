@@ -11,6 +11,7 @@ import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
+import java.io.InterruptedIOException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -28,7 +29,8 @@ final class FramebufferPresentation {
         }
     }
     record Layout(FramebufferState.Surface surface, FramebufferDamage.Layout damage) {
-        static Layout prepare(int width, int height, FramebufferDamage damage, SessionMetrics.FrameTimings timings) {
+        static Layout prepare(int width, int height, FramebufferDamage damage, SessionMetrics.FrameTimings timings)
+                throws InterruptedIOException {
             int pixels;
             try {
                 pixels = FramebufferState.checkedPixels(width, height);
@@ -42,6 +44,16 @@ final class FramebufferPresentation {
             } catch (OutOfMemoryError exhausted) {
                 if (damage != null) damage.cancelGeometry();
                 throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted);
+            }
+        }
+
+        long install(FramebufferState framebuffer, FramebufferDamage accumulator) throws InterruptedIOException {
+            if (accumulator == null) return framebuffer.install(surface);
+            synchronized (accumulator) {
+                if (accumulator.closed()) throw FramebufferDamage.retired();
+                long generation = framebuffer.install(surface);
+                accumulator.reset(generation, damage);
+                return generation;
             }
         }
     }
@@ -67,6 +79,12 @@ final class FramebufferPresentation {
 
     FramebufferPresentation(FramebufferState framebuffer, DesktopEvents listener, FramePipelineProgress pipeline,
                             SessionMetrics metrics, BooleanSupplier available, Consumer<Runnable> delayRetry) {
+        this(framebuffer, listener, pipeline, metrics, available, delayRetry, new PixelResourceHandoff());
+    }
+
+    FramebufferPresentation(FramebufferState framebuffer, DesktopEvents listener, FramePipelineProgress pipeline,
+                            SessionMetrics metrics, BooleanSupplier available, Consumer<Runnable> delayRetry,
+                            PixelResourceHandoff handoff) {
         this.framebuffer = framebuffer;
         this.listener = listener;
         this.pipeline = pipeline;
@@ -74,7 +92,7 @@ final class FramebufferPresentation {
         this.available = available;
         retry = new CaptureRetry(delayRetry, available, pipeline::nowNs, metrics.timings(),
                 () -> notifyPendingFrame(framebuffer.generation()));
-        damage = listener.usesFrameCapture() ? new FramebufferDamage() : null;
+        damage = listener.usesFrameCapture() ? new FramebufferDamage(Runtime.getRuntime().maxMemory(), handoff) : null;
         legacy = damage == null ? new LegacyFramebufferDelivery(framebuffer, listener, pipeline) : null;
     }
 
@@ -126,12 +144,14 @@ final class FramebufferPresentation {
             Cause full = pass >= 2 ? Cause.CONCURRENT_DAMAGE_FALLBACK : reason;
             var plan = damage.plan(lease, full, metrics.timings());
             if (!damage.prepare(lease, plan, metrics.timings())) {
-                attempt.budgetDeferred();
+                if (damage.current(lease)) attempt.budgetDeferred();
                 return null;
             }
             if (!attempt.acquire() || !canCapture(lease.generation) || pipeline.outputGeneration() != output) return null;
-            boolean covered = damage.mergeCommitted(lease);
-            if (covered || plan.cause().full()) return copyCommitted(lease, plan, baseline, output, snapshot);
+            var merge = damage.mergeCommitted(lease);
+            if (merge == FramebufferDamage.Merge.RETIRED) return null;
+            if (merge == FramebufferDamage.Merge.COVERED || plan.cause().full())
+                return copyCommitted(lease, plan, baseline, output, snapshot);
             metrics.timings().captureReplanned();
             attempt.unlock();
         }
@@ -148,8 +168,11 @@ final class FramebufferPresentation {
                         .forSnapshot(snapshot.identity());
         FrameCapture capture = damage.copy(framebuffer, meta, lease, plan, metrics.timings(),
                 () -> notifyPendingFrame(framebuffer.generation()));
-        captured(meta, baseline, output, snapshot);
-        return capture;
+        synchronized (damage) {
+            if (!damage.current(lease) || !available.getAsBoolean() || pipeline.outputGeneration() != output) return null;
+            captured(meta, baseline, output, snapshot);
+            return capture;
+        }
     }
 
     private boolean canCapture(long generation) {
@@ -200,12 +223,15 @@ final class FramebufferPresentation {
         long sequence = meta.frameSequence();
         long now = meta.publishedAtNs();
         if (deferred()) {
-            boolean first = committedFrame == null;
-            committedFrame = meta;
-            pipeline.recordTrustedFrameDecoded(generation, sequence, true, now);
-            pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
-            metrics.timings().recordStage(SessionMetrics.Stage.PIXEL_COMMIT, System.nanoTime() - started);
-            return first;
+            synchronized (damage) {
+                if (damage.closed()) return false;
+                boolean first = committedFrame == null;
+                committedFrame = meta;
+                pipeline.recordTrustedFrameDecoded(generation, sequence, true, now);
+                pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
+                metrics.timings().recordStage(SessionMetrics.Stage.PIXEL_COMMIT, System.nanoTime() - started);
+                return first;
+            }
         }
         pipeline.recordValidatedFramePublished(generation, sequence, true, now);
         metrics.timings().framePublished();
@@ -235,25 +261,20 @@ final class FramebufferPresentation {
         if (damage != null) damage.readerFinished(metrics.timings());
         retry.readerFinished();
         boolean waiting = retry.consume();
-        if (generation > 0 || waiting) {
+        if ((generation > 0 || waiting) && available.getAsBoolean()) {
             retry.woke();
             listener.onFrameAvailable(framebuffer.generation(), first);
         }
     }
 
-    private void reset(long generation, FramebufferDamage.Layout layout) {
-        pendingLocalSnapshot.set(null);
-        committedFrame = null;
-        if (deferred()) damage.reset(generation, layout);
-    }
-
-    Layout prepareResize(int width, int height) {
+    Layout prepareResize(int width, int height) throws InterruptedIOException {
         return Layout.prepare(width, height, damage, metrics.timings());
     }
 
-    long install(Layout layout) {
-        long generation = framebuffer.install(layout.surface());
-        reset(generation, layout.damage());
+    long install(Layout layout) throws InterruptedIOException {
+        long generation = layout.install(framebuffer, damage);
+        pendingLocalSnapshot.set(null);
+        committedFrame = null;
         return generation;
     }
 
@@ -264,11 +285,12 @@ final class FramebufferPresentation {
         } finally {
             framebuffer.unlock();
         }
-        if (damage != null) damage.readerFinished(metrics.timings());
+        if (damage != null) damage.readerStopped(metrics.timings());
     }
 
     void close() {
-        if (deferred()) damage.close();
+        if (deferred()) damage.close(metrics.timings());
+        pendingLocalSnapshot.set(null);
     }
 
     void trimBuffers() {

@@ -21,7 +21,8 @@ public class PixelBufferPoolTest {
         pool.release(first, true);
         assertEquals(512, pool.resources().idleBytes());
         var smaller = pool.reserve(80, false);
-        assertSame(array, smaller.reused);
+        assertTrue(smaller.reused);
+        assertSame(array, smaller.array);
         pool.release(first, false);
         assertEquals(512, pool.resources().leasedBytes());
         pool.release(smaller, true);
@@ -54,7 +55,8 @@ public class PixelBufferPoolTest {
         assertEquals(canonicalBytes + patch.bytes(), pool.resources().idleBytes());
 
         var next = pool.reserve(patch.capacity - 640, false);
-        assertSame(storage, next.reused);
+        assertTrue(next.reused);
+        assertSame(storage, next.array);
         assertTrue(pool.resources().canonicalBytes() + pool.resources().idleBytes() + pool.resources().leasedBytes()
                 <= pool.resources().budgetBytes());
         pool.release(next, true);
@@ -101,10 +103,11 @@ public class PixelBufferPoolTest {
         int[] stored = materialize(pool, normal);
         pool.release(normal, true);
         var reused = pool.reserve(200, true);
-        assertSame(stored, reused.reused);
+        assertTrue(reused.reused);
+        assertSame(stored, reused.array);
         pool.release(reused, true);
         var newShape = pool.reserve(199, true);
-        assertNull(newShape.reused);
+        assertFalse(newShape.reused);
         pool.release(newShape, true);
     }
 

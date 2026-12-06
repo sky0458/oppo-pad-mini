@@ -10,18 +10,19 @@ final class PixelBufferPool {
     private int[] full, patch;
     private Ticket active;
     private long canonical, nextCanonical, retiredCanonical;
+    private boolean closed;
 
     static final class Ticket {
         final int capacity;
         final boolean complete;
-        final int[] reused;
+        final boolean reused;
         int[] array;
         boolean retired;
 
         Ticket(int capacity, boolean complete, int[] reused) {
             this.capacity = capacity;
             this.complete = complete;
-            this.reused = reused;
+            this.reused = reused != null;
             array = reused;
         }
 
@@ -35,7 +36,7 @@ final class PixelBufferPool {
 
     /** Called on the Reader before a new canonical surface is allocated. */
     synchronized boolean reserveGeometry(long bytes) {
-        if (bytes > limit / 2) return false; // Leave room for a mandatory matching capture.
+        if (closed || bytes > limit / 2) return false; // Leave room for a mandatory matching capture.
         if (!fits(bytes)) clearIdle();
         if (!fits(bytes)) return false;
         nextCanonical = bytes;
@@ -59,7 +60,7 @@ final class PixelBufferPool {
     }
 
     synchronized Ticket reserve(int pixels, boolean complete) {
-        if (active != null) return null;
+        if (closed || active != null) return null;
         int[] reused = reusable(pixels, complete);
         if (reused != null) {
             active = new Ticket(reused.length, complete, reused);
@@ -99,20 +100,24 @@ final class PixelBufferPool {
 
     synchronized void release(Ticket ticket, boolean retain) {
         if (active != ticket || ticket == null) return;
+        int[] array = ticket.array;
+        ticket.array = null;
         active = null;
-        if (!retain || ticket.retired || ticket.array == null || ticket.bytes() > idleRetention) return;
-        if (ticket.complete) full = ticket.array;
-        else patch = ticket.array;
+        if (!retain || ticket.retired || array == null || ticket.bytes() > idleRetention) return;
+        if (ticket.complete) full = array;
+        else patch = array;
     }
 
     synchronized void clearIdle() { full = patch = null; }
 
     synchronized void close() {
+        if (closed) return;
+        closed = true;
         clearIdle();
-        retiredCanonical += canonical;
-        canonical = nextCanonical = 0;
         if (active != null) active.retired = true;
     }
+
+    synchronized void readerStopped() { canonical = nextCanonical = retiredCanonical = 0; }
 
     synchronized Resources resources() {
         long reserved = nextCanonical, leased = 0, retired = retiredCanonical;
@@ -121,7 +126,8 @@ final class PixelBufferPool {
             else if (active.array == null) reserved += active.bytes();
             else leased = active.bytes();
         }
-        return new Resources(canonical, idleBytes(), leased, reserved, retired, limit);
+        return new Resources(closed ? 0 : canonical, idleBytes(), leased, reserved,
+                retired + (closed ? canonical : 0), limit);
     }
 
     private boolean fits(long additional) {

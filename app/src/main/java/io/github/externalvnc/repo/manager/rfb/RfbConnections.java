@@ -11,6 +11,7 @@ import io.github.externalvnc.repo.RemoteConnection;
 public final class RfbConnections implements RemoteConnection.Factory {
     private final ConnectivityManager connectivity;
     private final boolean resolutionDiagnostic;
+    private final PixelResourceHandoff pixelHandoff = new PixelResourceHandoff();
 
     public RfbConnections(ConnectivityManager connectivity, boolean resolutionDiagnostic) {
         this.connectivity = connectivity;
@@ -22,6 +23,6 @@ public final class RfbConnections implements RemoteConnection.Factory {
         TailnetNetwork network = profile.connectionMode == ConnectionMode.TAILSCALE
                 ? new TailnetNetwork(connectivity) : null;
         return new RfbClient(profile.host, profile.port, username, password, mode, events, new TcpDialer(network),
-                io.github.externalvnc.common.TrafficExperiment::available, resolutionDiagnostic);
+                io.github.externalvnc.common.TrafficExperiment::available, resolutionDiagnostic, pixelHandoff);
     }
 }

@@ -1150,7 +1150,7 @@ public final class SessionService {
         Events(long epoch) {
             super(id, epoch, ui, clock, log, trafficOrchestrator, displayScope, displays, outputState);
             presentation = new SessionPresentation(clock, SessionExecutors::presentationTimer,
-                    presentationWorker, ui, session, frameSync, metrics, pipeline, epoch, this::presentationOutput,
+                    presentationWorker, ui, session, frameSync, metrics, pipeline, sessionIdentity(), this::presentationOutput,
                     snapshotCoordinator, recoveryController, SessionService.this::frameSynchronized,
                     SessionService.this::acceptsFrame, problem ->
                             postCurrent(() -> logFailure.accept(diagnosticContext(),

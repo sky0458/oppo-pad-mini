@@ -7,18 +7,24 @@ import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 
 /** Tracks changes before taking pixel copies. The framebuffer lock protects every copy. */
 final class FramebufferDamage {
+    enum Merge { COVERED, GREW, RETIRED }
+
     private final PixelBufferPool buffers;
+    private final PixelResourceHandoff handoff;
     private DamageTiles pending, spare;
     private PatchPlanner planner;
     private long generation, poolVersion, pendingSince;
     private int width, height;
     private Lease inFlight;
-    private boolean closed, waitingForLease;
+    private volatile boolean closed;
+    private boolean readerStopped, waitingForLease;
 
     static final class Lease {
         final long generation, poolVersion;
@@ -27,7 +33,6 @@ final class FramebufferDamage {
         final DamageTiles tiles;
         final PatchPlanner planner;
         PixelBufferPool.Ticket ticket;
-        int[] full;
         List<FrameRegion> regions;
 
         Lease(long generation, long poolVersion, long since, DamageTiles tiles, PatchPlanner planner, int width, int height) {
@@ -43,7 +48,12 @@ final class FramebufferDamage {
 
     FramebufferDamage() { this(Runtime.getRuntime().maxMemory()); }
 
-    FramebufferDamage(long heapBytes) { buffers = new PixelBufferPool(heapBytes); }
+    FramebufferDamage(long heapBytes) { this(heapBytes, new PixelResourceHandoff()); }
+
+    FramebufferDamage(long heapBytes, PixelResourceHandoff handoff) {
+        buffers = new PixelBufferPool(heapBytes);
+        this.handoff = handoff;
+    }
 
     record Layout(int width, int height, DamageTiles pending, DamageTiles spare, PatchPlanner planner) {
         Layout(int width, int height) {
@@ -64,15 +74,38 @@ final class FramebufferDamage {
         buffers.commitGeometry((long) width * height * Integer.BYTES);
     }
 
-    void reserveGeometry(long bytes, SessionMetrics.FrameTimings timings) {
+    void reserveGeometry(long bytes, SessionMetrics.FrameTimings timings) throws InterruptedIOException {
+        PixelResourceHandoff.Result admission;
+        try {
+            admission = handoff.acquire(this, () -> closed);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            var error = new InterruptedIOException("Framebuffer handoff interrupted");
+            error.initCause(interrupted);
+            throw error;
+        }
+        if (admission == PixelResourceHandoff.Result.CANCELLED) throw retired();
+        if (admission == PixelResourceHandoff.Result.TIMED_OUT) {
+            throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT,
+                    new TimeoutException("Previous framebuffer owners did not release within the handoff deadline"));
+        }
         if (!buffers.reserveGeometry(bytes)) throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT);
         timings.captureResources(buffers.resources());
     }
+
+    static InterruptedIOException retired() { return new InterruptedIOException("Framebuffer transport retired"); }
 
     void cancelGeometry() { buffers.cancelGeometry(); }
 
     void readerFinished(SessionMetrics.FrameTimings timings) {
         if (buffers.readerFinished()) timings.captureResources(buffers.resources());
+    }
+
+    synchronized void readerStopped(SessionMetrics.FrameTimings timings) {
+        buffers.readerStopped();
+        timings.captureResources(buffers.resources());
+        readerStopped = true;
+        releaseHandoff();
     }
 
     synchronized void mark(DecodeResult result, long now) {
@@ -100,13 +133,12 @@ final class FramebufferDamage {
     }
 
     boolean prepare(Lease lease, PatchPlanner.Plan plan, SessionMetrics.FrameTimings timings) {
+        if (!current(lease)) return false;
         int pixels = plan.pixels();
         boolean full = plan.cause().full();
         if (full) pixels = lease.width * lease.height;
         if (!fitsTicket(lease.ticket, pixels, full) && !borrow(lease, pixels, full, timings)) return false;
-        int[] array = lease.ticket.array;
-        lease.full = full ? array : null;
-        lease.regions = full ? null : prepareRegions(plan, array);
+        lease.regions = full ? null : prepareRegions(plan, lease.ticket.array);
         return true;
     }
 
@@ -128,9 +160,10 @@ final class FramebufferDamage {
                       PatchPlanner.Plan plan, SessionMetrics.FrameTimings timings, Runnable wake) {
         long started = System.nanoTime();
         int copied = plan.pixels();
-        if (lease.full != null) {
-            copied = lease.full.length;
-            System.arraycopy(source.pixels(), 0, lease.full, 0, copied);
+        int[] full = lease.ticket.complete ? lease.ticket.array : null;
+        if (full != null) {
+            copied = full.length;
+            System.arraycopy(source.pixels(), 0, full, 0, copied);
         } else {
             for (FrameRegion region : lease.regions) {
                 source.copyRegion(region.x, region.y, region.width, region.height, region.argb, region.offset);
@@ -138,38 +171,50 @@ final class FramebufferDamage {
         }
         int written = lease.tiles == null ? 0 : lease.tiles.pixels();
         timings.capturePixels(plan.cause(), written, plan.pixels(), copied, System.nanoTime() - started);
-        return new FrameCapture(metadata, source.width(), source.height(), lease.full, lease.regions,
+        return new FrameCapture(metadata, source.width(), source.height(), full, lease.regions,
                 applied -> release(lease, applied, timings, wake));
     }
 
     /** Absorb only committed writes. A partial plan can be reused if its exact damage did not grow. */
-    synchronized boolean mergeCommitted(Lease lease) {
-        if (lease.tiles == null || pending.empty()) return true;
+    synchronized Merge mergeCommitted(Lease lease) {
+        if (!current(lease)) return Merge.RETIRED;
+        if (lease.tiles == null || pending.empty()) return Merge.COVERED;
         int before = lease.tiles.pixels();
         lease.tiles.merge(pending);
         lease.since = lease.since == 0 ? pendingSince : Math.min(pendingSince, lease.since);
         pending.clear();
         pendingSince = 0;
-        return lease.tiles.pixels() == before;
+        return lease.tiles.pixels() == before ? Merge.COVERED : Merge.GREW;
     }
+
+    synchronized boolean current(Lease lease) { return !closed && inFlight == lease && generation == lease.generation; }
+
+    boolean closed() { return closed; }
 
     private boolean borrow(Lease lease, int length, boolean full, SessionMetrics.FrameTimings timings) {
         synchronized (this) {
-            if (closed || lease.generation != generation) return false;
+            if (!current(lease)) return false;
             boolean retain = lease.ticket != null && lease.ticket.complete != full && lease.poolVersion == poolVersion;
-            buffers.release(lease.ticket, retain);
+            discardPrepared(lease, retain);
             lease.ticket = buffers.reserve(length, full);
         }
         timings.captureResources(buffers.resources());
         if (lease.ticket == null) return false;
         var ticket = lease.ticket;
         try {
-            if (ticket.reused == null) buffers.materialized(ticket, new int[ticket.capacity]);
+            if (!ticket.reused) buffers.materialized(ticket, new int[ticket.capacity]);
         } catch (OutOfMemoryError exhausted) {
             throw new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted);
         }
-        timings.captureBuffer(ticket.capacity, length, full, ticket.reused != null);
+        timings.captureBuffer(ticket.capacity, length, full, ticket.reused);
         return true;
+    }
+
+    private void discardPrepared(Lease lease, boolean retain) {
+        var ticket = lease.ticket;
+        lease.regions = null;
+        lease.ticket = null;
+        buffers.release(ticket, retain);
     }
 
     synchronized Lease reserve(long expected, boolean baseline, boolean localSnapshot) {
@@ -195,10 +240,11 @@ final class FramebufferDamage {
             if (inFlight != lease) return;
             boolean current = !closed && generation == lease.generation;
             if (current) releaseTiles(lease, applied);
-            buffers.release(lease.ticket, current && poolVersion == lease.poolVersion);
+            discardPrepared(lease, current && poolVersion == lease.poolVersion);
             inFlight = null;
             remaining = !closed && (!pending.empty() || waitingForLease);
             waitingForLease = false;
+            releaseHandoff();
         }
         timings.captureResources(buffers.resources());
         if (remaining && wake != null) wake.run();
@@ -219,11 +265,19 @@ final class FramebufferDamage {
         buffers.clearIdle();
     }
 
-    synchronized void close() {
+    synchronized void close(SessionMetrics.FrameTimings timings) {
+        if (closed) return;
         closed = true;
         pending = spare = null;
         planner = null;
         buffers.close();
+        timings.captureResources(buffers.resources());
         pendingSince = 0L;
+        handoff.cancelled();
+        releaseHandoff();
+    }
+
+    private void releaseHandoff() {
+        if (closed && readerStopped && inFlight == null) handoff.release(this);
     }
 }

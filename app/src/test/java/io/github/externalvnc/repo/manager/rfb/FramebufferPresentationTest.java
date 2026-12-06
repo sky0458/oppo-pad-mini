@@ -22,6 +22,7 @@ import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
@@ -140,6 +141,44 @@ public class FramebufferPresentationTest {
         assertNull(f.presentation.capture(1, false));
     }
 
+    @Test public void closeAfterAvailabilityCheckFencesDamageMergeAndPublication() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        long published = f.pipeline.snapshot().publishedSequence();
+        f.commitPixel(2, 29);
+
+        var checked = new CountDownLatch(1);
+        var closed = new CountDownLatch(1);
+        long finalCheck = f.availabilityChecks - 2;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks != finalCheck) return;
+            checked.countDown();
+            try {
+                assertTrue(closed.await(3, TimeUnit.SECONDS));
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(error);
+            }
+        };
+        var result = new FutureTask<>(() -> f.presentation.capture(1, false));
+        var capture = new Thread(result, "capture-close-test");
+        capture.start();
+        try {
+            assertTrue(checked.await(3, TimeUnit.SECONDS));
+            f.available = false;
+            f.presentation.close();
+            f.presentation.close();
+        } finally {
+            closed.countDown();
+        }
+        assertNull(result.get(3, TimeUnit.SECONDS));
+        assertEquals(published, f.pipeline.snapshot().publishedSequence());
+        assertEquals(0, f.metrics.timings().snapshot(false).pixels().resources().leasedBytes());
+    }
+
     @Test public void trimWakesDeferredCaptureAndLeavesTheCurrentPixelsAvailable() throws Exception {
         var f = new Fixture(true);
         assertEquals(BusinessException.Code.PROTOCOL_ERROR,
@@ -158,6 +197,23 @@ public class FramebufferPresentationTest {
         assertEquals(17, frame.pixels()[0]);
         frame.finish(true);
         new Fixture(false).presentation.trimBuffers();
+    }
+
+    @Test public void closeKeepsReaderStorageChargedUntilTheReaderStops() throws Exception {
+        var f = new Fixture(true);
+        f.resize(32, 32);
+        var prepared = f.presentation.prepareResize(64, 32);
+        f.available = false;
+        f.presentation.close();
+        f.presentation.updateFinished(0, false);
+        assertThrows(java.io.InterruptedIOException.class, () -> f.presentation.install(prepared));
+        var retired = f.metrics.timings().snapshot(false).pixels().resources();
+        assertEquals(4096, retired.retiredBytes());
+        assertEquals(8192, retired.reservedBytes());
+        f.presentation.readerStopped();
+        var released = f.metrics.timings().snapshot(false).pixels().resources();
+        assertEquals(0, released.reservedBytes());
+        assertEquals(0, released.retiredBytes());
     }
 
     @Test public void legacyPatchesFallBackWhenTheirGeometryOrCostIsUnsuitable() throws Exception {
@@ -277,8 +333,10 @@ public class FramebufferPresentationTest {
         Fixture(boolean deferred) {
             this.deferred = deferred;
             presentation = new FramebufferPresentation(framebuffer, this, pipeline, metrics, () -> {
+                boolean allows = available && availabilityChecks > 0;
                 checkAvailability.run();
-                return available && availabilityChecks-- > 0;
+                if (allows) availabilityChecks--;
+                return allows;
             });
         }
 

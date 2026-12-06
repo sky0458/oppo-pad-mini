@@ -166,6 +166,13 @@ public final class RfbClient implements RemoteConnection {
     RfbClient(String host, int port, String username, String password, AuthMode authMode,
               DesktopEvents listener, TcpDialer dialer, Predicate<TrafficExperiment> experiments,
               boolean resolutionDiagnostic) {
+        this(host, port, username, password, authMode, listener, dialer, experiments, resolutionDiagnostic,
+                new PixelResourceHandoff());
+    }
+
+    RfbClient(String host, int port, String username, String password, AuthMode authMode,
+              DesktopEvents listener, TcpDialer dialer, Predicate<TrafficExperiment> experiments,
+              boolean resolutionDiagnostic, PixelResourceHandoff pixelHandoff) {
         this.host = host;
         this.experiments = experiments;
         this.port = port;
@@ -192,7 +199,7 @@ public final class RfbClient implements RemoteConnection {
                 () -> output, this::displayAllowed, task -> enqueueOutbound(task, false), timers,
                 error -> finish(error, TransportCloseReason.WATCHDOG), requests);
         presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
-                () -> ready.get() && !closing, task -> timers.schedule(task, 48, TimeUnit.MILLISECONDS));
+                () -> ready.get() && !closing, task -> timers.schedule(task, 48, TimeUnit.MILLISECONDS), pixelHandoff);
         progress = new SocketProgress(metrics, System::nanoTime);
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
@@ -870,6 +877,10 @@ public final class RfbClient implements RemoteConnection {
 
     @Override public boolean supportsFrameCapture() { return presentation.deferred(); }
 
+    @Override public FrameCapture captureFrame(OperationIdentity.SessionIdentity expected, long generation, boolean baseline) {
+        return expected.equals(sessionIdentity) ? captureFrame(generation, baseline) : null;
+    }
+
     @Override public FrameCapture captureFrame(long generation, boolean baseline) {
         try {
             return presentation.capture(generation, baseline);
@@ -1385,8 +1396,8 @@ public final class RfbClient implements RemoteConnection {
             if (authDeadline != null) authDeadline.cancel(false);
             if (watchdog != null) watchdog.cancel(false);
         }
-        dialer.close();
         presentation.close();
+        dialer.close();
         encodingSwitch.transportClosed(System.nanoTime());
         requests.stop();
         outbound.stop();

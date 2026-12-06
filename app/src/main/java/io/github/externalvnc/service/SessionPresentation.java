@@ -27,7 +27,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     private final FrameSyncCoordinator frameSync;
     private final SessionMetrics metrics;
     private final FramePipelineProgress pipeline;
-    private final long epoch;
+    private final OperationIdentity.SessionIdentity identity;
     private final Supplier<Output> output;
     private final Predicate<Frame> accepts;
     private final Consumer<RuntimeException> failure;
@@ -37,7 +37,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     SessionPresentation(LongSupplier clock, PresentationScheduler.Timer timer, Executor worker, Executor ui,
                         RemoteSession session, FrameSyncCoordinator frameSync, SessionMetrics metrics,
-                        FramePipelineProgress pipeline, long epoch, Supplier<Output> output,
+                        FramePipelineProgress pipeline, OperationIdentity.SessionIdentity identity, Supplier<Output> output,
                         FrameSnapshotCoordinator snapshots, FrameRecoveryController recovery, ObjLongConsumer<Frame> onSync,
                         Predicate<Frame> accepts, Consumer<RuntimeException> failure) {
         this.clock = clock;
@@ -45,7 +45,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         this.frameSync = frameSync;
         this.metrics = metrics;
         this.pipeline = pipeline;
-        this.epoch = epoch;
+        this.identity = identity;
         this.output = output;
         this.accepts = accepts;
         this.failure = failure;
@@ -69,7 +69,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         long now = clock.getAsLong();
         long pixelChangeNs = pipeline.snapshot(now).lastActualPixelChangeNs();
         boolean full = FrameDeliveryCoordinator.isFullScreenRegions(regions, width, height);
-        return FrameMetadata.trusted(epoch, generation, sequence, pixelChangeNs > 0 ? pixelChangeNs : now,
+        return FrameMetadata.trusted(identity.transportEpoch(), generation, sequence, pixelChangeNs > 0 ? pixelChangeNs : now,
                 now, full, false, true, 0);
     }
 
@@ -106,7 +106,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         metrics.timings().recordStage(SessionMetrics.Stage.DRAW, drawNs);
         if (decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - decodedAtNs);
         pipeline.recordFrameDrawn(generation, sequence, now);
-        recovery.onFrameDrawn(epoch, generation, outputRevision, sequence, now);
+        recovery.onFrameDrawn(identity.transportEpoch(), generation, outputRevision, sequence, now);
     }
 
     @Override public boolean ready() { return output.get() != null; }
@@ -115,10 +115,10 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         Output binding = output.get();
         if (binding == null) return null;
         long generation = binding.generation();
-        FrameCapture capture = session.captureFrame(generation, frameSync.needsBaseline(generation));
+        FrameCapture capture = session.captureFrame(identity, generation, frameSync.needsBaseline(generation));
         if (capture == null) return null;
         try {
-            return new Batch(binding, capture, binding.delivery().prepare(epoch, capture));
+            return new Batch(binding, capture, binding.delivery().prepare(identity.transportEpoch(), capture));
         } catch (RuntimeException error) {
             capture.finish(false);
             throw error;

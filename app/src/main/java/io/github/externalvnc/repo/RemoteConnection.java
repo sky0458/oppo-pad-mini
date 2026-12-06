@@ -53,6 +53,10 @@ public interface RemoteConnection extends AutoCloseable {
     default boolean supportsFrameCapture() { return false; }
     /** Called off the UI thread. The returned batch must be finished even when the output changes. */
     default FrameCapture captureFrame(long generation, boolean baseline) { return null; }
+
+    default FrameCapture captureFrame(OperationIdentity.SessionIdentity session, long generation, boolean baseline) {
+        return captureFrame(generation, baseline);
+    }
     default void trimFrameBuffers() { }
     void setPointerViewport(int x, int y, int width, int height);
     InputResult sendAbsoluteMove(int x, int y);

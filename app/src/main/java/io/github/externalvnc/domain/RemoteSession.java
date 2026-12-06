@@ -105,8 +105,8 @@ public final class RemoteSession {
         return whenReady(RemoteConnection::supportsFrameCapture, false);
     }
 
-    public FrameCapture captureFrame(long generation, boolean baseline) {
-        return whenReady(connection -> connection.captureFrame(generation, baseline), null);
+    public FrameCapture captureFrame(OperationIdentity.SessionIdentity identity, long generation, boolean baseline) {
+        return whenReady(connection -> connection.captureFrame(identity, generation, baseline), null);
     }
 
     public void trimFrameBuffers() { forReady(RemoteConnection::trimFrameBuffers); }

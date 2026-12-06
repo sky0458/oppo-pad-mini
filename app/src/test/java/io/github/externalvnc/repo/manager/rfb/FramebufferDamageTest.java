@@ -116,7 +116,7 @@ public class FramebufferDamageTest {
         var current = capture(false, false);
         assertNotSame(old.regions().get(0).argb, current.regions().get(0).argb);
         assertEquals(29, current.regions().get(0).argb[0]);
-        damage.close();
+        damage.close(metrics.timings());
         current.finish(false);
         damage.mark(new DecodeResult(EncodingId.RAW, 0, 0, 1, 1, 2, 0, 0, 2), 25);
         assertNull(capture(true, false));
@@ -186,12 +186,12 @@ public class FramebufferDamageTest {
         var lease = damage.reserve(pixels.generation(), false, false);
         var plan = damage.plan(lease, null, metrics.timings());
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
-        assertTrue(damage.mergeCommitted(lease));
+        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease));
         edit(1, 0, 1, 1, 42, 20);
-        assertTrue(damage.mergeCommitted(lease));
+        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease));
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
         edit(65, 65, 1, 1, 81, 30);
-        assertFalse(damage.mergeCommitted(lease));
+        assertEquals(FramebufferDamage.Merge.GREW, damage.mergeCommitted(lease));
         var both = damage.plan(lease, null, metrics.timings());
         assertTrue(damage.prepare(lease, both, metrics.timings()));
         var frame = FrameMetadata.trusted(1, pixels.generation(), 8, 31, 31, true, false, true, 0);
@@ -212,9 +212,22 @@ public class FramebufferDamageTest {
         assertFalse(damage.prepare(lease, plan, metrics.timings()));
         damage.release(lease, false, metrics.timings(), null);
         var active = damage.reserve(pixels.generation(), true, false);
-        damage.close();
+        damage.close(metrics.timings());
         assertFalse(damage.prepare(active, plan, metrics.timings()));
         damage.release(active, false, metrics.timings(), null);
+    }
+
+    @Test public void switchingPlansDetachesThePreviousPreparedTicket() throws Exception {
+        resize(128, 96);
+        edit(1, 0, 1, 1, 41, 10);
+        var lease = damage.reserve(pixels.generation(), false, false);
+        assertTrue(damage.prepare(lease, damage.plan(lease, null, metrics.timings()), metrics.timings()));
+        var previous = lease.ticket;
+        assertTrue(damage.prepare(lease, damage.plan(lease, Cause.CONCURRENT_DAMAGE_FALLBACK, metrics.timings()),
+                metrics.timings()));
+        assertNull(previous.array);
+        assertNull(lease.regions);
+        damage.release(lease, false, metrics.timings(), null);
     }
 
     @Test public void allocationReturnsAfterReaderRetiresOldCanonicalStorage() throws Exception {
@@ -269,7 +282,7 @@ public class FramebufferDamageTest {
 
         capture(true, false).finish(false);
         assertEquals(0, damage.pendingPixels());
-        damage.close();
+        damage.close(metrics.timings());
         resize(32, 32);
         assertNull(capture(true, false));
     }

@@ -29,6 +29,7 @@ final class PresentationScheduler<T> {
     private int limit = 30;
     private long wakeId, lastDelivery = Long.MIN_VALUE, lastPriority = Long.MIN_VALUE;
     private Runnable cancelWake;
+    private T queued;
 
     PresentationScheduler(LongSupplier clock, Timer timer,
                           Executor worker, Executor ui, Target<T> target) {
@@ -59,9 +60,14 @@ final class PresentationScheduler<T> {
         target.due(0);
     }
 
-    synchronized void close() {
-        closed = true;
-        suspend();
+    void close() {
+        T discarded;
+        synchronized (this) {
+            closed = true;
+            suspend();
+            discarded = takeQueued();
+        }
+        if (discarded != null) target.release(discarded, false);
     }
 
     private void arm() {
@@ -106,31 +112,54 @@ final class PresentationScheduler<T> {
         T batch = null;
         try {
             if (readyForDelivery()) batch = target.capture();
-            if (batch != null) {
-                submit(batch);
+            if (batch != null && queue(batch)) {
+                submit();
                 return;
             }
         } catch (RuntimeException error) {
-            if (batch != null) target.release(batch, false);
             target.failed(error);
         }
-        completed(batch == null ? 0 : clock.getAsLong());
+        if (batch != null) target.release(batch, false);
+        completed(0);
     }
 
-    private void submit(T batch) {
+    private synchronized boolean queue(T batch) {
+        if (closed) return false;
         target.queued(batch);
-        ui.execute(() -> {
-            long started = clock.getAsLong();
-            boolean applied = false;
-            try {
-                applied = readyForDelivery() && target.apply(batch);
-            } catch (RuntimeException error) {
-                target.failed(error);
-            } finally {
-                target.release(batch, applied);
-                completed(started);
-            }
-        });
+        queued = batch;
+        return true;
+    }
+
+    private synchronized T takeQueued() {
+        T batch = queued;
+        queued = null;
+        return batch;
+    }
+
+    private void submit() {
+        try {
+            ui.execute(this::applyQueued);
+        } catch (RuntimeException error) {
+            T batch = takeQueued();
+            if (batch != null) target.release(batch, false);
+            target.failed(error);
+            completed(0);
+        }
+    }
+
+    private void applyQueued() {
+        T batch = takeQueued();
+        if (batch == null) return;
+        long started = clock.getAsLong();
+        boolean applied = false;
+        try {
+            applied = readyForDelivery() && target.apply(batch);
+        } catch (RuntimeException error) {
+            target.failed(error);
+        } finally {
+            target.release(batch, applied);
+            completed(applied ? started : 0);
+        }
     }
 
     private synchronized boolean readyForDelivery() { return !closed && target.ready(); }
