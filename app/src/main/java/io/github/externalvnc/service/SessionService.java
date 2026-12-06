@@ -1175,7 +1175,7 @@ public final class SessionService {
         private SessionPresentation.Output presentationOutput() {
             FrameDeliveryCoordinator delivery = output;
             if (current != this || state != State.CONNECTED || delivery == null) return null;
-            return outputState.canPresent()
+            return outputState.canPresent() && session.supportsFrameCapture()
                     ? new SessionPresentation.Output(delivery, outputState.revision(), generation) : null;
         }
 

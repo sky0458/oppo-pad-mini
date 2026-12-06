@@ -10,6 +10,7 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.DisplayScopeStatus;
 import io.github.externalvnc.common.EncodingMode;
+import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.QualityMode;
@@ -36,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,18 +63,23 @@ public class SoftBudgetRegressionTest {
                 mbPerMin * 8.0 / 60.0, 0.0, mbPerMin, mbPerMin * 60.0, 10_000_000L, 0L);
     }
 
-    @Test public void rt01_realSessionServiceUpdateQualityActivatesSoftBudgetAndStepsDownFps() {
+    @Test public void rt01_realSessionServiceUpdateQualityActivatesSoftBudgetAndStepsDownFps() throws InterruptedException {
         AtomicLong clock = new AtomicLong(10 * SEC);
         Queue<Runnable> ui = new ArrayDeque<>();
         List<Runnable> scheduled = new ArrayList<>();
         AtomicReference<DesktopEvents> eventsRef = new AtomicReference<>();
         AtomicInteger lastFps = new AtomicInteger(30);
         List<Integer> fpsHistory = new ArrayList<>();
+        CountDownLatch legacyCapture = new CountDownLatch(1);
 
         RemoteConnection stub = new StubConn() {
             @Override public void setTargetFps(int fps) {
                 lastFps.set(fps);
                 fpsHistory.add(fps);
+            }
+            @Override public FrameCapture captureFrame(long generation, boolean baseline) {
+                legacyCapture.countDown();
+                return null;
             }
         };
         ConnectionProfile profile = new ConnectionProfile("p1", "Mac", "127.0.0.1", 5900, "",
@@ -97,6 +104,8 @@ public class SoftBudgetRegressionTest {
         ev.onValidatedFrame(1L, 1L, 16, 16, null, new int[256]);
         drainUi(ui);
         assertEquals(FrameSyncState.SYNCED, svc.frameSync());
+        assertFalse("Callback delivery scheduled a deferred capture",
+                legacyCapture.await(200, TimeUnit.MILLISECONDS));
 
         long expectedBytes = 0;
         // Under 5s the estimate is still collecting.
