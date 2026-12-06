@@ -30,7 +30,7 @@ public class AdaptiveQualityControllerTest {
         for (int rate : FrameRate.values()) {
             var settings = new QualitySettings(QualityMode.WEAK_NETWORK, rate, 90, null, true);
             assertEquals(15, settings.cap());
-            assertEquals(rate, settings.reconnectFps(5));
+            assertEquals(rate, settings.initialFps());
             var decision = new AdaptiveQualityController(settings, 5).evaluate(RENDER, null, 2 * SECOND);
             assertEquals(rate, decision.fps());
             assertEquals(FIXED, decision.stage());

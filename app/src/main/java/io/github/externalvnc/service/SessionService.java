@@ -135,10 +135,10 @@ public final class SessionService {
     private final Executor reader, ui;
     private final DiagnosticLog log;
     private final BiConsumer<DiagnosticContext, BusinessException> logFailure;
-    private final DelayScheduler delays;
     private final SessionPulse statusPulse, recoveryPulse;
     private final LongSupplier clock;
     private final ReconnectBudget budget;
+    private final SessionRetrySchedule retries;
     private final EncodingFallbackState encodingFallback = new EncodingFallbackState();
     private final FrameHealthMonitor healthMonitor = new FrameHealthMonitor();
     private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
@@ -159,10 +159,9 @@ public final class SessionService {
     private volatile boolean autoReconnect = true;
     private boolean fallbackRetryAvailable;
     private String profileId, desktop;
-    private long id, epoch, connectedAt, retryAt, retryToken;
+    private long id, epoch, connectedAt;
     private volatile int targetFps;
     private int requestFps;
-    private Runnable cancelRetry;
     private BusinessException failure;
     private ConnectionProfile profileSnapshot;
     private ConnectionCredentials credentials;
@@ -221,7 +220,6 @@ public final class SessionService {
         this.log = log;
         this.logFailure = logFailure;
         this.clock = clock;
-        this.delays = delays;
         displays = new SessionDisplayController(session, new DisplayActions(), delays, clock, ui, this::diagnostic);
         pointerInput = new SessionPointerInput(session, displayScope, this::acceptsInput, () -> current.cursor.position());
         statusPulse = new SessionPulse(1000, delays, this::active, this::tick);
@@ -229,6 +227,7 @@ public final class SessionService {
                 backgroundDelays, this::active, this::evaluateFrameHealthBackground);
         presentationWorker = snapshotWorker;
         budget = new ReconnectBudget(jitter);
+        retries = new SessionRetrySchedule(budget, delays, clock, this::lifecycle, this::retryWhenReady);
         trafficOrchestrator = new SessionTrafficOrchestrator(new SessionTrafficOrchestrator.Host() {
             @Override public void applyTargetFps(int fps, Reason reason) {
                 int old = requestFps;
@@ -400,8 +399,8 @@ public final class SessionService {
         lifecycle("TRANSPORT_START", events.diagnosticContext(), "reconnecting=" + retrying);
         recoveryController.onTransportStarted(id, epoch, now);
         if (retrying) {
-            setTargetFps(sessionSettings.quality.reconnectFps(targetFps));
-            requestFps = sessionSettings.quality.requestPolicy().reconnectFps(requestFps);
+            setTargetFps(sessionSettings.quality.initialFps());
+            requestFps = sessionSettings.quality.requestPolicy().initialFps();
         }
         resetQuality(false);
         if (sessionSettings != null
@@ -422,7 +421,7 @@ public final class SessionService {
                 } catch (RuntimeException error) {
                     events.onError(new BusinessException(Code.INTERNAL_ERROR, error));
                 } finally {
-                    ui.execute(() -> transportEnded(events));
+                    events.postTermination(() -> transportEnded(events));
                 }
             });
         } catch (BusinessException error) {
@@ -468,49 +467,31 @@ public final class SessionService {
             failure = error;
         }
         budget.begin(clock.getAsLong());
-        reconnectAfterClose(context, events.manualReconnect, encodingFallbackTriggered);
+        if (!events.manualReconnect) lifecycle("RECONNECT", context, "trigger=AUTOMATIC");
+        queueRetry(context, events.manualReconnect || encodingFallbackTriggered, events.manualReconnect);
     }
 
-    private void reconnectAfterClose(DiagnosticContext context, boolean manual, boolean encodingFallbackTriggered) {
-        if (!manual) lifecycle("RECONNECT", context, "trigger=AUTOMATIC");
-        queueRetry(manual || encodingFallbackTriggered);
-    }
-
-    private void queueRetry(boolean immediate) {
+    private void queueRetry(DiagnosticContext context, boolean immediate, boolean manual) {
         long now = clock.getAsLong();
         long delay = budget.nextDelay(now);
         if (delay < 0) {
             fail(new BusinessException(Code.RECONNECT_EXHAUSTED));
             return;
         }
-        cancelRetry();
-        retryAt = now + (immediate ? 0 : delay);
-        long token = retryToken;
-        diagnostic(LogLevel.INFO, "RECONNECT", "Waiting attempt=" + (budget.attempts() + 1)
-                + " delayMs=" + (immediate ? 0 : delay / 1_000_000)
-                + " reason=" + (failure == null ? "MANUAL" : failure.code()));
+        var plan = retries.prepare(context, now, immediate ? 0 : delay, manual);
         publish(State.RECONNECT_WAIT);
-        if (state != State.RECONNECT_WAIT || token != retryToken) return;
-        cancelRetry = delays.schedule(Math.max(0, (retryAt - now + 999_999L) / 1_000_000L),
-                () -> retryWhenReady(token));
+        if (state == State.RECONNECT_WAIT) retries.schedule(plan);
     }
 
-    private void retryWhenReady(long token) {
-        if (token != retryToken || state != State.RECONNECT_WAIT) return;
-        cancelRetry();
+    private void retryWhenReady() {
+        if (state != State.RECONNECT_WAIT) return;
+        retries.cancel();
         if (!budget.canAttempt(clock.getAsLong())) {
             fail(new BusinessException(Code.RECONNECT_EXHAUSTED));
             return;
         }
         budget.attempted();
         startTransport(true);
-    }
-
-    private void cancelRetry() {
-        retryToken++;
-        if (cancelRetry != null) cancelRetry.run();
-        cancelRetry = null;
-        retryAt = 0;
     }
 
     public boolean canRetry() {
@@ -525,7 +506,7 @@ public final class SessionService {
         snapshotCoordinator.cancel();
         recoveryController.cancel("MANUAL_RECONNECT");
         if (state == State.RECONNECT_WAIT) {
-            retryWhenReady(retryToken);
+            retryWhenReady();
         } else if (state == State.CONNECTED) {
             current.manualReconnect = true;
             resetOutput(FrameSyncState.WAITING_SEED);
@@ -541,7 +522,7 @@ public final class SessionService {
                 failure = null;
                 budget.reset();
                 budget.begin(clock.getAsLong());
-                queueRetry(true);
+                queueRetry(diagnosticContext(), true, true);
                 if (active()) {
                     statusPulse.start();
                     recoveryPulse.start();
@@ -590,7 +571,7 @@ public final class SessionService {
 
     private void clearRecovery() {
         credentials = null;
-        cancelRetry();
+        retries.cancel();
         statusPulse.stop();
         recoveryPulse.stop();
         mainThreadHeartbeat.reset();
@@ -639,7 +620,7 @@ public final class SessionService {
     public Status status() { return new Status(id, profileId, state, connectedAt, failure); }
     public FrameSyncState frameSync() { return frameSync.sync(); }
     public TransportStatus transportStatus() {
-        int seconds = (int) Math.max(0, (retryAt - clock.getAsLong() + SECOND - 1) / SECOND);
+        int seconds = retries.secondsRemaining();
         Events activeEvents = current;
         SessionTelemetry.TransportSample metrics = activeEvents == null
                 ? SessionTelemetry.TransportSample.EMPTY : activeEvents.telemetry();
@@ -775,12 +756,16 @@ public final class SessionService {
         if (activeEvents == null) return;
         trafficOrchestrator.evaluateWindow(now, id, activeEvents.epoch, activeEvents.generation,
                 outputState.revision(), state == State.CONNECTED, activeEvents.manualReconnect,
-                outputState.switching() || displays.pending(),
+                remoteControlPending(),
                 frameSync.sync(), recoveryStatus, activeEvents.metrics, activeEvents.pipeline,
                 activeEvents.progress, trafficEstimator, displayScope, encoding.capabilities(),
                 currentRuntimeEncodingMode(), requestFps,
                 sessionSettings == null ? TrafficControlPreferences.defaults() : sessionSettings.trafficControl,
                 session);
+    }
+
+    private boolean remoteControlPending() {
+        return outputState.switching() || displays.pending() || session.resolution().phase().pending();
     }
 
     private boolean applyMeasuredRate(boolean local, Adjustment change) {
@@ -804,8 +789,11 @@ public final class SessionService {
     }
 
     private void lifecycle(String event, DiagnosticContext context, String detail) {
-        log.accept(LogLevel.INFO, "CONNECT", context, true, "event=" + event + " " + detail);
+        log.accept(LogLevel.INFO, "CONNECT", context, true,
+                "event=" + event + " monoNs=" + clock.getAsLong() + " " + detail);
     }
+
+    public void setForeground(boolean visible) { retries.foreground(visible, diagnosticContext()); }
 
     public DiagnosticContext diagnosticContext() {
         Events transport = current;

@@ -20,6 +20,7 @@ import io.github.externalvnc.common.TransportProgress;
 import io.github.externalvnc.domain.DisplayScopeController;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /** Owns callbacks, frame delivery and diagnostic identity for one transport epoch. */
@@ -35,7 +36,7 @@ abstract class SessionTransportEvents implements DesktopEvents {
     boolean manualReconnect;
     BusinessException error;
     private long fallbackSequence;
-    private volatile boolean closeRecorded;
+    private volatile long closedAtNs = -1;
     private final Executor ui;
     private final SessionService.DiagnosticLog log;
     private final LongSupplier clock;
@@ -216,9 +217,8 @@ abstract class SessionTransportEvents implements DesktopEvents {
 
     @Override public void onError(BusinessException problem) { error = problem; }
     @Override public void onTransportClose(io.github.externalvnc.common.TransportClose close) {
-        closeRecorded = true;
-        log.accept(LogLevel.INFO, "CONNECT", diagnosticContext(), true,
-                "event=TRANSPORT_END result=" + (close.code() == null ? "CLOSED" : close.code())
+        closedAtNs = clock.getAsLong();
+        logTimeline("TRANSPORT_END", closedAtNs, "result=" + (close.code() == null ? "CLOSED" : close.code())
                         + " reason=" + close.reason() + " requested=" + close.requested()
                         + " exception=" + close.exceptionType() + " detail=" + close.detail()
                         + " rxAgeMs=" + close.rxAgeMs() + " txAgeMs=" + close.txAgeMs());
@@ -230,9 +230,31 @@ abstract class SessionTransportEvents implements DesktopEvents {
     }
 
     void recordClosed(BusinessException failure) {
-        if (closeRecorded) return;
+        if (closedAtNs >= 0) return;
+        logTimeline("TRANSPORT_END", clock.getAsLong(),
+                "source=ui result=" + (failure == null ? "CLOSED" : failure.code()));
+    }
+
+    void postTermination(Runnable action) {
+        long returnedAt = clock.getAsLong();
+        logTimeline("READER_RETURN", returnedAt, "closeToReturnMs=" + elapsedMs(closedAtNs, returnedAt));
+        long submittedAt = clock.getAsLong();
+        logTimeline("TRANSPORT_END_ENQUEUED", submittedAt, "");
+        ui.execute(() -> {
+            long consumedAt = clock.getAsLong();
+            logTimeline("TRANSPORT_END_CONSUMED", consumedAt,
+                    "queueMs=" + elapsedMs(submittedAt, consumedAt) + " current=" + isCurrent());
+            action.run();
+        });
+    }
+
+    private void logTimeline(String event, long now, String detail) {
         log.accept(LogLevel.INFO, "CONNECT", diagnosticContext(), true,
-                "event=TRANSPORT_END result=" + (failure == null ? "CLOSED" : failure.code()));
+                "event=" + event + " monoNs=" + now + " " + detail);
+    }
+
+    private static long elapsedMs(long start, long end) {
+        return start < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(Math.max(0, end - start));
     }
 
     DiagnosticContext diagnosticContext() {

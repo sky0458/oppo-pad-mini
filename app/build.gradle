@@ -35,8 +35,8 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 25
-        versionName '0.17.0'
+        versionCode 26
+        versionName '0.18.0'
         buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'false'
         manifestPlaceholders.appLabel = '@string/app_name'
     }
@@ -239,6 +239,8 @@ def coreModules = [
         'io.github.externalvnc.repo.manager.rfb.RfbResolution',
         'io.github.externalvnc.repo.manager.rfb.FramebufferPresentation',
         'io.github.externalvnc.service.SessionFrameRates',
+        'io.github.externalvnc.service.SessionRetrySchedule',
+        'io.github.externalvnc.domain.ReconnectBudget',
         'io.github.externalvnc.controller.OverlayVisibilityController',
         'io.github.externalvnc.controller.DisplayRailGesture',
         'io.github.externalvnc.domain.RemoteDisplayNavigation',

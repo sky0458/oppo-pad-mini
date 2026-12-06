@@ -141,13 +141,14 @@ final class SessionFrameRates {
                                                               FramePipelineProgress.Snapshot pipeline, boolean pressured) {
         var sample = window.rates();
         var performance = window.stages();
-        long drawing = Math.max(Math.max(sample.applyP95Ms(), performance.drawP95Ms()), performance.copyP95Ms());
+        long drawing = Math.max(Math.max(sample.applyP95Ms(), performance.drawP95Ms()),
+                Math.max(performance.copyP95Ms(), performance.planP95Ms()));
         long pending = AdaptivePressurePolicy.presentationOverdueMs(pipeline);
         return new AdaptiveFrameRate.Window(sample.receiveFps(), sample.drawFps(), workPerUpdate(window),
                 drawing, Math.max(performance.uiQueueP95Ms(), pending),
                 sample.inputWaitP95Ms(), pressured,
                 new AdaptiveFrameRate.Load(performance.copyBytes(), -1, -1, performance.applyWorkNs()),
-                performance.decodeToDrawP95Ms(), performance.lockWaitP95Ms(), window.startedAtNs());
+                performance.decodeToDrawP95Ms(), performance.captureWaitP95Ms(), window.startedAtNs());
     }
 
     private void evaluateRequest(long logicalId, FramePipelineProgress.Snapshot pipeline, long now, Limits limits,
@@ -165,7 +166,7 @@ final class SessionFrameRates {
         return new AdaptiveFrameRate.Window(rates.receiveFps(), rates.receiveFps(), workPerUpdate(window),
                 timing.decodeP95Ms(), timing.payloadP95Ms(), rates.inputWaitP95Ms(), pressured,
                 new AdaptiveFrameRate.Load(-1, rates.rxBytes(), requested),
-                timing.decodeToDrawP95Ms(), timing.lockWaitP95Ms(), window.startedAtNs());
+                timing.decodeToDrawP95Ms(), timing.readerWaitP95Ms(), window.startedAtNs());
     }
 
     private static long workPerUpdate(SessionMetrics.ControlWindow window) {

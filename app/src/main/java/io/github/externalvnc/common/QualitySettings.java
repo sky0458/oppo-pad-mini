@@ -51,7 +51,4 @@ public record QualitySettings(QualityMode mode, int fixedFps, int maximumFps,
     public int cap() { return maximumFps == 0 ? mode.defaultMaximumFps : maximumFps; }
     public int initialFps() { return fixedFps == 0 ? Math.min(mode.initialFps, cap()) : fixedFps; }
     public boolean fastColor() { return color == Color.MODE_DEFAULT ? mode.fastColor : color == Color.RGB565; }
-    public int reconnectFps(int previous) {
-        return fixedFps == 0 ? Math.max(mode.minimumFps, Math.min(initialFps(), previous)) : fixedFps;
-    }
 }

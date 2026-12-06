@@ -178,7 +178,7 @@ public final class RemoteSession {
         return whenReady(connection -> connection.requestAutomaticEncodingSwitch(target, switchToken), false);
     }
     public void notifyFrameAppliedForEncodingSwitch(long switchGeneration, long generation, long sequence) {
-        if (ready) transport.notifyFrameAppliedForEncodingSwitch(switchGeneration, generation, sequence);
+        forReady(connection -> connection.notifyFrameAppliedForEncodingSwitch(switchGeneration, generation, sequence));
     }
     public void cancelRuntimeEncodingSwitch(long switchToken, String reason) {
         forReady(connection -> connection.cancelRuntimeEncodingSwitch(switchToken, reason));

@@ -427,6 +427,7 @@ public class ConnectionsActivity extends AppCompatActivity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        sessions.setForeground(true);
         if (settingsPage != null) settingsPage.setAccessibilityStatus(sessions.keyboardFilterEnabled());
         refreshProfiles();
         if (pendingAttempt != sessions.id()) pendingAttempt = 0;
@@ -435,6 +436,7 @@ public class ConnectionsActivity extends AppCompatActivity {
 
     @Override protected void onPause() {
         resumed = false;
+        sessions.setForeground(false);
         super.onPause();
     }
 

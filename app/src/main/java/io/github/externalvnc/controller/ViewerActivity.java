@@ -469,6 +469,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         resumed = true;
         if (touchpad != null && !controlOverlay.openOrOpening()) touchpad.requestFocus();
         updateInputFocus();
+        if (sessions != null && sessions.attachedTo(this)) sessions.setForeground(true);
         requestImmersiveCapture();
     }
 
@@ -479,6 +480,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         ui.removeCallbacks(hideSwitchNotice);
         if (switchNotice != null) switchNotice.setVisibility(View.GONE);
         if (sessions != null && sessions.attachedTo(this)) {
+            sessions.setForeground(false);
             FramePipelineProgress.OutputType type = presentation == null
                     ? FramePipelineProgress.OutputType.PAD : FramePipelineProgress.OutputType.HDMI;
             sessions.setOutputState(type, outputGeneration, false, false);

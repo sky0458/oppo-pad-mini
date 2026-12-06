@@ -69,8 +69,10 @@ public final class AdaptivePressurePolicy {
         if (!pipeline.outputVisible() || pipeline.outputSwitching()) return;
         double period = 1000.0 / Math.max(1, fps);
         double copyBudget = Math.max(8, period / 4);
-        if (times.lockWaitP95Ms() >= copyBudget) evidence.add(Bottleneck.FRAMEBUFFER_LOCK);
-        if (times.copyP95Ms() >= copyBudget && times.copyNs() > times.elapsedNs() / 4) evidence.add(Bottleneck.COPY_PRESSURE);
+        if (Math.max(times.captureWaitP95Ms(), times.readerWaitP95Ms()) >= copyBudget)
+            evidence.add(Bottleneck.FRAMEBUFFER_LOCK);
+        if (Math.max(times.copyP95Ms(), times.planP95Ms()) >= copyBudget
+                && times.copyNs() + times.planWorkNs() > times.elapsedNs() / 4) evidence.add(Bottleneck.COPY_PRESSURE);
         if (queued || rates.applyP95Ms() >= Math.min(100, period * .75)
                 || times.uiQueueP95Ms() >= Math.min(120, period) || presentationOverdueMs(pipeline) > 100)
             evidence.add(Bottleneck.UI_APPLY_PRESSURE);

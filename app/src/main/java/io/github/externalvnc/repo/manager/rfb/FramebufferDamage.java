@@ -86,7 +86,7 @@ final class FramebufferDamage {
         var plan = baseline == null ? lease.planner.plan(lease.tiles, actual)
                 : new PatchPlanner.Plan(baseline, source.pixels().length, List.of());
         long started = System.nanoTime();
-        timings.recordStage(SessionMetrics.Stage.PIXEL_PLAN, started - planning);
+        timings.planPixels(started - planning);
         int copied;
         if (plan.cause().full()) {
             int[] canonical = source.pixels();

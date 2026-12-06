@@ -120,7 +120,7 @@ public final class AdaptiveFrameRate {
         if (sample.severe() && canProtect(fps)) return protect(fps, sample, now);
         if (before != null) return verify(fps, sample, now);
         baseline.observe(sample);
-        if (sample.pressured()) return reduce(fps, sample, now);
+        if (sample.pressured()) return reduce(fps, externalCap, sample, now);
         return considerProbe(fps, externalCap, sample, now, allowProbe);
     }
 
@@ -157,12 +157,18 @@ public final class AdaptiveFrameRate {
         return change(fps, Math.max(protectiveFloor(), step(fps, -1)), evidence, now, pressureReason, true);
     }
 
-    private Adjustment reduce(int fps, Window sample, long now) {
+    private Adjustment reduce(int fps, int externalCap, Window sample, long now) {
         stableSince = 0;
-        pressureWindows = sample.active() ? pressureWindows + 1 : 0;
+        int candidate = step(fps, -1);
+        pressureWindows = canRelieveLoad(candidate, externalCap, sample) ? pressureWindows + 1 : 0;
         if (limited || now < retryAfter || pressureWindows < 3 || !baseline.full()
                 || fps <= settings.mode().minimumFps || now - changedAt < COOL_DOWN_NS) return hold(fps, Effect.NONE);
-        return change(fps, step(fps, -1), baseline.median(), now, pressureReason, false);
+        return change(fps, candidate, baseline.median(), now, pressureReason, false);
+    }
+
+    private boolean canRelieveLoad(int candidate, int externalCap, Window sample) {
+        if (!sample.active()) return false;
+        return !local || ((externalCap <= 0 || candidate < externalCap) && sample.workFps() >= candidate - 1);
     }
 
     public Adjustment limitForBudget(int fps, int target, Window sample, long now) {

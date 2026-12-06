@@ -38,6 +38,19 @@ public class AdaptiveFrameRateTest {
         assertFalse(policy.verifying());
     }
 
+    @Test public void ordinaryPressureCannotDropAnAlreadyNonBindingPresentationLimit() {
+        var policy = policy(0);
+        var sparse = new Window(30, 10.9f, 50, 40, 40, 3, true);
+        for (int second = 12; second < 30; second += 2) assertEquals(20, evaluate(policy, 20, sparse, second).fps());
+        assertFalse(policy.verifying());
+        for (int second = 30; second < 40; second += 2) {
+            assertEquals(30, policy.evaluate(30, 20, STRESSED, TimeUnit.SECONDS.toNanos(second)).fps());
+        }
+        assertEquals(30, evaluate(policy, 30, STRESSED, 40).fps());
+        assertEquals(30, evaluate(policy, 30, STRESSED, 42).fps());
+        assertEquals(20, evaluate(policy, 30, STRESSED, 44).fps());
+    }
+
     @Test public void reducingFrameCountAloneDoesNotProveRelief() {
         var policy = startReduction();
         Window sameCost = new Window(60, 20, 50, 35, 40, 20, true);

@@ -11,32 +11,46 @@ public final class ReconnectBudget {
     private boolean running;
     private long deadline;
     private int attempts;
+    private long pausedAt = -1;
 
     public ReconnectBudget(DoubleSupplier jitter) { this.jitter = jitter; }
 
-    public void begin(long now) {
+    public synchronized void begin(long now) {
         if (running) return;
         running = true;
         deadline = now + 120 * SECOND;
     }
 
-    public void reset() {
+    public synchronized void reset() {
         running = false;
         deadline = 0;
         attempts = 0;
+        pausedAt = -1;
     }
 
-    public boolean running() { return running; }
-    public int attempts() { return attempts; }
-    public long deadline() { return deadline; }
-    public boolean expired(long now) { return running && now >= deadline; }
-    public boolean canAttempt(long now) { return running && !expired(now) && attempts < MAX_ATTEMPTS; }
+    public synchronized boolean running() { return running; }
+    public synchronized int attempts() { return attempts; }
+    public synchronized long deadline() { return deadline; }
+    public synchronized boolean expired(long now) { return running && currentTime(now) >= deadline; }
+    public synchronized boolean canAttempt(long now) { return running && !expired(now) && attempts < MAX_ATTEMPTS; }
 
-    public long nextDelay(long now) {
+    public synchronized long nextDelay(long now) {
         if (!canAttempt(now)) return -1;
         long duration = Math.round(DELAYS_SECONDS[attempts] * SECOND * (.8 + .4 * jitter.getAsDouble()));
-        return Math.min(duration, deadline - now);
+        return Math.min(duration, deadline - currentTime(now));
     }
 
-    public void attempted() { attempts++; }
+    public synchronized void attempted() { attempts++; }
+
+    public synchronized void pause(long now) {
+        if (running && pausedAt < 0) pausedAt = now;
+    }
+
+    public synchronized void resume(long now) {
+        if (pausedAt < 0) return;
+        deadline += Math.max(0, now - pausedAt);
+        pausedAt = -1;
+    }
+
+    private long currentTime(long now) { return pausedAt < 0 ? now : pausedAt; }
 }

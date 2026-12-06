@@ -122,10 +122,10 @@ public class FramebufferPresentationTest {
         deferred.resize(16, 16);
         deferred.framebuffer.markValid(0, 0, 16, 16);
         deferred.commitPixel(1, 5);
-        deferred.framebuffer.setUpdateInProgress(true);
+        deferred.framebuffer.reserveUncommittedPixels();
         assertNull(deferred.presentation.capture(1, true));
         assertEquals(1, deferred.metrics.timings().snapshot(false).pixels().deferredCaptures());
-        deferred.framebuffer.setUpdateInProgress(false);
+        deferred.framebuffer.clearUncommittedPixels();
         deferred.presentation.updateFinished(1, true);
         deferred.presentation.updateFinished(0, false);
         assertEquals(List.of(true), deferred.signals);
@@ -133,10 +133,10 @@ public class FramebufferPresentationTest {
         var legacy = new Fixture(false);
         legacy.resize(16, 16);
         legacy.framebuffer.markValid(0, 0, 16, 16);
-        legacy.framebuffer.setUpdateInProgress(true);
+        legacy.framebuffer.reserveUncommittedPixels();
         assertTrue(legacy.presentation.requestSnapshot(1, owner(4)));
         assertNull(legacy.delivered);
-        legacy.framebuffer.setUpdateInProgress(false);
+        legacy.framebuffer.clearUncommittedPixels();
         assertEquals(owner(4), legacy.presentation.takeLegacySnapshot().identity());
     }
 

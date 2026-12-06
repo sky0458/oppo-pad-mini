@@ -24,7 +24,7 @@ final class ReaderFramebufferAccess implements DecodeContext.ReadGate {
 
     void rectangle(int index) {
         // Only the first rectangle's framed read can still expose the previous committed image.
-        framebuffer.setUpdateInProgress(index > 0);
+        if (index > 0) framebuffer.reserveUncommittedPixels();
     }
 
     void end(boolean parsed) {
@@ -32,7 +32,7 @@ final class ReaderFramebufferAccess implements DecodeContext.ReadGate {
             framebuffer.markTainted();
             pipeline.recordFramebufferTainted();
         }
-        framebuffer.setUpdateInProgress(false);
+        framebuffer.clearUncommittedPixels();
         release();
     }
 

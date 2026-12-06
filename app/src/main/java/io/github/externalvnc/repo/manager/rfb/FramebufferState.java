@@ -31,7 +31,9 @@ public final class FramebufferState {
     public void lock() { lock.lock(); }
     public void unlock() { lock.unlock(); }
 
-    void setUpdateInProgress(boolean active) { updateInProgress = active; }
+    void reserveUncommittedPixels() { updateInProgress = true; }
+
+    void clearUncommittedPixels() { updateInProgress = false; }
 
     boolean updateInProgress() { return updateInProgress; }
 

@@ -11,6 +11,7 @@ import java.util.concurrent.Executor;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -46,6 +47,7 @@ public class SessionServiceTest {
     private final Map<String, ConnectionProfile> profiles = new HashMap<>();
     private final Map<String, String> passwords = new HashMap<>();
     private final List<BusinessException> errors = new ArrayList<>();
+    private final List<String> lifecycle = new CopyOnWriteArrayList<>();
     private final SessionService service = createService(new RemoteSession((profile, user, pass, mode, events) ->
             new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader);
 
@@ -74,7 +76,9 @@ public class SessionServiceTest {
         });
         if (time != null) {
             return new SessionService(session, new SavedProfiles(profileStore), new SavedPasswords(passwordStore),
-                    settings, executor, ui::add, (level, category, message) -> {}, errors::add,
+                    settings, executor, ui::add, (level, category, message) -> {
+                        if (category.equals("CONNECT")) lifecycle.add(message);
+                    }, errors::add,
                     time.nanos::get, () -> .5, time::schedule);
         }
         return new SessionService(session, new SavedProfiles(profileStore), new SavedPasswords(passwordStore),
@@ -269,6 +273,44 @@ public class SessionServiceTest {
             assertEquals(1, server.authentications.get());
             assertEquals(SessionService.State.DISCONNECTED, viewer.state());
             assertFalse(viewer.retryNow());
+        }
+    }
+
+    @Test public void backgroundCloseKeepsOnePendingRetryAndRunsItOnForeground() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            ManualTime time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((profile, user, pass, mode, events) ->
+                    new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            Output output = new Output();
+            viewer.attach(output);
+            long logical = viewer.start("one", null);
+            try {
+                dispatchUntil(() -> output.frame != null);
+                long previousEpoch = output.frame.epoch;
+                viewer.setForeground(false);
+                server.dropClients();
+                dispatchUntil(() -> viewer.state() == SessionService.State.RECONNECT_WAIT);
+                time.advance(243_000);
+                assertEquals(SessionService.State.RECONNECT_WAIT, viewer.state());
+                assertEquals(0, viewer.transportStatus().retryAttempt());
+                assertEquals(1, server.authentications.get());
+
+                viewer.setForeground(true);
+                viewer.setForeground(true);
+                time.advance(0);
+                dispatchUntil(() -> output.frame.epoch > previousEpoch);
+                assertEquals(2, server.authentications.get());
+                assertEquals(logical, viewer.id());
+                for (String event : List.of("TRANSPORT_END", "READER_RETURN", "TRANSPORT_END_ENQUEUED",
+                        "TRANSPORT_END_CONSUMED", "RETRY_PLAN", "RETRY_PARKED", "RETRY_RESUMED", "RETRY_DISPATCH")) {
+                    assertEquals(event, 1, lifecycle.stream().filter(message ->
+                            message.contains("event=" + event + " monoNs=")).count());
+                }
+                assertTrue(lifecycle.stream().anyMatch(message -> message.contains("backgroundMs=243000")));
+            } finally {
+                viewer.disconnect();
+            }
         }
     }
 

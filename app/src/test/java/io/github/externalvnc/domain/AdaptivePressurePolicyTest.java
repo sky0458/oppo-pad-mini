@@ -99,7 +99,7 @@ public class AdaptivePressurePolicyTest {
     @Test public void requestAndPresentationBudgetsUseTheirOwnCadenceAndShareTheSamePressure() {
         showOutput(false);
         recordFrames(4, 38, 35);
-        for (int i = 0; i < 3; i++) metrics.timings().recordStage(SessionMetrics.Stage.LOCK_WAIT, 18 * MS);
+        for (int i = 0; i < 3; i++) metrics.timings().recordLock(18 * MS, 2 * MS, false);
         advance();
         var window = metrics.controlWindowAfter(0);
         var evaluator = new TrafficPressureEvaluator();

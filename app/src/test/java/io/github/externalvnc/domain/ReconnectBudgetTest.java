@@ -23,4 +23,24 @@ public class ReconnectBudgetTest {
         low.begin(100 * second);
         assertFalse(low.canAttempt(130 * second));
     }
+
+    @Test public void intentionalPausePreservesAttemptsAndRemainingActiveTime() {
+        long second = 1_000_000_000L;
+        ReconnectBudget budget = new ReconnectBudget(() -> .5);
+        budget.pause(0);
+        assertFalse(budget.canAttempt(second));
+        budget.begin(0);
+        budget.attempted();
+        budget.pause(110 * second);
+        budget.pause(220 * second);
+        assertEquals(120 * second, budget.deadline());
+        assertEquals(2 * second, budget.nextDelay(230 * second));
+        budget.resume(250 * second);
+        assertEquals(260 * second, budget.deadline());
+        assertEquals(1, budget.attempts());
+        assertTrue(budget.canAttempt(259 * second));
+        assertTrue(budget.expired(260 * second));
+        budget.reset();
+        assertFalse(budget.running());
+    }
 }
