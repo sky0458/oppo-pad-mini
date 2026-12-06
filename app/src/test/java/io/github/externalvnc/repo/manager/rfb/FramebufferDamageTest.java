@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.PixelCopyStats.Cause;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
@@ -30,12 +31,10 @@ public class FramebufferDamageTest {
         assertEquals(10, damage.pendingSince());
         FrameCapture rendered = capture(false, false);
         assertNull(rendered.pixels());
-        assertEquals(2, rendered.regions().size());
-        assertEquals(50, rendered.regions().get(0).height);
-        assertEquals(1, rendered.regions().get(1).width);
-        assertEquals(1, rendered.regions().get(1).height);
-        assertEquals(42, rendered.regions().get(0).argb[15 * 32 + 20]);
-        assertEquals(82, rendered.regions().get(1).argb[0]);
+        assertEquals(41, capturedPixel(rendered, 2, 2));
+        assertEquals(42, capturedPixel(rendered, 20, 15));
+        assertEquals(82, capturedPixel(rendered, 111, 94));
+        assertEquals(1321, metrics.timings().snapshot(false).pixels().writtenPixels());
         assertEquals(0, damage.pendingPixels());
         assertNull(capture(false, false));
         rendered.finish(true);
@@ -44,7 +43,6 @@ public class FramebufferDamageTest {
 
         edit(0, 0, 32, 50, 102, 20);
         var next = capture(false, false);
-        assertSame(rendered.regions().get(0).argb, next.regions().get(0).argb);
         assertEquals(102, next.regions().get(0).argb[3]);
         next.finish(true);
     }
@@ -98,10 +96,8 @@ public class FramebufferDamageTest {
         damage.mark(sparse, 11);
         var compacted = capture(false, false);
         assertTrue(compacted.regions().size() <= 128);
-        var edge = compacted.regions().get(compacted.regions().size() - 1);
-        assertEquals(6, edge.height);
-        assertEquals(9, edge.argb[edge.width + 64]);
-        compacted.finish(true); // This patch is too large for the pool.
+        for (int x = 0; x < 10_240; x += 64) assertEquals(9, capturedPixel(compacted, x, 65));
+        compacted.finish(true);
         assertNull(capture(false, false));
     }
 
@@ -157,24 +153,35 @@ public class FramebufferDamageTest {
         frame.finish(true);
     }
 
-    @Test public void fragmentedBandsCoveringMostOfTheScreenConvertToOneCopy() throws Exception {
+    @Test public void scatteredEditsAtOppositeEdgesKeepDisjointNarrowBands() throws Exception {
         resize(1024, 4224);
         for (int y = 0; y < 4224; y += 32) {
             edit(0, y, 1, 1, 11, 10);
             edit(1023, y, 1, 1, 17, 10);
         }
         assertEquals(264, damage.pendingPixels());
-        var full = capture(false, false);
-        assertNull(full.regions());
-        assertEquals(17, full.pixels()[1023]);
-        assertEquals(1, metrics.timings().snapshot(false).fullCopies());
-        full.finish(true);
+        var frame = capture(false, false);
+        assertNull(frame.pixels());
+        assertEquals(2, frame.regions().size());
+        assertEquals(1, frame.regions().get(0).width);
+        assertEquals(17, capturedPixel(frame, 1023, 4192));
+        assertEquals(0, metrics.timings().snapshot(false).fullCopies());
+        frame.finish(true);
 
         capture(true, false).finish(false);
         assertEquals(0, damage.pendingPixels());
         damage.close();
         resize(32, 32);
         assertNull(capture(true, false));
+    }
+
+    private static int capturedPixel(FrameCapture capture, int x, int y) {
+        for (var region : capture.regions()) {
+            if (x >= region.x && x < region.x + region.width && y >= region.y && y < region.y + region.height) {
+                return region.argb[(y - region.y) * region.width + x - region.x];
+            }
+        }
+        throw new AssertionError("Missing pixel " + x + "," + y);
     }
 
     private void resize(int w, int h) throws Exception {
@@ -194,8 +201,7 @@ public class FramebufferDamageTest {
             long now = System.nanoTime();
             var frame = FrameMetadata.trusted(1, pixels.generation(), pixels.nextSequence(),
                     now, now, true, false, true, 0);
-            var reason = snapshot ? io.github.externalvnc.common.PixelCopyStats.Cause.RECOVERY_SNAPSHOT
-                    : baseline ? io.github.externalvnc.common.PixelCopyStats.Cause.INITIAL_BASELINE : null;
+            var reason = snapshot ? Cause.RECOVERY_SNAPSHOT : baseline ? Cause.INITIAL_BASELINE : null;
             return damage.capture(pixels, frame, reason, snapshot, metrics, wakes::incrementAndGet);
         } finally {
             pixels.unlock();

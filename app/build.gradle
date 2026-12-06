@@ -230,6 +230,7 @@ def coreModules = [
         'io.github.externalvnc.service.ManualRefreshHistory',
         'io.github.externalvnc.repo.manager.rfb.FramebufferDamage',
         'io.github.externalvnc.repo.manager.rfb.DamageTiles',
+        'io.github.externalvnc.repo.manager.rfb.PatchPlanner',
         'io.github.externalvnc.repo.manager.rfb.ResolutionController',
         'io.github.externalvnc.domain.AdaptiveFrameRate',
         'io.github.externalvnc.domain.RateWindows',
