@@ -115,7 +115,8 @@ pub unsafe extern "C" fn evnc_frame_packet(id:u64,x:u32,y:u32,w:u32,h:u32,p:*con
         if p.is_null()||n==0||n>MAX_PACKET{return INVALID;}
         // SAFETY: caller supplies a readable direct buffer of n bytes, never retained.
         let bytes=unsafe{std::slice::from_raw_parts(p,n)};
-        writer(id,|s|status(s.session.packet(rect(x,y,w,h),bytes)))
+        writer(id,|s|s.session.packet(rect(x,y,w,h),bytes).ok()
+            .and_then(|v|i64::try_from(v.changed_pixels).ok()).unwrap_or(FAILED))
     })
 }
 #[no_mangle]

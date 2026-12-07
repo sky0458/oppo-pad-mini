@@ -21,6 +21,13 @@ public final class NativeWireSession implements AutoCloseable {
     private final int width, height;
     private final boolean apple;
     private boolean closed;
+    private boolean updating;
+    private long affectedPixels;
+
+    public record RectangleOutcome(DecodeEffect effect, long affectedPixels) { }
+    public record UpdateOutcome(long sequence, long affectedPixels) {
+        public boolean publishable() { return sequence > 0 && affectedPixels > 0; }
+    }
 
     private NativeWireSession(NativeFrameSession session, NativeWireMemory memory, NativeLosslessReader lossless,
                               DecodeContext context, int width, int height, boolean apple) {
@@ -88,29 +95,63 @@ public final class NativeWireSession implements AutoCloseable {
      */
     public synchronized long readUpdate(DataInputStream in, int count, IntPredicate advertised) throws IOException {
         if (closed || count < 0 || count > 65535) throw new IOException("Invalid native update");
-        session.begin();
-        boolean committed = false;
+        beginUpdate();
         try {
             for (int i = 0; i < count; i++) {
                 RectangleHeader h = new RectangleHeader(in.readUnsignedShort(), in.readUnsignedShort(),
                         in.readUnsignedShort(), in.readUnsignedShort(), in.readInt());
-                if (!advertised.test(h.encodingId()))
-                    throw new DecodeException(DecodeException.Reason.UNADVERTISED_ENCODING, h.encodingId(), "Unadvertised encoding");
-                rectangle(in, h);
+                readRectangle(in, h, advertised);
             }
-            long sequence = session.commitAuto();
-            committed = true;
-            return sequence;
+            return finishUpdate().sequence();
         } finally {
-            if (!committed) session.abort();
+            if (updating) abortUpdate();
         }
     }
 
-    private void rectangle(DataInputStream in, RectangleHeader h) throws IOException {
+    /** The RFB reader may interleave validated control-plane metadata between pixel rectangles. */
+    public synchronized void beginUpdate() throws IOException {
+        if (closed || updating) throw new IOException("Invalid native transaction start");
+        session.begin();
+        affectedPixels = 0;
+        updating = true;
+    }
+
+    public synchronized RectangleOutcome readRectangle(DataInputStream in, RectangleHeader h, IntPredicate advertised)
+            throws IOException {
+        if (!updating) throw new IOException("No native transaction");
+        boolean success = false;
+        try {
+            if (!advertised.test(h.encodingId()))
+                throw new DecodeException(DecodeException.Reason.UNADVERTISED_ENCODING, h.encodingId(), "Unadvertised encoding");
+            RectangleOutcome result = rectangle(in, h);
+            affectedPixels += result.affectedPixels();
+            success = true;
+            return result;
+        } finally {
+            if (!success) abortUpdate();
+        }
+    }
+
+    public synchronized UpdateOutcome finishUpdate() throws IOException {
+        if (!updating) throw new IOException("No native transaction");
+        try {
+            return new UpdateOutcome(session.commitAuto(), affectedPixels);
+        } finally {
+            updating = false;
+        }
+    }
+
+    /** Called also for metadata/control-plane failures during the enclosing update. */
+    public synchronized void abortUpdate() {
+        if (!updating) return;
+        updating = false;
+        session.abort();
+    }
+
+    private RectangleOutcome rectangle(DataInputStream in, RectangleHeader h) throws IOException {
         ByteBuffer wire = memory.buffer();
         if (h.encodingId() == EncodingId.ARD_MVS && apple) {
-            mvs(in, h, wire);
-            return;
+            return mvs(in, h, wire);
         }
         validate(h);
         switch (h.encodingId()) {
@@ -125,16 +166,21 @@ public final class NativeWireSession implements AutoCloseable {
             }
             default -> throw unsupported(h);
         }
+        return new RectangleOutcome(DecodeEffect.PIXEL_UPDATE, (long) h.width() * h.height());
     }
 
-    private void mvs(DataInputStream in, RectangleHeader h, ByteBuffer wire) throws IOException {
+    private RectangleOutcome mvs(DataInputStream in, RectangleHeader h, ByteBuffer wire) throws IOException {
         long length = Integer.toUnsignedLong(in.readInt());
         if (length < 1 || length > MvsPacketReader.maxPayloadBytes(h.width(), h.height())
                 || length > wire.capacity())
             throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, h.encodingId(), "Invalid MVS payload");
         NativeLosslessReader.readDirect(in, wire, (int) length, context.compressedChunk());
-        if ((wire.get(0) & 255) != MvsPacketReader.UPDATE_QUANTIZATION) validate(h);
-        session.mvs(h.x(), h.y(), h.width(), h.height(), wire, (int) length);
+        boolean quant = (wire.get(0) & 255) == MvsPacketReader.UPDATE_QUANTIZATION;
+        if (!quant) validate(h);
+        long changed = session.mvs(h.x(), h.y(), h.width(), h.height(), wire, (int) length);
+        DecodeEffect effect = quant ? DecodeEffect.STATE_UPDATE
+                : changed == 0 ? DecodeEffect.NO_PIXEL_CHANGE : DecodeEffect.PIXEL_UPDATE;
+        return new RectangleOutcome(effect, changed);
     }
 
     private void validate(RectangleHeader h) throws DecodeException {
@@ -154,6 +200,11 @@ public final class NativeWireSession implements AutoCloseable {
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
+        try { abortUpdate(); }
+        finally { release(); }
+    }
+
+    private void release() {
         try { lossless.close(); }
         finally {
             try { memory.close(); }

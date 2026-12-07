@@ -37,8 +37,9 @@ public final class NativeFrameSession implements AutoCloseable {
 
     public void begin() { checked(nativeBegin(handle.get())); }
 
-    public void mvs(int x, int y, int width, int height, ByteBuffer input, int length) {
-        checked(nativePacket(handle.get(), x, y, width, height, input, length));
+    /** Returns the number of pixel positions updated by this packet, not changed color equality. */
+    public long mvs(int x, int y, int width, int height, ByteBuffer input, int length) {
+        return checked(nativePacket(handle.get(), x, y, width, height, input, length));
     }
 
     public void raw(int x, int y, int width, int height, int format, ByteBuffer input, int length) {

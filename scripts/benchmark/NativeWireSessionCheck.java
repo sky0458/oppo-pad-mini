@@ -140,8 +140,30 @@ public final class NativeWireSessionCheck {
             apply(last,output,fb.pixels());
         }finally{zlib.end();zrle.end();thousands.end();}
     }
+    private static void evidence()throws Exception{
+        try(var s=NativeWireSession.open(1,2,2,32,16,16,16,128,PIXEL,CODEC,PixelFormat.RGB888_LE,true)){
+            require(s!=null,"evidence session");
+            s.beginUpdate();
+            byte[] quant=new byte[129];Arrays.fill(quant,(byte)1);quant[0]=2;
+            var q=s.readRectangle(input(frame(quant)),new RectangleHeader(0,0,0,0,EncodingId.ARD_MVS),id->true);
+            require(q.effect()==DecodeEffect.STATE_UPDATE&&q.affectedPixels()==0,"quant evidence");
+            var r=s.readRectangle(input(bytes(32*16*4,42)),new RectangleHeader(0,0,32,16,EncodingId.RAW),id->true);
+            require(r.effect()==DecodeEffect.PIXEL_UPDATE&&r.affectedPixels()==512,"raw evidence");
+            var u=s.finishUpdate();
+            require(u.publishable()&&u.sequence()==1&&u.affectedPixels()==512,"first baseline evidence");
+            s.beginUpdate();
+            q=s.readRectangle(input(frame(quant)),new RectangleHeader(0,0,0,0,EncodingId.ARD_MVS),id->true);
+            require(q.effect()==DecodeEffect.STATE_UPDATE,"state-only update");
+            u=s.finishUpdate();
+            require(u.sequence()==2&&!u.publishable()&&u.affectedPixels()==0,"state-only is not a visual update");
+            s.beginUpdate();
+            s.readRectangle(input(bytes(4,43)),new RectangleHeader(0,0,1,1,EncodingId.RAW),id->true);
+            s.abortUpdate(); // control-plane metadata failed after a successful pixel rectangle.
+            try(var lease=s.acquire(1)){require(lease.sequence()==2,"metadata failure published");}
+        }
+    }
     public static void main(String[] args)throws Exception{
-        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);
+        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);evidence();
         System.out.println("PASS mixed RFB wire JNI: six encodings, separate streams, >1024 ZRLE band, private baseline, held lease, failed transaction");
     }
 }
