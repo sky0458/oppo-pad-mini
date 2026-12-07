@@ -10,19 +10,26 @@ import java.util.concurrent.atomic.AtomicLong;
  * This API is not selected by RfbClient until all negotiated encodings and handoff are integrated.
  */
 public final class NativeFrameSession implements AutoCloseable {
+    private static final boolean AVAILABLE = available();
     private final AtomicLong handle;
+
+    private static boolean available() {
+        if (!NativePixelBridge.available()) return false;
+        try { return nativeFrameVersion() == 1; }
+        catch (LinkageError | SecurityException unavailable) { return false; }
+    }
 
     private NativeFrameSession(long id) { handle = new AtomicLong(id); }
 
     public static long requiredBytes(int width, int height, int tileWidth, int tileHeight, int outputStride) {
-        if (!NativePixelBridge.available()) return -1;
+        if (!AVAILABLE) return -1;
         return nativeRequired(width, height, tileWidth, tileHeight, outputStride);
     }
 
     public static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
                                           int tileWidth, int tileHeight, int outputStride,
                                           long pixelBudget, long codecBudget) {
-        if (!NativePixelBridge.available()) return null;
+        if (!AVAILABLE) return null;
         long id = nativeCreate(session, transport, geometry, width, height, tileWidth, tileHeight,
                 outputStride, pixelBudget, codecBudget, true);
         return id > 0 ? new NativeFrameSession(id) : null;
@@ -64,30 +71,41 @@ public final class NativeFrameSession implements AutoCloseable {
 
     /** Output identity must change when the target allocation, stride or format changes. */
     public static final class Lease implements AutoCloseable {
-        private final AtomicLong handle;
+        private long handle;
+        private boolean successful;
 
-        private Lease(long id) { handle = new AtomicLong(id); }
+        private Lease(long id) { handle = id; }
 
-        public long sequence() { return nativeSequence(handle.get()); }
+        public synchronized long sequence() { return nativeSequence(handle); }
 
-        /** Copies changed tiles into a caller-owned native-order ARGB direct buffer. */
-        public long apply(ByteBuffer destination, int strideBytes) {
-            return nativeApply(handle.get(), destination, strideBytes);
+        /** Copies changed tiles into a caller-owned writable native-order ARGB direct buffer. */
+        public synchronized long apply(ByteBuffer destination, int strideBytes) {
+            successful = false;
+            if (handle == 0 || destination == null || !destination.isDirect() || destination.isReadOnly()) return -1;
+            long bytes = nativeApply(handle, destination, strideBytes);
+            successful = bytes >= 0;
+            return bytes;
         }
 
         /** Android mutable software ARGB_8888 Bitmap, owned by the output thread. */
-        public long applyBitmap(Object bitmap, int width, int height) {
-            return nativeApplyBitmap(handle.get(), bitmap, width, height);
+        public synchronized long applyBitmap(Object bitmap, int width, int height) {
+            successful = false;
+            if (handle == 0) return -1;
+            long bytes = nativeApplyBitmap(handle, bitmap, width, height);
+            successful = bytes >= 0;
+            return bytes;
         }
 
-        public boolean finish(boolean applied) {
-            long id = handle.getAndSet(0);
-            return id != 0 && nativeFinish(id, applied) == 0;
+        public synchronized boolean finish(boolean applied) {
+            long id = handle;
+            handle = 0;
+            return id != 0 && nativeFinish(id, applied && successful) == 0 && (!applied || successful);
         }
 
         @Override public void close() { finish(false); }
     }
 
+    private static native int nativeFrameVersion();
     private static native long nativeRequired(int w, int h, int tw, int th, int stride);
     private static native long nativeCreate(long session, long transport, long geometry, int w, int h,
                                             int tw, int th, int stride, long pixelBudget, long codecBudget,

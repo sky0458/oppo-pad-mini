@@ -72,6 +72,18 @@ public final class NativeFrameSessionCheck {
             require(!java.util.Arrays.equals(original,pixels(latest)),"changed pixels");
             ByteBuffer fresh=output();
             try(var l=s.acquire(2)){
+                require(l.apply(fresh.asReadOnlyBuffer(),STRIDE)<0,"read-only destination");
+                require(!l.finish(true),"cannot ack rejected apply");
+            }
+            try(var l=s.acquire(2)){
+                require(l.apply(ByteBuffer.allocateDirect(4),STRIDE)<0,"short destination");
+                require(!l.finish(true),"cannot ack short apply");
+            }
+            try(var l=s.acquire(2)){
+                require(l.apply(fresh,STRIDE+4)<0,"unreserved stride");
+                require(!l.finish(true),"cannot ack invalid stride");
+            }
+            try(var l=s.acquire(2)){
                 require(l.apply(fresh,STRIDE)==W*H*4L,"new output full");
                 require(java.util.Arrays.equals(pixels(latest),pixels(fresh)),"reconstruction");
                 require(l.finish(true),"new output ack");

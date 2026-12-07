@@ -20,7 +20,7 @@ struct Owner{
     writer:Mutex<Writer>,reader:Reader,applied:Mutex<Option<Applied>>,
     closed:AtomicBool,width:usize,height:usize,output_stride:usize,
 }
-struct Held{lease:Lease,applied:Option<Applied>,attempted:bool}
+struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool}
 struct Capture{owner:Arc<Owner>,held:Mutex<Held>,output:u64}
 #[derive(Default)]
 struct Registry{
@@ -171,7 +171,7 @@ pub extern "C" fn evnc_frame_acquire(id:u64,output:u64)->i64{
         if o.closed.load(Ordering::Acquire)||!r.owner.as_ref().is_some_and(|(n,_)|*n==id)
             ||r.capture.is_some(){return 0;}
         let Some(n)=r.id() else{return FAILED;};
-        r.capture=Some((n,Arc::new(Capture{owner:o,held:Mutex::new(Held{lease,applied:None,attempted:false}),output})));
+        r.capture=Some((n,Arc::new(Capture{owner:o,held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false}),output})));
         n as i64
     })
 }
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usi
             return INVALID;
         }
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted{return INVALID;}
+        if held.attempted||held.finished{return INVALID;}
         held.attempted=true;
         let previous=match o.applied.lock(){Ok(v)=>*v,Err(_)=>return FAILED};
         // SAFETY: pointer alignment, size and stride validated; JNI owns the destination.
@@ -229,7 +229,8 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
             if !r.capture.as_ref().is_some_and(|(n,_)|*n==id){return INVALID;}
             r.capture.take().unwrap().1
         };
-        let Ok(h)=c.held.lock() else{return FAILED;};
+        let Ok(mut h)=c.held.lock() else{return FAILED;};
+        h.finished=true;
         if applied!=0{
             let Some(token)=h.applied else{return INVALID;};
             let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};

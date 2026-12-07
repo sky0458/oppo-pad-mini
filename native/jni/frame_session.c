@@ -23,6 +23,9 @@ extern int64_t evnc_frame_finish(uint64_t,int32_t);
 #define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
 #define UNUSED (void)env; (void)type
 #define BAD (-1)
+JNIEXPORT jint JNICALL JNI_NAME(nativeFrameVersion)(JNIEnv *env,jclass type) {
+    UNUSED;return 1;
+}
 JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
     UNUSED;
     if(w<=0||h<=0||tw<=0||th<=0||stride<=0)return BAD;
@@ -87,7 +90,14 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyBitmap)(JNIEnv *env,jclass type,jlon
     (void)type;
 #ifdef __ANDROID__
     AndroidBitmapInfo info;
-    if(!bitmap||width<=0||height<=0||AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS
+    if(!bitmap||width<=0||height<=0)return BAD;
+    jclass bitmap_class=(*env)->FindClass(env,"android/graphics/Bitmap");
+    if(!bitmap_class||!(*env)->IsInstanceOf(env,bitmap,bitmap_class))return BAD;
+    jmethodID mutable=(*env)->GetMethodID(env,bitmap_class,"isMutable","()Z");
+    if(!mutable)return BAD;
+    jboolean writable=(*env)->CallBooleanMethod(env,bitmap,mutable);
+    if((*env)->ExceptionCheck(env)||!writable)return BAD;
+    if(AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS
             ||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width!=(uint32_t)width||info.height!=(uint32_t)height
             ||(uint64_t)info.stride*info.height>160ULL*1024*1024)return BAD;
     void *p=NULL;
