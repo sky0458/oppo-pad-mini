@@ -185,7 +185,7 @@ public class FramebufferDamageTest {
         edit(1, 1, 1, 1, 41, 10);
         edit(5, 4, 1, 1, 55, 12);
         var lease = damage.reserve(pixels.generation(), false, false);
-        var plan = damage.plan(lease, null, metrics.timings());
+        var plan = lease.plan(null, metrics.timings());
         assertEquals(1, plan.rectangles().size());
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
         edit(2, 2, 1, 1, 42, 20);
@@ -200,7 +200,7 @@ public class FramebufferDamageTest {
         resize(128, 96);
         edit(1, 1, 1, 1, 42, 10);
         var lease = damage.reserve(pixels.generation(), true, false);
-        var plan = damage.plan(lease, Cause.CONCURRENT_DAMAGE_FALLBACK, metrics.timings());
+        var plan = lease.plan(Cause.CONCURRENT_DAMAGE_FALLBACK, metrics.timings());
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
         edit(125, 94, 3, 2, 73, 20);
         assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease, plan));
@@ -257,7 +257,7 @@ public class FramebufferDamageTest {
         resize(128, 96);
         edit(1, 0, 1, 1, 41, 10);
         var lease = damage.reserve(pixels.generation(), false, false);
-        var plan = damage.plan(lease, null, metrics.timings());
+        var plan = lease.plan(null, metrics.timings());
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
         assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease, plan));
         edit(1, 0, 1, 1, 42, 20);
@@ -265,7 +265,7 @@ public class FramebufferDamageTest {
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
         edit(65, 65, 1, 1, 81, 30);
         assertEquals(FramebufferDamage.Merge.GREW, damage.mergeCommitted(lease, plan));
-        var both = damage.plan(lease, null, metrics.timings());
+        var both = lease.plan(null, metrics.timings());
         assertTrue(damage.prepare(lease, both, metrics.timings()));
         var frame = FrameMetadata.trusted(1, pixels.generation(), 8, 31, 31, true, false, true, 0);
         var batch = damage.copy(pixels, frame, lease, both, metrics.timings(), wakes::incrementAndGet);
@@ -280,7 +280,7 @@ public class FramebufferDamageTest {
         resize(128, 96);
         edit(1, 0, 1, 1, 41, 10);
         var lease = damage.reserve(pixels.generation(), false, false);
-        var plan = damage.plan(lease, null, metrics.timings());
+        var plan = lease.plan(null, metrics.timings());
         resize(96, 128);
         assertFalse(damage.prepare(lease, plan, metrics.timings()));
         damage.release(lease, false, metrics.timings(), null);
@@ -294,9 +294,9 @@ public class FramebufferDamageTest {
         resize(128, 96);
         edit(1, 0, 1, 1, 41, 10);
         var lease = damage.reserve(pixels.generation(), false, false);
-        assertTrue(damage.prepare(lease, damage.plan(lease, null, metrics.timings()), metrics.timings()));
+        assertTrue(damage.prepare(lease, lease.plan(null, metrics.timings()), metrics.timings()));
         var previous = lease.ticket;
-        assertTrue(damage.prepare(lease, damage.plan(lease, Cause.CONCURRENT_DAMAGE_FALLBACK, metrics.timings()),
+        assertTrue(damage.prepare(lease, lease.plan(Cause.CONCURRENT_DAMAGE_FALLBACK, metrics.timings()),
                 metrics.timings()));
         assertNull(previous.array);
         assertNull(lease.regions);
@@ -310,7 +310,7 @@ public class FramebufferDamageTest {
         low.reserveGeometry(290_000, metrics.timings());
         low.reset(2, new FramebufferDamage.Layout(290, 250));
         var lease = low.reserve(2, true, false);
-        var plan = low.plan(lease, Cause.INITIAL_BASELINE, metrics.timings());
+        var plan = lease.plan(Cause.INITIAL_BASELINE, metrics.timings());
         assertFalse(low.prepare(lease, plan, metrics.timings()));
         low.release(lease, false, metrics.timings(), null);
         low.readerFinished(metrics.timings());
@@ -389,7 +389,7 @@ public class FramebufferDamageTest {
             var reason = snapshot ? Cause.RECOVERY_SNAPSHOT : baseline ? Cause.INITIAL_BASELINE : null;
             var lease = damage.reserve(pixels.generation(), baseline || snapshot, snapshot);
             if (lease == null) return null;
-            var plan = damage.plan(lease, reason, metrics.timings());
+            var plan = lease.plan(reason, metrics.timings());
             if (!damage.prepare(lease, plan, metrics.timings())) {
                 damage.release(lease, false, metrics.timings(), null);
                 return null;

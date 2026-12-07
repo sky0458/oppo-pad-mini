@@ -163,7 +163,7 @@ final class FramebufferPresentation {
         // Two optimistic plans, then one admitted full snapshot if new geometry-compatible writes keep arriving.
         for (int pass = 0; ; pass++) {
             Cause full = pass >= 2 ? Cause.CONCURRENT_DAMAGE_FALLBACK : reason;
-            var plan = damage.plan(lease, full, metrics.timings());
+            var plan = lease.plan(full, metrics.timings());
             if (!prepare(lease, plan, attempt)) return null;
             if (!attempt.acquire() || !canCapture(lease.generation) || pipeline.outputGeneration() != output) return null;
             var merge = damage.mergeCommitted(lease, plan);
