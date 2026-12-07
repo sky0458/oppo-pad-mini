@@ -4,6 +4,11 @@ on:
     branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4]
   pull_request:
   workflow_dispatch:
+# Superseded development runs need not download the same SDK/dependencies in parallel.
+# Other refs, including protected main signing, keep their existing independent runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' }}
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -50,7 +55,17 @@ jobs:
           set -o pipefail
           native_args=()
           if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
-          gradle --no-daemon --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"; then
+              break
+            fi
+            cp "$RUNNER_TEMP/quality-gate.log" "$RUNNER_TEMP/quality-gate-attempt-$attempt.log"
+            if [[ "$attempt" == 3 ]] || ! grep -Fq 'Received status code 429 from server' "$RUNNER_TEMP/quality-gate.log"; then
+              exit 1
+            fi
+            echo "::warning::Dependency server rate limited Gradle; retrying the unchanged full quality gate."
+            sleep "$((attempt * 30))"
+          done
       - name: Publish quality summary
         if: always()
         run: |
@@ -150,6 +165,7 @@ jobs:
             app/build/reports/lint-results-debug.xml
             app/build/reports/quality
             ${{ runner.temp }}/quality-gate.log
+            ${{ runner.temp }}/quality-gate-attempt-*.log
             ${{ runner.temp }}/apple-presentation.csv
             ${{ runner.temp }}/standard-presentation.log
             ${{ runner.temp }}/mvs-presentation.csv

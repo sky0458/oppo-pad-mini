@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 /** Owns trusted pixel publication and explicit local snapshots within one RFB transport. */
 final class FramebufferPresentation {
@@ -65,6 +66,7 @@ final class FramebufferPresentation {
     private final BooleanSupplier available;
     private final FramebufferDamage damage;
     private final LegacyFramebufferDelivery legacy;
+    private final LongPredicate codecScratchReservation;
     private final CaptureRetry retry;
     private final AtomicReference<SnapshotRequest> pendingLocalSnapshot = new AtomicReference<>();
     // Protected by the framebuffer lock along with canonical pixel data.
@@ -108,7 +110,13 @@ final class FramebufferPresentation {
         retry = new CaptureRetry(delayRetry, available, pipeline::nowNs, metrics.timings(),
                 () -> notifyPendingFrame(framebuffer.generation()));
         damage = listener.usesFrameCapture() ? new FramebufferDamage(Runtime.getRuntime().maxMemory(), handoff) : null;
-        legacy = damage == null ? new LegacyFramebufferDelivery(framebuffer, listener, pipeline) : null;
+        if (damage == null) {
+            legacy = new LegacyFramebufferDelivery(framebuffer, listener, pipeline);
+            codecScratchReservation = bytes -> false;
+        } else {
+            legacy = null;
+            codecScratchReservation = bytes -> damage.reserveCodecScratch(bytes, metrics.timings());
+        }
     }
 
     boolean requestSnapshot(long generation, OperationIdentity identity) {
@@ -296,7 +304,7 @@ final class FramebufferPresentation {
     }
 
     boolean reserveCodecScratch(long bytes) {
-        return damage != null && damage.reserveCodecScratch(bytes, metrics.timings());
+        return codecScratchReservation.test(bytes);
     }
 
     void readerStopped() {
