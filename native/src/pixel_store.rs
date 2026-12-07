@@ -1,5 +1,6 @@
 //! Bounded single-writer, immutable committed tile versions. No unsafe code.
-//! Protocol validation and transport reservation are the caller's responsibilities.
+//! Protocol history validation and transport reservation are caller responsibilities.
+//! The store enforces initial coverage and poisons failed pixel transactions.
 //! At most one renderer lease can coexist with the latest commit and the working version.
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
@@ -33,6 +34,7 @@ pub enum Error {
     NoTransaction,
     Sequence,
     Untrusted,
+    Poisoned,
     Bounds,
 }
 
@@ -79,6 +81,7 @@ struct Geometry {
 impl Geometry {
     fn new(width: usize, height: usize, tw: usize, th: usize) -> Result<Self, Error> {
         if width == 0 || height == 0 || width > 16_384 || height > 16_384
+            || width.checked_mul(height).is_none_or(|n| n > 16_777_216)
             || !(8..=128).contains(&tw) || !(8..=128).contains(&th)
             || !tw.is_power_of_two() || !th.is_power_of_two() {
             return Err(Error::Geometry);
@@ -112,8 +115,102 @@ impl Geometry {
             + size_of::<usize>();
         pixels.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
             .and_then(|n| n.checked_add(self.width * size_of::<u32>()))
+            .and_then(|n| n.checked_add(Trust::bytes(self)))
             .and_then(|n| n.checked_add(4096)).ok_or(Error::Budget)
     }
+}
+
+/// A zero-valued pixel is not proof of coverage. Keep two preallocated initial
+/// coverage bitmaps until the first trusted baseline, then bypass them entirely.
+/// A failed write cannot publish even if the caller accidentally requests commit.
+struct Coverage {
+    bits: Vec<u64>,
+    missing: usize,
+}
+impl Coverage {
+    fn new(n: usize) -> Result<Self, Error> {
+        let mut bits = capacity(n.div_ceil(64))?;
+        bits.resize(n.div_ceil(64), 0);
+        Ok(Self { bits, missing: n })
+    }
+    fn copy_from(&mut self, other: &Self) {
+        self.bits.copy_from_slice(&other.bits);
+        self.missing = other.missing;
+    }
+    fn mark(&mut self, mut at: usize, end: usize) {
+        while at < end {
+            let n = (64 - at % 64).min(end - at);
+            let mask = (u64::MAX >> (64 - n)) << (at % 64);
+            let word = &mut self.bits[at / 64];
+            self.missing -= (mask & !*word).count_ones() as usize;
+            *word |= mask;
+            at += n;
+        }
+    }
+    fn contains(&self, mut at: usize, end: usize) -> bool {
+        while at < end {
+            let n = (64 - at % 64).min(end - at);
+            let mask = (u64::MAX >> (64 - n)) << (at % 64);
+            if self.bits[at / 64] & mask != mask { return false; }
+            at += n;
+        }
+        true
+    }
+}
+struct Trust {
+    width: usize,
+    complete: bool,
+    failed: bool,
+    committed: Coverage,
+    working: Coverage,
+}
+impl Trust {
+    fn bytes(g: Geometry) -> usize { 2 * (g.width * g.height).div_ceil(64) * size_of::<u64>() }
+    fn new(g: Geometry) -> Result<Self, Error> {
+        let n = g.width * g.height;
+        Ok(Self { width: g.width, complete: false, failed: false,
+            committed: Coverage::new(n)?, working: Coverage::new(n)? })
+    }
+    fn begin(&mut self) {
+        self.failed = false;
+        if !self.complete { self.working.copy_from(&self.committed); }
+    }
+    fn usable(&self) -> Result<(), Error> {
+        if self.failed { Err(Error::Poisoned) } else { Ok(()) }
+    }
+    fn record_write(&mut self, r: Rect, result: Result<(), Error>) -> Result<(), Error> {
+        if result.is_err() { self.failed = true; }
+        else if !self.complete {
+            for y in r.y..r.y + r.h {
+                let start = y * self.width + r.x;
+                self.working.mark(start, start + r.w);
+            }
+        }
+        result
+    }
+    /// Bounds have already been validated by Geometry.
+    fn check_source(&self, r: Rect) -> Result<(), Error> {
+        self.usable()?;
+        if !self.complete {
+            for y in r.y..r.y + r.h {
+                let start = y * self.width + r.x;
+                if !self.working.contains(start, start + r.w) { return Err(Error::Untrusted); }
+            }
+        }
+        Ok(())
+    }
+    fn validate_commit(&self, complete: bool) -> Result<(), Error> {
+        self.usable()?;
+        if (self.complete && !complete) || (complete && !self.complete && self.working.missing != 0) {
+            return Err(Error::Untrusted);
+        }
+        Ok(())
+    }
+    fn commit(&mut self, complete: bool) {
+        if !self.complete { std::mem::swap(&mut self.committed, &mut self.working); }
+        self.complete = complete;
+    }
+    fn abort(&mut self) { self.failed = false; }
 }
 
 fn capacity<T>(n: usize) -> Result<Vec<T>, Error> {
@@ -141,7 +238,7 @@ pub struct Store {
     working: Option<usize>,
     dirty: Vec<usize>,
     row: Vec<u32>,
-    trusted: bool,
+    trust: Trust,
     reservation: usize,
     traffic: Traffic,
 }
@@ -176,7 +273,7 @@ impl Store {
         let mut row = capacity(width)?;
         row.resize(width, 0);
         Ok(Self { g, pool, versions, current: 0, working: None, dirty: capacity(n)?, row,
-            trusted: false, reservation, traffic: Traffic::default(),
+            trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
                 geometry: g, identity }) })
     }
@@ -214,6 +311,7 @@ impl Store {
         dst.entries.extend(src.entries.iter().cloned());
         dst.sequence = src.sequence + 1;
         self.working = Some(i);
+        self.trust.begin();
         self.dirty.clear();
         Ok(())
     }
@@ -242,6 +340,13 @@ impl Store {
     /// before mutation. Full tile replacement avoids reading/copying the previous tile.
     /// An identical span does not take ownership or advance its tile version.
     pub fn write_rect(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.write_inner(r, src, stride);
+        self.trust.record_write(r, result)
+    }
+
+    fn write_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         self.g.check(r)?;
         let i = self.working.ok_or(Error::NoTransaction)?;
         if stride < r.w || (r.h - 1).checked_mul(stride).and_then(|n| n.checked_add(r.w))
@@ -274,6 +379,7 @@ impl Store {
     pub fn read_row(&self, x: usize, y: usize, dst: &mut [u32]) -> Result<(), Error> {
         self.g.check(Rect { x, y, w: dst.len(), h: 1 })?;
         let v = &self.versions[self.working.ok_or(Error::NoTransaction)?];
+        self.trust.check_source(Rect { x, y, w: dst.len(), h: 1 })?;
         let mut pos = 0;
         while pos < dst.len() {
             let tile = y / self.g.th * self.g.cols + (x + pos) / self.g.tw;
@@ -289,8 +395,17 @@ impl Store {
 
     /// CopyRect memmove semantics across tile boundaries using the preallocated row.
     pub fn copy_rect(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.copy_inner(src_x, src_y, dst);
+        self.trust.record_write(dst, result)
+    }
+
+    fn copy_inner(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
         self.g.check(dst)?;
-        self.g.check(Rect { x: src_x, y: src_y, w: dst.w, h: dst.h })?;
+        let source = Rect { x: src_x, y: src_y, w: dst.w, h: dst.h };
+        self.g.check(source)?;
+        self.trust.check_source(source)?;
         if self.working.is_none() { return Err(Error::NoTransaction); }
         let mut row = std::mem::take(&mut self.row);
         let result = (|| {
@@ -318,11 +433,11 @@ impl Store {
     /// Once trusted, an invalid update must be aborted and the codec state retired.
     pub fn commit(&mut self, complete_baseline: bool) -> Result<u64, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
-        if self.trusted && !complete_baseline { return Err(Error::Untrusted); }
+        self.trust.validate_commit(complete_baseline)?;
         self.return_blocks(i);
         self.working = None;
         self.current = i;
-        self.trusted = complete_baseline;
+        self.trust.commit(complete_baseline);
         let sequence = self.versions[i].sequence;
         if complete_baseline {
             // Only a pointer exchange under this lock: renderer callbacks never hold it.
@@ -333,6 +448,7 @@ impl Store {
 
     pub fn abort(&mut self) -> Result<(), Error> {
         let i = self.working.take().ok_or(Error::NoTransaction)?;
+        self.trust.abort();
         self.return_blocks(i);
         Arc::get_mut(&mut self.versions[i]).expect("exclusive aborted table").entries.clear();
         Ok(())
@@ -510,10 +626,18 @@ mod tests {
             }
             s.copy_rect(sx,sy,rect(dx,dy,w,h)).unwrap();
         }
-        assert_eq!(s.write_rect(rect(66,38,2,1), &[1,2],2), Err(Error::Bounds));
-        assert_eq!(s.write_rect(rect(0,0,2,2), &[1,2,3],2), Err(Error::Bounds));
-        assert_eq!(s.copy_rect(66,0,rect(0,0,2,1)), Err(Error::Bounds));
         s.commit(true).unwrap();
+        for kind in 0..3 {
+            s.begin().unwrap();
+            let result = match kind {
+                0 => s.write_rect(rect(66,38,2,1), &[1,2],2),
+                1 => s.write_rect(rect(0,0,2,2), &[1,2,3],2),
+                _ => s.copy_rect(66,0,rect(0,0,2,1)),
+            };
+            assert_eq!(result, Err(Error::Bounds));
+            assert_eq!(s.commit(true), Err(Error::Poisoned));
+            s.abort().unwrap();
+        }
         let mut out = vec![0;67*39];
         snapshot(&s.reader().acquire().unwrap(), &mut out, None, 1);
         assert_eq!(expected,out);
@@ -529,6 +653,7 @@ mod tests {
         assert_eq!(s.reservation_bytes(),bytes);
         let reader = s.reader();
         s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39), &[0;67*39],67).unwrap();
         s.commit(true).unwrap();
         let l = reader.acquire().unwrap();
         let a = l.apply(None,1,|_,_| Ok::<_,()>(())).unwrap();

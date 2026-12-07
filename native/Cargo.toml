@@ -2,6 +2,7 @@
 name = "mvs-idct-prototype"
 version = "0.1.0"
 edition = "2021"
+default-run = "mvs-idct-prototype"
 license = "MPL-2.0"
 publish = false
 

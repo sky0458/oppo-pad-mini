@@ -23,7 +23,7 @@ pub struct FlatStore {
     working: Option<usize>,
     dirty: Vec<bool>,
     row: Vec<u32>,
-    trusted: bool,
+    trust: Trust,
     reservation: usize,
     traffic: Traffic,
 }
@@ -37,7 +37,7 @@ impl FlatStore {
         let g = Geometry::new(width, height, tw, th)?;
         let reservation = width.checked_mul(height).and_then(|n| n.checked_mul(4*SLOTS))
             .and_then(|n| n.checked_add(g.count()*(SLOTS*8+1)))
-            .and_then(|n| n.checked_add(width*4+4096)).ok_or(Error::Budget)?;
+            .and_then(|n| n.checked_add(width*4+4096+Trust::bytes(g))).ok_or(Error::Budget)?;
         if reservation > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
         let make = || -> Result<Arc<Plane>,Error> {
             let mut pixels = capacity(width*height)?;
@@ -52,7 +52,7 @@ impl FlatStore {
         row.resize(width,0);
         Ok(Self { g, publication:Arc::new(FlatPublished {latest:Mutex::new(None),
             leased:AtomicBool::new(false),g,identity}), planes:[make()?,make()?,make()?],
-            current:0,working:None,dirty,row,trusted:false,reservation,traffic:Traffic::default() })
+            current:0,working:None,dirty,row,trust:Trust::new(g)?,reservation,traffic:Traffic::default() })
     }
 
     pub fn reservation_bytes(&self) -> usize {self.reservation}
@@ -68,6 +68,7 @@ impl FlatStore {
         Arc::get_mut(&mut self.planes[i]).expect("exclusive free plane").sequence = sequence+1;
         self.dirty.fill(false);
         self.working=Some(i);
+        self.trust.begin();
         Ok(())
     }
 
@@ -95,6 +96,13 @@ impl FlatStore {
     }
 
     pub fn write_rect(&mut self,r:Rect,src:&[u32],stride:usize) -> Result<(),Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.write_inner(r,src,stride);
+        self.trust.record_write(r,result)
+    }
+
+    fn write_inner(&mut self,r:Rect,src:&[u32],stride:usize) -> Result<(),Error> {
         let g=self.g;
         g.check(r)?;
         let i=self.working.ok_or(Error::NoTransaction)?;
@@ -135,6 +143,7 @@ impl FlatStore {
     pub fn read_row(&self,x:usize,y:usize,dst:&mut[u32]) -> Result<(),Error> {
         self.g.check(Rect{x,y,w:dst.len(),h:1})?;
         let i=self.working.ok_or(Error::NoTransaction)?;
+        self.trust.check_source(Rect{x,y,w:dst.len(),h:1})?;
         let g=self.g;
         let mut pos=0;
         while pos<dst.len() {
@@ -150,8 +159,17 @@ impl FlatStore {
     }
 
     pub fn copy_rect(&mut self,sx:usize,sy:usize,dst:Rect)->Result<(),Error>{
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.copy_inner(sx,sy,dst);
+        self.trust.record_write(dst,result)
+    }
+
+    fn copy_inner(&mut self,sx:usize,sy:usize,dst:Rect)->Result<(),Error>{
         self.g.check(dst)?;
-        self.g.check(Rect{x:sx,y:sy,w:dst.w,h:dst.h})?;
+        let source=Rect{x:sx,y:sy,w:dst.w,h:dst.h};
+        self.g.check(source)?;
+        self.trust.check_source(source)?;
         if self.working.is_none(){return Err(Error::NoTransaction);}
         let mut row=std::mem::take(&mut self.row);
         let result=(||{
@@ -168,7 +186,7 @@ impl FlatStore {
 
     pub fn commit(&mut self,complete_baseline:bool)->Result<u64,Error>{
         let i=self.working.ok_or(Error::NoTransaction)?;
-        if self.trusted && !complete_baseline{return Err(Error::Untrusted);}
+        self.trust.validate_commit(complete_baseline)?;
         let g=self.g;
         // Copy only stale untouched tiles; do not clone the whole plane at begin.
         let current=self.current;
@@ -188,7 +206,7 @@ impl FlatStore {
         let sequence=dst.sequence;
         self.current=i;
         self.working=None;
-        self.trusted=complete_baseline;
+        self.trust.commit(complete_baseline);
         if complete_baseline{
             *self.publication.latest.lock().unwrap()=Some(self.planes[i].clone());
         }
@@ -197,6 +215,7 @@ impl FlatStore {
 
     pub fn abort(&mut self)->Result<(),Error>{
         let i=self.working.take().ok_or(Error::NoTransaction)?;
+        self.trust.abort();
         let p=Arc::get_mut(&mut self.planes[i]).expect("exclusive aborted plane");
         // Sequence can be reused after abort; invalidate dirty slot contents.
         for (tile,dirty) in self.dirty.iter().enumerate(){
@@ -256,12 +275,56 @@ impl Drop for FlatLease{
 mod tests{
     use super::*;
     #[test]
+    fn partial_baseline_coverage_is_transactional_in_both_layouts() {
+        let id=Identity{session:1,transport:2,geometry:3};
+        let mut a=Store::new(id,17,9,8,8,PIXEL_BUDGET).unwrap();
+        let mut b=FlatStore::new(id,17,9,8,8,PIXEL_BUDGET).unwrap();
+        let top=Rect{x:0,y:0,w:17,h:4};
+        let missing=Rect{x:0,y:4,w:17,h:4};
+        let bottom=Rect{x:0,y:8,w:17,h:1};
+        a.begin().unwrap();b.begin().unwrap();
+        assert_eq!(a.commit(true),Err(Error::Untrusted));
+        assert_eq!(b.commit(true),Err(Error::Untrusted));
+        a.write_rect(top,&[0;68],17).unwrap();b.write_rect(top,&[0;68],17).unwrap();
+        a.commit(false).unwrap();b.commit(false).unwrap();
+        assert!(a.reader().acquire().is_none());assert!(b.reader().acquire().is_none());
+        a.begin().unwrap();b.begin().unwrap();
+        assert_eq!(a.copy_rect(0,4,missing),Err(Error::Untrusted));
+        assert_eq!(b.copy_rect(0,4,missing),Err(Error::Untrusted));
+        assert_eq!(a.commit(true),Err(Error::Poisoned));assert_eq!(b.commit(true),Err(Error::Poisoned));
+        a.abort().unwrap();b.abort().unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.copy_rect(0,0,missing).unwrap();b.copy_rect(0,0,missing).unwrap();
+        a.write_rect(bottom,&[5;17],17).unwrap();b.write_rect(bottom,&[5;17],17).unwrap();
+        a.abort().unwrap();b.abort().unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        assert_eq!(a.commit(true),Err(Error::Untrusted));assert_eq!(b.commit(true),Err(Error::Untrusted));
+        a.copy_rect(0,0,missing).unwrap();b.copy_rect(0,0,missing).unwrap();
+        a.write_rect(bottom,&[5;17],17).unwrap();b.write_rect(bottom,&[5;17],17).unwrap();
+        a.commit(true).unwrap();b.commit(true).unwrap();
+        let mut ao=[0;153];let mut bo=[0;153];
+        a.reader().acquire().unwrap().apply(None,1,|r,p|{
+            for y in 0..r.h { ao[(r.y+y)*17+r.x..(r.y+y)*17+r.x+r.w].copy_from_slice(&p[y*r.w..(y+1)*r.w]); }
+            Ok::<_,()>(())
+        }).unwrap();
+        b.reader().acquire().unwrap().apply(None,1,|r,p,stride|{
+            for y in 0..r.h { bo[(r.y+y)*17+r.x..(r.y+y)*17+r.x+r.w].copy_from_slice(&p[y*stride..y*stride+r.w]); }
+            Ok::<_,()>(())
+        }).unwrap();
+        assert_eq!(ao,bo);assert_eq!(&ao[..136],&[0;136]);assert_eq!(&ao[136..],&[5;17]);
+    }
+
+    #[test]
     fn differential_with_retained_old_lease_abort_and_overlap(){
         let id=Identity{session:7,transport:8,geometry:9};
         let (w,h)=(137,69);
         let mut a=Store::new(id,w,h,32,16,PIXEL_BUDGET).unwrap();
         let mut b=FlatStore::new(id,w,h,32,16,PIXEL_BUDGET).unwrap();
         let (ar,br)=(a.reader(),b.reader());
+        let baseline=Rect{x:0,y:0,w,h};
+        a.begin().unwrap();b.begin().unwrap();
+        a.write_rect(baseline,&vec![0;w*h],w).unwrap();b.write_rect(baseline,&vec![0;w*h],w).unwrap();
+        a.commit(true).unwrap();b.commit(true).unwrap();
         let (mut aa,mut ba)=(None,None);
         let (mut ao,mut bo)=(vec![0;w*h],vec![0;w*h]);
         let mut held_a=None;
