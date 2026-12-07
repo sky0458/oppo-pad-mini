@@ -11,8 +11,10 @@ build_jni() {
     local source="$1" output="$2"
     mkdir -p "$output"
     cargo build --locked --release --lib --manifest-path "$source/Cargo.toml"
+    local frame=()
+    if [[ -f "$source/jni/frame_session.c" ]]; then frame=("$source/jni/frame_session.c"); fi
     cc -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror -I"$java_home/include" -I"$java_home/include/linux" \
-        "$source/jni/pixel_bridge.c" "$source/jni/zlib_stream.c" "$source/target/release/libmvs_idct_prototype.a" \
+        "$source/jni/pixel_bridge.c" "$source/jni/zlib_stream.c" "${frame[@]}" "$source/target/release/libmvs_idct_prototype.a" \
         -Wl,--no-undefined -Wl,--exclude-libs,ALL -ldl -lpthread -lm -lrt -lutil -lz \
         -o "$output/libexternal_vnc_core.so"
 }
@@ -26,11 +28,13 @@ root=app/src/main/java/io/github/externalvnc
 rfb="$root/repo/manager/rfb"
 mapfile -t codecs < <(find "$rfb/codec" -name '*.java' | sort)
 javac -d "$scratch/classes" "$root/common/FrameRegion.java" "$rfb/FrameCoverage.java" "$rfb/FramebufferState.java" \
-    "${codecs[@]}" scripts/benchmark/ZlibDamageBenchmark.java scripts/benchmark/NativePixelBridgeCheck.java scripts/benchmark/NativeZlibStreamCheck.java
+    "${codecs[@]}" scripts/benchmark/ZlibDamageBenchmark.java scripts/benchmark/NativePixelBridgeCheck.java scripts/benchmark/NativeZlibStreamCheck.java scripts/benchmark/NativeFrameSessionCheck.java
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativePixelBridgeCheck
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeZlibStreamCheck
+java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
+    io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSessionCheck
 revision=$(git rev-parse HEAD)
 echo 'backend,revision,trial,format,scene,decode_p50_ms,decode_p95_ms,wire_bytes,reported_damage_pixels,crc32,correct'
 for ((trial=1; trial<=trials; trial++)); do

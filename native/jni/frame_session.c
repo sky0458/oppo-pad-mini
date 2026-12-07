@@ -1,0 +1,105 @@
+/* Packet-sized JNI bridge. No Java arrays pinned, no per-tile JNI, no retained Java pointers. */
+#include <jni.h>
+#include <stdint.h>
+#include <stddef.h>
+#ifdef __ANDROID__
+#include <android/bitmap.h>
+#endif
+
+extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t);
+extern int64_t evnc_frame_begin(uint64_t);
+extern int64_t evnc_frame_packet(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
+extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
+extern int64_t evnc_frame_copy(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+extern int64_t evnc_frame_commit(uint64_t,int32_t);
+extern int64_t evnc_frame_abort(uint64_t);
+extern int64_t evnc_frame_close(uint64_t);
+extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
+extern int64_t evnc_frame_sequence(uint64_t);
+extern int64_t evnc_frame_apply(uint64_t,uint32_t*,size_t,size_t,int32_t);
+extern int64_t evnc_frame_finish(uint64_t,int32_t);
+
+#define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
+#define UNUSED (void)env; (void)type
+#define BAD (-1)
+JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
+    UNUSED;
+    if(w<=0||h<=0||tw<=0||th<=0||stride<=0)return BAD;
+    return evnc_frame_required(w,h,tw,th,stride);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCreate)(JNIEnv *env,jclass type,jlong session,jlong transport,jlong geometry,
+        jint w,jint h,jint tw,jint th,jint stride,jlong pixel,jlong codec,jboolean optimized) {
+    UNUSED;
+    if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<=0
+            ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024)return BAD;
+    return evnc_frame_create(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,optimized);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeBegin)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED; return evnc_frame_begin(id);
+}
+static void *direct(JNIEnv *env,jobject buffer,jint bytes) {
+    if(!buffer||bytes<=0||(*env)->GetDirectBufferCapacity(env,buffer)<bytes)return NULL;
+    return (*env)->GetDirectBufferAddress(env,buffer);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativePacket)(JNIEnv *env,jclass type,jlong id,jint x,jint y,jint w,jint h,jobject buffer,jint bytes) {
+    (void)type;
+    if(x<0||y<0||w<0||h<0)return BAD;
+    const uint8_t *p=direct(env,buffer,bytes);
+    return p?evnc_frame_packet(id,x,y,w,h,p,(size_t)bytes):BAD;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeRaw)(JNIEnv *env,jclass type,jlong id,jint x,jint y,jint w,jint h,
+        jint format,jobject buffer,jint bytes) {
+    (void)type;
+    if(x<0||y<0||w<=0||h<=0)return BAD;
+    const uint8_t *p=direct(env,buffer,bytes);
+    return p?evnc_frame_raw(id,x,y,w,h,format,p,(size_t)bytes):BAD;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCopy)(JNIEnv *env,jclass type,jlong id,jint sx,jint sy,jint x,jint y,jint w,jint h) {
+    UNUSED;
+    if(sx<0||sy<0||x<0||y<0||w<=0||h<=0)return BAD;
+    return evnc_frame_copy(id,sx,sy,x,y,w,h);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCommit)(JNIEnv *env,jclass type,jlong id,jboolean complete) {
+    UNUSED;return evnc_frame_commit(id,complete);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeAbort)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return evnc_frame_abort(id);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeClose)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return evnc_frame_close(id);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeAcquire)(JNIEnv *env,jclass type,jlong id,jlong output) {
+    UNUSED;return output>0?evnc_frame_acquire(id,output):BAD;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeSequence)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return evnc_frame_sequence(id);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeApply)(JNIEnv *env,jclass type,jlong id,jobject buffer,jint stride) {
+    (void)type;
+    if(!buffer||stride<=0)return BAD;
+    jlong n=(*env)->GetDirectBufferCapacity(env,buffer);
+    if(n<=0||n>160LL*1024*1024)return BAD;
+    void *p=(*env)->GetDirectBufferAddress(env,buffer);
+    return p?evnc_frame_apply(id,p,(size_t)n,(size_t)stride,0):BAD;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyBitmap)(JNIEnv *env,jclass type,jlong id,jobject bitmap,jint width,jint height) {
+    (void)type;
+#ifdef __ANDROID__
+    AndroidBitmapInfo info;
+    if(!bitmap||width<=0||height<=0||AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS
+            ||info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width!=(uint32_t)width||info.height!=(uint32_t)height
+            ||(uint64_t)info.stride*info.height>160ULL*1024*1024)return BAD;
+    void *p=NULL;
+    if(AndroidBitmap_lockPixels(env,bitmap,&p)!=ANDROID_BITMAP_RESULT_SUCCESS)return BAD;
+    jlong result=evnc_frame_apply(id,p,(size_t)info.stride*info.height,info.stride,1);
+    if(AndroidBitmap_unlockPixels(env,bitmap)!=ANDROID_BITMAP_RESULT_SUCCESS)return BAD;
+    return result;
+#else
+    (void)env;(void)id;(void)bitmap;(void)width;(void)height;
+    return BAD;
+#endif
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeFinish)(JNIEnv *env,jclass type,jlong id,jboolean applied) {
+    UNUSED;return evnc_frame_finish(id,applied);
+}

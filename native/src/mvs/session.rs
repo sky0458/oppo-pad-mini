@@ -26,6 +26,7 @@ impl Session{
     pub fn reader(&self)->Reader{self.pixels.reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
     pub fn pixel_bytes(&self)->usize{self.pixels.reservation_bytes()}
+    pub fn is_retired(&self)->bool{self.retired}
     pub fn begin(&mut self)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
         self.pixels.begin()?;self.open=true;Ok(())

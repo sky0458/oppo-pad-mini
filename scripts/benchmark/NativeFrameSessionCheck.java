@@ -1,0 +1,115 @@
+package io.github.externalvnc.repo.manager.rfb.codec;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.HexFormat;
+
+/** Real host JNI calls, not a mocked Java Native interface. */
+public final class NativeFrameSessionCheck {
+    private static final int W=32,H=16,STRIDE=W*4+16;
+    private static final long PIXEL=160L*1024*1024,CODEC=32L*1024*1024;
+    private static NativeFrameSession open(long transport,long budget){
+        return NativeFrameSession.open(1,transport,transport,W,H,16,16,STRIDE,budget,CODEC);
+    }
+    private static void require(boolean ok,String reason){if(!ok)throw new AssertionError(reason);}
+    private static ByteBuffer data(String hex){
+        byte[] p=HexFormat.of().parseHex(hex);
+        ByteBuffer b=ByteBuffer.allocateDirect(p.length);b.put(p);return b;
+    }
+    private static void packet(NativeFrameSession s,String hex){
+        ByteBuffer b=data(hex);s.mvs(0,0,W,H,b,b.capacity());
+    }
+    private static ByteBuffer output(){
+        ByteBuffer b=ByteBuffer.allocateDirect(STRIDE*H).order(ByteOrder.nativeOrder());
+        for(int i=0;i<b.capacity();i+=4)b.putInt(i,0x12345678);
+        return b;
+    }
+    private static int[] pixels(ByteBuffer b){
+        int[] out=new int[W*H];
+        for(int y=0;y<H;y++){
+            for(int x=0;x<W;x++)out[y*W+x]=b.getInt(y*STRIDE+x*4);
+            require(b.getInt(y*STRIDE+W*4)==0x12345678,"stride guard");
+        }
+        return out;
+    }
+    public static void main(String[] args)throws Exception{
+        long required=NativeFrameSession.requiredBytes(W,H,16,16,STRIDE);
+        require(required>0,"reservation");
+        require(open(1,required-1)==null,"over-budget");
+        try(var s=open(1,PIXEL)){
+            require(s!=null,"create");
+            require(open(2,PIXEL)==null,"exclusive owner");
+            require(s.acquire(1)==null,"no baseline");
+            s.begin();
+            packet(s,"000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4");
+            require(s.commit(true)==1,"full");
+            var old=s.acquire(1);
+            require(old!=null&&old.sequence()==1,"old lease");
+            require(s.acquire(1)==null,"single lease");
+            // A real separate reader thread may continue while an old lease exists.
+            Thread writer=new Thread(()->{
+                s.begin();
+                packet(s,"01141400050d6008b38aff97a474c4f092d4d36bb398");
+                require(s.commit(true)==2,"partial");
+                s.begin();
+                packet(s,"010e13c00025c9014a1b5d9cc0");
+                require(s.commit(true)==3,"partial cache");
+            });
+            var failure=new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            writer.setUncaughtExceptionHandler((t,e)->failure.set(e));
+            writer.start();writer.join(5000);
+            require(!writer.isAlive()&&failure.get()==null,"writer blocked or failed: "+failure.get());
+            ByteBuffer first=output();
+            require(old.apply(first,STRIDE)==W*H*4L,"old full");
+            int[] original=pixels(first);
+            require(old.finish(true),"ack");
+            ByteBuffer latest=first;
+            try(var lease=s.acquire(1)){
+                require(lease.sequence()==3,"latest sequence");
+                require(lease.apply(latest,STRIDE)>0,"incremental");
+                require(lease.finish(true),"ack latest");
+            }
+            require(!java.util.Arrays.equals(original,pixels(latest)),"changed pixels");
+            ByteBuffer fresh=output();
+            try(var l=s.acquire(2)){
+                require(l.apply(fresh,STRIDE)==W*H*4L,"new output full");
+                require(java.util.Arrays.equals(pixels(latest),pixels(fresh)),"reconstruction");
+                require(l.finish(true),"new output ack");
+            }
+            s.begin();
+            ByteBuffer raw=data("0000ff00");
+            s.raw(0,0,1,1,4,raw,4);
+            s.copyRect(0,0,1,0,1,1);
+            require(s.commit(true)==4,"raw copy mixed");
+            try(var l=s.acquire(2)){
+                require(l.apply(fresh,STRIDE)>0,"raw apply");
+                require(fresh.getInt(0)==0xffff0000&&fresh.getInt(4)==0xffff0000,"raw copy");
+                // Fail to acknowledge: next lease must deliver again.
+            }
+            try(var l=s.acquire(2)){
+                require(l.apply(fresh,STRIDE)>0,"retry unacknowledged");
+                require(l.finish(true),"retry ack");
+            }
+            try(var l=s.acquire(2)){
+                require(l.apply(fresh,STRIDE)==0,"no change");
+                require(l.finish(true),"same ack");
+            }
+            s.begin();
+            try{
+                s.mvs(0,0,W,H,data("01"),1);
+                throw new AssertionError("bad packet accepted");
+            }catch(IllegalStateException expected){/* retired */}
+            var retired=s.acquire(2);
+            require(retired.sequence()==4,"bad packet unpublished");
+            s.close();
+            require(open(2,PIXEL)==null,"retired lease keeps reservation");
+            require(retired.apply(fresh,STRIDE)==0,"retired lease valid");
+            retired.close();
+        }
+        try(var next=open(2,PIXEL)){
+            require(next!=null,"reservation released");
+            require(next.acquire(1)==null,"new transport unseeded");
+        }
+        System.out.println("PASS real JNI MVS/Raw/CopyRect, immutable lease, incremental apply, retry, bounds and retired-owner handoff");
+    }
+}

@@ -1,0 +1,107 @@
+package io.github.externalvnc.repo.manager.rfb.codec;
+
+import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Native data-plane candidate. Reader owns begin/decode/commit; renderer owns one Lease.
+ * Direct buffers are borrowed only for the synchronous call. No Java framebuffer is allocated.
+ * The caller must retire the transport on failure, and acknowledge only after output application.
+ * This API is not selected by RfbClient until all negotiated encodings and handoff are integrated.
+ */
+public final class NativeFrameSession implements AutoCloseable {
+    private final AtomicLong handle;
+
+    private NativeFrameSession(long id) { handle = new AtomicLong(id); }
+
+    public static long requiredBytes(int width, int height, int tileWidth, int tileHeight, int outputStride) {
+        if (!NativePixelBridge.available()) return -1;
+        return nativeRequired(width, height, tileWidth, tileHeight, outputStride);
+    }
+
+    public static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
+                                          int tileWidth, int tileHeight, int outputStride,
+                                          long pixelBudget, long codecBudget) {
+        if (!NativePixelBridge.available()) return null;
+        long id = nativeCreate(session, transport, geometry, width, height, tileWidth, tileHeight,
+                outputStride, pixelBudget, codecBudget, true);
+        return id > 0 ? new NativeFrameSession(id) : null;
+    }
+
+    public void begin() { checked(nativeBegin(handle.get())); }
+
+    public void mvs(int x, int y, int width, int height, ByteBuffer input, int length) {
+        checked(nativePacket(handle.get(), x, y, width, height, input, length));
+    }
+
+    public void raw(int x, int y, int width, int height, int format, ByteBuffer input, int length) {
+        checked(nativeRaw(handle.get(), x, y, width, height, format, input, length));
+    }
+
+    public void copyRect(int sourceX, int sourceY, int x, int y, int width, int height) {
+        checked(nativeCopy(handle.get(), sourceX, sourceY, x, y, width, height));
+    }
+
+    public long commit(boolean complete) { return checked(nativeCommit(handle.get(), complete)); }
+
+    public void abort() { nativeAbort(handle.get()); }
+
+    public Lease acquire(long outputGeneration) {
+        long id = nativeAcquire(handle.get(), outputGeneration);
+        return id > 0 ? new Lease(id) : null;
+    }
+
+    private long checked(long result) {
+        if (result >= 0) return result;
+        abort();
+        throw new IllegalStateException("Native frame transaction failed: " + result);
+    }
+
+    @Override public void close() {
+        long id = handle.getAndSet(0);
+        if (id != 0) nativeClose(id);
+    }
+
+    /** Output identity must change when the target allocation, stride or format changes. */
+    public static final class Lease implements AutoCloseable {
+        private final AtomicLong handle;
+
+        private Lease(long id) { handle = new AtomicLong(id); }
+
+        public long sequence() { return nativeSequence(handle.get()); }
+
+        /** Copies changed tiles into a caller-owned native-order ARGB direct buffer. */
+        public long apply(ByteBuffer destination, int strideBytes) {
+            return nativeApply(handle.get(), destination, strideBytes);
+        }
+
+        /** Android mutable software ARGB_8888 Bitmap, owned by the output thread. */
+        public long applyBitmap(Object bitmap, int width, int height) {
+            return nativeApplyBitmap(handle.get(), bitmap, width, height);
+        }
+
+        public boolean finish(boolean applied) {
+            long id = handle.getAndSet(0);
+            return id != 0 && nativeFinish(id, applied) == 0;
+        }
+
+        @Override public void close() { finish(false); }
+    }
+
+    private static native long nativeRequired(int w, int h, int tw, int th, int stride);
+    private static native long nativeCreate(long session, long transport, long geometry, int w, int h,
+                                            int tw, int th, int stride, long pixelBudget, long codecBudget,
+                                            boolean optimized);
+    private static native long nativeBegin(long id);
+    private static native long nativePacket(long id, int x, int y, int w, int h, ByteBuffer input, int length);
+    private static native long nativeRaw(long id, int x, int y, int w, int h, int format, ByteBuffer input, int length);
+    private static native long nativeCopy(long id, int sx, int sy, int x, int y, int w, int h);
+    private static native long nativeCommit(long id, boolean complete);
+    private static native long nativeAbort(long id);
+    private static native long nativeClose(long id);
+    private static native long nativeAcquire(long id, long output);
+    private static native long nativeSequence(long id);
+    private static native long nativeApply(long id, ByteBuffer destination, int strideBytes);
+    private static native long nativeApplyBitmap(long id, Object bitmap, int width, int height);
+    private static native long nativeFinish(long id, boolean applied);
+}
