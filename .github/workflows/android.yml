@@ -106,6 +106,12 @@ jobs:
           set -o pipefail
           rustup toolchain install 1.85.1 --profile minimal
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-idct.log"
+      - name: Compare bounded Native ownership candidates (host only)
+        if: github.ref == 'refs/heads/feat/native-low-latency-v0.19.0'
+        shell: bash
+        run: |
+          set -o pipefail
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/benchmark-native-store.sh 5 60 | tee "$RUNNER_TEMP/native-store-compare.csv"
       - name: Verify Native APK ABI coverage and 16 KiB alignment
         if: steps.quality.outcome == 'success' && hashFiles('scripts/build-native-core.sh') != ''
         shell: bash
@@ -173,6 +179,7 @@ jobs:
             ${{ runner.temp }}/native-idct.log
             ${{ runner.temp }}/native-neon-qemu.log
             ${{ runner.temp }}/native-jni-zlib.csv
+            ${{ runner.temp }}/native-store-compare.csv
             ${{ runner.temp }}/mvs-compare-*.csv
             ${{ runner.temp }}/input-compare.csv
             ${{ runner.temp }}/zlib-damage-compare.csv

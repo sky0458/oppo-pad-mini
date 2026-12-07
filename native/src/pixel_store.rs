@@ -4,6 +4,8 @@
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
+pub mod flat;
+
 const SLOTS: usize = 3;
 pub const PIXEL_BUDGET: usize = 160 * 1024 * 1024;
 
