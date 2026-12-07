@@ -170,6 +170,8 @@ final class FramebufferPresentation {
             if (merge == FramebufferDamage.Merge.RETIRED) return null;
             if (merge == FramebufferDamage.Merge.COVERED)
                 return copyCommitted(lease, plan, baseline, output, snapshot);
+            var extended = damage.extendPrepared(lease, plan, metrics.timings());
+            if (extended != null) return copyCommitted(lease, extended, baseline, output, snapshot);
             metrics.timings().captureReplanned();
             attempt.unlock();
         }

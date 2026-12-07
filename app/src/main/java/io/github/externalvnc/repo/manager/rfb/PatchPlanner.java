@@ -37,6 +37,45 @@ final class PatchPlanner {
         return select(exact, bestGrid());
     }
 
+    /**
+     * Extend an existing plan without allocation of another pixel array.
+     * Merge intersecting rectangles; if the expanded rectangle intersects another
+     * retained rectangle, or exceeds the cost/capacity bound, defer to the normal planner.
+     */
+    static Plan extend(Plan original, Rect growth, int capacity) {
+        if (growth == null || original.cause().full()) return null;
+        var retained = new ArrayList<Rect>(original.rectangles().size() + 1);
+        int pixels = 0;
+        Rect expanded = growth;
+        for (Rect rect : original.rectangles()) {
+            if (intersects(rect, expanded)) expanded = union(rect, expanded);
+            else {
+                retained.add(rect);
+                pixels += rect.pixels();
+            }
+        }
+        if (retained.size() >= MAX_PATCHES) return null;
+        for (Rect rect : retained) {
+            if (intersects(rect, expanded)) return null;
+        }
+        pixels += expanded.pixels();
+        int extra = Math.min(262_144, Math.max(64, original.pixels() / 4));
+        if (pixels > capacity || pixels > original.pixels() + extra) return null;
+        retained.add(expanded);
+        return new Plan(Cause.CONCURRENT_DAMAGE_EXTENSION, pixels, List.copyOf(retained));
+    }
+
+    private static boolean intersects(Rect a, Rect b) {
+        return a.x() < b.x() + b.width() && b.x() < a.x() + a.width()
+                && a.y() < b.y() + b.height() && b.y() < a.y() + a.height();
+    }
+
+    private static Rect union(Rect a, Rect b) {
+        int x = Math.min(a.x(), b.x()), y = Math.min(a.y(), b.y());
+        return new Rect(x, y, Math.max(a.x() + a.width(), b.x() + b.width()) - x,
+                Math.max(a.y() + a.height(), b.y() + b.height()) - y);
+    }
+
     boolean dense(int pixels) { return pixels * 4L >= framePixels * 3L; }
 
     Plan densePlan(int pixels) { return full(Cause.DAMAGE_COVERAGE_THRESHOLD, pixels, 1); }

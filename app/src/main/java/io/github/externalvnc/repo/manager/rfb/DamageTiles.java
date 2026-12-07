@@ -116,6 +116,21 @@ final class DamageTiles {
         return x >= rect.x() && x < rect.x() + rect.width() && y >= rect.y() && y < rect.y() + rect.height();
     }
 
+    /** A bounded scan of constant-coverage row bands; null requests the normal replan path. */
+    Rect bounds(int maxBands) {
+        int left = width, right = 0, top = -1, bottom = 0;
+        for (int start = next(0); start >= 0; ) {
+            if (maxBands-- == 0) return null;
+            int y = start / width;
+            if (top < 0) top = y;
+            left = Math.min(left, start % width);
+            right = Math.max(right, written.previousSetBit((y + 1) * width - 1) % width + 1);
+            bottom = bandEnd(y);
+            start = next(bottom * width);
+        }
+        return top < 0 ? null : new Rect(left, top, right - left, bottom - top);
+    }
+
     boolean empty() { return written.isEmpty(); }
 
     void clear() {

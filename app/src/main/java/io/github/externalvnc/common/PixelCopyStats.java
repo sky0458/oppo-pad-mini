@@ -17,7 +17,8 @@ public record PixelCopyStats(List<Copy> copies, long writtenPixels, long planned
         INITIAL_BASELINE(true, true), RECOVERY_SNAPSHOT(true, true), OUTPUT_REBIND(true, true),
         DAMAGE_COVERAGE_THRESHOLD(true, false), PATCH_COUNT_OVERFLOW(true, false), DAMAGE_BOUNDING_EXPANSION(true, false),
         CONCURRENT_DAMAGE_FALLBACK(true, false),
-        EXACT_PATCHES(false, false), MERGED_PATCHES(false, false), BANDS(false, false);
+        EXACT_PATCHES(false, false), MERGED_PATCHES(false, false), BANDS(false, false),
+        CONCURRENT_DAMAGE_EXTENSION(false, false);
 
         private final boolean full, baseline;
 

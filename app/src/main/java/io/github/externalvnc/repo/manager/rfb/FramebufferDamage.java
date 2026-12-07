@@ -33,6 +33,7 @@ final class FramebufferDamage {
         final PatchPlanner planner;
         PixelBufferPool.Ticket ticket;
         List<FrameRegion> regions;
+        DamageTiles.Rect growth;
 
         Lease(long generation, long poolVersion, long since, DamageTiles tiles, PatchPlanner planner, int width, int height) {
             this.generation = generation;
@@ -177,11 +178,24 @@ final class FramebufferDamage {
         if (!current(lease)) return Merge.RETIRED;
         if (lease.tiles == null || pending.empty()) return Merge.COVERED;
         boolean covered = plan.cause().full() || pending.coveredBy(plan.rectangles());
+        lease.growth = covered ? null : pending.bounds(128);
         lease.tiles.merge(pending);
         lease.since = lease.since == 0 ? pendingSince : Math.min(pendingSince, lease.since);
         pending.clear();
         pendingSince = 0;
         return covered ? Merge.COVERED : Merge.GREW;
+    }
+
+    /** Called under the framebuffer lock after mergeCommitted consumed the new damage. */
+    synchronized PatchPlanner.Plan extendPrepared(Lease lease, PatchPlanner.Plan original,
+                                                   SessionMetrics.FrameTimings timings) {
+        if (!current(lease) || lease.ticket == null || lease.ticket.complete) return null;
+        long started = System.nanoTime();
+        var extended = PatchPlanner.extend(original, lease.growth, lease.ticket.capacity);
+        if (extended == null) return null;
+        lease.regions = prepareRegions(extended, lease.ticket.array);
+        timings.planPixels(System.nanoTime() - started, extended.candidates(), extended.rectangles().size());
+        return extended;
     }
 
     synchronized boolean current(Lease lease) { return !closed && inFlight == lease && generation == lease.generation; }

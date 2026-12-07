@@ -158,20 +158,44 @@ public class FramebufferPresentationTest {
         f.commitPixel(2, 29);
         long initialCheck = f.availabilityChecks;
         f.checkAvailability = () -> {
-            if (f.availabilityChecks == initialCheck - 2) f.commitPixel(3, 10, 31);
-            if (f.availabilityChecks == initialCheck - 3) f.commitPixel(4, 20, 37);
+            if (f.availabilityChecks == initialCheck - 2) f.commitRun(3, 64, 64, 31);
+            if (f.availabilityChecks == initialCheck - 3) f.commitRun(4, 128, 64, 37);
         };
 
         var latest = f.presentation.capture(1, false);
         assertEquals(4, latest.metadata().frameSequence());
         assertEquals(29, latest.pixels()[0]);
-        assertEquals(31, latest.pixels()[10]);
-        assertEquals(37, latest.pixels()[20]);
+        assertEquals(31, latest.pixels()[64]);
+        assertEquals(37, latest.pixels()[128]);
         latest.finish(true);
         assertNull(f.presentation.capture(1, false));
         var stats = f.metrics.timings().snapshot(false).pixels();
         assertEquals(2, stats.replans());
         assertEquals(1, stats.copies().stream().filter(copy -> copy.cause() == Cause.CONCURRENT_DAMAGE_FALLBACK)
+                .findFirst().orElseThrow().count());
+    }
+
+    @Test public void smallConcurrentGrowthExtendsPreparedCaptureWithoutFullCopy() throws Exception {
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        f.framebuffer.markValid(0, 0, 64, 64);
+        f.commitPixel(1, 23);
+        f.presentation.capture(1, true).finish(true);
+        f.commitPixel(2, 29);
+        long initialCheck = f.availabilityChecks;
+        f.checkAvailability = () -> {
+            if (f.availabilityChecks == initialCheck - 2) f.commitPixel(3, 10, 31);
+        };
+        var latest = f.presentation.capture(1, false);
+        assertNull(latest.pixels());
+        assertEquals(3, latest.metadata().frameSequence());
+        assertEquals(29, latest.regions().get(0).argb[latest.regions().get(0).offset]);
+        assertEquals(31, latest.regions().get(1).argb[latest.regions().get(1).offset]);
+        latest.finish(true);
+        assertNull(f.presentation.capture(1, false));
+        var stats = f.metrics.timings().snapshot(false).pixels();
+        assertEquals(0, stats.replans());
+        assertEquals(1, stats.copies().stream().filter(copy -> copy.cause() == Cause.CONCURRENT_DAMAGE_EXTENSION)
                 .findFirst().orElseThrow().count());
     }
 
@@ -462,9 +486,14 @@ public class FramebufferPresentationTest {
         }
 
         boolean commitPixel(long sequence, int x, int color) {
-            framebuffer.pixels()[x] = color;
+            return commitRun(sequence, x, 1, color);
+        }
+
+        boolean commitRun(long sequence, int start, int width, int color) {
+            java.util.Arrays.fill(framebuffer.pixels(), start, start + width, color);
             long now = clock.incrementAndGet();
-            presentation.mark(new DecodeResult(EncodingId.RAW, x, 0, 1, 1, 2, 0, 0, 2), now);
+            int x = start % framebuffer.width(), y = start / framebuffer.width();
+            presentation.mark(new DecodeResult(EncodingId.RAW, x, y, width, 1, 2, 0, 0, 2), now);
             while (framebuffer.sequence() < sequence) framebuffer.nextSequence();
             var meta = FrameMetadata.trusted(1, framebuffer.generation(), sequence, now, now, true, false, true, 0);
             return presentation.commit(meta, null, framebuffer.pixels());

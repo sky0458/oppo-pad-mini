@@ -223,6 +223,36 @@ public class FramebufferDamageTest {
         assertFalse(writes.coveredBy(java.util.List.of(left, upperRight, lowerRight)));
     }
 
+    @Test public void growthBoundsRespectRowsAndScanBudget() {
+        var writes = new DamageTiles(64, 64);
+        assertNull(writes.bounds(128));
+        writes.mark(8, 2, 3, 5);
+        writes.mark(3, 12, 27, 2);
+        assertNull(writes.bounds(1));
+        assertEquals(new DamageTiles.Rect(3, 2, 27, 12), writes.bounds(2));
+    }
+
+    @Test public void extensionsAreDisjointAndRespectPreparedCapacityAndCost() {
+        var first = new DamageTiles.Rect(10, 10, 4, 4);
+        var plan = new PatchPlanner.Plan(Cause.EXACT_PATCHES, 16, List.of(first));
+        assertNull(PatchPlanner.extend(plan, null, 64));
+        var growth = new DamageTiles.Rect(12, 12, 4, 4);
+        var result = PatchPlanner.extend(plan, growth, 64);
+        assertEquals(List.of(new DamageTiles.Rect(10, 10, 6, 6)), result.rectangles());
+        assertEquals(36, result.pixels());
+        assertNull(PatchPlanner.extend(plan, growth, 20));
+        assertNull(PatchPlanner.extend(plan, new DamageTiles.Rect(0, 0, 30, 30), 1024));
+        var full = new PatchPlanner.Plan(Cause.CONCURRENT_DAMAGE_FALLBACK, 4096, List.of());
+        assertNull(PatchPlanner.extend(full, growth, 4096));
+        var bridge = new PatchPlanner.Plan(Cause.EXACT_PATCHES, 8, List.of(
+                new DamageTiles.Rect(0, 0, 2, 2), new DamageTiles.Rect(2, 2, 2, 2)));
+        assertNull(PatchPlanner.extend(bridge, new DamageTiles.Rect(0, 3, 3, 1), 64));
+        var many = new java.util.ArrayList<DamageTiles.Rect>();
+        for (int i = 0; i < 128; i++) many.add(new DamageTiles.Rect(i * 2, 0, 1, 1));
+        assertNull(PatchPlanner.extend(new PatchPlanner.Plan(Cause.EXACT_PATCHES, 128, many),
+                new DamageTiles.Rect(0, 2, 1, 1), 256));
+    }
+
     @Test public void committedWritesThatArriveDuringPlanningJoinTheSameFrame() throws Exception {
         resize(128, 96);
         edit(1, 0, 1, 1, 41, 10);
