@@ -92,6 +92,13 @@ jobs:
           done
           bash scripts/benchmark-rfb-loopback.sh --input-compare \
             be6779f821b87874f670ac3d488734d03d8dcec2 | tee "$RUNNER_TEMP/input-compare.csv"
+      - name: Verify large Zlib rectangles and compare reported damage
+        if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/fix/interaction-latency-v0.18.4'
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/benchmark-encodings.sh --zlib-compare 0f40170f4409434bc3be606f33d545022bcd3d09 3 \
+            | tee "$RUNNER_TEMP/zlib-damage-compare.csv"
       - name: Upload quality and test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -115,6 +122,7 @@ jobs:
             ${{ runner.temp }}/native-idct.log
             ${{ runner.temp }}/mvs-compare-*.csv
             ${{ runner.temp }}/input-compare.csv
+            ${{ runner.temp }}/zlib-damage-compare.csv
             app/build/outputs/apk/debug/output-metadata.json
           if-no-files-found: warn
       - name: Upload development APK
