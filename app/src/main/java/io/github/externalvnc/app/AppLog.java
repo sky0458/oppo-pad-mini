@@ -127,7 +127,7 @@ public final class AppLog {
         if (level == LogLevel.DEBUG) return false;
         return switch (category) {
             case "CONNECT", "DISPLAY", "DISPLAY_SCOPE", "FRAME_RECOVERY", "TRANSPORT_LIVENESS",
-                    "CRASH", "SESSION_VISIBILITY", "RESOLUTION" -> true;
+                    "CRASH", "SESSION_VISIBILITY", "RESOLUTION", "CODEC", "MVS" -> true;
             case "RFB", "INPUT_QUEUE" -> LogLevel.WARN.includes(level);
             default -> false;
         };

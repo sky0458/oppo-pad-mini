@@ -69,7 +69,7 @@ public final class SessionInput {
         if (!admit()) return;
         InputDiagnostics diagnostics = metrics.get();
         long start = clock.getAsLong();
-        relative.move(source, dx, dy, density, areaDp, timeMs, settings.get(), (x, y) -> {
+        relative.move(source, dx, dy, density, areaDp, session.interactionWidth(), timeMs, settings.get(), (x, y) -> {
             diagnostics.timing(Stage.CONVERSION, clock.getAsLong() - start);
             diagnostics.motion(Math.abs(dx) + Math.abs(dy), Math.abs(x) + Math.abs(y));
             session.moveRelative(x, y);

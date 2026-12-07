@@ -384,7 +384,7 @@ public final class RfbClient implements RemoteConnection {
             initial = EncodingNegotiator.negotiate(output, encodingMode, appleServer, pixelFormat, encodings);
         }
         encodingSwitch.initialize(initial);
-        listener.onDiagnostic(LogLevel.DEBUG, "CODEC",
+        listener.onDiagnostic(LogLevel.INFO, "CODEC",
                 "SetEncodings protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
                         + " configured=" + initial.configuredMode() + " effective=" + initial.effectiveMode()
                         + " advertised=" + initial.advertised() + " baseFormat=" + initial.basePixelFormat());

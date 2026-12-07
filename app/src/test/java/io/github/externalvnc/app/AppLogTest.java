@@ -239,12 +239,14 @@ public class AppLogTest {
         log.log(LogLevel.INFO, "APP", DiagnosticContext.APP, true, "event=APP_START");
         log.log(LogLevel.INFO, "CONNECT", session, true, "event=SESSION_START");
         log.log(LogLevel.INFO, "CONNECT", transport, true, "event=TRANSPORT_CONNECTED");
+        log.log(LogLevel.INFO, "CODEC", transport, false, "SetEncodings effective=COMPATIBLE baseFormat=RGB888");
         String payload = "r".repeat(280 * 1024);
         for (int segment = 0; segment < 5; segment++) log.log(LogLevel.WARN, "FRAME", transport, false, payload);
 
         var current = log.snapshot(new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP), true);
         assertTrue(current.contains("event=APP_START"));
         assertTrue(current.contains("event=TRANSPORT_CONNECTED"));
+        assertTrue(current.contains("SetEncodings effective=COMPATIBLE baseFormat=RGB888"));
         assertTrue(current.contains("App Run Start: "));
         assertTrue(current.contains("Session Timing ID: 12"));
         assertTrue(current.contains("Latest Connection Epoch: 4"));

@@ -24,8 +24,8 @@ public class RelativePointerTest {
 
     @Test public void densityAndTouchAreaNormalizationPreserveDiagonalAndIndependentGain() {
         var input = new InputSettings(3, 4, 5, 8, false, false, TouchScrollDirection.NATURAL);
-        pointer.move(InputSource.TOUCHPAD, 2, 2, 2, 450, 1, input, collect);
-        pointer.move(InputSource.TOUCHPAD, 4, 4, 2, 1800, 2, input, collect);
+        pointer.move(InputSource.TOUCHPAD, 2, 2, 2, 450, 1920, 1, input, collect);
+        pointer.move(InputSource.TOUCHPAD, 4, 4, 2, 1800, 1920, 2, input, collect);
         assertArrayEquals(new float[]{12, 12}, sum, 0);
         move(InputSource.CAPTURED_MOUSE, 2, -2, 2, 3, input);
         assertArrayEquals(new float[]{18, 6}, sum, 0);
@@ -51,7 +51,21 @@ public class RelativePointerTest {
         assertArrayEquals(new float[]{63, 63}, sum, .001f);
     }
 
+    @Test public void touchpadTravelScalesWithActiveRemoteWidthButNotPhysicalMouse() {
+        var input = new InputSettings(3, 3, 5, 8, false, false, TouchScrollDirection.NATURAL);
+        pointer.move(InputSource.TOUCHPAD, 10, -10, 2, 900, 3840, 1, input, collect);
+        assertArrayEquals(new float[]{30, -30}, sum, 0);
+        pointer.move(InputSource.TOUCHPAD, 10, -10, 2, 900, 900, 2, input, collect);
+        assertArrayEquals(new float[]{45, -45}, sum, 0);
+        pointer.move(InputSource.TOUCHPAD, 10, -10, 2, 900, 10000, 3, input, collect);
+        assertArrayEquals(new float[]{82.5f, -82.5f}, sum, 0);
+        pointer.move(InputSource.CAPTURED_MOUSE, 10, -10, 2, 900, 3840, 4, input, collect);
+        assertArrayEquals(new float[]{112.5f, -112.5f}, sum, 0);
+        pointer.move(InputSource.TOUCHPAD, 10, -10, 2, 900, 0, 5, input, collect);
+        assertArrayEquals(new float[]{127.5f, -127.5f}, sum, 0);
+    }
+
     private void move(InputSource source, float x, float y, float density, long time, InputSettings input) {
-        pointer.move(source, x, y, density, 900, time, input, collect);
+        pointer.move(source, x, y, density, 900, 1920, time, input, collect);
     }
 }

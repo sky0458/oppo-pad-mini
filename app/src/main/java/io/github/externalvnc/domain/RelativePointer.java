@@ -10,7 +10,7 @@ public final class RelativePointer {
 
     @FunctionalInterface public interface Move { void send(float x, float y); }
 
-    public void move(InputSource source, float x, float y, float density, float areaDp, long timeMs,
+    public void move(InputSource source, float x, float y, float density, float areaDp, int interactionWidth, long timeMs,
                      InputSettings settings, Move output) {
         if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(density) || density <= 0) return;
         boolean touchpad = source == InputSource.TOUCHPAD;
@@ -23,6 +23,9 @@ public final class RelativePointer {
         float gain = touchpad ? settings.touchpadSpeed() : settings.mouseSpeed();
         if (settings.pointerAcceleration() && source != InputSource.SCREEN_MOUSE)
             gain *= accelerate((float) Math.hypot(x, y), elapsed, touchpad ? 1.7f : 2.4f);
+        // Normalize touch travel, not physical mouse DPI, against a 1080p reference width.
+        // Apply after acceleration so a resolution change does not alter the speed curve.
+        if (touchpad) gain *= Math.max(1f, Math.min(2.5f, interactionWidth / 1920f));
         output.send(x * gain, y * gain);
     }
 

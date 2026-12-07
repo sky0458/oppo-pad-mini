@@ -8,11 +8,13 @@ import java.util.zip.Inflater;
 
 /**
  * Decodes RFB Zlib rectangles (encoding 6) using a dedicated persistent Inflater for one transport
- * and bounded 32 KiB streaming buffers from DecodeContext (zero full-rectangle byte[] allocations).
+ * and bounded streaming buffers from DecodeContext (zero full-rectangle byte[] allocations).
  * Inflater is never shared with ZRLE, ARD Thousands, or other connections.
  */
 public final class ZlibDecoder implements RectangleDecoder {
     private static final long MAX_COMPRESSED_OVERHEAD = 65536L;
+    private static final int OUTPUT_STRIP_BYTES = 256 * 1024;
+    private final ZlibRowDamage damage = new ZlibRowDamage();
 
     private Inflater inflater;
     private boolean closed;
@@ -49,16 +51,19 @@ public final class ZlibDecoder implements RectangleDecoder {
                 compressedLength, w, h);
 
         int rowStride = w * stride;
-        int rowsPerStrip = Math.max(1, Math.min(h, DecodeContext.STREAM_CHUNK_BYTES / rowStride));
-        byte[] strip = context.stripBuffer(rowsPerStrip * rowStride);
+        int rowsPerStrip = Math.max(1, Math.min(h, OUTPUT_STRIP_BYTES / rowStride));
+        int stripBytes = rowsPerStrip * rowStride;
+        byte[] strip = context.stripBuffer(stripBytes > DecodeContext.STREAM_CHUNK_BYTES
+                ? Math.max(OUTPUT_STRIP_BYTES, stripBytes) : stripBytes);
         int[] pixels = framebuffer.pixels();
         int fbWidth = framebuffer.width();
+        damage.begin(w, h, framebuffer.isComplete());
         try {
             for (int row = 0; row < h; row += rowsPerStrip) {
                 int count = Math.min(rowsPerStrip, h - row);
                 stream.inflateFully(strip, count * rowStride);
                 for (int r = 0; r < count; r++) {
-                    PixelReader.decodeRow(strip, r * rowStride, pixels, (y + row + r) * fbWidth + x, w, format);
+                    damage.writeRow(strip, r * rowStride, pixels, (y + row + r) * fbWidth + x, row + r, format);
                 }
             }
             stream.finishAndVerifyBoundary();
@@ -71,6 +76,12 @@ public final class ZlibDecoder implements RectangleDecoder {
         long readNs = headerReadNs + stream.readNs();
         long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
         framebuffer.markValid(x, y, w, h);
+        var changed = damage.bounds(x, y);
+        if (changed != null) {
+            return DecodeResult.partialPixelUpdate(EncodingId.ZLIB, x, y, w, h, 4L + compressedLength,
+                    readNs, decodeNs, expandedLong, (long) changed.width() * changed.height(),
+                    java.util.Collections.singletonList(changed), 0, 0);
+        }
         return new DecodeResult(EncodingId.ZLIB, x, y, w, h, 4L + compressedLength,
                 readNs, decodeNs, expandedLong);
     }
@@ -78,6 +89,7 @@ public final class ZlibDecoder implements RectangleDecoder {
     @Override public void close() {
         if (closed) return;
         closed = true;
+        damage.release();
         if (inflater != null) {
             inflater.end();
             inflater = null;

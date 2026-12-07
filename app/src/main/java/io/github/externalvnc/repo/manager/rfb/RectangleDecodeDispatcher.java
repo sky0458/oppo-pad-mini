@@ -168,7 +168,8 @@ final class RectangleDecodeDispatcher {
         } finally {
             pipeline.rectangleProgress().end();
         }
-        metrics.decodedRectangle(result.encodingId(), result.pixelCount(), result.payloadBytes(),
+        long decodedPixels = encoding == EncodingId.ZLIB ? (long) w * h : result.pixelCount();
+        metrics.decodedRectangle(result.encodingId(), decodedPixels, result.payloadBytes(),
                 result.rawReferenceBytes(), result.readNs(), result.decodeNs(), result.tilesDecoded(), result.tilesChanged());
         pipeline.recordObservedEncoding(EncodingId.name(encoding));
         return result;
