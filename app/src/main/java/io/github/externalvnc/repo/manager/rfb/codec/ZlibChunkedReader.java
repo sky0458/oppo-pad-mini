@@ -32,7 +32,7 @@ public final class ZlibChunkedReader {
     public ZlibChunkedReader(DataInputStream in, Inflater inflater, DecodeContext context,
                              int encodingId, long compressedLength, int rectWidth, int rectHeight)
             throws DecodeException {
-        this(in, new ZlibInflateAccess.Java(inflater), context, encodingId, compressedLength, rectWidth, rectHeight);
+        this(in, new JavaZlibInflateAccess(inflater), context, encodingId, compressedLength, rectWidth, rectHeight);
     }
 
     ZlibChunkedReader(DataInputStream in, ZlibInflateAccess inflater, DecodeContext context,

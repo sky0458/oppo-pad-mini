@@ -53,7 +53,7 @@ public final class ZlibDecoder implements RectangleDecoder {
             damage.nativePixels().prepare();
         }
         var nativeStream = NativeZlibInflater.create(damage.nativePixels(), format);
-        return nativeStream != null ? nativeStream : new ZlibInflateAccess.Java(new Inflater());
+        return nativeStream != null ? nativeStream : new JavaZlibInflateAccess(new Inflater());
     }
 
     private static long expandedSize(RectangleHeader header, PixelFormat format) throws DecodeException {
