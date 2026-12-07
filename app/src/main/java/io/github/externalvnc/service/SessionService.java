@@ -849,7 +849,7 @@ public final class SessionService {
         observer.onDisplaySelectionChanged(displays.snapshot());
         if (state == State.CONNECTED && attachedTo(observer) && current != null) {
             observer.onFrameRefreshState(frameRefreshState);
-            current.cursor.deliver();
+            current.cursor.publishCurrent();
             if (session.supportsFrameCapture()) current.presentation.request(true);
             else session.redraw(RefreshReason.SUBSCRIPTION_REBIND);
         }

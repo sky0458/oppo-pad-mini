@@ -131,6 +131,40 @@ public class OutboundSchedulerTest {
         assertEquals(List.of("1/0", "2/0", "2/1", "2/1"), sent);
     }
 
+    @Test public void waitingKeyCancelsWheelPrefixWithoutReordering() {
+        AtomicLong clock = new AtomicLong(1);
+        SessionMetrics metrics = new SessionMetrics(clock::get);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> {
+            sent.add(work.kind + "/" + work.count);
+            clock.addAndGet(OutboundScheduler.CRITICAL_WAIT_NS);
+        }, metrics, clock::get);
+        queue.offer(work(WHEEL, 3, 0, 8, 64), false);
+        queue.offer(work(MOVE, 4, 0, 0, 1), false);
+        queue.offer(work(INPUT, 4, 0, 0, 1), true);
+        queue.offer(work(WHEEL, 4, 0, 8, 2), false);
+        writer.remove().run();
+        assertEquals(List.of("WHEEL/8", "MOVE/1", "INPUT/1", "WHEEL/2"), sent);
+        assertTrue(metrics.interaction().summary().contains("WHEEL_PREEMPTED=56"));
+        assertTrue(metrics.interaction().summary().contains("pendingWheel=0"));
+    }
+
+    @Test public void protocolBarrierPreservesWheelAndKeyOrder() {
+        AtomicLong clock = new AtomicLong(1);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> {
+            sent.add(work.kind + "/" + work.count);
+            clock.addAndGet(OutboundScheduler.CRITICAL_WAIT_NS);
+        }, new SessionMetrics(clock::get), clock::get);
+        queue.offer(work(WHEEL, 3, 0, 8, 16), false);
+        queue.offer(work(CONTROL, 0, 0, 0, 1), true);
+        queue.offer(work(INPUT, 0, 0, 0, 1), true);
+        writer.remove().run();
+        assertEquals(List.of("WHEEL/8", "WHEEL/8", "CONTROL/1", "INPUT/1"), sent);
+    }
+
     private static OutboundScheduler.Work work(OutboundScheduler.Kind kind, int x, int buttons,
                                                  int direction, int count) {
         return new OutboundScheduler.Work(kind, x, 0, buttons, direction, count, false, ignored -> {});

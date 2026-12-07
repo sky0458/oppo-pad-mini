@@ -34,10 +34,17 @@ final class SessionCursor {
             movedAt = clock.getAsLong();
             scheduled = true;
         }
-        ui.execute(this::deliver);
+        ui.execute(this::deliverPending);
     }
 
-    void deliver() {
+    /** Rebinding an output must not consume a pending move or record input latency. */
+    void publishCurrent() {
+        Position position = position();
+        Observer observer = subscriber.get();
+        if (observer != null) observer.onCursor(position.x(), position.y());
+    }
+
+    private void deliverPending() {
         int nextX, nextY;
         long start;
         synchronized (this) {

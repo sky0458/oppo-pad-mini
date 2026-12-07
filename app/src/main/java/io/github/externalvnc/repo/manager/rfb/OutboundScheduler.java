@@ -19,6 +19,7 @@ final class OutboundScheduler {
     private static final int RESERVED = 16;
     static final int WHEEL_BATCH = 8, MAX_PENDING_WHEEL = 512;
     static final long WHEEL_MAX_AGE_NS = TimeUnit.MILLISECONDS.toNanos(160);
+    static final long CRITICAL_WAIT_NS = TimeUnit.MILLISECONDS.toNanos(8);
     private static final long WHEEL_MERGE_NS = TimeUnit.MILLISECONDS.toNanos(16);
     enum Kind {
         MOVE, WHEEL, TOUCHPAD_WHEEL, INPUT, CONTROL, CLEANUP;
@@ -213,9 +214,27 @@ final class OutboundScheduler {
             first = queue.peekFirst();
         }
         if (first == null || !first.kind.wheel()) return queue.pollFirst();
+        if (criticalWaiting(clock.getAsLong())) {
+            do {
+                consumeWheel(queue.removeFirst().count, Event.WHEEL_PREEMPTED);
+                first = queue.peekFirst();
+            } while (first != null && first.kind.wheel());
+            return queue.pollFirst();
+        }
         Work batch = first.count > WHEEL_BATCH ? first.takeWheelBatch() : queue.removeFirst();
         consumeWheel(batch.count, null);
         return batch;
+    }
+
+    private boolean criticalWaiting(long now) {
+        // Cancel stale wheel work without moving keys, buttons or protocol barriers.
+        for (Work work : queue) {
+            if (work.kind == Kind.CONTROL) return false;
+            if (work.kind == Kind.INPUT || work.kind == Kind.CLEANUP) {
+                return now - work.queuedAt >= CRITICAL_WAIT_NS;
+            }
+        }
+        return false;
     }
 
     private void recordDepth() {
