@@ -24,7 +24,7 @@ public final class MvsPacketDifferential {
     private DecodeContext ctx;
     private ArdMvsDecoder decoder;
     private MvsPacketDifferential(PrintWriter input,PrintWriter expected){this.input=input;this.expected=expected;}
-    private void init(int w,int h,boolean seeded){
+    private void init(int w,int h,boolean seeded) throws DecodeException {
         if(decoder!=null)decoder.close();
         fb=new FramebufferState();fb.resize(w,h);if(seeded)fb.markValid(0,0,w,h);
         ctx=new DecodeContext(PixelFormat.RGB888_LE,fb,System::nanoTime,true);
