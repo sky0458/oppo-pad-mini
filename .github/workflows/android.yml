@@ -1,7 +1,7 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -11,6 +11,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -71,6 +73,25 @@ jobs:
             | tee "$RUNNER_TEMP/mvs-presentation.csv"
           bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 120 60 fragmented 1 \
             | tee "$RUNNER_TEMP/mvs-fragmented-presentation.csv"
+      - name: Verify experimental Rust IDCT against Java
+        if: ${{ hashFiles('native/Cargo.toml') != '' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          rustup toolchain install 1.85.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-idct.log"
+      - name: Compare v0.18.2, v0.18.3 and candidate under paired 4K workloads
+        if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/fix/interaction-latency-v0.18.4'
+        shell: bash
+        run: |
+          set -o pipefail
+          for scene in sparse fragmented dense; do
+            bash scripts/benchmark-rfb-loopback.sh --mvs-compare \
+              9a5b5d7ceedd224d2eccdb4d2db03dc28539ef84 be6779f821b87874f670ac3d488734d03d8dcec2 \
+              3840 2160 60 180 60 "$scene" 5 | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
+          done
+          bash scripts/benchmark-rfb-loopback.sh --input-compare \
+            be6779f821b87874f670ac3d488734d03d8dcec2 | tee "$RUNNER_TEMP/input-compare.csv"
       - name: Upload quality and test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -91,6 +112,9 @@ jobs:
             ${{ runner.temp }}/standard-presentation.log
             ${{ runner.temp }}/mvs-presentation.csv
             ${{ runner.temp }}/mvs-fragmented-presentation.csv
+            ${{ runner.temp }}/native-idct.log
+            ${{ runner.temp }}/mvs-compare-*.csv
+            ${{ runner.temp }}/input-compare.csv
             app/build/outputs/apk/debug/output-metadata.json
           if-no-files-found: warn
       - name: Upload development APK
