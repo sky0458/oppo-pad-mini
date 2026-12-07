@@ -8,6 +8,10 @@ import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.Implementation;
+import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowMotionEvent;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
@@ -26,9 +30,10 @@ public class PointerSamplesTest {
         @Override public void touchScroll(float dy, boolean direct, long time) { }
     };
 
-    @Test public void explicitRelativeAxesUseEachSampleEvenWhenCurrentDeltaIsZero() {
-        MotionEvent move = event(InputDevice.SOURCE_MOUSE, 300, 400, 2, -1);
-        move.addBatch(12, new MotionEvent.PointerCoords[]{coords(500, 600, 0, 0)}, 0);
+    @Test @Config(shadows = HistoricalAxes.class)
+    public void explicitRelativeAxesUseEachSampleEvenWhenCurrentDeltaIsZero() {
+        MotionEvent move = event(InputDevice.SOURCE_MOUSE, 300, 400);
+        move.addBatch(12, new MotionEvent.PointerCoords[]{coords(500, 600)}, 0);
         try {
             new PointerSamples().captured(move, receiver);
             assertEquals(List.of(new Delta(InputSource.CAPTURED_MOUSE, 2, -1, 10),
@@ -39,10 +44,10 @@ public class PointerSamplesTest {
     }
 
     @Test public void capturedDeviceFallbackProvidesDeltasAndScreenFallbackProvidesDifferences() {
-        MotionEvent captured = event(InputDevice.SOURCE_MOUSE_RELATIVE, 2, -1, 0, 0);
-        captured.addBatch(12, new MotionEvent.PointerCoords[]{coords(5, 3, 0, 0)}, 0);
-        MotionEvent screen = event(InputDevice.SOURCE_MOUSE, 2, -1, 0, 0);
-        screen.addBatch(12, new MotionEvent.PointerCoords[]{coords(5, 3, 0, 0)}, 0);
+        MotionEvent captured = event(InputDevice.SOURCE_MOUSE_RELATIVE, 2, -1);
+        captured.addBatch(12, new MotionEvent.PointerCoords[]{coords(5, 3)}, 0);
+        MotionEvent screen = event(InputDevice.SOURCE_MOUSE, 2, -1);
+        screen.addBatch(12, new MotionEvent.PointerCoords[]{coords(5, 3)}, 0);
         try {
             var samples = new PointerSamples();
             samples.captured(captured, receiver);
@@ -56,20 +61,31 @@ public class PointerSamplesTest {
         }
     }
 
-    private static MotionEvent event(int source, float x, float y, float dx, float dy) {
+    private static MotionEvent event(int source, float x, float y) {
         var properties = new MotionEvent.PointerProperties();
         properties.id = 0;
         properties.toolType = MotionEvent.TOOL_TYPE_MOUSE;
         return MotionEvent.obtain(10, 10, MotionEvent.ACTION_MOVE, 1, new MotionEvent.PointerProperties[]{properties},
-                new MotionEvent.PointerCoords[]{coords(x, y, dx, dy)}, 0, 0, 1, 1, 0, 0, source, 0);
+                new MotionEvent.PointerCoords[]{coords(x, y)}, 0, 0, 1, 1, 0, 0, source, 0);
     }
 
-    private static MotionEvent.PointerCoords coords(float x, float y, float dx, float dy) {
+    private static MotionEvent.PointerCoords coords(float x, float y) {
         var coords = new MotionEvent.PointerCoords();
         coords.x = x;
         coords.y = y;
-        coords.setAxisValue(MotionEvent.AXIS_RELATIVE_X, dx);
-        coords.setAxisValue(MotionEvent.AXIS_RELATIVE_Y, dy);
         return coords;
+    }
+
+    // Robolectric's synthetic packed coordinates do not retain these native relative axes.
+    @Implements(MotionEvent.class)
+    public static class HistoricalAxes extends ShadowMotionEvent {
+        @Implementation protected float getHistoricalAxisValue(int axis, int position) {
+            assertEquals(0, position);
+            return switch (axis) {
+                case MotionEvent.AXIS_RELATIVE_X -> 2;
+                case MotionEvent.AXIS_RELATIVE_Y -> -1;
+                default -> throw new AssertionError(axis);
+            };
+        }
     }
 }

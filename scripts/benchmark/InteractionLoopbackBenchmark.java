@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -16,6 +17,7 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,9 +51,14 @@ public final class InteractionLoopbackBenchmark {
         var threads = Executors.newFixedThreadPool(2);
         var failure = new AtomicReference<Throwable>();
         var seed = new CountDownLatch(1);
+        var closing = new AtomicBoolean();
         try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             var peer = threads.submit(() -> {
-                try (Socket socket = server.accept()) { serve(socket); }
+                try (Socket socket = server.accept()) {
+                    serve(socket);
+                } catch (SocketException disconnected) {
+                    if (!closing.get()) throw disconnected;
+                }
                 return null;
             });
             int offered = 0;
@@ -78,6 +85,7 @@ public final class InteractionLoopbackBenchmark {
                     awaitDraw(index);
                 }
                 StageTiming.end();
+                closing.set(true);
             }
             peer.get(5, TimeUnit.SECONDS);
             if (failure.get() != null || !sent.equals(received))
