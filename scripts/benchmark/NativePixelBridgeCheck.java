@@ -38,8 +38,47 @@ public final class NativePixelBridgeCheck {
             }
             if (!kernel.backend().startsWith("NATIVE_"))
                 throw new AssertionError("backend evidence missing");
+            verifyContiguous(kernel, format);
             kernel.close();
-            System.out.println("PASS JNI exact pixel/damage and bounds " + format.label());
+            System.out.println("PASS JNI exact pixel/damage and bounds (strided and contiguous) " + format.label());
         }
+    }
+
+    /** Full-width strips: exact bounds, adjoining spans, holes, partial rows and tail lanes. */
+    private static void verifyContiguous(NativePixelBridge kernel, PixelFormat format) {
+        int width = 3839, rows = 17, offset = 11, stride = format.bytesPerPixel();
+        byte[] raw = new byte[width * rows * stride];
+        int[] expected = new int[offset + width * rows + 13];
+        Arrays.fill(expected, 0x12345678);
+        int[] actual = expected.clone();
+        kernel.write(raw, actual, offset, width, width, rows, format, false);
+        for (int y = 0; y < rows; y++) {
+            PixelReader.decodeRow(raw, y * width * stride, expected, offset + y * width, width, format);
+        }
+        if (!Arrays.equals(expected, actual)) throw new AssertionError("full-width baseline or guard corruption");
+        if (kernel.write(raw, actual, offset, width, width, rows, format, true) != 0)
+            throw new AssertionError("identical full-width strip changed");
+        // A partial final pixel joins two full rows and the first pixel of another row.
+        // An isolated pixel after a gap must not cause the gap to be written with stale data.
+        int[][] changes = {{2, width - 1, width}, {3, 0, width}, {4, 0, width}, {5, 0, 1}, {12, 123, 124}};
+        for (int[] change : changes) {
+            Arrays.fill(raw, (change[0] * width + change[1]) * stride,
+                    (change[0] * width + change[2]) * stride, (byte) 0xff);
+        }
+        long bounds = kernel.write(raw, actual, offset, width, width, rows, format, true);
+        long wanted = ((long) width << 32) | (2L << 16) | 13L;
+        if (bounds != wanted) throw new AssertionError("full-width coalescing bounds " + Long.toHexString(bounds));
+        for (int y = 0; y < rows; y++) {
+            PixelReader.decodeRow(raw, y * width * stride, expected, offset + y * width, width, format);
+        }
+        if (!Arrays.equals(expected, actual)) throw new AssertionError("full-width coalescing mismatch");
+        Arrays.fill(raw, (byte) 0x55);
+        bounds = kernel.write(raw, actual, offset, width, width, rows, format, true);
+        wanted = ((long) width << 32) | rows;
+        if (bounds != wanted) throw new AssertionError("full-width dense bounds");
+        for (int y = 0; y < rows; y++) {
+            PixelReader.decodeRow(raw, y * width * stride, expected, offset + y * width, width, format);
+        }
+        if (!Arrays.equals(expected, actual)) throw new AssertionError("full-width dense mismatch");
     }
 }

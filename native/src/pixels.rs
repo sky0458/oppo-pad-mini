@@ -131,22 +131,43 @@ mod neon {
         }
     }
 
+    // Only the first and last changed vectors can affect exact row bounds.
+    // Keep their masks in vector registers; do not unpack every changed vector.
+    struct ChangedVectors {
+        first: usize,
+        last: usize,
+        first_equal: uint32x4_t,
+        last_equal: uint32x4_t,
+    }
+
+    #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn merge4(dst: *mut u32, value: uint32x4_t, at: usize,
-                     left: &mut usize, right: &mut usize) {
+    unsafe fn merge4(dst: *mut u32, value: uint32x4_t, at: usize, changed: &mut ChangedVectors) {
         // SAFETY: four initialized destination elements; exclusive access from caller.
         unsafe {
             let eq = vceqq_u32(vld1q_u32(dst), value);
             if vminvq_u32(eq) == u32::MAX { return; }
             vst1q_u32(dst, value);
-            let mut lanes = [0u32; 4];
-            vst1q_u32(lanes.as_mut_ptr(), eq);
-            for (i, lane) in lanes.into_iter().enumerate() {
-                if lane == 0 {
-                    *left = (*left).min(at + i);
-                    *right = at + i + 1;
-                }
+            if changed.first == usize::MAX {
+                changed.first = at;
+                changed.first_equal = eq;
             }
+            changed.last = at;
+            changed.last_equal = eq;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn finish_bounds(changed: ChangedVectors) -> Option<(usize, usize)> {
+        if changed.first == usize::MAX { return None; }
+        // SAFETY: two four-lane local arrays; masks necessarily contain a changed lane.
+        unsafe {
+            let mut first = [0u32; 4];
+            let mut last = [0u32; 4];
+            vst1q_u32(first.as_mut_ptr(), changed.first_equal);
+            vst1q_u32(last.as_mut_ptr(), changed.last_equal);
+            Some((changed.first + first.iter().position(|&lane| lane == 0).unwrap(),
+                  changed.last + last.iter().rposition(|&lane| lane == 0).unwrap() + 1))
         }
     }
 
@@ -154,15 +175,19 @@ mod neon {
     pub unsafe fn merge(format: Format, src: &[u8], dst: &mut [u32]) -> (usize, Option<(usize, usize)>) {
         // SAFETY: caller checks sizes; vector loads/stores only complete chunks.
         unsafe {
-            let mut left = dst.len();
-            let mut right = 0;
+            let mut changed = ChangedVectors {
+                first: usize::MAX,
+                last: 0,
+                first_equal: vdupq_n_u32(u32::MAX),
+                last_equal: vdupq_n_u32(u32::MAX),
+            };
             let n = match format {
                 Format::Rgb565 => {
                     let n = dst.len() / 8 * 8;
                     for i in (0..n).step_by(8) {
                         let (lo, hi) = rgb565x8(src.as_ptr().add(i * 2));
-                        merge4(dst.as_mut_ptr().add(i), lo, i, &mut left, &mut right);
-                        merge4(dst.as_mut_ptr().add(i + 4), hi, i + 4, &mut left, &mut right);
+                        merge4(dst.as_mut_ptr().add(i), lo, i, &mut changed);
+                        merge4(dst.as_mut_ptr().add(i + 4), hi, i + 4, &mut changed);
                     }
                     n
                 }
@@ -171,12 +196,12 @@ mod neon {
                     let alpha = vdupq_n_u32(0xff00_0000);
                     for i in (0..n).step_by(4) {
                         let word = vreinterpretq_u32_u8(vld1q_u8(src.as_ptr().add(i * 4)));
-                        merge4(dst.as_mut_ptr().add(i), vorrq_u32(word, alpha), i, &mut left, &mut right);
+                        merge4(dst.as_mut_ptr().add(i), vorrq_u32(word, alpha), i, &mut changed);
                     }
                     n
                 }
             };
-            (n, (right != 0).then_some((left, right)))
+            (n, finish_bounds(changed))
         }
     }
 

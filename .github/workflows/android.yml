@@ -129,7 +129,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare v0.18.2, v0.18.3 and candidate under paired 4K workloads
         if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/fix/interaction-latency-v0.18.4'
         shell: bash

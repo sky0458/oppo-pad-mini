@@ -67,10 +67,49 @@ static jlong encode(damage_bounds b) {
                    | ((uint64_t)b.top << 16) | b.bottom);
 }
 
+/* A full-width strip is contiguous in the canonical surface. Reuse the existing
+ * converted-pixel scratch as its comparison baseline. Only one JNI read is needed.
+ * Changed spans are disjoint and written in ascending order; adjacent spans coalesce
+ * without copying an unchanged gap. No additional memory or array pinning. */
+static jlong compare_contiguous(JNIEnv *env, jintArray dst, jint offset, jint width,
+                                jint rows, jint format, const uint8_t *source, uint32_t *pixels) {
+    (*env)->GetIntArrayRegion(env, dst, offset, width * rows, (jint *)pixels);
+    if ((*env)->ExceptionCheck(env)) return -1;
+    damage_bounds b = {(uint32_t)width, 0, (uint32_t)rows, 0};
+    jint run_start = -1, run_end = 0;
+    for (jint row = 0; row < rows; row++) {
+        jint at = row * width;
+        uint64_t range = evnc_merge_row((uint32_t)format, source + (size_t)at * (size_t)format,
+                                        pixels + at, (size_t)width);
+        if (!range) continue;
+        jint left = (jint)(range >> 32), right = (jint)(range & UINT32_MAX);
+        record(&b, (uint32_t)left, (uint32_t)right, (uint32_t)row);
+        jint start = at + left, end = at + right;
+        if (run_start >= 0 && start != run_end) {
+            (*env)->SetIntArrayRegion(env, dst, offset + run_start, run_end - run_start,
+                                      (jint *)(pixels + run_start));
+            if ((*env)->ExceptionCheck(env)) return -1;
+            run_start = start;
+        } else if (run_start < 0) {
+            run_start = start;
+        }
+        run_end = end;
+    }
+    if (run_start >= 0) {
+        (*env)->SetIntArrayRegion(env, dst, offset + run_start, run_end - run_start,
+                                  (jint *)(pixels + run_start));
+        if ((*env)->ExceptionCheck(env)) return -1;
+    }
+    return encode(b);
+}
+
 static jlong apply_rows(JNIEnv *env, jintArray dst, jint offset, jint stride, jint width,
                         jint rows, jint format, jboolean compare, const uint8_t *source,
                         uint32_t *pixels, uint32_t *previous) {
     damage_bounds b = {(uint32_t)width, 0, (uint32_t)rows, 0};
+    if (compare && stride == width) {
+        return compare_contiguous(env, dst, offset, width, rows, format, source, pixels);
+    }
     if (!compare && stride == width) {
         (*env)->SetIntArrayRegion(env, dst, offset, width * rows, (jint *)pixels);
         return 0; /* Pending Java exception, if any, propagates. */
