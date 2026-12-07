@@ -25,31 +25,48 @@ public final class ZlibDecoder implements RectangleDecoder {
             throws IOException {
         if (closed) throw new IllegalStateException("ZlibDecoder is closed");
         context.validateBounds(header);
-        PixelFormat format = context.pixelFormat();
-        FramebufferState framebuffer = context.framebuffer();
-        int x = header.x(), y = header.y(), w = header.width(), h = header.height();
-        int stride = format.bytesPerPixel();
-        long expandedLong = (long) w * h * stride;
+        long expandedLong = expandedSize(header, context.pixelFormat());
+        long startNs = context.nowNanos();
+        int compressedLength = in.readInt();
+        long headerReadNs = Math.max(0L, context.nowNanos() - startNs);
+        validateCompressedLength(compressedLength, expandedLong + MAX_COMPRESSED_OVERHEAD);
+        if (inflater == null) inflater = new Inflater();
+        var stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZLIB,
+                compressedLength, header.width(), header.height());
+        inflateRows(stream, header, context);
+        long doneNs = context.nowNanos();
+        long readNs = headerReadNs + stream.readNs();
+        long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
+        context.framebuffer().markValid(header.x(), header.y(), header.width(), header.height());
+        return result(header, compressedLength, readNs, decodeNs, expandedLong);
+    }
+
+    private static long expandedSize(RectangleHeader header, PixelFormat format) throws DecodeException {
+        int w = header.width(), h = header.height();
+        long expandedLong = (long) w * h * format.bytesPerPixel();
         long maxCompressed = expandedLong + MAX_COMPRESSED_OVERHEAD;
         if (expandedLong <= 0 || expandedLong > (long) FramebufferState.MAX_PIXELS * 4L
                 || maxCompressed > Integer.MAX_VALUE) {
             throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, EncodingId.ZLIB,
                     "Zlib rectangle size overflow " + w + "x" + h);
         }
+        return expandedLong;
+    }
 
-        long startNs = context.nowNanos();
-        int compressedLength = in.readInt();
-        long headerReadNs = Math.max(0L, context.nowNanos() - startNs);
+    private static void validateCompressedLength(int compressedLength, long maxCompressed) throws DecodeException {
         if (compressedLength < 1 || compressedLength > maxCompressed) {
             throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, EncodingId.ZLIB,
                     "Invalid zlib rectangle size=" + compressedLength);
         }
-        if (inflater == null) {
-            inflater = new Inflater();
-        }
-        ZlibChunkedReader stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZLIB,
-                compressedLength, w, h);
+    }
 
+    /** Inflate bounded strips and update pixels before verifying the persistent stream boundary. */
+    private void inflateRows(ZlibChunkedReader stream, RectangleHeader header, DecodeContext context)
+            throws IOException {
+        PixelFormat format = context.pixelFormat();
+        FramebufferState framebuffer = context.framebuffer();
+        int x = header.x(), y = header.y(), w = header.width(), h = header.height();
+        int stride = format.bytesPerPixel();
         int rowStride = w * stride;
         int rowsPerStrip = Math.max(1, Math.min(h, OUTPUT_STRIP_BYTES / rowStride));
         int stripBytes = rowsPerStrip * rowStride;
@@ -72,10 +89,11 @@ public final class ZlibDecoder implements RectangleDecoder {
                     "Invalid VNC zlib compressed frame", error);
         }
 
-        long doneNs = context.nowNanos();
-        long readNs = headerReadNs + stream.readNs();
-        long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
-        framebuffer.markValid(x, y, w, h);
+    }
+
+    private DecodeResult result(RectangleHeader header, int compressedLength, long readNs,
+                                long decodeNs, long expandedLong) {
+        int x = header.x(), y = header.y(), w = header.width(), h = header.height();
         var changed = damage.bounds(x, y);
         if (changed != null) {
             return DecodeResult.partialPixelUpdate(EncodingId.ZLIB, x, y, w, h, 4L + compressedLength,

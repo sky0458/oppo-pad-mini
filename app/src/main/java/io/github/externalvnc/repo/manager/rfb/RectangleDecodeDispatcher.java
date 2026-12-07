@@ -118,29 +118,8 @@ final class RectangleDecodeDispatcher {
                                              FramePipelineProgress pipeline,
                                              SessionMetrics metrics,
                                              DesktopEvents listener) throws IOException {
-        boolean registered = encodings.supports(encoding);
-        boolean allowed = capabilities != null
-                ? capabilities.isAllowedEncoding(encoding)
-                : encoding == EncodingId.RAW;
-        RectangleDecoder decoder = registered && allowed ? encodings.find(encoding) : null;
-        if (decoder == null) {
-            framebuffer.markTainted();
-            pipeline.recordFramebufferTainted();
-            metrics.decodeError(encoding);
-            DecodeException.Reason reason = registered
-                    ? DecodeException.Reason.UNADVERTISED_ENCODING
-                    : DecodeException.Reason.UNKNOWN_ENCODING;
-            String message = registered
-                    ? "Unadvertised framebuffer encoding " + encoding + " for mode " + encodingMode
-                    : "Unsupported framebuffer encoding " + encoding;
-            DecodeException rejection = new DecodeException(reason, encoding, message);
-            listener.onDiagnostic(LogLevel.WARN, "CODEC",
-                    reason + " id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
-                            + " rect=" + w + "x" + h + " mode=" + encodingMode
-                            + " advertised=" + (capabilities == null
-                            ? "[]" : capabilities.advertisedPixelEncodings()));
-            throw BusinessException.encodingFailure(encoding, reason.name(), rejection);
-        }
+        RectangleDecoder decoder = requireDecoder(w, h, encoding, appleServer, encodingMode,
+                capabilities, encodings, framebuffer, pipeline, metrics, listener);
         RectangleHeader header = new RectangleHeader(x, y, w, h, encoding);
         DecodeResult result;
         pipeline.rectangleProgress().start(encoding, w, h,
@@ -173,5 +152,37 @@ final class RectangleDecodeDispatcher {
                 result.rawReferenceBytes(), result.readNs(), result.decodeNs(), result.tilesDecoded(), result.tilesChanged());
         pipeline.recordObservedEncoding(EncodingId.name(encoding));
         return result;
+    }
+
+    /** Reject unregistered or unadvertised codecs before starting a rectangle transaction. */
+    private static RectangleDecoder requireDecoder(int w, int h, int encoding,
+                                                    boolean appleServer, EncodingMode encodingMode,
+                                                    EncodingCapabilities capabilities, EncodingRegistry encodings,
+                                                    FramebufferState framebuffer, FramePipelineProgress pipeline,
+                                                    SessionMetrics metrics, DesktopEvents listener) {
+        boolean registered = encodings.supports(encoding);
+        boolean allowed = capabilities != null
+                ? capabilities.isAllowedEncoding(encoding)
+                : encoding == EncodingId.RAW;
+        RectangleDecoder decoder = registered && allowed ? encodings.find(encoding) : null;
+        if (decoder == null) {
+            framebuffer.markTainted();
+            pipeline.recordFramebufferTainted();
+            metrics.decodeError(encoding);
+            DecodeException.Reason reason = registered
+                    ? DecodeException.Reason.UNADVERTISED_ENCODING
+                    : DecodeException.Reason.UNKNOWN_ENCODING;
+            String message = registered
+                    ? "Unadvertised framebuffer encoding " + encoding + " for mode " + encodingMode
+                    : "Unsupported framebuffer encoding " + encoding;
+            DecodeException rejection = new DecodeException(reason, encoding, message);
+            listener.onDiagnostic(LogLevel.WARN, "CODEC",
+                    reason + " id=" + encoding + " protocol=" + (appleServer ? "AppleARD" : "StandardRFB")
+                            + " rect=" + w + "x" + h + " mode=" + encodingMode
+                            + " advertised=" + (capabilities == null
+                            ? "[]" : capabilities.advertisedPixelEncodings()));
+            throw BusinessException.encodingFailure(encoding, reason.name(), rejection);
+        }
+        return decoder;
     }
 }
