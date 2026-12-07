@@ -1,14 +1,14 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0]
   pull_request:
   workflow_dispatch:
 # Superseded development runs need not download the same SDK/dependencies in parallel.
 # Other refs, including protected main signing, keep their existing independent runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' }}
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0') }}
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -131,7 +131,7 @@ jobs:
           set -o pipefail
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare v0.18.2, v0.18.3 and candidate under paired 4K workloads
-        if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/fix/interaction-latency-v0.18.4'
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0')
         shell: bash
         run: |
           set -o pipefail
@@ -143,7 +143,7 @@ jobs:
           bash scripts/benchmark-rfb-loopback.sh --input-compare \
             be6779f821b87874f670ac3d488734d03d8dcec2 | tee "$RUNNER_TEMP/input-compare.csv"
       - name: Verify large Zlib rectangles and compare reported damage
-        if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/fix/interaction-latency-v0.18.4'
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0')
         shell: bash
         run: |
           set -o pipefail

@@ -12,6 +12,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod pixels;
+pub mod pixel_store;
 #[cfg(target_arch = "aarch64")]
 mod neon_idct;
 
