@@ -107,6 +107,7 @@ jobs:
           rustup toolchain install 1.85.1 --profile minimal
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-idct.log"
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-core.log"
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets.log"
       - name: Compare bounded Native ownership candidates (host only)
         if: github.ref == 'refs/heads/feat/native-low-latency-v0.19.0'
         shell: bash
@@ -132,6 +133,7 @@ jobs:
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu"
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-neon-qemu.log"
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-qemu.log"
+          NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
       - name: Verify actual JNI path and compare complete Zlib decode
         if: steps.quality.outcome == 'success' && hashFiles('scripts/check-native-jni.sh') != ''
         shell: bash
@@ -181,6 +183,8 @@ jobs:
             ${{ runner.temp }}/native-idct.log
             ${{ runner.temp }}/native-mvs-core.log
             ${{ runner.temp }}/native-mvs-qemu.log
+            ${{ runner.temp }}/native-mvs-packets.log
+            ${{ runner.temp }}/native-mvs-packets-qemu.log
             ${{ runner.temp }}/native-neon-qemu.log
             ${{ runner.temp }}/native-jni-zlib.csv
             ${{ runner.temp }}/native-store-compare.csv
