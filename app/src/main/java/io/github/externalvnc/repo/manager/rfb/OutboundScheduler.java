@@ -167,21 +167,25 @@ final class OutboundScheduler {
 
     synchronized void discardWheel(Kind kind) {
         if (pendingWheel == 0) return;
-        if (queue.removeIf(work -> work.kind.wheel() && (kind == null || work.kind == kind)
-                && consumeWheel(work.count, Event.WHEEL_CANCELLED)))
-            recordDepth();
+        if (queue.removeIf(work -> {
+            if (!work.kind.wheel() || kind != null && work.kind != kind) return false;
+            consumeWheel(work.count, Event.WHEEL_CANCELLED);
+            return true;
+        })) recordDepth();
     }
 
     private void discardExpired(long now) {
-        if (queue.removeIf(work -> work.kind.wheel() && expired(work, now)
-                && consumeWheel(work.count, Event.WHEEL_EXPIRED))) recordDepth();
+        if (queue.removeIf(work -> {
+            if (!work.kind.wheel() || !expired(work, now)) return false;
+            consumeWheel(work.count, Event.WHEEL_EXPIRED);
+            return true;
+        })) recordDepth();
     }
 
-    private boolean consumeWheel(int steps, Event event) {
+    private void consumeWheel(int steps, Event event) {
         pendingWheel -= steps;
         interaction.pendingWheel(pendingWheel);
         if (event != null) interaction.count(event, steps);
-        return true;
     }
 
     private static boolean expired(Work work, long now) { return now - work.queuedAt >= WHEEL_MAX_AGE_NS; }

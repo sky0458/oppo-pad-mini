@@ -1279,8 +1279,6 @@ public final class RfbClient implements RemoteConnection {
                 ignored -> inputWire.pulses(atX, atY, previous, button, 1)), false);
     }
 
-    public void scroll(boolean up) { scrollSteps(up, 1); }
-
     @Override public synchronized InputResult scrollSteps(boolean up, int count) {
         return scrollSteps(Kind.WHEEL, up, count);
     }

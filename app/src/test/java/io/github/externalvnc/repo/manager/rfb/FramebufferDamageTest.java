@@ -196,6 +196,20 @@ public class FramebufferDamageTest {
         batch.finish(true);
     }
 
+    @Test public void fullCopyPlanAbsorbsConcurrentWritesAnywhereInTheGeneration() throws Exception {
+        resize(128, 96);
+        edit(1, 1, 1, 1, 42, 10);
+        var lease = damage.reserve(pixels.generation(), true, false);
+        var plan = damage.plan(lease, Cause.CONCURRENT_DAMAGE_FALLBACK, metrics.timings());
+        assertTrue(damage.prepare(lease, plan, metrics.timings()));
+        edit(125, 94, 3, 2, 73, 20);
+        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease, plan));
+        var frame = FrameMetadata.trusted(1, pixels.generation(), 8, 31, 31, true, false, true, 0);
+        var batch = damage.copy(pixels, frame, lease, plan, metrics.timings(), wakes::incrementAndGet);
+        assertEquals(73, batch.pixels()[95 * 128 + 127]);
+        batch.finish(true);
+    }
+
     @Test public void coverageRequiresAllRowsAndAllPixelsAcrossAdjacentPatches() {
         var writes = new DamageTiles(64, 64);
         writes.mark(2, 4, 20, 30);

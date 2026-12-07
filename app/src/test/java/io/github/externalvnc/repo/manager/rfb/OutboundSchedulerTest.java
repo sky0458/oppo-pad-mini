@@ -92,6 +92,45 @@ public class OutboundSchedulerTest {
         assertTrue(metrics.interaction().summary().contains("pendingWheel=0"));
     }
 
+    @Test public void newWheelUsesExpiredCapacityWithoutDroppingOrderedInput() {
+        AtomicLong clock = new AtomicLong(1);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> sent.add(work.kind + "/" + work.count),
+                new SessionMetrics(clock::get), clock::get);
+        assertFalse(queue.pending());
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 1, 0, 8, OutboundScheduler.MAX_PENDING_WHEEL), false));
+        assertEquals(ACCEPTED, queue.offer(work(INPUT, 1, 0, 0, 1), true));
+        assertTrue(queue.pending());
+        clock.addAndGet(OutboundScheduler.WHEEL_MAX_AGE_NS);
+        assertEquals(ACCEPTED, queue.offer(work(TOUCHPAD_WHEEL, 1, 0, 16, 3), false));
+        writer.remove().run();
+        assertEquals(List.of("INPUT/1", "TOUCHPAD_WHEEL/3"), sent);
+        assertFalse(queue.pending());
+        queue.offer(work(WHEEL, 1, 0, 8, 3), false);
+        queue.stop();
+        assertEquals(CLOSED, queue.offer(work(INPUT, 1, 0, 0, 1), true));
+        writer.remove().run();
+        assertFalse(queue.pending());
+    }
+
+    @Test public void wheelAtDistinctCoordinatesOrTimesKeepsIndependentBatches() {
+        AtomicLong clock = new AtomicLong(1);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> sent.add(work.x + "/" + work.y),
+                new SessionMetrics(clock::get), clock::get);
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 1, 0, 8, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 2, 0, 8, 1), false));
+        var lower = new OutboundScheduler.Work(WHEEL, 2, 1, 0, 8, 1, true, ignored -> {});
+        assertEquals(ACCEPTED, queue.offer(lower, false));
+        clock.addAndGet(20_000_000L);
+        assertEquals(ACCEPTED, queue.offer(new OutboundScheduler.Work(WHEEL, 2, 1, 0, 8, 1,
+                true, null, ignored -> {}), false));
+        writer.remove().run();
+        assertEquals(List.of("1/0", "2/0", "2/1", "2/1"), sent);
+    }
+
     private static OutboundScheduler.Work work(OutboundScheduler.Kind kind, int x, int buttons,
                                                  int direction, int count) {
         return new OutboundScheduler.Work(kind, x, 0, buttons, direction, count, false, ignored -> {});

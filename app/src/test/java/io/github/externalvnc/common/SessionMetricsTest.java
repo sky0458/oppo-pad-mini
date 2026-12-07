@@ -26,6 +26,32 @@ public class SessionMetricsTest {
         assertEquals(200, next.stages().decodedPixels());
     }
 
+    @Test public void presentationOverrunHistoryPreservesSubToleranceDelaysAndSkippedSlots() {
+        AtomicLong clock = new AtomicLong(100);
+        var metrics = new SessionMetrics(clock::get);
+        var frames = metrics.timings();
+        frames.presentationAttempt(true, 0, 1, 100, 1, 0);
+        frames.presentationAttempt(true, 0, 1, 100, 2_000_000, 0);
+        frames.presentationAttempt(true, 0, 1, 100, 41_000_000, 1);
+        frames.presentationAttempt(true, 0, 1, 100, -1, 0);
+        var measured = frames.snapshot(false).presentation();
+        assertEquals(1, measured.deadlineMisses());
+        assertEquals(1, measured.skippedSlots());
+        assertEquals(2, measured.overrunP50Ms());
+        assertEquals(50, measured.overrunP95Ms());
+    }
+
+    @Test public void transportLivenessDistinguishesInboundProgressFromWritesAndStaticPixels() {
+        var idle = new TransportProgress(24000, 24000, 24000, -1, -1, -1, 5);
+        assertEquals(TransportProgress.Liveness.IDLE_UNCONFIRMED, idle.liveness(ConnectionHealth.IDLE));
+        assertEquals(TransportProgress.Liveness.PROBE_SENT, idle.liveness(ConnectionHealth.PROBING));
+        assertEquals(TransportProgress.Liveness.STALLED, idle.liveness(ConnectionHealth.STALLED));
+        var bytes = new TransportProgress(20, 6000, 15000, 6000, 10, -1, 15000);
+        assertEquals(TransportProgress.Liveness.READ_PROGRESS, bytes.liveness(ConnectionHealth.SLOW));
+        var control = new TransportProgress(400, 300, 42000, -1, -1, -1, -1);
+        assertEquals(TransportProgress.Liveness.RECENT_PROTOCOL, control.liveness(ConnectionHealth.HEALTHY));
+    }
+
     @Test public void separatesWireBytesPixelUpdatesApplicationAndDistinctDraws() {
         AtomicLong clock = new AtomicLong();
         SessionMetrics metrics = new SessionMetrics(clock::get);

@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.zip.Deflater;
@@ -168,6 +169,51 @@ public class RfbClientProtocolTest {
             }
             serverFuture.get(3, TimeUnit.SECONDS);
             assertNull(failure.get());
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test public void fiveSecondPeerWritePauseAfterInputRecoversOnTheSameSocket() throws Exception {
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0)) {
+            BlockingQueue<Integer> pixels = new LinkedBlockingQueue<>();
+            CountDownLatch incremental = new CountDownLatch(1), finished = new CountDownLatch(1);
+            var failure = new AtomicReference<BusinessException>();
+            Future<?> peer = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(12000);
+                    var in = new DataInputStream(socket.getInputStream());
+                    var out = new DataOutputStream(socket.getOutputStream());
+                    initializeDesktop(in, out, false, 2, 2);
+                    assertFalse(readUpdateRequestIncremental(in));
+                    sendPixelUpdate(out, 0xf800, 2, 2);
+                    assertTrue(readUpdateRequestIncremental(in));
+                    incremental.countDown();
+                    assertKey(in, 0xff09, true);
+                    assertKey(in, 0xff09, false);
+                    Thread.sleep(5_000L);
+                    sendPixelUpdate(out, 0x07e0, 2, 2);
+                    finished.await(3, TimeUnit.SECONDS);
+                    return null;
+                }
+            });
+            try (RfbClient client = recordingClient(server, pixels, failure, ignored -> {})) {
+                Future<?> run = threads.submit(client::runBlocking);
+                try {
+                    assertEquals(Integer.valueOf(0xffff0000), pixels.poll(4, TimeUnit.SECONDS));
+                    assertTrue(incremental.await(2, TimeUnit.SECONDS));
+                    assertTrue(client.sendKey(0xff09, true).accepted());
+                    assertTrue(client.sendKey(0xff09, false).accepted());
+                    assertEquals(Integer.valueOf(0xff00ff00), pixels.poll(8, TimeUnit.SECONDS));
+                    assertNull(failure.get());
+                } finally {
+                    client.close();
+                    finished.countDown();
+                    run.get(3, TimeUnit.SECONDS);
+                }
+            }
+            peer.get(3, TimeUnit.SECONDS);
         } finally {
             threads.shutdownNow();
         }
@@ -697,6 +743,64 @@ public class RfbClientProtocolTest {
             }
             serverFuture.get(10, TimeUnit.SECONDS);
             assertNull(failure.get());
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test public void idleRemoteCursorPositionReconcilesWithoutPublishingAPixelFrame() throws Exception {
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0)) {
+            CountDownLatch initialized = new CountDownLatch(1), changed = new CountDownLatch(1), seen = new CountDownLatch(1);
+            AtomicInteger pixelFrames = new AtomicInteger();
+            Future<?> peer = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(5000);
+                    var in = new DataInputStream(socket.getInputStream());
+                    var out = new DataOutputStream(socket.getOutputStream());
+                    initializeDesktop(in, out, false, 8, 4);
+                    assertFalse(readUpdateRequestIncremental(in));
+                    sendPixelUpdate(out, 0xf800, 8, 4);
+                    assertTrue(readUpdateRequestIncremental(in));
+                    initialized.countDown();
+                    out.writeInt(1);
+                    writeRectangleHeader(out, 5, 1, 0, 0, -232);
+                    out.flush();
+                    int type = in.readUnsignedByte();
+                    if (type == 3) {
+                        in.skipNBytes(9);
+                        type = in.readUnsignedByte();
+                    }
+                    assertEquals(5, type);
+                    assertEquals(0, in.readUnsignedByte());
+                    assertEquals(6, in.readUnsignedShort());
+                    assertEquals(1, in.readUnsignedShort());
+                    seen.countDown();
+                    return null;
+                }
+            });
+            var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, new DesktopEvents() {
+                @Override public void onConnected(String name, int width, int height) { }
+                @Override public void onFrame(int w, int h, int[] frame) { pixelFrames.incrementAndGet(); }
+                @Override public void onError(BusinessException error) { }
+                @Override public void onDisconnected() { }
+                @Override public void onDiagnostic(LogLevel level, String message) { }
+                @Override public void onPointerMoved(int x, int y, int w, int h) {
+                    if (x == 5 && y == 1) changed.countDown();
+                }
+            });
+            Future<?> run = threads.submit(client::runBlocking);
+            try {
+                assertTrue(initialized.await(5, TimeUnit.SECONDS));
+                assertTrue(changed.await(5, TimeUnit.SECONDS));
+                assertTrue(client.sendRelativeMove(1, 0).accepted());
+                assertTrue(seen.await(5, TimeUnit.SECONDS));
+                assertEquals(1, pixelFrames.get());
+            } finally {
+                client.close();
+                run.get(5, TimeUnit.SECONDS);
+            }
+            peer.get(5, TimeUnit.SECONDS);
         } finally {
             threads.shutdownNow();
         }
