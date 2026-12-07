@@ -79,7 +79,7 @@ public final class RemoteSession {
     public void click(int button) { if (acceptsInput()) transport.click(button); }
     public void scroll(boolean up, int steps) { if (acceptsInput()) transport.scrollSteps(up, steps); }
     public void scrollTouchpad(boolean up, int steps) { if (acceptsInput()) transport.touchpadScrollSteps(up, steps); }
-    public void discardTouchpadScroll() { forReady(RemoteConnection::discardTouchpadScroll); }
+    public void discardScroll(boolean touchpad) { forReady(connection -> connection.discardScroll(touchpad)); }
 
     public int frameWidth() { return whenReady(RemoteConnection::getFramebufferWidth, 0); }
     public int frameHeight() { return whenReady(RemoteConnection::getFramebufferHeight, 0); }

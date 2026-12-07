@@ -56,11 +56,18 @@ final class PointerSamples {
         return false;
     }
 
-    static long time(MotionEvent event, int index) {
+    static void wheel(MotionEvent event, TouchGesture.Input input) {
+        for (int index = 0; index <= event.getHistorySize(); index++) {
+            float ticks = axis(event, MotionEvent.AXIS_VSCROLL, index);
+            if (ticks != 0f) input.wheel(ticks, time(event, index));
+        }
+    }
+
+    private static long time(MotionEvent event, int index) {
         return index == event.getHistorySize() ? event.getEventTime() : event.getHistoricalEventTime(index);
     }
 
-    static float axis(MotionEvent event, int axis, int index) {
+    private static float axis(MotionEvent event, int axis, int index) {
         return index == event.getHistorySize() ? event.getAxisValue(axis) : event.getHistoricalAxisValue(axis, index);
     }
 }

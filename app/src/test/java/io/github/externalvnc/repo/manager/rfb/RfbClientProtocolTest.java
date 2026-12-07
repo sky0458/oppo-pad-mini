@@ -702,6 +702,66 @@ public class RfbClientProtocolTest {
         }
     }
 
+    @Test public void largeWheelRespectsDragAndModifierOrderOnTheWire() throws Exception {
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0)) {
+            CountDownLatch initialized = new CountDownLatch(1), verified = new CountDownLatch(1);
+            Future<?> peer = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(5000);
+                    var in = new DataInputStream(socket.getInputStream());
+                    var out = new DataOutputStream(socket.getOutputStream());
+                    initializeDesktop(in, out, false, 12, 8);
+                    assertFalse(readUpdateRequestIncremental(in));
+                    initialized.countDown();
+                    assertPointer(in, 0, 10, 6);
+                    assertPointer(in, 1, 10, 6);
+                    assertKey(in, 0xffe7, true);
+                    for (int step = 0; step < 35; step++) {
+                        assertPointer(in, 9, 10, 6);
+                        assertPointer(in, 1, 10, 6);
+                    }
+                    assertKey(in, 0xff09, true);
+                    assertKey(in, 0xff09, true);
+                    assertKey(in, 0xff09, false);
+                    assertKey(in, 0xffe7, false);
+                    assertPointer(in, 0, 10, 6);
+                    verified.countDown();
+                    assertEquals(-1, in.read());
+                    return null;
+                }
+            });
+            RfbClient client = recordingClient(server, new LinkedBlockingQueue<>(), new AtomicReference<>(), ignored -> {});
+            Future<?> run = threads.submit(client::runBlocking);
+            try {
+                assertTrue(initialized.await(5, TimeUnit.SECONDS));
+                assertTrue(client.sendAbsoluteMove(10, 6).accepted());
+                assertTrue(client.setButtons(1).accepted());
+                assertTrue(client.sendKey(0xffe7, true).accepted());
+                assertTrue(client.scrollSteps(true, 35).accepted());
+                assertTrue(client.sendKey(0xff09, true).accepted());
+                assertTrue(client.sendKey(0xff09, true).accepted());
+                assertTrue(client.sendKey(0xff09, false).accepted());
+                assertTrue(client.sendKey(0xffe7, false).accepted());
+                assertTrue(client.setButtons(0).accepted());
+                assertTrue(verified.await(5, TimeUnit.SECONDS));
+            } finally {
+                client.close();
+                run.get(5, TimeUnit.SECONDS);
+            }
+            peer.get(5, TimeUnit.SECONDS);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    private static void assertKey(DataInputStream in, int key, boolean down) throws IOException {
+        assertEquals(4, in.readUnsignedByte());
+        assertEquals(down ? 1 : 0, in.readUnsignedByte());
+        assertEquals(0, in.readUnsignedShort());
+        assertEquals(key, in.readInt());
+    }
+
     private static RfbClient recordingClient(ServerSocket server, BlockingQueue<Integer> pixels,
                                              AtomicReference<BusinessException> failure,
                                              Consumer<FrameRefreshState> refreshState) {

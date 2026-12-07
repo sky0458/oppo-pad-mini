@@ -119,7 +119,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private int targetFps = 30;
     private float cursorScale = 1f;
     private final PointerSamples capturedMotion = new PointerSamples();
-    private float mouseWheelSpeed;
     private boolean immersiveMouse = true;
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -138,7 +137,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         directTouch = options.directTouch;
         targetFps = options.targetFps;
         cursorScale = options.cursorScale;
-        mouseWheelSpeed = options.mouseWheelSpeed;
         immersiveMouse = options.immersiveMouse;
         restoring = !diagnosticMode && savedInstanceState != null
                 && savedInstanceState.getLong("session") == sessionId;
@@ -153,8 +151,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         buildInterface(options);
         refreshDisplays();
         image.cursorScale = cursorScale;
-        touchpad.setScrollSpeeds(options.touchScrollSpeed, mouseWheelSpeed);
-        touchpad.setScrollDirection(options.touchScrollDirection);
         updateCaptureButton();
         if (restoring) {
             onscreenKeyboard.restorePosition(savedInstanceState);
@@ -337,12 +333,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void buildMorePanel(LinearLayout layout, ViewerSettings options) {
         section(layout, R.string.settings_input);
-        layout.addView(new InputControls(this, options.input, input -> {
-            mouseWheelSpeed = input.wheelSpeed();
-            touchpad.setScrollSpeeds(input.touchScrollSpeed(), mouseWheelSpeed);
-            touchpad.setScrollDirection(input.direction());
-            sessions.changeInputSettings(input);
-        }));
+        layout.addView(new InputControls(this, options.input, sessions::changeInputSettings));
         section(layout, R.string.settings_diagnostics);
         panelAction(layout, R.string.feedback_title, feedback::show);
     }
@@ -1512,16 +1503,17 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         else sessions.click(button);
     }
 
-    @Override public void scroll(boolean up, int steps) {
-        if (inputTestPresentation != null) {
-            for (int i = 0; i < steps; i++) inputTestPresentation.scroll(up);
-        } else sessions.scrollSteps(up, steps);
+    @Override public void wheel(float ticks, long timeMs) {
+        if (inputTestPresentation != null) inputTestPresentation.scroll(ticks > 0);
+        else sessions.wheel(ticks, timeMs);
     }
 
-    @Override public void scrollTouchpad(boolean up, int steps) {
-        if (inputTestPresentation != null) scroll(up, steps);
-        else sessions.touchpadScroll(up, steps);
+    @Override public void touchScroll(float dy, boolean direct, long timeMs) {
+        if (inputTestPresentation != null) inputTestPresentation.scroll(dy > 0);
+        else sessions.touchScroll(dy / touchpad.getResources().getDisplayMetrics().density, direct, timeMs);
     }
+
+    @Override public void resetTouchScroll(boolean discardQueued) { sessions.resetScroll(true, discardQueued); }
 
     private boolean handleCapturedPointer(View view, MotionEvent event) {
         if (!controlsFocused() || keyboardVisible || (!sessions.active() && inputTestPresentation == null)) return false;
@@ -1541,9 +1533,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 buttons(pressedButtons & ~TouchpadView.buttonMask(event.getActionButton()));
                 return true;
             case MotionEvent.ACTION_SCROLL:
-                float wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-                if (wheel != 0) scroll(wheel > 0, Math.max(1, Math.min(8,
-                        Math.round(Math.abs(wheel) * mouseWheelSpeed))));
+                PointerSamples.wheel(event, this);
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 cancelInput();

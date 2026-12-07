@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.manager.rfb;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import io.github.externalvnc.common.SessionMetrics;
 import org.junit.Test;
 import static org.junit.Assert.*;
@@ -55,10 +56,40 @@ public class OutboundSchedulerTest {
         assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, 1), false));
         queue.offer(work(INPUT, 0, 0, 0, 1), true);
         queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 8, 1), false);
-        queue.discardTouchpadScroll();
+        queue.discardWheel(TOUCHPAD_WHEEL);
         queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 16, 1), false);
         writer.remove().run();
         assertEquals(List.of(WHEEL, INPUT, TOUCHPAD_WHEEL), wire);
+    }
+
+    @Test public void largeWheelIsDeliveredInBoundedBatchesBeforeOrderedKey() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<Integer> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> sent.add(work.kind.wheel() ? work.count : 0),
+                new SessionMetrics(() -> 1), () -> 1);
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, 35), false));
+        assertEquals(ACCEPTED, queue.offer(work(INPUT, 0, 0, 0, 1), false));
+        writer.remove().run();
+        assertEquals(List.of(8, 8, 8, 8, 3, 0), sent);
+    }
+
+    @Test public void stalledFirstBatchExpiresBacklogAndKeepsOrderedRelease() {
+        AtomicLong clock = new AtomicLong(1);
+        SessionMetrics metrics = new SessionMetrics(clock::get);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> {
+            sent.add(work.kind + "/" + work.count);
+            clock.addAndGet(OutboundScheduler.WHEEL_MAX_AGE_NS);
+        }, metrics, clock::get);
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, 520), false));
+        assertEquals(REJECTED, queue.offer(work(WHEEL, 3, 0, 8, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(INPUT, 0, 0, 0, 1), true));
+        writer.remove().run();
+        assertEquals(List.of("WHEEL/8", "INPUT/1"), sent);
+        assertTrue(metrics.interaction().summary().contains("WHEEL_REJECTED=9"));
+        assertTrue(metrics.interaction().summary().contains("WHEEL_EXPIRED=504"));
+        assertTrue(metrics.interaction().summary().contains("pendingWheel=0"));
     }
 
     private static OutboundScheduler.Work work(OutboundScheduler.Kind kind, int x, int buttons,

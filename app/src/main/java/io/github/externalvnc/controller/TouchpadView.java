@@ -14,7 +14,6 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.DesktopViewport;
-import io.github.externalvnc.common.TouchScrollDirection;
 
 /** Input overlay on the Pad. An external output leaves the whole surface available for relative input. */
 final class TouchpadView extends View {
@@ -28,7 +27,6 @@ final class TouchpadView extends View {
     private boolean padOutput = true, directTouch;
     private boolean ignoringMouseDown;
     private int mouseMask;
-    private float mouseWheelSpeed;
 
     TouchpadView(Context context, DesktopImage image, TouchGesture.Input input) {
         super(context);
@@ -50,13 +48,7 @@ final class TouchpadView extends View {
         invalidate();
     }
 
-    void setScrollSpeeds(float touchSpeed, float wheelSpeed) {
-        gesture.setScrollSpeed(touchSpeed);
-        mouseWheelSpeed = wheelSpeed;
-    }
     void setCaptureListener(Consumer<Boolean> listener) { captureListener = listener; }
-
-    void setScrollDirection(TouchScrollDirection direction) { gesture.setScrollDirection(direction); }
 
     void cancelInput() {
         removeCallbacks(longPress);
@@ -113,7 +105,7 @@ final class TouchpadView extends View {
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (event.getPointerCount() == 2)
-                    gesture.scrollTo((x + event.getX(1)) / 2, (y + event.getY(1)) / 2);
+                    scrollGesture(event);
                 else if (event.getPointerCount() == 1) {
                     for (int index = 0; index < event.getHistorySize(); index++) {
                         gesture.move(event.getHistoricalX(index), event.getHistoricalY(index),
@@ -123,6 +115,7 @@ final class TouchpadView extends View {
                 }
                 break;
             case MotionEvent.ACTION_POINTER_UP:
+                if (event.getPointerCount() == 2) scrollGesture(event);
                 gesture.fingerLifted();
                 break;
             case MotionEvent.ACTION_UP:
@@ -136,6 +129,16 @@ final class TouchpadView extends View {
                 return super.onTouchEvent(event);
         }
         return true;
+    }
+
+    private void scrollGesture(MotionEvent event) {
+        for (int index = 0; index < event.getHistorySize(); index++) {
+            gesture.scrollTo((event.getHistoricalX(0, index) + event.getHistoricalX(1, index)) / 2,
+                    (event.getHistoricalY(0, index) + event.getHistoricalY(1, index)) / 2,
+                    event.getHistoricalEventTime(index));
+        }
+        gesture.scrollTo((event.getX() + event.getX(1)) / 2, (event.getY() + event.getY(1)) / 2,
+                event.getEventTime());
     }
 
     @Override public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
@@ -177,11 +180,7 @@ final class TouchpadView extends View {
             mouseMask = mask;
             input.buttons(mask);
         }
-        if (action == MotionEvent.ACTION_SCROLL) {
-            float wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-            if (wheel != 0) input.scroll(wheel > 0,
-                    Math.max(1, Math.min(8, Math.round(Math.abs(wheel) * mouseWheelSpeed))));
-        }
+        if (action == MotionEvent.ACTION_SCROLL) PointerSamples.wheel(event, input);
         return true;
     }
 

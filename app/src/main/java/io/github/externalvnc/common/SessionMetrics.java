@@ -161,6 +161,7 @@ public final class SessionMetrics {
     }
 
     private final LongSupplier clock;
+    private final InputDiagnostics interaction;
     private final long start;
     private final Bucket[] buckets = new Bucket[WINDOWS];
     private int renderDepth, inputDepth;
@@ -174,9 +175,12 @@ public final class SessionMetrics {
 
     public SessionMetrics(LongSupplier clock) {
         this.clock = clock;
+        interaction = new InputDiagnostics(clock);
         start = clock.getAsLong();
         Arrays.setAll(buckets, ignored -> new Bucket());
     }
+
+    public InputDiagnostics interaction() { return interaction; }
 
     private Bucket current() {
         long interval = (clock.getAsLong() - start) / WINDOW_NS;

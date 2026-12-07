@@ -2,11 +2,14 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FramePipelineProgress.InputKind;
+import io.github.externalvnc.common.InputDiagnostics;
+import io.github.externalvnc.common.InputDiagnostics.Event;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.SessionMetrics;
 
@@ -14,6 +17,9 @@ final class OutboundScheduler {
     static final int CAPACITY = 128;
     static final int HIGH_WATER = 64;
     private static final int RESERVED = 16;
+    static final int WHEEL_BATCH = 8, MAX_PENDING_WHEEL = 512;
+    static final long WHEEL_MAX_AGE_NS = TimeUnit.MILLISECONDS.toNanos(160);
+    private static final long WHEEL_MERGE_NS = TimeUnit.MILLISECONDS.toNanos(16);
     enum Kind {
         MOVE, WHEEL, TOUCHPAD_WHEEL, INPUT, CONTROL, CLEANUP;
 
@@ -54,7 +60,14 @@ final class OutboundScheduler {
             if (kind != next.kind || buttons != next.buttons) return false;
             if (kind == Kind.MOVE) return true;
             return kind.wheel() && direction == next.direction && x == next.x && y == next.y
-                    && count + next.count <= 8;
+                    && count + next.count <= WHEEL_BATCH;
+        }
+
+        Work takeWheelBatch() {
+            count -= WHEEL_BATCH;
+            Work batch = new Work(kind, x, y, buttons, direction, WHEEL_BATCH, meaningful, inputKind, write);
+            batch.queuedAt = queuedAt;
+            return batch;
         }
 
         boolean input() { return kind != Kind.CONTROL && kind != Kind.CLEANUP; }
@@ -64,9 +77,11 @@ final class OutboundScheduler {
     private final Executor writer;
     private final Consumer<Work> send;
     private final SessionMetrics metrics;
+    private final InputDiagnostics interaction;
     private final FramePipelineProgress pipeline;
     private final LongSupplier clock;
     private boolean running, stopped;
+    private int pendingWheel;
 
     OutboundScheduler(Executor writer, Consumer<Work> send, SessionMetrics metrics, LongSupplier clock) {
         this(writer, send, metrics, null, clock);
@@ -77,25 +92,42 @@ final class OutboundScheduler {
         this.writer = writer;
         this.send = send;
         this.metrics = metrics;
+        interaction = metrics.interaction();
         this.pipeline = pipeline;
         this.clock = clock;
     }
 
     synchronized InputResult offer(Work next, boolean priority) {
         if (stopped) return InputResult.CLOSED;
+        long now = clock.getAsLong();
+        boolean wheel = next.kind.wheel();
+        if (wheel && pendingWheel == MAX_PENDING_WHEEL) discardExpired(now);
         Work tail = queue.peekLast();
-        if (tail != null && tail.merges(next)) {
-            if (next.kind.wheel()) tail.count += next.count;
+        boolean merge = tail != null && tail.merges(next) && (!wheel || now - tail.queuedAt <= WHEEL_MERGE_NS);
+        int limit = next.kind == Kind.CLEANUP ? CAPACITY : priority ? CAPACITY - 1 : CAPACITY - RESERVED;
+        if (!merge && queue.size() >= limit) return reject(next);
+        if (wheel) {
+            int available = MAX_PENDING_WHEEL - pendingWheel;
+            if (available == 0) return reject(next);
+            if (next.count > available) {
+                interaction.count(Event.WHEEL_REJECTED, next.count - available);
+                next.count = available;
+            }
+            pendingWheel += next.count;
+            interaction.count(Event.WHEEL_QUEUED, next.count);
+            interaction.pendingWheel(pendingWheel);
+        }
+        if (merge) {
+            if (wheel) tail.count += next.count;
             else {
                 next.queuedAt = tail.queuedAt;
                 queue.removeLast();
                 queue.addLast(next);
             }
+            interaction.count(Event.MERGED, 1);
             return InputResult.COALESCED;
         }
-        int limit = next.kind == Kind.CLEANUP ? CAPACITY : priority ? CAPACITY - 1 : CAPACITY - RESERVED;
-        if (queue.size() >= limit) return InputResult.REJECTED;
-        next.queuedAt = clock.getAsLong();
+        next.queuedAt = now;
         queue.addLast(next);
         recordDepth();
         if (!running) {
@@ -105,21 +137,44 @@ final class OutboundScheduler {
         return InputResult.ACCEPTED;
     }
 
+    private InputResult reject(Work work) {
+        interaction.count(Event.REJECTED, 1);
+        if (work.kind.wheel()) interaction.count(Event.WHEEL_REJECTED, work.count);
+        return InputResult.REJECTED;
+    }
+
     synchronized void stop() {
         stopped = true;
+        if (pendingWheel != 0) consumeWheel(pendingWheel, Event.WHEEL_CANCELLED);
         queue.clear();
         recordDepth();
     }
 
-    synchronized void discardTouchpadScroll() {
-        if (queue.removeIf(work -> work.kind == Kind.TOUCHPAD_WHEEL)) recordDepth();
+    synchronized void discardWheel(Kind kind) {
+        if (pendingWheel == 0) return;
+        if (queue.removeIf(work -> work.kind == kind && consumeWheel(work.count, Event.WHEEL_CANCELLED)))
+            recordDepth();
     }
+
+    private void discardExpired(long now) {
+        if (queue.removeIf(work -> work.kind.wheel() && expired(work, now)
+                && consumeWheel(work.count, Event.WHEEL_EXPIRED))) recordDepth();
+    }
+
+    private boolean consumeWheel(int steps, Event event) {
+        pendingWheel -= steps;
+        interaction.pendingWheel(pendingWheel);
+        if (event != null) interaction.count(event, steps);
+        return true;
+    }
+
+    private static boolean expired(Work work, long now) { return now - work.queuedAt >= WHEEL_MAX_AGE_NS; }
 
     private void drain() {
         while (true) {
             Work next;
             synchronized (this) {
-                next = queue.pollFirst();
+                next = nextWork();
                 recordDepth();
                 if (next == null) {
                     running = false;
@@ -128,6 +183,22 @@ final class OutboundScheduler {
             }
             send.accept(next);
         }
+    }
+
+    private Work nextWork() {
+        while (!queue.isEmpty()) {
+            Work first = queue.peekFirst();
+            if (!first.kind.wheel()) return queue.removeFirst();
+            if (expired(first, clock.getAsLong())) {
+                queue.removeFirst();
+                consumeWheel(first.count, Event.WHEEL_EXPIRED);
+                continue;
+            }
+            Work batch = first.count > WHEEL_BATCH ? first.takeWheelBatch() : queue.removeFirst();
+            consumeWheel(batch.count, null);
+            return batch;
+        }
+        return null;
     }
 
     private void recordDepth() {

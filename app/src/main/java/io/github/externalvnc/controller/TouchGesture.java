@@ -2,8 +2,6 @@ package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.DesktopViewport;
 import io.github.externalvnc.common.InputSource;
-import io.github.externalvnc.common.TouchScrollDirection;
-import io.github.externalvnc.common.ViewerSettings;
 
 /** One touchscreen gesture. Local coordinates are converted against the image visible at touch-down. */
 public final class TouchGesture {
@@ -13,8 +11,9 @@ public final class TouchGesture {
         default void resetPointerMotion() { }
         void buttons(int mask);
         void click(int button);
-        void scroll(boolean up, int steps);
-        default void scrollTouchpad(boolean up, int steps) { scroll(up, steps); }
+        void wheel(float ticks, long timeMs);
+        void touchScroll(float dy, boolean direct, long timeMs);
+        default void resetTouchScroll(boolean discardQueued) { }
     }
 
     private enum Phase { IDLE, TAP, MOVE, DRAG, HELD, TWO_FINGERS, SCROLLING, FINISHING }
@@ -23,22 +22,11 @@ public final class TouchGesture {
     private Phase phase = Phase.IDLE;
     private DesktopViewport viewport;
     private boolean direct, twoFingerTap;
-    private float startX, startY, lastX, lastY, wheel;
-    private float scrollSpeed = ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED;
-    private TouchScrollDirection scrollDirection = TouchScrollDirection.NATURAL;
+    private float startX, startY, lastX, lastY;
 
     public TouchGesture(Input input, float slop) {
         this.input = input;
         this.slop = slop;
-    }
-
-    public void setScrollSpeed(float speed) { scrollSpeed = speed; }
-
-    void setScrollDirection(TouchScrollDirection direction) {
-        if (direction == scrollDirection) return;
-        scrollDirection = direction;
-        wheel = 0;
-        if (phase == Phase.TWO_FINGERS) startY = lastY;
     }
 
     public boolean down(float x, float y, boolean direct, DesktopViewport viewport) {
@@ -97,30 +85,28 @@ public final class TouchGesture {
         phase = Phase.TWO_FINGERS;
         startX = centerX;
         startY = lastY = centerY;
-        wheel = 0;
+        input.resetTouchScroll(true);
     }
 
-    public void scrollTo(float centerX, float centerY) {
+    public void scrollTo(float centerX, float centerY) { scrollTo(centerX, centerY, 0); }
+
+    void scrollTo(float centerX, float centerY, long timeMs) {
         if (phase == Phase.TWO_FINGERS) {
             if (Math.hypot(centerX - startX, centerY - startY) > slop) twoFingerTap = false;
             if (Math.abs(centerY - startY) <= slop) return;
             phase = Phase.SCROLLING;
         }
         if (phase != Phase.SCROLLING) return;
-        wheel += centerY - lastY;
+        float dy = centerY - lastY;
         lastY = centerY;
-        float threshold = 30f / scrollSpeed;
-        int steps = Math.min(8, (int) (Math.abs(wheel) / threshold));
-        if (steps > 0) {
-            boolean up = wheel < 0;
-            if (direct) input.scroll(up, steps);
-            else input.scrollTouchpad(scrollDirection == TouchScrollDirection.NATURAL ? !up : up, steps);
-            wheel -= Math.copySign(steps * threshold, wheel);
-        }
+        if (dy != 0f) input.touchScroll(dy, direct, timeMs);
     }
 
     public void fingerLifted() {
-        if (phase == Phase.TWO_FINGERS || phase == Phase.SCROLLING) phase = Phase.FINISHING;
+        if (phase == Phase.TWO_FINGERS || phase == Phase.SCROLLING) {
+            input.resetTouchScroll(false);
+            phase = Phase.FINISHING;
+        }
     }
 
     public void up(float x, float y, long durationMs) {
@@ -134,11 +120,18 @@ public final class TouchGesture {
         boolean primary = phase == Phase.TAP && (direct || durationMs < 300);
         if (primary && direct) point(x, y);
         if (phase == Phase.FINISHING && twoFingerTap && durationMs < 300) input.click(4);
-        cancel();
+        if (phase == Phase.SCROLLING) input.resetTouchScroll(false);
+        clear();
         return primary;
     }
 
     public void cancel() {
+        if (phase == Phase.TWO_FINGERS || phase == Phase.SCROLLING || phase == Phase.FINISHING)
+            input.resetTouchScroll(true);
+        clear();
+    }
+
+    private void clear() {
         if (phase == Phase.DRAG) input.buttons(0);
         phase = Phase.IDLE;
         viewport = null;

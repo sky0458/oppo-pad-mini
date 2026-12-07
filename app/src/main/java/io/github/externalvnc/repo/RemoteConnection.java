@@ -66,6 +66,9 @@ public interface RemoteConnection extends AutoCloseable {
     InputResult click(int button);
     InputResult scrollSteps(boolean up, int count);
     default InputResult touchpadScrollSteps(boolean up, int count) { return scrollSteps(up, count); }
+    default void discardScroll(boolean touchpad) {
+        if (touchpad) discardTouchpadScroll();
+    }
     default void discardTouchpadScroll() { }
     InputResult sendKey(int keysym, boolean pressed);
     default boolean allowsTrafficExperiment(TrafficExperiment experiment) { return false; }
