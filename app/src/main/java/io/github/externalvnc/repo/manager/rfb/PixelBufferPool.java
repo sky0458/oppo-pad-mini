@@ -9,7 +9,7 @@ final class PixelBufferPool {
     private final long limit, idleRetention;
     private int[] full, patch;
     private Ticket active;
-    private long canonical, nextCanonical, retiredCanonical;
+    private long canonical, nextCanonical, retiredCanonical, codecScratch;
     private boolean closed;
 
     static final class Ticket {
@@ -36,10 +36,19 @@ final class PixelBufferPool {
 
     /** Called on the Reader before a new canonical surface is allocated. */
     synchronized boolean reserveGeometry(long bytes) {
-        if (closed || bytes > limit / 2) return false; // Leave room for a mandatory matching capture.
+        if (closed || bytes > (limit - codecScratch) / 2) return false; // Leave room for a mandatory matching capture.
         if (!fits(bytes)) clearIdle();
         if (!fits(bytes)) return false;
         nextCanonical = bytes;
+        return true;
+    }
+
+    /** Reserve the maximum Native codec allocation before any of it is materialized. */
+    synchronized boolean reserveCodecScratch(long bytes) {
+        if (closed || bytes <= 0 || codecScratch != 0 || bytes > limit - 2 * canonical) return false;
+        if (!fits(bytes)) clearIdle();
+        if (!fits(bytes)) return false;
+        codecScratch = bytes;
         return true;
     }
 
@@ -128,10 +137,10 @@ final class PixelBufferPool {
         if (active != null) active.retired = true;
     }
 
-    synchronized void readerStopped() { canonical = nextCanonical = retiredCanonical = 0; }
+    synchronized void readerStopped() { canonical = nextCanonical = retiredCanonical = codecScratch = 0; }
 
     synchronized Resources resources() {
-        long reserved = nextCanonical, leased = 0, retired = retiredCanonical;
+        long reserved = nextCanonical + codecScratch, leased = 0, retired = retiredCanonical;
         if (active != null) {
             if (active.retired) retired += active.bytes();
             else if (active.array == null) reserved += active.bytes();
@@ -142,7 +151,7 @@ final class PixelBufferPool {
     }
 
     private boolean fits(long additional) {
-        return canonical + retiredCanonical + nextCanonical + idleBytes()
+        return canonical + retiredCanonical + nextCanonical + codecScratch + idleBytes()
                 + (active == null ? 0 : active.bytes()) + additional <= limit;
     }
 

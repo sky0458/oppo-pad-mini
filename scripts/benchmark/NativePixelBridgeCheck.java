@@ -7,6 +7,7 @@ public final class NativePixelBridgeCheck {
     public static void main(String[] args) {
         for (PixelFormat format : new PixelFormat[]{PixelFormat.RGB565_LE, PixelFormat.RGB888_LE}) {
             var kernel = new NativePixelBridge();
+            if (!kernel.prepare()) throw new AssertionError("Native scratch unavailable");
             int width = 637, rows = 11, stride = 641, offset = 5;
             byte[] src = new byte[width * rows * format.bytesPerPixel()];
             for (int i = 0; i < src.length; i++) src[i] = (byte) (i * 71 + 17);

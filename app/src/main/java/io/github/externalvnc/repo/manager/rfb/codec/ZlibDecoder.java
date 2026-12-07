@@ -5,6 +5,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import java.util.function.LongPredicate;
 
 /**
  * Decodes RFB Zlib rectangles (encoding 6) using a dedicated persistent Inflater for one transport
@@ -15,10 +16,15 @@ public final class ZlibDecoder implements RectangleDecoder {
     private static final long MAX_COMPRESSED_OVERHEAD = 65536L;
     private static final int OUTPUT_STRIP_BYTES = 256 * 1024;
     private final ZlibRowDamage damage = new ZlibRowDamage();
+    private final LongPredicate reserveNative;
 
     private ZlibInflateAccess inflater;
     private String reportedBackend = "JAVA";
     private boolean closed;
+
+    public ZlibDecoder() { this(bytes -> true); }
+
+    public ZlibDecoder(LongPredicate reserveNative) { this.reserveNative = reserveNative; }
 
     @Override public int encodingId() { return EncodingId.ZLIB; }
 
@@ -43,6 +49,9 @@ public final class ZlibDecoder implements RectangleDecoder {
     }
 
     private ZlibInflateAccess createInflater(PixelFormat format) {
+        if (NativePixelBridge.available() && reserveNative.test(NativePixelBridge.RESERVATION_BYTES)) {
+            damage.nativePixels().prepare();
+        }
         var nativeStream = NativeZlibInflater.create(damage.nativePixels(), format);
         return nativeStream != null ? nativeStream : new ZlibInflateAccess.Java(new Inflater());
     }
@@ -128,10 +137,11 @@ public final class ZlibDecoder implements RectangleDecoder {
     @Override public void close() {
         if (closed) return;
         closed = true;
-        if (inflater != null) {
-            inflater.close();
+        try {
+            if (inflater != null) inflater.close();
+        } finally {
             inflater = null;
+            damage.release();
         }
-        damage.release();
     }
 }

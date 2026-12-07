@@ -295,6 +295,10 @@ final class FramebufferPresentation {
         return generation;
     }
 
+    boolean reserveCodecScratch(long bytes) {
+        return damage != null && damage.reserveCodecScratch(bytes, metrics.timings());
+    }
+
     void readerStopped() {
         framebuffer.lock();
         try {

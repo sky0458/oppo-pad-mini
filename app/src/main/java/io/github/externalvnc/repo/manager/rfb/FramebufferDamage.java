@@ -136,6 +136,12 @@ final class FramebufferDamage {
         timings.captureResources(buffers.resources());
     }
 
+    boolean reserveCodecScratch(long bytes, SessionMetrics.FrameTimings timings) {
+        boolean admitted = buffers.reserveCodecScratch(bytes);
+        timings.captureResources(buffers.resources());
+        return admitted;
+    }
+
     void cancelGeometry() { buffers.cancelGeometry(); }
 
     void readerFinished(SessionMetrics.FrameTimings timings) {

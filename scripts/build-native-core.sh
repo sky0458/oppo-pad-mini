@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 output=${1:?Output directory required}
 sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-ndk="${ANDROID_NDK_HOME:-$sdk_root/ndk/27.2.12479018}"
+ndk="$sdk_root/ndk/27.2.12479018"
 case "$(uname -s)" in
     Linux) host=linux-x86_64 ;;
     Darwin) host=darwin-x86_64 ;;

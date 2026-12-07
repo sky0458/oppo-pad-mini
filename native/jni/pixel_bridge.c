@@ -6,10 +6,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>
+#include <stdlib.h>
 
 #define INPUT_BYTES (256 * 1024)
 #define MAX_ROW_PIXELS 16384
 #define SCRATCH_BYTES (3 * INPUT_BYTES + 4 * MAX_ROW_PIXELS)
+#define STATE_BYTES (64 * 1024)
 
 extern int32_t evnc_convert(uint32_t format, const uint8_t *src, uint32_t *dst, size_t count);
 extern uint64_t evnc_bounds(const uint32_t *a, const uint32_t *b, size_t count);
@@ -23,6 +25,29 @@ Java_io_github_externalvnc_repo_manager_rfb_codec_NativePixelBridge_nativeVersio
 #else
     return 1;
 #endif
+}
+
+/* Buffers are private to the Java owner. Never expose a slice beyond its lifetime. */
+JNIEXPORT jobject JNICALL
+Java_io_github_externalvnc_repo_manager_rfb_codec_NativePixelBridge_nativeAllocate(
+        JNIEnv *env, jclass type, jint bytes) {
+    (void)type;
+    if (bytes != SCRATCH_BYTES && bytes != STATE_BYTES) return NULL;
+    void *memory = calloc(1, (size_t)bytes);
+    if (!memory) return NULL;
+    jobject buffer = (*env)->NewDirectByteBuffer(env, memory, bytes);
+    if (!buffer) free(memory);
+    return buffer;
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_externalvnc_repo_manager_rfb_codec_NativePixelBridge_nativeFree(
+        JNIEnv *env, jclass type, jobject buffer) {
+    (void)type;
+    if (!buffer) return;
+    jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
+    if (capacity == SCRATCH_BYTES || capacity == STATE_BYTES)
+        free((*env)->GetDirectBufferAddress(env, buffer));
 }
 
 typedef struct {

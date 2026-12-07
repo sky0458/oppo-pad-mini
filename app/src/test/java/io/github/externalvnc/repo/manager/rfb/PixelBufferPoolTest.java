@@ -111,6 +111,54 @@ public class PixelBufferPoolTest {
         pool.release(newShape, true);
     }
 
+    @Test public void nativeScratchIsChargedUntilReaderStopsAndPreservesBaselineCapacity() {
+        var pool = new PixelBufferPool(1024 * 1024);
+        assertFalse(pool.reserveCodecScratch(0));
+        assertTrue(pool.reserveGeometry(160_000));
+        pool.commitGeometry(160_000);
+        var full = pool.reserve(40_000, true);
+        materialize(pool, full);
+        pool.release(full, true);
+        var patch = pool.reserve(40_000, false);
+        materialize(pool, patch);
+        pool.release(patch, true);
+        assertTrue(pool.resources().idleBytes() > 300_000);
+        assertTrue(pool.reserveCodecScratch(200_000));
+        assertEquals(0, pool.resources().idleBytes());
+        assertEquals(200_000, pool.resources().reservedBytes());
+        assertFalse(pool.reserveCodecScratch(1));
+        assertFalse(pool.reserveGeometry(230_000));
+        var baseline = pool.reserve(40_000, true);
+        assertTrue(baseline != null);
+        materialize(pool, baseline);
+        assertFalse(pool.reserveGeometry(210_000));
+        pool.release(baseline, false);
+        assertTrue(pool.reserveGeometry(210_000));
+        pool.cancelGeometry();
+        pool.close();
+        assertFalse(pool.reserveCodecScratch(1));
+        assertEquals(200_000, pool.resources().reservedBytes());
+        pool.readerStopped();
+        assertEquals(0, pool.resources().reservedBytes());
+    }
+
+    @Test public void retiredGeometryAndCaptureMayBlockScratchWithoutOvercommitting() {
+        var pool = new PixelBufferPool(1024 * 1024);
+        assertTrue(pool.reserveGeometry(160_000));
+        pool.commitGeometry(160_000);
+        var active = pool.reserve(40_000, true);
+        materialize(pool, active);
+        assertTrue(pool.reserveGeometry(220_000));
+        pool.commitGeometry(220_000);
+        assertFalse(pool.reserveCodecScratch(150_000));
+        pool.readerFinished();
+        assertTrue(pool.reserveCodecScratch(150_000));
+        pool.release(active, false);
+        pool.close();
+        pool.readerStopped();
+        assertEquals(0, pool.resources().reservedBytes());
+    }
+
     private static int[] materialize(PixelBufferPool pool, PixelBufferPool.Ticket ticket) {
         int[] array = new int[ticket.capacity];
         pool.materialized(ticket, array);

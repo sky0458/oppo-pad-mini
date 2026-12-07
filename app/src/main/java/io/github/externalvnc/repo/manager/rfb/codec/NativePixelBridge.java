@@ -10,6 +10,8 @@ final class NativePixelBridge {
     private static final int INPUT_BYTES = 256 * 1024;
     private static final int MAX_ROW_PIXELS = 16_384;
     private static final int SCRATCH_BYTES = INPUT_BYTES * 3 + MAX_ROW_PIXELS * 4;
+    static final int STATE_BYTES = 64 * 1024;
+    static final long RESERVATION_BYTES = SCRATCH_BYTES + STATE_BYTES + 256L * 1024;
     private static final int BACKEND = load();
     private ByteBuffer scratch;
     private boolean executed;
@@ -27,8 +29,16 @@ final class NativePixelBridge {
 
     static boolean available() { return BACKEND != 0; }
 
+    boolean prepared() { return scratch != null; }
+
+    boolean prepare() {
+        if (!available()) return false;
+        if (scratch == null) scratch = allocate(SCRATCH_BYTES);
+        return prepared();
+    }
+
     boolean supports(int width, int rows, PixelFormat format) {
-        return BACKEND != 0 && width > 0 && width <= MAX_ROW_PIXELS && rows > 0 && rows <= 65535
+        return prepared() && width > 0 && width <= MAX_ROW_PIXELS && rows > 0 && rows <= 65535
                 && (format.isRgb565Le() || format.isRgb888Le())
                 && (long) width * rows * format.bytesPerPixel() <= INPUT_BYTES;
     }
@@ -47,11 +57,27 @@ final class NativePixelBridge {
     }
 
     ByteBuffer scratch() {
-        if (scratch == null) scratch = ByteBuffer.allocateDirect(SCRATCH_BYTES);
+        if (scratch == null) throw new IllegalStateException("Native scratch not prepared");
         return scratch;
     }
 
-    void close() { scratch = null; }
+    static ByteBuffer allocate(int bytes) {
+        try { return nativeAllocate(bytes); }
+        catch (LinkageError unavailable) { return null; }
+    }
+
+    static void release(ByteBuffer memory) {
+        if (memory != null) nativeFree(memory);
+    }
+
+    void close() {
+        ByteBuffer previous = scratch;
+        scratch = null;
+        release(previous);
+    }
+
+    private static native ByteBuffer nativeAllocate(int bytes);
+    private static native void nativeFree(ByteBuffer memory);
 
     private static native int nativeVersion();
     // A null source consumes the already-inflated first region of the direct scratch.

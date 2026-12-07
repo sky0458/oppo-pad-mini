@@ -8,7 +8,6 @@ import java.util.zip.DataFormatException;
  * zlib allocations are capped and explicitly released. No Java array is pinned across calls.
  */
 final class NativeZlibInflater implements ZlibInflateAccess {
-    private static final int STATE_BYTES = 64 * 1024;
     private static final int OUTPUT_BYTES = 256 * 1024;
     private final NativePixelBridge pixels;
     private final ByteBuffer state;
@@ -17,18 +16,21 @@ final class NativeZlibInflater implements ZlibInflateAccess {
 
     private NativeZlibInflater(NativePixelBridge pixels) {
         this.pixels = pixels;
-        state = ByteBuffer.allocateDirect(STATE_BYTES);
+        state = NativePixelBridge.allocate(NativePixelBridge.STATE_BYTES);
     }
 
     static NativeZlibInflater create(NativePixelBridge pixels, PixelFormat format) {
-        if (!NativePixelBridge.available() || !(format.isRgb565Le() || format.isRgb888Le())
+        if (!pixels.prepared() || !(format.isRgb565Le() || format.isRgb888Le())
                 || !Boolean.parseBoolean(System.getProperty("externalvnc.nativeZlib", "true"))) return null;
         var stream = new NativeZlibInflater(pixels);
+        if (stream.state == null) return null;
         try {
-            return nativeInit(stream.state) ? stream : null;
+            if (nativeInit(stream.state)) return stream;
         } catch (LinkageError unavailable) {
-            return null; // No compressed input consumed yet.
+            // No compressed input consumed yet.
         }
+        NativePixelBridge.release(stream.state);
+        return null;
     }
 
     @Override public int getRemaining() { return remaining; }
@@ -57,7 +59,8 @@ final class NativeZlibInflater implements ZlibInflateAccess {
     @Override public void close() {
         if (closed) return;
         closed = true;
-        nativeClose(state);
+        try { nativeClose(state); }
+        finally { NativePixelBridge.release(state); }
     }
 
     private static native boolean nativeInit(ByteBuffer state);

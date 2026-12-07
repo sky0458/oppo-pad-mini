@@ -11,6 +11,7 @@ import java.util.zip.Deflater;
 public final class NativeZlibStreamCheck {
     public static void main(String[] args) throws Exception {
         var pixels = new NativePixelBridge();
+        if (!pixels.prepare()) throw new AssertionError("Native scratch unavailable");
         var fb = new FramebufferState();
         fb.resize(16, 16);
         var context = new DecodeContext(PixelFormat.RGB565_LE, fb, System::nanoTime, false);

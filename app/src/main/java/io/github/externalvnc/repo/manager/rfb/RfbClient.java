@@ -315,8 +315,11 @@ public final class RfbClient implements RemoteConnection {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
             close();
-            encodings.close();
-            presentation.readerStopped();
+            try {
+                encodings.close();
+            } finally {
+                presentation.readerStopped();
+            }
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
             listener.onDisconnected();
@@ -328,7 +331,8 @@ public final class RfbClient implements RemoteConnection {
                 in, output, writeLock, authMode, username, password, listener);
         appleServer = hs.appleServer();
         pixelFormat = PixelFormat.forFastColor(fastColor);
-        RectangleDecodeDispatcher.registerDecoders(encodings, appleServer, listener, metrics, readerPixels);
+        RectangleDecodeDispatcher.registerDecoders(encodings, appleServer, listener, metrics, readerPixels,
+                presentation::reserveCodecScratch);
         decodeContext = RectangleDecodeDispatcher.createContext(
                 pixelFormat, framebuffer, appleServer, pipeline);
         resize(hs.width(), hs.height());

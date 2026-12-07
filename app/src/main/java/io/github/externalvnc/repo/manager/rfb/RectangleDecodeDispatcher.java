@@ -27,6 +27,7 @@ import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsDecoderState;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.function.LongPredicate;
 
 /**
  * Pure-Java codec registration, decode context construction, allowed-encoding enforcement,
@@ -38,9 +39,15 @@ final class RectangleDecodeDispatcher {
 
     static void registerDecoders(EncodingRegistry encodings, boolean appleServer,
                                  DesktopEvents listener, SessionMetrics metrics, ArdMvsDecoder.ReadGate mvsReads) {
+        registerDecoders(encodings, appleServer, listener, metrics, mvsReads, bytes -> false);
+    }
+
+    static void registerDecoders(EncodingRegistry encodings, boolean appleServer,
+                                 DesktopEvents listener, SessionMetrics metrics, ArdMvsDecoder.ReadGate mvsReads,
+                                 LongPredicate reserveNative) {
         encodings.register(new RawDecoder());
         encodings.register(new CopyRectDecoder());
-        encodings.register(new ZlibDecoder());
+        encodings.register(new ZlibDecoder(reserveNative));
         encodings.register(new ZrleDecoder());
         if (appleServer) {
             encodings.register(new ArdThousandsDecoder());
