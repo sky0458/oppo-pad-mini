@@ -140,18 +140,25 @@ jobs:
         run: |
           set -o pipefail
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
-      - name: Compare v0.18.2, v0.18.3 and candidate under paired 4K workloads
+      - name: Compare frozen baseline and candidate under paired 4K workloads
         if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0')
         shell: bash
         run: |
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-compare \
-              9a5b5d7ceedd224d2eccdb4d2db03dc28539ef84 be6779f821b87874f670ac3d488734d03d8dcec2 \
-              3840 2160 60 180 60 "$scene" 5 | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
+            if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 ]]; then
+              bash scripts/benchmark-rfb-loopback.sh --mvs-de \
+                02b6dcca48e349b1682f73124348abc09679bb70 3840 2160 60 180 60 "$scene" 5 \
+                | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
+            else
+              bash scripts/benchmark-rfb-loopback.sh --mvs-compare \
+                9a5b5d7ceedd224d2eccdb4d2db03dc28539ef84 be6779f821b87874f670ac3d488734d03d8dcec2 \
+                3840 2160 60 180 60 "$scene" 5 | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
+            fi
           done
-          bash scripts/benchmark-rfb-loopback.sh --input-compare \
-            be6779f821b87874f670ac3d488734d03d8dcec2 | tee "$RUNNER_TEMP/input-compare.csv"
+          input_base=be6779f821b87874f670ac3d488734d03d8dcec2
+          if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 ]]; then input_base=02b6dcca48e349b1682f73124348abc09679bb70; fi
+          bash scripts/benchmark-rfb-loopback.sh --input-compare "$input_base" | tee "$RUNNER_TEMP/input-compare.csv"
       - name: Verify large Zlib rectangles and compare reported damage
         if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0')
         shell: bash
