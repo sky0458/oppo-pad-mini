@@ -15,6 +15,7 @@ final class NativeZrleBand implements ZrleDecoder.TileSink {
     NativeZrleBand(NativeFrameSession session, ByteBuffer memory, RectangleHeader rect) {
         this.session = session;
         this.memory = memory;
+        memory.clear();
         pixels = memory.asIntBuffer();
         right = rect.x() + rect.width();
     }

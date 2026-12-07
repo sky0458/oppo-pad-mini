@@ -1,0 +1,147 @@
+package io.github.externalvnc.repo.manager.rfb.codec;
+
+import io.github.externalvnc.repo.manager.rfb.FramebufferState;
+import io.github.externalvnc.repo.manager.rfb.codec.ard.ArdThousandsDecoder;
+import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder;
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.zip.Deflater;
+
+/** Real JNI, actual RFB rectangle framing, all negotiated pixel encodings and independent zlib histories. */
+public final class NativeWireSessionCheck {
+    private static final int W=1091,H=67,STRIDE=W*4;
+    private static final long PIXEL=160L*1024*1024,CODEC=32L*1024*1024;
+    private record Rect(RectangleHeader header, byte[] data) {}
+    private static Rect rect(int encoding,int x,int y,int w,int h,byte[] data){
+        return new Rect(new RectangleHeader(x,y,w,h,encoding),data);
+    }
+    private static void require(boolean ok,String message){if(!ok)throw new AssertionError(message);}
+    private static byte[] bytes(int n,int seed){
+        byte[] out=new byte[n];new java.util.Random(seed).nextBytes(out);return out;
+    }
+    private static byte[] frame(byte[] payload)throws IOException{
+        var out=new ByteArrayOutputStream();
+        try(var d=new DataOutputStream(out)){d.writeInt(payload.length);d.write(payload);}
+        return out.toByteArray();
+    }
+    private static byte[] compress(Deflater z,byte[] input)throws IOException{
+        z.setInput(input);
+        var out=new ByteArrayOutputStream();
+        byte[] chunk=new byte[4096];
+        int n;
+        do {n=z.deflate(chunk,0,chunk.length,Deflater.SYNC_FLUSH);out.write(chunk,0,n);}
+        while(n==chunk.length);
+        require(z.needsInput(),"deflate input left");
+        return frame(out.toByteArray());
+    }
+    private static byte[] wire(Rect... rects)throws IOException{
+        var out=new ByteArrayOutputStream();
+        try(var d=new DataOutputStream(out)){
+            for(Rect r:rects){
+                var h=r.header;
+                d.writeShort(h.x());d.writeShort(h.y());d.writeShort(h.width());d.writeShort(h.height());
+                d.writeInt(h.encodingId());d.write(r.data);
+            }
+        }
+        return out.toByteArray();
+    }
+    private static DataInputStream input(byte[] wire){
+        return new DataInputStream(new ByteArrayInputStream(wire));
+    }
+    private static byte[] zrlePixels(PixelFormat format,int w,int h,int seed)throws IOException{
+        var out=new ByteArrayOutputStream();
+        for(int y=0;y<h;y+=64){
+            for(int x=0;x<w;x+=64){
+                int tw=Math.min(64,w-x),th=Math.min(64,h-y);
+                if(x==0){
+                    out.write(0);out.write(bytes(tw*th*format.cpixelBytes(),seed+y));
+                }else{
+                    out.write(1);out.write(bytes(format.cpixelBytes(),seed+x+y));
+                }
+            }
+        }
+        return out.toByteArray();
+    }
+    private static long update(NativeWireSession nativeSession,EncodingRegistry java,DecodeContext context,
+                               Rect... rects)throws Exception{
+        try(var in=input(wire(rects))){
+            long seq=nativeSession.readUpdate(in,rects.length,java::supports);
+            require(in.available()==0,"trailing wire bytes");
+            for(Rect r:rects){
+                try(var payload=input(r.data)){
+                    java.find(r.header.encodingId()).decode(payload,r.header,context);
+                    require(payload.available()==0,"reference left payload");
+                }
+            }
+            return seq;
+        }
+    }
+    private static void apply(NativeFrameSession.Lease l,ByteBuffer output,int[] expected){
+        require(l!=null,"missing lease");
+        try(l){
+            require(l.apply(output,STRIDE)>=0,"apply");
+            int[] actual=new int[W*H];
+            output.asIntBuffer().get(actual);
+            if(!Arrays.equals(actual,expected)){
+                int i=Arrays.mismatch(actual,expected);
+                throw new AssertionError("pixel "+i+" expected="+Integer.toHexString(expected[i])+" actual="+Integer.toHexString(actual[i]));
+            }
+            require(l.finish(true),"ack");
+        }
+    }
+    private static void check(PixelFormat format)throws Exception{
+        int bpp=format.bytesPerPixel();
+        long required=NativeWireSession.requiredBytes(W,H,64,64,STRIDE);
+        require(required>0&&required<PIXEL,"budget");
+        require(NativeWireSession.open(1,1,1,W,H,64,64,STRIDE,required-1,CODEC,format,true)==null,"budget rejection");
+        Deflater zlib=new Deflater(),zrle=new Deflater(),thousands=new Deflater();
+        try(var nativeSession=NativeWireSession.open(1,1,1,W,H,64,64,STRIDE,required,CODEC,format,true);
+            var java=new EncodingRegistry()){
+            require(nativeSession!=null,"open");
+            java.register(new RawDecoder());java.register(new ZlibDecoder(n->false));
+            java.register(new ZrleDecoder());java.register(new ArdThousandsDecoder());
+            java.register(new CopyRectDecoder());java.register(new ArdMvsDecoder());
+            FramebufferState fb=new FramebufferState();fb.resize(W,H);
+            var context=new DecodeContext(format,fb,System::nanoTime,true);
+            ByteBuffer output=ByteBuffer.allocateDirect(STRIDE*H).order(ByteOrder.nativeOrder());
+            long seq=update(nativeSession,java,context,rect(EncodingId.RAW,0,0,W,32,bytes(W*32*bpp,1)));
+            require(seq==0&&!fb.isComplete()&&nativeSession.acquire(1)==null,"partial baseline published");
+            seq=update(nativeSession,java,context,rect(EncodingId.ZLIB,0,32,W,H-32,compress(zlib,bytes(W*(H-32)*bpp,2))));
+            require(seq==2&&fb.isComplete(),"complete baseline");
+            apply(nativeSession.acquire(1),output,fb.pixels());
+            var old=nativeSession.acquire(1);
+            int[] previous=fb.pixels().clone();
+            seq=update(nativeSession,java,context,
+                    rect(EncodingId.RAW,2,1,7,3,bytes(7*3*bpp,3)),
+                    rect(EncodingId.ZRLE,0,0,W,H,compress(zrle,zrlePixels(format,W,H,4))),
+                    rect(EncodingId.ARD_THOUSANDS,50,0,31,17,compress(thousands,bytes(31*17*2,5))),
+                    rect(EncodingId.ZLIB,0,40,W,27,compress(zlib,bytes(W*27*bpp,6))),
+                    rect(EncodingId.COPY_RECT,101,10,23,8,new byte[]{0,100,0,9}),
+                    rect(EncodingId.ARD_MVS,0,0,32,16,frame(HexFormat.of().parseHex("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4"))));
+            require(seq==3,"mixed update");
+            apply(old,output,previous);
+            apply(nativeSession.acquire(1),output,fb.pixels());
+            seq=update(nativeSession,java,context,
+                    rect(EncodingId.ARD_THOUSANDS,80,0,23,16,compress(thousands,bytes(23*16*2,7))),
+                    rect(EncodingId.ZRLE,32,17,1059,1,compress(zrle,zrlePixels(format,1059,1,8))),
+                    rect(EncodingId.ARD_MVS,0,0,32,16,frame(HexFormat.of().parseHex("01141400050d6008b38aff97a474c4f092d4d36bb398"))));
+            require(seq==4,"persistent mixed update");
+            apply(nativeSession.acquire(1),output,fb.pixels());
+            try(var truncated=input(wire(rect(EncodingId.RAW,1,1,1,1,bytes(bpp,9)),
+                    rect(EncodingId.ZLIB,1,1,8,8,new byte[]{0,0,0,100,1,2})))){
+                try{nativeSession.readUpdate(truncated,2,java::supports);throw new AssertionError("truncated accepted");}
+                catch(IOException expected){/* whole transaction must be retired */}
+            }
+            var last=nativeSession.acquire(1);
+            require(last.sequence()==4,"failed update was published");
+            apply(last,output,fb.pixels());
+        }finally{zlib.end();zrle.end();thousands.end();}
+    }
+    public static void main(String[] args)throws Exception{
+        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);
+        System.out.println("PASS mixed RFB wire JNI: six encodings, separate streams, >1024 ZRLE band, private baseline, held lease, failed transaction");
+    }
+}

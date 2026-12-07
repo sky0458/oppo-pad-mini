@@ -27,12 +27,17 @@ final class NativeLosslessReader implements AutoCloseable {
         int stride = context.pixelFormat().bytesPerPixel();
         int rowBytes = h.width() * stride;
         int rows = Math.max(1, STRIP_BYTES / rowBytes);
+        long total = (long) rowBytes * h.height();
+        context.progress().onRectangleStart(h.encodingId(), h.width(), h.height(), total, context.nowNanos());
         for (int y = 0; y < h.height(); y += rows) {
             int n = Math.min(rows, h.height() - y);
             int bytes = n * rowBytes;
             readDirect(in, wire, bytes, context.compressedChunk());
+            context.progress().onPayloadConsumed((long) (y + n) * rowBytes, context.nowNanos());
             session.raw(h.x(), h.y() + y, h.width(), n, stride, wire, bytes);
+            context.progress().onDecodeProgress((long) (y + n) * rowBytes, (long) (y + n) * h.width(), context.nowNanos());
         }
+        context.progress().onPayloadCompleted(context.nowNanos());
     }
 
     private NativeZlibInflater stream(boolean apple) {

@@ -49,7 +49,7 @@ public final class NativeWireSession implements AutoCloseable {
     public static NativeWireSession open(long logical, long transport, long geometry, int width, int height,
                                          int tileWidth, int tileHeight, int outputStride,
                                          long pixelBudget, long codecBudget, PixelFormat format, boolean apple) {
-        if (!supported(format)) return null;
+        if (!supported(format) || !Boolean.parseBoolean(System.getProperty("externalvnc.nativeZlib", "true"))) return null;
         long required = requiredBytes(width, height, tileWidth, tileHeight, outputStride);
         long budget = Math.min(pixelBudget, LIMIT);
         if (required < 0 || required > budget) return null;
@@ -95,7 +95,7 @@ public final class NativeWireSession implements AutoCloseable {
                 RectangleHeader h = new RectangleHeader(in.readUnsignedShort(), in.readUnsignedShort(),
                         in.readUnsignedShort(), in.readUnsignedShort(), in.readInt());
                 if (!advertised.test(h.encodingId()))
-                    throw new DecodeException(DecodeException.Reason.INVALID_DATA, h.encodingId(), "Unadvertised encoding");
+                    throw new DecodeException(DecodeException.Reason.UNADVERTISED_ENCODING, h.encodingId(), "Unadvertised encoding");
                 rectangle(in, h);
             }
             long sequence = session.commitAuto();

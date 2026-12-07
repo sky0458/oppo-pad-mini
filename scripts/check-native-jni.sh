@@ -28,13 +28,15 @@ root=app/src/main/java/io/github/externalvnc
 rfb="$root/repo/manager/rfb"
 mapfile -t codecs < <(find "$rfb/codec" -name '*.java' | sort)
 javac -d "$scratch/classes" "$root/common/FrameRegion.java" "$rfb/FrameCoverage.java" "$rfb/FramebufferState.java" \
-    "${codecs[@]}" scripts/benchmark/ZlibDamageBenchmark.java scripts/benchmark/NativePixelBridgeCheck.java scripts/benchmark/NativeZlibStreamCheck.java scripts/benchmark/NativeFrameSessionCheck.java
+    "${codecs[@]}" scripts/benchmark/ZlibDamageBenchmark.java scripts/benchmark/NativePixelBridgeCheck.java scripts/benchmark/NativeZlibStreamCheck.java scripts/benchmark/NativeFrameSessionCheck.java scripts/benchmark/NativeWireSessionCheck.java
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativePixelBridgeCheck
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeZlibStreamCheck
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSessionCheck
+java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
+    io.github.externalvnc.repo.manager.rfb.codec.NativeWireSessionCheck
 if [[ -n ${NATIVE_MVS_JNI_CSV:-} ]]; then
     frozen=02b6dcca48e349b1682f73124348abc09679bb70
     mkdir -p "$scratch/mvs-reference"
