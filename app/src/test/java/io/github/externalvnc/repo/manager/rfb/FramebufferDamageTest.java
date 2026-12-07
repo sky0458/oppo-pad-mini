@@ -244,9 +244,9 @@ public class FramebufferDamageTest {
         assertNull(PatchPlanner.extend(plan, new DamageTiles.Rect(0, 0, 30, 30), 1024));
         var full = new PatchPlanner.Plan(Cause.CONCURRENT_DAMAGE_FALLBACK, 4096, List.of());
         assertNull(PatchPlanner.extend(full, growth, 4096));
-        var bridge = new PatchPlanner.Plan(Cause.EXACT_PATCHES, 8, List.of(
-                new DamageTiles.Rect(0, 0, 2, 2), new DamageTiles.Rect(2, 2, 2, 2)));
-        assertNull(PatchPlanner.extend(bridge, new DamageTiles.Rect(0, 3, 3, 1), 64));
+        var bridge = new PatchPlanner.Plan(Cause.EXACT_PATCHES, 12, List.of(
+                new DamageTiles.Rect(0, 0, 2, 2), new DamageTiles.Rect(2, 0, 2, 4)));
+        assertNull(PatchPlanner.extend(bridge, new DamageTiles.Rect(0, 2, 3, 2), 64));
         var many = new java.util.ArrayList<DamageTiles.Rect>();
         for (int i = 0; i < 128; i++) many.add(new DamageTiles.Rect(i * 2, 0, 1, 1));
         assertNull(PatchPlanner.extend(new PatchPlanner.Plan(Cause.EXACT_PATCHES, 128, many),
