@@ -59,7 +59,7 @@ public final class AppLog {
     private static final Pattern IPV4 = Pattern.compile(
             "(?<![\\d.])(?:\\d{1,3}\\.){3}\\d{1,3}(?![\\d.])");
 
-    private final DiagnosticRetention performance, sessions;
+    private final DiagnosticRetention performance, sessions, inputs;
     private final Consumer<IOException> writeFailure;
     private final AppBuildInfo build;
     private final Instant runStarted = Instant.now();
@@ -79,6 +79,7 @@ public final class AppLog {
     AppLog(File directory, LogLevel level, AppBuildInfo build, Consumer<IOException> writeFailure) {
         performance = new DiagnosticRetention(directory, "external-vnc", PERFORMANCE_SEGMENT_BYTES);
         sessions = new DiagnosticRetention(directory, "external-vnc-session", SESSION_SEGMENT_BYTES);
+        inputs = new DiagnosticRetention(directory, "external-vnc-input", SESSION_SEGMENT_BYTES);
         this.level = level;
         this.build = build;
         this.writeFailure = writeFailure;
@@ -100,7 +101,7 @@ public final class AppLog {
     public void log(LogLevel eventLevel, String category, DiagnosticContext context,
                     boolean essential, String message) {
         boolean lifecycle = essential || sessionEvent(eventLevel, category);
-        DiagnosticRetention channel = lifecycle ? sessions : performance;
+        DiagnosticRetention channel = lifecycle ? sessions : "INPUT_ACTIVITY".equals(category) ? inputs : performance;
         if (!lifecycle && !level.includes(eventLevel)) return;
         if (!lifecycle && !ordinarySlots.tryAcquire()) {
             channel.drop();
@@ -210,6 +211,7 @@ public final class AppLog {
     private synchronized void clearRetained() throws IOException {
         performance.clear();
         sessions.clear();
+        inputs.clear();
         clearCount++;
         append(sessions, Instant.now(), LogLevel.INFO, "LOG", DiagnosticContext.APP, "event=LOGS_CLEARED");
     }
@@ -240,6 +242,7 @@ public final class AppLog {
         Snapshot snapshot = new Snapshot(selection);
         performance.read(line -> snapshot.add(line, snapshot.performanceRange));
         sessions.read(line -> snapshot.add(line, snapshot.sessionRange));
+        inputs.read(line -> snapshot.add(line, snapshot.inputRange));
         String contents = snapshot.contents();
         if (exportedAt == null) return contents;
         return build.diagnosticSummary()
@@ -248,13 +251,14 @@ public final class AppLog {
                 + "\nLog Time Range: " + snapshot.range + sessionSummary(selection)
                 + channelSummary("Performance", snapshot.performanceRange, performance)
                 + channelSummary("Session Events", snapshot.sessionRange, sessions)
+                + channelSummary("Input Activity", snapshot.inputRange, inputs)
                 + "\nRun Start Record Retained In Export: " + snapshot.runStartRetained
-                + "\nRotations This Run: " + (performance.rotations() + sessions.rotations())
-                + "\nEvicted Segments This Run: " + (performance.evicted() + sessions.evicted())
+                + "\nRotations This Run: " + (performance.rotations() + sessions.rotations() + inputs.rotations())
+                + "\nEvicted Segments This Run: " + (performance.evicted() + sessions.evicted() + inputs.evicted())
                 + "\nClears This Run: " + clearCount
                 + "\nMixed Builds: " + (snapshot.builds.size() > 1)
                 + "\nLegacy Records: " + snapshot.legacy
-                + "\nDropped This Run: " + (performance.dropped() + sessions.dropped())
+                + "\nDropped This Run: " + (performance.dropped() + sessions.dropped() + inputs.dropped())
                 + "\n\n" + contents;
     }
 
@@ -284,6 +288,7 @@ public final class AppLog {
         private final Set<String> builds = new HashSet<>();
         private final TimeRange range = new TimeRange();
         private final TimeRange performanceRange = new TimeRange(), sessionRange = new TimeRange();
+        private final TimeRange inputRange = new TimeRange();
         private boolean legacy, runStartRetained;
 
         Snapshot(Selection selection) { this.selection = selection; }

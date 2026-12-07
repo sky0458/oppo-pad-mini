@@ -203,6 +203,7 @@ def jacocoDebugClasses = fileTree(
 )
 
 def coreModules = [
+        'io.github.externalvnc.service.SessionCursor',
         'io.github.externalvnc.domain.RelativePointer',
         'io.github.externalvnc.domain.ScrollMotion',
         'io.github.externalvnc.repo.manager.rfb.OutboundScheduler',

@@ -256,6 +256,21 @@ public class AppLogTest {
         assertTrue(current.contains("Performance Evicted Segments This Run: 2"));
     }
 
+    @Test public void inputActivitySurvivesPerformanceRotationWithoutChangingLogLevel() throws Exception {
+        var log = newLog(files.newFolder(), LogLevel.DEBUG);
+        log.log(LogLevel.DEBUG, "INPUT_ACTIVITY", "capturedSamples=9");
+        String payload = "r".repeat(280 * 1024);
+        for (int i = 0; i < 5; i++) log.log(LogLevel.DEBUG, "FRAME", payload);
+        var export = log.snapshot(new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP), true);
+        assertTrue(hasRecord(export, "[DEBUG] [INPUT_ACTIVITY]", "capturedSamples=9"));
+        assertTrue(export.contains("Input Activity Rotations This Run: 0"));
+        log.setLevel(LogLevel.WARN);
+        log.log(LogLevel.DEBUG, "INPUT_ACTIVITY", "capturedSamples=10");
+        assertFalse(snapshotAfterWrites(log).contains("capturedSamples=10"));
+        log.clear();
+        assertFalse(snapshotAfterWrites(log).contains("capturedSamples=9"));
+    }
+
     @Test public void concurrentExportsUseSeparateOrderedSnapshotsAroundRotation() throws Exception {
         AppLog log = newLog(files.newFolder(), LogLevel.WARN);
         DiagnosticContext current = new DiagnosticContext(1, 2, 3);

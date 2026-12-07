@@ -105,7 +105,11 @@ final class SessionTelemetry {
             logger.log(LogLevel.DEBUG, "FRAME_PERFORMANCE", performance
                     + " mvsDecoderEstimatedBytes=" + decoderBytes);
         }
-        if (next != previous && input != null) logger.log(LogLevel.DEBUG, "INPUT_PERFORMANCE", input.summary());
+        if (next != previous && input != null) {
+            logger.log(LogLevel.DEBUG, "INPUT_PERFORMANCE", input.summary());
+            String retained = input.retainedSummary();
+            if (retained != null) logger.log(LogLevel.DEBUG, "INPUT_ACTIVITY", retained);
+        }
         target.setLastLogNs(next);
     }
 

@@ -7,6 +7,7 @@ import java.util.function.LongSupplier;
 public final class InputDiagnostics {
     private static final long WINDOW_NS = SessionMetrics.WINDOW_NS;
     private static final int WINDOWS = 10;
+    private static final long RETENTION_INTERVAL_NS = 10_000_000_000L;
     public enum Event { MERGED, REJECTED, WHEEL_QUEUED, WHEEL_SENT, WHEEL_CANCELLED, WHEEL_EXPIRED, WHEEL_REJECTED, WHEEL_PREEMPTED }
     public enum Stage { CAPTURE_AGE, CONVERSION, ADMISSION, WRITER_WAIT, WRITE, FLUSH, CURSOR_CALLBACK }
 
@@ -48,6 +49,8 @@ public final class InputDiagnostics {
     private final LongSupplier clock;
     private final Window[] ring = new Window[WINDOWS];
     private int pendingWheel;
+    private long capturedSerial, retainedSerial;
+    private long lastRetentionNs = Long.MIN_VALUE;
 
     public InputDiagnostics(LongSupplier clock) {
         this.clock = clock;
@@ -68,6 +71,7 @@ public final class InputDiagnostics {
     public synchronized void captured(InputSource source, int history, long ageNs) {
         Window window = current();
         window.sources[source.ordinal()]++;
+        capturedSerial++;
         window.history += history;
         record(window, Stage.CAPTURE_AGE, ageNs);
     }
@@ -86,13 +90,35 @@ public final class InputDiagnostics {
         else window.wheelMotion += raw;
     }
 
-    public synchronized String summary() {
-        long interval = Math.floorDiv(clock.getAsLong(), WINDOW_NS);
+    public synchronized String summary() { return format(aggregate(clock.getAsLong())); }
+
+    /** Retain only new input activity, not repeated idle windows or cursor-only callbacks. */
+    public synchronized String retainedSummary() {
+        long now = clock.getAsLong();
+        if (capturedSerial == retainedSerial
+                || lastRetentionNs != Long.MIN_VALUE && now - lastRetentionNs < RETENTION_INTERVAL_NS) return null;
+        Window total = aggregate(now);
+        if (Arrays.stream(total.sources).sum() == 0) {
+            retainedSerial = capturedSerial;
+            return null;
+        }
+        retainedSerial = capturedSerial;
+        lastRetentionNs = now;
+        return format(total);
+    }
+
+    private Window aggregate(long now) {
+        long interval = Math.floorDiv(now, WINDOW_NS);
         Window total = new Window();
         for (Window window : ring) {
             if (window.interval >= interval - WINDOWS + 1 && window.interval <= interval) total.add(window);
         }
+        return total;
+    }
+
+    private String format(Window total) {
         StringBuilder line = new StringBuilder("windowMaxMs=20000");
+        line.append(" capturedSamples=").append(Arrays.stream(total.sources).sum());
         for (InputSource source : SOURCES)
             line.append(' ').append(source).append('=').append(total.sources[source.ordinal()]);
         line.append(" history=").append(total.history)
@@ -104,7 +130,10 @@ public final class InputDiagnostics {
             line.append(' ').append(event).append('=').append(total.counts[event.ordinal()]);
         line.append(" pendingWheel=").append(pendingWheel);
         for (Stage stage : STAGES) {
-            line.append(' ').append(stage).append("P95Ms=").append(percentile(total.times[stage.ordinal()], 95));
+            int[] histogram = total.times[stage.ordinal()];
+            line.append(' ').append(stage).append("P95Ms=").append(percentile(histogram, 95))
+                    .append(' ').append(stage).append("Samples=").append(Arrays.stream(histogram).asLongStream().sum())
+                    .append(' ').append(stage).append("Overflow=").append(histogram[LIMIT_MS.length]);
         }
         return line.append(" WRITER_WAITP99Ms=").append(percentile(total.times[Stage.WRITER_WAIT.ordinal()], 99))
                 .append(" remoteResponse=unmeasured").toString();
