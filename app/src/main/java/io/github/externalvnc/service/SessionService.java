@@ -36,6 +36,8 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
+import io.github.externalvnc.common.InputSettings;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.QualityAdjustmentReason;
 import io.github.externalvnc.common.QualityMode;
@@ -671,9 +673,18 @@ public final class SessionService {
     public ViewerSettings viewerSettings() { return hasSessionSettings() ? sessionSettings : preferences.read(); }
 
     public void changeTouchScrollDirection(TouchScrollDirection direction) {
-        preferences.save(preferences.read().withTouchScrollDirection(direction));
-        if (sessionSettings == null || sessionSettings.touchScrollDirection == direction) return;
-        sessionSettings = sessionSettings.withTouchScrollDirection(direction);
+        changeInputSettings(viewerSettings().input.withDirection(direction));
+    }
+
+    public void changeInputSettings(InputSettings input) {
+        preferences.save(preferences.read().withInput(input));
+        applyInputSettings(input);
+    }
+
+    public void applyInputSettings(InputSettings input) {
+        if (sessionSettings == null || sessionSettings.input.equals(input)) return;
+        sessionSettings = sessionSettings.withInput(input);
+        pointerInput.resetMotion();
         session.discardTouchpadScroll();
     }
 
@@ -1006,11 +1017,18 @@ public final class SessionService {
         return sent;
     }
 
-    public void releaseInput() { session.releaseInput(); }
+    public void resetPointerMotion() { pointerInput.resetMotion(); }
+    public void releaseInput() {
+        pointerInput.resetMotion();
+        session.releaseInput();
+    }
     public void trimFrameBuffers() { session.trimFrameBuffers(); }
     public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
     public void move(int x, int y) { pointerInput.move(x, y); }
     public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
+    public void movePointer(InputSource source, float dx, float dy, float density, float areaDp, long timeMs) {
+        if (acceptsInput()) pointerInput.relative(source, dx, dy, density, areaDp, timeMs, sessionSettings.input);
+    }
     public void setButtons(int mask) { pointerInput.buttons(mask); }
     public void click(int button) { pointerInput.click(button); }
     public void scrollSteps(boolean up, int steps) { pointerInput.scroll(up, steps); }
@@ -1239,6 +1257,7 @@ public final class SessionService {
             recoveryController.onGenerationChanged(epoch, next, now);
             postCurrent(() -> {
                 if (generation != next) return;
+                pointerInput.resetMotion();
                 trafficOrchestrator.onFrameGenerationChanged(now, state == State.CONNECTED, serverPush, session);
                 if (frameSync.appliedGeneration() == next) return;
                 waitingForFrame(FrameSyncState.WAITING_SEED, false);

@@ -1,0 +1,40 @@
+package io.github.externalvnc.domain;
+
+import io.github.externalvnc.common.InputSettings;
+import io.github.externalvnc.common.InputSource;
+
+/** One input surface's timing state. Fractions are preserved by the transport's pointer. */
+public final class RelativePointer {
+    private InputSource previousSource;
+    private long previousMs;
+
+    @FunctionalInterface public interface Move { void send(float x, float y); }
+
+    public void move(InputSource source, float x, float y, float density, float areaDp, long timeMs,
+                     InputSettings settings, Move output) {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(density) || density <= 0) return;
+        boolean touchpad = source == InputSource.TOUCHPAD;
+        float normalization = source == InputSource.CAPTURED_MOUSE ? 1f : 1f / density;
+        if (touchpad) normalization *= Math.max(.75f, Math.min(1.5f, 900f / Math.max(1f, areaDp)));
+        x *= normalization;
+        y *= normalization;
+        long elapsed = source == previousSource ? timeMs - previousMs : 0;
+        previousSource = source;
+        previousMs = timeMs;
+        float gain = touchpad ? settings.touchpadSpeed() : settings.mouseSpeed();
+        if (settings.pointerAcceleration() && source != InputSource.SCREEN_MOUSE)
+            gain *= accelerate((float) Math.hypot(x, y), elapsed, touchpad ? 1.7f : 2.4f);
+        output.send(x * gain, y * gain);
+    }
+
+    static float accelerate(float displacement, long elapsed, float fast) {
+        if (elapsed <= 0 || elapsed > 100) return 1f;
+        float t = Math.max(0f, Math.min(1f, (displacement / elapsed - .18f) / (fast - .18f)));
+        return 1f + 1.25f * t * t * (3f - 2f * t);
+    }
+
+    public void reset() {
+        previousSource = null;
+        previousMs = 0;
+    }
+}

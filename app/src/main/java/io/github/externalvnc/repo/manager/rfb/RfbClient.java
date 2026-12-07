@@ -1255,6 +1255,8 @@ public final class RfbClient implements RemoteConnection {
         listener.onPointerMoved(cursorX, cursorY, width, height);
     }
 
+    @Override public synchronized void resetPointerMotion() { motionRemainderX = motionRemainderY = 0; }
+
     @Override public synchronized InputResult sendRelativeMove(float dx, float dy) {
         if (!ready.get() || closing) return InputResult.CLOSED;
         float accumulatedX = dx + motionRemainderX, accumulatedY = dy + motionRemainderY;

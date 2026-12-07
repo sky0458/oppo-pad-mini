@@ -23,11 +23,12 @@ final class TouchpadView extends View {
     private final TouchGesture.Input input;
     private final TouchGesture gesture;
     private final Runnable longPress;
+    private final PointerSamples mouseMotion = new PointerSamples();
     private Consumer<Boolean> captureListener;
     private boolean padOutput = true, directTouch;
-    private boolean hoverKnown, ignoringMouseDown;
+    private boolean ignoringMouseDown;
     private int mouseMask;
-    private float hoverX, hoverY, mouseWheelSpeed;
+    private float mouseWheelSpeed;
 
     TouchpadView(Context context, DesktopImage image, TouchGesture.Input input) {
         super(context);
@@ -63,7 +64,8 @@ final class TouchpadView extends View {
         if (mouseMask != 0) input.buttons(0);
         mouseMask = 0;
         ignoringMouseDown = false;
-        hoverKnown = false;
+        mouseMotion.reset();
+        input.resetPointerMotion();
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -112,14 +114,20 @@ final class TouchpadView extends View {
             case MotionEvent.ACTION_MOVE:
                 if (event.getPointerCount() == 2)
                     gesture.scrollTo((x + event.getX(1)) / 2, (y + event.getY(1)) / 2);
-                else if (event.getPointerCount() == 1) gesture.move(x, y);
+                else if (event.getPointerCount() == 1) {
+                    for (int index = 0; index < event.getHistorySize(); index++) {
+                        gesture.move(event.getHistoricalX(index), event.getHistoricalY(index),
+                                event.getHistoricalEventTime(index));
+                    }
+                    gesture.move(x, y, event.getEventTime());
+                }
                 break;
             case MotionEvent.ACTION_POINTER_UP:
                 gesture.fingerLifted();
                 break;
             case MotionEvent.ACTION_UP:
                 removeCallbacks(longPress);
-                if (gesture.finish(x, y, event.getEventTime() - event.getDownTime())) performClick();
+                if (gesture.finish(x, y, event.getEventTime() - event.getDownTime(), event.getEventTime())) performClick();
                 break;
             case MotionEvent.ACTION_CANCEL:
                 cancelInput();
@@ -145,7 +153,11 @@ final class TouchpadView extends View {
     private boolean mouse(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_CANCEL) { cancelInput(); return true; }
-        if (action == MotionEvent.ACTION_HOVER_EXIT) { hoverKnown = false; return true; }
+        if (action == MotionEvent.ACTION_HOVER_EXIT) {
+            mouseMotion.reset();
+            input.resetPointerMotion();
+            return true;
+        }
         int mask = buttonMask(event.getButtonState());
         float x = event.getX(), y = event.getY();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) requestFocus();
@@ -158,10 +170,9 @@ final class TouchpadView extends View {
             }
             if (mouseMask == 0 && !v.contains(x, y)) return true;
             input.absolute(v.remoteX(x), v.remoteY(y));
-        } else if (hoverKnown && (x != hoverX || y != hoverY)) input.relative(x - hoverX, y - hoverY);
-        hoverX = x;
-        hoverY = y;
-        hoverKnown = true;
+        } else if (action == MotionEvent.ACTION_HOVER_ENTER) {
+            mouseMotion.anchor(event);
+        } else mouseMotion.screen(event, input);
         if (mask != mouseMask) {
             mouseMask = mask;
             input.buttons(mask);

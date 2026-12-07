@@ -1,6 +1,7 @@
 package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.common.TouchScrollDirection;
 import io.github.externalvnc.common.ViewerSettings;
 
@@ -8,7 +9,8 @@ import io.github.externalvnc.common.ViewerSettings;
 public final class TouchGesture {
     public interface Input {
         void absolute(int x, int y);
-        void relative(float dx, float dy);
+        void relative(InputSource source, float dx, float dy, long timeMs);
+        default void resetPointerMotion() { }
         void buttons(int mask);
         void click(int button);
         void scroll(boolean up, int steps);
@@ -42,6 +44,7 @@ public final class TouchGesture {
     public boolean down(float x, float y, boolean direct, DesktopViewport viewport) {
         cancel();
         if (direct && !viewport.contains(x, y)) return false;
+        input.resetPointerMotion();
         this.direct = direct;
         this.viewport = viewport;
         startX = lastX = x;
@@ -54,7 +57,9 @@ public final class TouchGesture {
         input.absolute(viewport.remoteX(x), viewport.remoteY(y));
     }
 
-    public void move(float x, float y) {
+    public void move(float x, float y) { move(x, y, 0); }
+
+    void move(float x, float y, long timeMs) {
         if (phase != Phase.TAP && phase != Phase.MOVE && phase != Phase.DRAG) return;
         if (phase == Phase.TAP && Math.hypot(x - startX, y - startY) > slop) {
             if (direct) {
@@ -65,7 +70,7 @@ public final class TouchGesture {
         }
         if (direct) {
             if (phase == Phase.DRAG) point(x, y);
-        } else if (x != lastX || y != lastY) input.relative(x - lastX, y - lastY);
+        } else if (x != lastX || y != lastY) input.relative(InputSource.TOUCHPAD, x - lastX, y - lastY, timeMs);
         lastX = x;
         lastY = y;
     }
@@ -86,6 +91,7 @@ public final class TouchGesture {
     public void secondFinger(float centerX, float centerY) {
         if (phase == Phase.IDLE || phase == Phase.FINISHING) return;
         if (phase == Phase.DRAG) input.buttons(0);
+        input.resetPointerMotion();
         if (direct) point(lastX, lastY);
         twoFingerTap = !direct && phase == Phase.TAP;
         phase = Phase.TWO_FINGERS;
@@ -121,8 +127,10 @@ public final class TouchGesture {
         if (finish(x, y, durationMs)) input.click(1);
     }
 
-    boolean finish(float x, float y, long durationMs) {
-        if (phase == Phase.TAP || phase == Phase.DRAG) move(x, y);
+    boolean finish(float x, float y, long durationMs) { return finish(x, y, durationMs, 0); }
+
+    boolean finish(float x, float y, long durationMs, long timeMs) {
+        if (phase == Phase.TAP || phase == Phase.DRAG || phase == Phase.MOVE) move(x, y, timeMs);
         boolean primary = phase == Phase.TAP && (direct || durationMs < 300);
         if (primary && direct) point(x, y);
         if (phase == Phase.FINISHING && twoFingerTap && durationMs < 300) input.click(4);

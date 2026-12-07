@@ -211,9 +211,9 @@ public class ConnectionsActivityTest {
             assertEquals(20f, buttons.getValueFrom(), 0);
             assertEquals(100f, buttons.getValueTo(), 0);
             assertEquals(50f, buttons.getValue(), 0);
-            assertEquals(.5f, scrolling.getValueFrom(), 0);
-            assertEquals(8f, scrolling.getValueTo(), 0);
-            assertEquals(4f, scrolling.getValue(), 0);
+            assertEquals(.25f, scrolling.getValueFrom(), 0);
+            assertEquals(20f, scrolling.getValueTo(), 0);
+            assertEquals(8f, scrolling.getValue(), 0);
 
             KeyEvent right = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);
             assertTrue(buttons.onKeyDown(right.getKeyCode(), right));
@@ -221,14 +221,14 @@ public class ConnectionsActivityTest {
             opacity = buttons.getValue();
             speed = scrolling.getValue();
             assertTrue(opacity > 50f);
-            assertTrue(speed > 4f);
+            assertTrue(speed > 8f);
         }
         try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = window.get();
             openSettings(activity);
             assertEquals(opacity, settingsSlider(activity, R.string.settings_button_opacity).getValue(), 0);
             assertEquals(speed, settingsSlider(activity, R.string.settings_touch_scroll_speed).getValue(), 0);
-            assertEquals(2.5f, settingsSlider(activity, R.string.settings_scroll_speed).getValue(), 0);
+            assertEquals(5f, settingsSlider(activity, R.string.settings_scroll_speed).getValue(), 0);
         }
     }
 

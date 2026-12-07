@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.List;
 import org.junit.Test;
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.common.TouchScrollDirection;
 import static org.junit.Assert.*;
 
@@ -14,7 +15,7 @@ public class TouchGestureTest implements TouchGesture.Input {
     private final DesktopViewport viewport = new DesktopViewport(100, 50, 100, 100, 0, 0, 0, 0, 0);
 
     @Override public void absolute(int x, int y) { events.add("at " + x + "," + y); }
-    @Override public void relative(float dx, float dy) { events.add("move " + dx + "," + dy); }
+    @Override public void relative(InputSource source, float dx, float dy, long timeMs) { events.add("move " + dx + "," + dy); }
     @Override public void buttons(int mask) { events.add("buttons " + mask); }
     @Override public void click(int button) { events.add("click " + button); }
     @Override public void scroll(boolean up, int steps) { events.add("scroll " + up + " " + steps); }

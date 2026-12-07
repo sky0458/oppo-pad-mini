@@ -211,7 +211,10 @@ public class ConnectionsActivity extends AppCompatActivity {
         toolbar.setTitle(settings ? R.string.navigation_settings : R.string.home_title);
         home.setVisibility(settings ? View.GONE : View.VISIBLE);
         if (settings && settingsPage == null) {
-            settingsPage = new SettingsPanel(this, profiles.settings(), profiles::saveSettings, this::openAccessibility,
+            settingsPage = new SettingsPanel(this, profiles.settings(), next -> {
+                profiles.saveSettings(next);
+                sessions.applyInputSettings(next.input);
+            }, this::openAccessibility,
                     () -> startActivity(ViewerActivity.diagnosticsIntent(this)), feedback::show,
                     () -> AboutAppDialog.show(this, ((VncApplication) getApplication()).buildInfo()));
             content.addView(settingsPage, new FrameLayout.LayoutParams(-1, -1));

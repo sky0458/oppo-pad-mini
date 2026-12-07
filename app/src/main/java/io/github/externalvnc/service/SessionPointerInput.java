@@ -1,6 +1,9 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.InputSettings;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.domain.DisplayScopeController;
+import io.github.externalvnc.domain.RelativePointer;
 import io.github.externalvnc.domain.RemoteSession;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -8,6 +11,7 @@ import java.util.function.Supplier;
 /** Routes pointer input for the trusted viewport and records the last interaction position. */
 final class SessionPointerInput {
     private final RemoteSession session;
+    private final RelativePointer relative = new RelativePointer();
     private final DisplayScopeController scope;
     private final BooleanSupplier admitted;
     private final Supplier<SessionCursor.Position> cursor;
@@ -24,6 +28,15 @@ final class SessionPointerInput {
         if (!admitted.getAsBoolean()) return;
         scope.recordInteractionCoordinate(x, y);
         session.move(x, y);
+    }
+
+    void relative(InputSource source, float dx, float dy, float density, float areaDp, long timeMs, InputSettings input) {
+        if (admitted.getAsBoolean()) relative.move(source, dx, dy, density, areaDp, timeMs, input, session::moveRelative);
+    }
+
+    void resetMotion() {
+        relative.reset();
+        session.resetPointerMotion();
     }
 
     void buttons(int mask) {

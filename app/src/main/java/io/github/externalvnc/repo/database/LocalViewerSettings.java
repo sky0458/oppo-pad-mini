@@ -6,6 +6,7 @@ import java.util.Map;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.KeyboardAppearance;
+import io.github.externalvnc.common.InputSettings;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.TrafficControlPreferences;
@@ -14,10 +15,12 @@ import io.github.externalvnc.repo.ViewerSettingsStore;
 
 public final class LocalViewerSettings implements ViewerSettingsStore {
     private final SharedPreferences prefs;
+    private final float density;
 
     public LocalViewerSettings(Context context) {
         // Activity.getPreferences() used MainActivity's package-relative component name.
         prefs = context.getSharedPreferences("app.MainActivity", Context.MODE_PRIVATE);
+        density = context.getResources().getDisplayMetrics().density;
     }
 
     @Override public ViewerSettings read(ViewerSettings defaults) {
@@ -52,13 +55,31 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
         // Older settings saved direct touch even when it was only the factory default.
         return new ViewerSettings(value(values, "defaultDirectTouch", defaults.directTouch),
                 value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode, trafficControl,
-                value(values, "cursorScale", defaults.cursorScale), value(values, "mouseSpeed", defaults.mouseSpeed),
-                value(values, "scrollSpeed", defaults.mouseWheelSpeed),
-                value(values, "touchScrollSpeed", defaults.touchScrollSpeed),
-                value(values, "buttonOpacity", defaults.buttonOpacity),
-                option(values, "touchScrollDirection", defaults.touchScrollDirection), new KeyboardAppearance(
-                        value(values, "keyboardOpacity", defaults.keyboard.opacity()),
-                        value(values, "keyboardScale", defaults.keyboard.scale())));
+                value(values, "cursorScale", defaults.cursorScale), value(values, "buttonOpacity", defaults.buttonOpacity),
+                new KeyboardAppearance(value(values, "keyboardOpacity", defaults.keyboard.opacity()),
+                        value(values, "keyboardScale", defaults.keyboard.scale())), readInput(values, defaults.input));
+    }
+
+    private InputSettings readInput(Map<String, ?> values, InputSettings defaults) {
+        var direction = option(values, "touchScrollDirection", defaults.direction());
+        if (values.containsKey("pointerSpeed")) {
+            return new InputSettings(value(values, "pointerSpeed", defaults.mouseSpeed()),
+                    value(values, "touchpadSpeed", defaults.touchpadSpeed()), value(values, "wheelGain", defaults.wheelSpeed()),
+                    value(values, "touchScrollGain", defaults.touchScrollSpeed()),
+                    value(values, "pointerAcceleration", defaults.pointerAcceleration()),
+                    value(values, "scrollAcceleration", defaults.scrollAcceleration()), direction);
+        }
+        if (!values.containsKey("mouseSpeed") && !values.containsKey("scrollSpeed")
+                && !values.containsKey("touchScrollSpeed") && !values.containsKey("targetFps")) return defaults.withDirection(direction);
+        float pointer = oldGain(values, "mouseSpeed", 2f, 4f);
+        return new InputSettings(pointer, pointer, oldGain(values, "scrollSpeed", 2.5f, 5f),
+                oldGain(values, "touchScrollSpeed", ViewerSettings.DEFAULT_TOUCH_SCROLL_SPEED, 8f) * density,
+                false, false, direction);
+    }
+
+    private static float oldGain(Map<String, ?> values, String key, float fallback, float maximum) {
+        float saved = value(values, key, fallback);
+        return Float.isFinite(saved) ? Math.max(.5f, Math.min(maximum, saved)) : fallback;
     }
 
     @Override public void save(ViewerSettings settings) {
@@ -73,9 +94,12 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 .putBoolean("trafficExperimentalEncodingSwitch", tc.experimentalRuntimeEncodingSwitch())
                 .putBoolean("trafficRecommendSmallerDisplay", tc.recommendSmallerDisplay())
                 .putBoolean("defaultDirectTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
-                .putFloat("cursorScale", settings.cursorScale).putFloat("mouseSpeed", settings.mouseSpeed)
-                .putFloat("scrollSpeed", settings.mouseWheelSpeed).putFloat("touchScrollSpeed", settings.touchScrollSpeed)
-                .putString("touchScrollDirection", settings.touchScrollDirection.name())
+                .putFloat("cursorScale", settings.cursorScale)
+                .putFloat("pointerSpeed", settings.input.mouseSpeed()).putFloat("touchpadSpeed", settings.input.touchpadSpeed())
+                .putFloat("wheelGain", settings.input.wheelSpeed()).putFloat("touchScrollGain", settings.input.touchScrollSpeed())
+                .putBoolean("pointerAcceleration", settings.input.pointerAcceleration())
+                .putBoolean("scrollAcceleration", settings.input.scrollAcceleration())
+                .putString("touchScrollDirection", settings.input.direction().name())
                 .putFloat("keyboardOpacity", settings.keyboard.opacity()).putFloat("keyboardScale", settings.keyboard.scale())
                 .putFloat("buttonOpacity", settings.buttonOpacity).apply();
     }

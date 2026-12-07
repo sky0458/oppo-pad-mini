@@ -17,19 +17,18 @@ import io.github.externalvnc.common.KeyboardAppearance;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.QualitySettings;
-import io.github.externalvnc.common.TouchScrollDirection;
 
 final class SettingsPanel extends ScrollView {
     private final LinearLayout settings;
     private final Consumer<ViewerSettings> onChanged;
     private final MaterialSwitch directTouch, immersiveMouse;
-    private final Slider mouseSpeed, mouseWheelSpeed, touchScrollSpeed, cursorScale, buttonOpacity;
+    private final Slider cursorScale, buttonOpacity;
+    private final InputControls inputControls;
     private final Slider keyboardOpacity, keyboardScale;
     private final MaterialButton accessibilityButton;
     private QualitySettings quality;
     private EncodingMode encodingMode;
     private TrafficControlPreferences trafficControl;
-    private TouchScrollDirection scrollDirection;
 
     SettingsPanel(Context context, ViewerSettings initial, Consumer<ViewerSettings> changed,
                   Runnable accessibility, Runnable externalTest, Runnable feedback, Runnable about) {
@@ -44,7 +43,6 @@ final class SettingsPanel extends ScrollView {
         encodingMode = initial.encodingMode;
         trafficControl = initial.trafficControl == null
                 ? TrafficControlPreferences.defaults() : initial.trafficControl;
-        scrollDirection = initial.touchScrollDirection;
         section(R.string.quality_title);
         settings.addView(new QualityControls(context, quality, encodingMode, trafficControl,
                 value -> {
@@ -67,15 +65,8 @@ final class SettingsPanel extends ScrollView {
         section(R.string.settings_input);
         directTouch = toggle(R.string.settings_direct_touch, initial.directTouch);
         immersiveMouse = toggle(R.string.settings_capture, initial.immersiveMouse);
-        mouseSpeed = slider(R.string.settings_mouse_speed, initial.mouseSpeed, 4f);
-        mouseWheelSpeed = slider(R.string.settings_scroll_speed, initial.mouseWheelSpeed, 5f);
-        touchScrollSpeed = slider(R.string.settings_touch_scroll_speed, initial.touchScrollSpeed,
-                ViewerSettings.MIN_TOUCH_SCROLL_SPEED, ViewerSettings.MAX_TOUCH_SCROLL_SPEED,
-                v -> context.getString(R.string.settings_multiplier, v));
-        settings.addView(new ScrollDirectionControl(context, scrollDirection, value -> {
-            scrollDirection = value;
-            publish();
-        }));
+        inputControls = new InputControls(context, initial.input, ignored -> publish());
+        settings.addView(inputControls);
         cursorScale = slider(R.string.settings_cursor_scale, initial.cursorScale, 2f);
         keyboardOpacity = percentSlider(R.string.settings_keyboard_opacity, initial.keyboard.opacity(),
                 KeyboardAppearance.MIN_OPACITY);
@@ -160,8 +151,8 @@ final class SettingsPanel extends ScrollView {
 
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
-                quality, encodingMode, trafficControl, cursorScale.getValue(), mouseSpeed.getValue(),
-                mouseWheelSpeed.getValue(), touchScrollSpeed.getValue(), buttonOpacity.getValue() / 100f, scrollDirection,
-                new KeyboardAppearance(keyboardOpacity.getValue() / 100f, keyboardScale.getValue() / 100f)));
+                quality, encodingMode, trafficControl, cursorScale.getValue(), buttonOpacity.getValue() / 100f,
+                new KeyboardAppearance(keyboardOpacity.getValue() / 100f, keyboardScale.getValue() / 100f),
+                inputControls.settings()));
     }
 }

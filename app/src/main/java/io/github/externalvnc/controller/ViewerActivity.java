@@ -58,6 +58,7 @@ import io.github.externalvnc.common.DisplaySelection.Crop;
 import io.github.externalvnc.common.DisplaySelection.Target;
 import io.github.externalvnc.controller.SessionControlOverlay.Category;
 import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.service.SessionService;
 
 /** The Activity owns Android windows and input focus. The process owns the VNC session. */
@@ -117,7 +118,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private int pressedButtons;
     private int targetFps = 30;
     private float cursorScale = 1f;
-    private float mouseSpeed = 2f;
+    private final PointerSamples capturedMotion = new PointerSamples();
     private float mouseWheelSpeed;
     private boolean immersiveMouse = true;
     @Override public void onCreate(Bundle savedInstanceState) {
@@ -137,7 +138,6 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         directTouch = options.directTouch;
         targetFps = options.targetFps;
         cursorScale = options.cursorScale;
-        mouseSpeed = options.mouseSpeed;
         mouseWheelSpeed = options.mouseWheelSpeed;
         immersiveMouse = options.immersiveMouse;
         restoring = !diagnosticMode && savedInstanceState != null
@@ -336,10 +336,12 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void buildMorePanel(LinearLayout layout, ViewerSettings options) {
-        section(layout, R.string.settings_touch_scroll_direction);
-        layout.addView(new ScrollDirectionControl(this, options.touchScrollDirection, direction -> {
-            touchpad.setScrollDirection(direction);
-            sessions.changeTouchScrollDirection(direction);
+        section(layout, R.string.settings_input);
+        layout.addView(new InputControls(this, options.input, input -> {
+            mouseWheelSpeed = input.wheelSpeed();
+            touchpad.setScrollSpeeds(input.touchScrollSpeed(), mouseWheelSpeed);
+            touchpad.setScrollDirection(input.direction());
+            sessions.changeInputSettings(input);
         }));
         section(layout, R.string.settings_diagnostics);
         panelAction(layout, R.string.feedback_title, feedback::show);
@@ -358,6 +360,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void configureCapture() {
         touchpad.setCaptureListener(hasCapture -> {
+            capturedMotion.reset();
             logDiagnostic(LogLevel.DEBUG, "INPUT", "Pointer capture=" + hasCapture);
             updateCaptureButton();
             if (!hasCapture) {
@@ -457,6 +460,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void cancelInput() {
+        capturedMotion.reset();
         if (touchpad != null) touchpad.cancelInput();
         if (onscreenKeyboard != null) onscreenKeyboard.releaseModifiers();
         if (sessions != null && sessions.attachedTo(this)) sessions.releaseInput();
@@ -1482,11 +1486,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override public void absolute(int x, int y) { sessions.move(x, y); }
 
-    @Override public void relative(float dx, float dy) {
-        if (inputTestPresentation != null) inputTestPresentation.move(dx, dy);
-        else sessions.sendRelativeMove(dx * sessions.getInteractionWidth() / Math.max(1, touchpad.getWidth()) * mouseSpeed,
-                dy * sessions.getInteractionHeight() / Math.max(1, touchpad.getHeight()) * mouseSpeed);
+    @Override public void relative(InputSource source, float dx, float dy, long timeMs) {
+        if (dx == 0 && dy == 0) return;
+        if (inputTestPresentation != null) {
+            inputTestPresentation.move(dx, dy);
+            return;
+        }
+        float density = touchpad.getResources().getDisplayMetrics().density;
+        float areaDp = Math.max(touchpad.getWidth(), touchpad.getHeight()) / density;
+        sessions.movePointer(source, dx, dy, density, areaDp, timeMs);
     }
+
+    @Override public void resetPointerMotion() { sessions.resetPointerMotion(); }
 
     @Override public void buttons(int mask) {
         if (inputTestPresentation != null) {
@@ -1517,19 +1528,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_MOVE:
             case MotionEvent.ACTION_HOVER_MOVE:
-                // Captured pointer motion is relative, not an absolute position in the view.
-                float dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X);
-                float dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
-                if (dx == 0f && dy == 0f) {
-                    dx = event.getX();
-                    dy = event.getY();
-                }
-                if (inputTestPresentation != null) inputTestPresentation.move(dx, dy);
-                else {
-                    float ratio = sessions.getInteractionWidth() / (float) Math.max(1, touchpad.getWidth());
-                    float gain = Math.max(1f, ratio) * mouseSpeed;
-                    sessions.sendRelativeMove(dx * gain, dy * gain);
-                }
+                capturedMotion.captured(event, this);
                 return true;
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_UP:

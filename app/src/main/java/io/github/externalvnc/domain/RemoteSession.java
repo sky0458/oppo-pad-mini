@@ -66,6 +66,7 @@ public final class RemoteSession {
     }
 
     public void releaseInput() { forReady(RemoteConnection::releaseInput); }
+    public void resetPointerMotion() { forReady(RemoteConnection::resetPointerMotion); }
     public boolean acceptsInput() { return ready && synchronizedFrame && controlFocused; }
 
     public boolean key(int sym, boolean down) {

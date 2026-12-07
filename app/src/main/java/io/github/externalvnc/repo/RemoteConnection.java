@@ -61,6 +61,7 @@ public interface RemoteConnection extends AutoCloseable {
     void setPointerViewport(int x, int y, int width, int height);
     InputResult sendAbsoluteMove(int x, int y);
     InputResult sendRelativeMove(float dx, float dy);
+    default void resetPointerMotion() { }
     InputResult setButtons(int mask);
     InputResult click(int button);
     InputResult scrollSteps(boolean up, int count);

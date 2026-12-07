@@ -135,6 +135,10 @@
     <string name="settings_keyboard_size">浮动键盘大小</string>
     <string name="settings_direct_touch">使用直接触控</string>
     <string name="settings_capture">自动抓取实体鼠标</string>
+    <string name="settings_touchpad_speed">模拟触控板移动速度</string>
+    <string name="settings_pointer_acceleration">指针动态加速</string>
+    <string name="settings_scroll_acceleration">滚动加速</string>
+    <string name="settings_reset_input">恢复输入参数默认值</string>
     <string name="settings_mouse_speed">鼠标速度</string>
     <string name="settings_scroll_speed">鼠标滚轮速度</string>
     <string name="settings_touch_scroll_speed">双指滚动速度</string>
