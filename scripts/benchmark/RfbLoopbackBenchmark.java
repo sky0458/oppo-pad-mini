@@ -184,8 +184,8 @@ public final class RfbLoopbackBenchmark {
                 end = start + TimeUnit.MILLISECONDS.toNanos(durationMs);
                 nextResourceSample = start + TimeUnit.MINUTES.toNanos(1);
                 for (int i = 0; i < keys; i++) {
-                    long next = start + i * TimeUnit.MILLISECONDS.toNanos(durationMs / KEYS);
-                    awaitViewerTime(next);
+                    long stepNs = TimeUnit.MILLISECONDS.toNanos(durationMs) / keys;
+                    awaitViewerTime(start + i * stepNs);
                     submitted.set(i, System.nanoTime());
                     if (!viewer.key(i + 32, true) || !viewer.key(i + 32, false))
                         throw new IllegalStateException("Viewer rejected input during a trusted session");

@@ -21,7 +21,7 @@ import io.github.externalvnc.service.SessionService;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,7 +44,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     }
     private final ExecutorService ui = Executors.newSingleThreadExecutor();
     private final SessionService service;
-    private final CountDownLatch readerFinished = new CountDownLatch(1);
+    private final Phaser activeReaders = new Phaser(1);
     private final long applyDelayNs;
     private int[] image;
     private volatile java.util.function.IntConsumer drawObserver;
@@ -166,13 +166,16 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
             transportMetrics = events.metrics();
             return new RfbClient(p.host, p.port, username, password, auth, events);
         });
-        Executor trackedReader = task -> reader.execute(() -> {
-            try {
-                task.run();
-            } finally {
-                readerFinished.countDown();
-            }
-        });
+        Executor trackedReader = task -> {
+            activeReaders.register();
+            reader.execute(() -> {
+                try {
+                    task.run();
+                } finally {
+                    activeReaders.arriveAndDeregister();
+                }
+            });
+        };
         Executor trackedUi = task -> {
             long queuedAt = System.nanoTime();
             ui.execute(() -> {
@@ -340,7 +343,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     @Override public void close() throws Exception {
         try {
             ui.submit(service::disconnect).get(4, TimeUnit.SECONDS);
-            if (!readerFinished.await(4, TimeUnit.SECONDS)) throw new IllegalStateException("Reader did not stop");
+            activeReaders.awaitAdvanceInterruptibly(activeReaders.arrive(), 4, TimeUnit.SECONDS);
         } finally {
             ui.shutdown();
             if (!ui.awaitTermination(4, TimeUnit.SECONDS)) throw new IllegalStateException("UI executor leaked");
