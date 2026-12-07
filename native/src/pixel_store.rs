@@ -431,6 +431,14 @@ impl Store {
     /// Called ONLY after the entire enclosing protocol update is validated. Before the
     /// initial complete baseline, commit(false) advances private state without publishing.
     /// Once trusted, an invalid update must be aborted and the codec state retired.
+    /// Commit a complete wire update. Initial private commits may accumulate coverage;
+    /// return zero until the store itself proves a complete baseline.
+    pub fn commit_auto(&mut self) -> Result<u64, Error> {
+        let complete = self.trust.complete || self.trust.working.missing == 0;
+        let sequence = self.commit(complete)?;
+        Ok(if complete { sequence } else { 0 })
+    }
+
     pub fn commit(&mut self, complete_baseline: bool) -> Result<u64, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
         self.trust.validate_commit(complete_baseline)?;

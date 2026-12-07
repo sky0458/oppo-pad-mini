@@ -33,10 +33,29 @@ public final class ZrleDecoder implements RectangleDecoder {
 
     @Override public DecodeResult decode(DataInputStream in, RectangleHeader header, DecodeContext context)
             throws IOException {
-        if (closed) throw new IllegalStateException("ZrleDecoder is closed");
         context.validateBounds(header);
-        PixelFormat format = context.pixelFormat();
         FramebufferState framebuffer = context.framebuffer();
+        int[] pixels = framebuffer.pixels();
+        int width = framebuffer.width();
+        DecodeResult result = decodeTo(in, header, context, (x, y, w, h, tile) -> {
+            for (int row = 0; row < h; row++) {
+                System.arraycopy(tile, row * w, pixels, (y + row) * width + x, w);
+            }
+        });
+        framebuffer.markValid(header.x(), header.y(), header.width(), header.height());
+        return result;
+    }
+
+    @FunctionalInterface
+    interface TileSink {
+        void write(int x, int y, int width, int height, int[] pixels);
+    }
+
+    /** The caller validates rectangle geometry before decoding into a non-Java surface. */
+    DecodeResult decodeTo(DataInputStream in, RectangleHeader header, DecodeContext context, TileSink sink)
+            throws IOException {
+        if (closed) throw new IllegalStateException("ZrleDecoder is closed");
+        PixelFormat format = context.pixelFormat();
         int x = header.x(), y = header.y(), w = header.width(), h = header.height();
         int cpixelBytes = format.cpixelBytes();
 
@@ -65,8 +84,6 @@ public final class ZrleDecoder implements RectangleDecoder {
         bufLimit = 0;
         maxInflatedBytes = derivedMaxInflated;
 
-        int[] fbPixels = framebuffer.pixels();
-        int fbWidth = framebuffer.width();
         long streamReadNs;
         try {
             for (int ty = 0; ty < h; ty += TILE_SIZE) {
@@ -74,9 +91,7 @@ public final class ZrleDecoder implements RectangleDecoder {
                 for (int tx = 0; tx < w; tx += TILE_SIZE) {
                     int tw = Math.min(TILE_SIZE, w - tx);
                     decodeTile(tw, th, format, cpixelBytes);
-                    for (int row = 0; row < th; row++) {
-                        System.arraycopy(tilePixels, row * tw, fbPixels, (y + ty + row) * fbWidth + (x + tx), tw);
-                    }
+                    sink.write(x + tx, y + ty, tw, th, tilePixels);
                 }
             }
             verifyStreamBoundary();
@@ -92,7 +107,6 @@ public final class ZrleDecoder implements RectangleDecoder {
         long doneNs = context.nowNanos();
         long readNs = headerReadNs + streamReadNs;
         long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
-        framebuffer.markValid(x, y, w, h);
         long rawReferenceBytes = totalPixels * format.bytesPerPixel();
         return new DecodeResult(EncodingId.ZRLE, x, y, w, h, 4L + compressedLenLong,
                 readNs, decodeNs, rawReferenceBytes);

@@ -49,6 +49,12 @@ impl Session{
         if result.is_err(){self.fail();}
         result
     }
+    pub fn commit_auto(&mut self)->Result<u64,Error>{
+        if !self.open||self.retired{return Err(Error::Retired);}
+        let result=self.pixels.commit_auto().map_err(Error::from);
+        if result.is_ok(){self.open=false;}else{self.fail();}
+        result
+    }
     pub fn commit(&mut self,complete_baseline:bool)->Result<u64,Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
         let result=self.pixels.commit(complete_baseline).map_err(Error::from);

@@ -15,7 +15,7 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static boolean available() {
         if (!NativePixelBridge.available()) return false;
-        try { return nativeFrameVersion() == 1; }
+        try { return nativeFrameVersion() == 2; }
         catch (LinkageError | SecurityException unavailable) { return false; }
     }
 
@@ -50,6 +50,9 @@ public final class NativeFrameSession implements AutoCloseable {
     }
 
     public long commit(boolean complete) { return checked(nativeCommit(handle.get(), complete)); }
+
+    /** Zero means a private initial update, not a publishable baseline. */
+    long commitAuto() { return checked(nativeCommitAuto(handle.get())); }
 
     public void abort() { nativeAbort(handle.get()); }
 
@@ -125,6 +128,7 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeRaw(long id, int x, int y, int w, int h, int format, ByteBuffer input, int length);
     private static native long nativeCopy(long id, int sx, int sy, int x, int y, int w, int h);
     private static native long nativeCommit(long id, boolean complete);
+    private static native long nativeCommitAuto(long id);
     private static native long nativeAbort(long id);
     private static native long nativeClose(long id);
     private static native long nativeAcquire(long id, long output);

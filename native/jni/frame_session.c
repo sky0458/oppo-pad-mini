@@ -2,6 +2,7 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #ifdef __ANDROID__
 #include <android/bitmap.h>
 #endif
@@ -13,6 +14,7 @@ extern int64_t evnc_frame_packet(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,co
 extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
 extern int64_t evnc_frame_copy(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_commit(uint64_t,int32_t);
+extern int64_t evnc_frame_commit_auto(uint64_t);
 extern int64_t evnc_frame_abort(uint64_t);
 extern int64_t evnc_frame_close(uint64_t);
 extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
@@ -24,7 +26,7 @@ extern int64_t evnc_frame_finish(uint64_t,int32_t);
 #define UNUSED (void)env; (void)type
 #define BAD (-1)
 JNIEXPORT jint JNICALL JNI_NAME(nativeFrameVersion)(JNIEnv *env,jclass type) {
-    UNUSED;return 1;
+    UNUSED;return 2;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
     UNUSED;
@@ -65,6 +67,9 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCopy)(JNIEnv *env,jclass type,jlong id,ji
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCommit)(JNIEnv *env,jclass type,jlong id,jboolean complete) {
     UNUSED;return evnc_frame_commit(id,complete);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCommitAuto)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return evnc_frame_commit_auto(id);
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeAbort)(JNIEnv *env,jclass type,jlong id) {
     UNUSED;return evnc_frame_abort(id);
@@ -112,4 +117,24 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyBitmap)(JNIEnv *env,jclass type,jlon
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeFinish)(JNIEnv *env,jclass type,jlong id,jboolean applied) {
     UNUSED;return evnc_frame_finish(id,applied);
+}
+
+/* Private, reader-owned packet memory. Allocated only after transport admission.
+ * The Java owner frees it before releasing the transport reservation. */
+JNIEXPORT jobject JNICALL
+Java_io_github_externalvnc_repo_manager_rfb_codec_NativeWireMemory_nativeAllocate(
+        JNIEnv *env,jclass type,jint bytes) {
+    (void)type;
+    if(bytes<256*1024||bytes>16*1024*1024)return NULL;
+    void *p=malloc((size_t)bytes);
+    if(!p)return NULL;
+    jobject buffer=(*env)->NewDirectByteBuffer(env,p,bytes);
+    if(!buffer)free(p);
+    return buffer;
+}
+JNIEXPORT void JNICALL
+Java_io_github_externalvnc_repo_manager_rfb_codec_NativeWireMemory_nativeFree(
+        JNIEnv *env,jclass type,jobject buffer) {
+    (void)type;
+    if(buffer)free((*env)->GetDirectBufferAddress(env,buffer));
 }

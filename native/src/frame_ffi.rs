@@ -121,15 +121,24 @@ pub unsafe extern "C" fn evnc_frame_packet(id:u64,x:u32,y:u32,w:u32,h:u32,p:*con
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_raw(id:u64,x:u32,y:u32,w:u32,h:u32,format:u32,p:*const u8,n:usize)->i64{
     boundary(||{
-        let format=match format{2=>Format::Rgb565,4=>Format::Rgb888,_=>return INVALID};
+        // 5 = ARD big-endian RGB555 (two wire bytes), 2/4 = negotiated RFB.
+        let stride=match format{2|5=>2,4=>4,_=>return INVALID};
         let Some(count)=(w as usize).checked_mul(h as usize) else{return INVALID;};
         if p.is_null()||count==0||n>RAW_BYTES||count>RAW_PIXELS
-            ||count.checked_mul(format.stride())!=Some(n){return INVALID;}
+            ||count.checked_mul(stride)!=Some(n){return INVALID;}
         // SAFETY: caller supplies a readable direct buffer for this synchronous operation.
         let bytes=unsafe{std::slice::from_raw_parts(p,n)};
         writer(id,|s|{
             let scratch=&mut s.scratch[..count];
-            pixels::convert(format,bytes,scratch);
+            match format {
+                2=>pixels::convert(Format::Rgb565,bytes,scratch),
+                4=>pixels::convert(Format::Rgb888,bytes,scratch),
+                _=>for (b,d) in bytes.chunks_exact(2).zip(scratch.iter_mut()) {
+                    let v=u32::from(u16::from_be_bytes([b[0],b[1]]));
+                    let expand=|n:u32| (n<<3)|(n>>2);
+                    *d=0xff000000|(expand((v>>10)&31)<<16)|(expand((v>>5)&31)<<8)|expand(v&31);
+                }
+            }
             status(s.session.raw(rect(x,y,w,h),scratch,w as usize))
         })
     })
@@ -141,6 +150,11 @@ pub extern "C" fn evnc_frame_copy(id:u64,sx:u32,sy:u32,x:u32,y:u32,w:u32,h:u32)-
 #[no_mangle]
 pub extern "C" fn evnc_frame_commit(id:u64,complete:i32)->i64{
     boundary(||writer(id,|s|s.session.commit(complete!=0).ok()
+        .and_then(|v|i64::try_from(v).ok()).unwrap_or(FAILED)))
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_commit_auto(id:u64)->i64{
+    boundary(||writer(id,|s|s.session.commit_auto().ok()
         .and_then(|v|i64::try_from(v).ok()).unwrap_or(FAILED)))
 }
 #[no_mangle]
