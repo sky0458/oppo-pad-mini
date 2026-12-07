@@ -38,7 +38,7 @@ final class RemoteCursorView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (image.bitmap == null) return;
+        if (image.bitmap == null || image.cursorScale <= 0) return;
         DesktopViewport v = image.viewport(getWidth(), getHeight());
         if (image.cursorX < v.x || image.cursorX >= v.x + v.width
                 || image.cursorY < v.y || image.cursorY >= v.y + v.height) return;

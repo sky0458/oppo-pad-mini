@@ -36,6 +36,7 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
+import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.InputSettings;
 import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.common.LogLevel;
@@ -118,6 +119,7 @@ public final class SessionService {
         void accept(LogLevel level, String category, String message);
 
         default boolean frameTraceEnabled() { return false; }
+        default boolean includes(LogLevel level) { return true; }
 
         default void accept(LogLevel level, String category, DiagnosticContext context,
                             boolean essential, String message) {
@@ -225,7 +227,8 @@ public final class SessionService {
         this.logFailure = logFailure;
         this.clock = clock;
         displays = new SessionDisplayController(session, new DisplayActions(), delays, clock, ui, this::diagnostic);
-        pointerInput = new SessionPointerInput(session, displayScope, this::acceptsInput, () -> current.cursor.position());
+        pointerInput = new SessionPointerInput(session, displayScope, this::acceptsInput, () -> current.cursor.position(),
+                this::inputDiagnostics, clock);
         statusPulse = new SessionPulse(1000, delays, this::active, this::tick);
         recoveryPulse = new SessionPulse(TimeUnit.NANOSECONDS.toMillis(healthMonitor.config().checkIntervalNs()),
                 backgroundDelays, this::active, this::evaluateFrameHealthBackground);
@@ -665,7 +668,8 @@ public final class SessionService {
         TransportStatus info = transportStatus();
         target.observer.onTransportStatus(info);
         if (periodic) SessionTelemetry.publishPerformance(target, info, framePerformance(), viewerSettings().quality.mode(),
-                currentRuntimeEncodingMode(), encodingFallback.fallbackCount(), clock.getAsLong(), this::diagnostic);
+                currentRuntimeEncodingMode(), encodingFallback.fallbackCount(), clock.getAsLong(), this::diagnostic,
+                log.includes(LogLevel.DEBUG) ? inputDiagnostics() : null);
     }
 
     public void observeState(Consumer<Status> observer) { stateObservers.add(observer); }
@@ -1033,17 +1037,35 @@ public final class SessionService {
         session.releaseInput();
     }
     public void trimFrameBuffers() { session.trimFrameBuffers(); }
-    public boolean key(int sym, boolean down) { return acceptsInput() && session.key(sym, down); }
+    private InputDiagnostics inputDiagnostics() {
+        Events events = current;
+        return events == null ? null : events.metrics.interaction();
+    }
+    public void inputCaptured(InputSource source, int history, long ageMs) {
+        InputDiagnostics input = inputDiagnostics();
+        if (input != null) input.captured(source, history, ageMs < 0 ? -1 : TimeUnit.MILLISECONDS.toNanos(ageMs));
+    }
+    public void inputConverted(long durationNs) {
+        InputDiagnostics input = inputDiagnostics();
+        if (input != null) input.timing(InputDiagnostics.Stage.CONVERSION, durationNs);
+    }
+    public boolean key(int sym, boolean down) {
+        long start = clock.getAsLong();
+        boolean accepted = acceptsInput();
+        InputDiagnostics input = inputDiagnostics();
+        if (input != null) input.timing(InputDiagnostics.Stage.ADMISSION, clock.getAsLong() - start);
+        return accepted && session.key(sym, down);
+    }
     public void move(int x, int y) { pointerInput.move(x, y); }
     public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
     public void movePointer(InputSource source, float dx, float dy, float density, float areaDp, long timeMs) {
-        if (acceptsInput()) pointerInput.relative(source, dx, dy, density, areaDp, timeMs, sessionSettings.input);
+        if (sessionSettings != null) pointerInput.relative(source, dx, dy, density, areaDp, timeMs, sessionSettings.input);
     }
     public void wheel(float ticks, long timeMs) {
-        if (acceptsInput()) pointerInput.wheel(ticks, timeMs, sessionSettings.input);
+        if (sessionSettings != null) pointerInput.wheel(ticks, timeMs, sessionSettings.input);
     }
     public void touchScroll(float dyDp, boolean direct, long timeMs) {
-        if (acceptsInput()) pointerInput.touchScroll(dyDp, direct, timeMs, sessionSettings.input);
+        if (sessionSettings != null) pointerInput.touchScroll(dyDp, direct, timeMs, sessionSettings.input);
     }
     public void resetScroll(boolean touchpad, boolean discardQueued) { pointerInput.resetScroll(touchpad, discardQueued); }
     public void setButtons(int mask) { pointerInput.buttons(mask); }

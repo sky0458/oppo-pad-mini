@@ -14,6 +14,7 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.DesktopViewport;
+import io.github.externalvnc.common.InputSource;
 
 /** Input overlay on the Pad. An external output leaves the whole surface available for relative input. */
 final class TouchpadView extends View {
@@ -87,6 +88,8 @@ final class TouchpadView extends View {
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(event);
+        input.captured(padOutput && directTouch ? InputSource.DIRECT_TOUCH : InputSource.TOUCHPAD,
+                event.getHistorySize(), event.getEventTime());
         float x = event.getX(), y = event.getY();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
@@ -142,7 +145,7 @@ final class TouchpadView extends View {
     }
 
     @Override public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
-        if (isFocused() && hasWindowFocus() && padOutput && image.bitmap != null && image.viewport(getWidth(), getHeight())
+        if (isFocused() && hasWindowFocus() && padOutput && image.cursorScale > 0 && image.bitmap != null && image.viewport(getWidth(), getHeight())
                 .contains(event.getX(pointerIndex), event.getY(pointerIndex)))
             return PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL);
         return super.onResolvePointerIcon(event, pointerIndex);
@@ -161,6 +164,7 @@ final class TouchpadView extends View {
             input.resetPointerMotion();
             return true;
         }
+        input.captured(InputSource.SCREEN_MOUSE, event.getHistorySize(), event.getEventTime());
         int mask = buttonMask(event.getButtonState());
         float x = event.getX(), y = event.getY();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) requestFocus();

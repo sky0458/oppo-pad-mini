@@ -25,7 +25,7 @@ public final class ViewerPreferences {
                 value.trafficControl == null
                         ? io.github.externalvnc.common.TrafficControlPreferences.defaults()
                         : value.trafficControl,
-                bounded(value.cursorScale, .5f, 2f, DEFAULTS.cursorScale),
+                bounded(value.cursorScale, 0f, 2f, DEFAULTS.cursorScale),
                 bounded(value.buttonOpacity, ViewerSettings.MIN_BUTTON_OPACITY, 1f, DEFAULTS.buttonOpacity),
                 new KeyboardAppearance(
                         bounded(value.keyboard.opacity(), KeyboardAppearance.MIN_OPACITY, 1f, DEFAULTS.keyboard.opacity()),

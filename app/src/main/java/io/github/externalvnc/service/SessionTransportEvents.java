@@ -59,7 +59,7 @@ abstract class SessionTransportEvents implements DesktopEvents {
         this.outputState = outputState;
         metrics = new SessionMetrics(clock);
         pipeline = new FramePipelineProgress(epoch, clock);
-        cursor = new SessionCursor(ui, this::cursorObserver);
+        cursor = new SessionCursor(ui, this::cursorObserver, metrics.interaction(), clock);
     }
 
     abstract boolean isCurrent();

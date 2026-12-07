@@ -17,6 +17,8 @@ import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.InputDiagnostics.Event;
+import io.github.externalvnc.common.InputDiagnostics.Stage;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
@@ -119,6 +121,7 @@ public final class RfbClient implements RemoteConnection {
     private volatile FrameSize frameSize;
     private volatile int pointerViewX, pointerViewY, pointerViewW, pointerViewH;
     private float motionRemainderX, motionRemainderY;
+    private long lastLocalPointerNs;
     private volatile int targetFps = 30;
     private volatile boolean fastColor = true;
     private volatile EncodingMode encodingMode = EncodingMode.AUTO;
@@ -1127,11 +1130,12 @@ public final class RfbClient implements RemoteConnection {
         if (encoding == EncodingId.DESKTOP_SIZE) return readDesktopSize(x, y, w, h);
         if (encoding == EncodingId.EXTENDED_DESKTOP_SIZE)
             return RectangleMetadata.geometry(readExtendedDesktopSize(in, x, y, w, h));
+        if (encoding == EncodingId.POINTER_POS) return remotePointerPosition(x, y);
         if (!appleServer) return RectangleMetadata.PIXELS;
         return switch (encoding) {
             case EncodingId.ARD_DISPLAY_INFO -> RectangleMetadata.geometry(readAppleDisplayInfo(in));
             case EncodingId.ARD_DISPLAY_INFO_2 -> RectangleMetadata.geometry(readAppleDisplayInfo2(in, w, h));
-            case EncodingId.ARD_CURSOR_POS -> RectangleMetadata.UNCHANGED;
+            case EncodingId.ARD_CURSOR_POS -> remotePointerPosition(x, y);
             case EncodingId.ARD_CURSOR_ALPHA -> {
                 in.readInt(); // Cursor ID. The viewer handles its own cursor.
                 int length = in.readInt();
@@ -1141,6 +1145,20 @@ public final class RfbClient implements RemoteConnection {
             }
             default -> RectangleMetadata.PIXELS;
         };
+    }
+
+    private synchronized RectangleMetadata remotePointerPosition(int x, int y) {
+        // Positions carry no input sequence. Recent local motion wins over a potentially delayed echo.
+        boolean recentLocal = lastLocalPointerNs != 0
+                && System.nanoTime() - lastLocalPointerNs < TimeUnit.MILLISECONDS.toNanos(120);
+        if (!recentLocal && !writingInput && !outbound.pending() && buttonMask == 0 && waitingForSeedSince == 0
+                && x == clampPointerX(x) && y == clampPointerY(y) && (x != cursorX || y != cursorY)) {
+            resetPointerMotion();
+            cursorX = x;
+            cursorY = y;
+            listener.onPointerMoved(x, y, width, height);
+        }
+        return RectangleMetadata.UNCHANGED;
     }
 
     private RectangleMetadata readDesktopSize(int x, int y, int w, int h) throws IOException {
@@ -1185,15 +1203,20 @@ public final class RfbClient implements RemoteConnection {
     private void sendWork(Work work) {
         if (!ready.get()) return;
         long start = System.nanoTime();
-        if (work.input()) metrics.inputStarted(start - work.queuedAt);
+        if (work.input()) {
+            metrics.inputStarted(start - work.queuedAt);
+            metrics.interaction().timing(Stage.WRITER_WAIT, start - work.queuedAt);
+        }
         long readBefore = Math.max(lastProtocol, progress.lastRead);
         writingInput = work.input() || work.kind == Kind.CLEANUP;
         try {
             work.write.run(work.count);
             long sentAt = System.nanoTime();
-            if (work.input()) metrics.inputSent(sentAt - start);
-            if (work.kind.wheel()) metrics.interaction().count(
-                    io.github.externalvnc.common.InputDiagnostics.Event.WHEEL_SENT, work.count);
+            if (work.input()) {
+                metrics.inputSent(sentAt - start);
+                metrics.interaction().timing(Stage.WRITE, sentAt - start);
+            }
+            if (work.kind.wheel()) metrics.interaction().count(Event.WHEEL_SENT, work.count);
             if (work.meaningful) {
                 pipeline.recordMeaningfulInputSent(work.inputKind, pipeline.nowNs());
                 if (readBefore == Math.max(lastProtocol, progress.lastRead)
@@ -1233,9 +1256,15 @@ public final class RfbClient implements RemoteConnection {
         output.writeShort(y);
     }
 
+    private void flushInput() throws IOException {
+        long start = System.nanoTime();
+        output.flush();
+        metrics.interaction().timing(Stage.FLUSH, System.nanoTime() - start);
+    }
+
     private void writePointer(int x, int y, int buttons) throws IOException {
         pointerPacket(x, y, buttons);
-        output.flush();
+        flushInput();
         wireButtons = buttons;
         wireHeld = wireButtons != 0 || !wireKeys.isEmpty();
     }
@@ -1262,6 +1291,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private void updateCursor(int x, int y) {
+        lastLocalPointerNs = System.nanoTime();
         cursorX = clampPointerX(x);
         cursorY = clampPointerY(y);
         listener.onPointerMoved(cursorX, cursorY, width, height);
@@ -1275,8 +1305,11 @@ public final class RfbClient implements RemoteConnection {
         int wholeX = Math.round(accumulatedX), wholeY = Math.round(accumulatedY);
         motionRemainderX = accumulatedX - wholeX;
         motionRemainderY = accumulatedY - wholeY;
-        return wholeX == 0 && wholeY == 0 ? InputResult.IGNORED
-                : sendAbsoluteMove(cursorX + wholeX, cursorY + wholeY);
+        if (wholeX == 0 && wholeY == 0) return InputResult.IGNORED;
+        // Remote coordinates are 16-bit. Bound before narrowing unusually large device deltas.
+        int x = (int) Math.max(0L, Math.min(65535L, (long) cursorX + wholeX));
+        int y = (int) Math.max(0L, Math.min(65535L, (long) cursorY + wholeY));
+        return sendAbsoluteMove(x, y);
     }
 
     @Override public synchronized InputResult sendAbsoluteMove(int x, int y) {
@@ -1288,11 +1321,12 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public synchronized InputResult click(int button) {
+        lastLocalPointerNs = System.nanoTime();
         int atX = cursorX, atY = cursorY, previous = buttonMask;
         return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, InputKind.CLICK, ignored -> {
             pointerPacket(atX, atY, previous | button);
             pointerPacket(atX, atY, previous);
-            output.flush();
+            flushInput();
         }), false);
     }
 
@@ -1318,7 +1352,7 @@ public final class RfbClient implements RemoteConnection {
                 pointerPacket(atX, atY, previous | wheel);
                 pointerPacket(atX, atY, previous);
             }
-            output.flush();
+            flushInput();
         }), false);
     }
 
@@ -1338,7 +1372,7 @@ public final class RfbClient implements RemoteConnection {
         output.writeByte(pressed ? 1 : 0);
         output.writeShort(0);
         output.writeInt(keysym);
-        output.flush();
+        flushInput();
         if (pressed) wireKeys.add(keysym);
         else wireKeys.remove(keysym);
         wireHeld = wireButtons != 0 || !wireKeys.isEmpty();

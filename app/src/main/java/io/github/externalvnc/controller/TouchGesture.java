@@ -9,6 +9,7 @@ public final class TouchGesture {
         void absolute(int x, int y);
         void relative(InputSource source, float dx, float dy, long timeMs);
         default void resetPointerMotion() { }
+        default void captured(InputSource source, int history, long eventTimeMs) { }
         void buttons(int mask);
         void click(int button);
         void wheel(float ticks, long timeMs);

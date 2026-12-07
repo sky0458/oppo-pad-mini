@@ -1,5 +1,7 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.InputDiagnostics;
+import io.github.externalvnc.common.InputDiagnostics.Stage;
 import io.github.externalvnc.common.InputSettings;
 import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.domain.DisplayScopeController;
@@ -8,6 +10,7 @@ import io.github.externalvnc.domain.ScrollMotion;
 import io.github.externalvnc.domain.RemoteSession;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.LongSupplier;
 
 /** Routes pointer input for the trusted viewport and records the last interaction position. */
 final class SessionPointerInput {
@@ -17,23 +20,35 @@ final class SessionPointerInput {
     private final DisplayScopeController scope;
     private final BooleanSupplier admitted;
     private final Supplier<SessionCursor.Position> cursor;
+    private final Supplier<InputDiagnostics> metrics;
+    private final LongSupplier clock;
 
     SessionPointerInput(RemoteSession session, DisplayScopeController scope,
-                        BooleanSupplier admitted, Supplier<SessionCursor.Position> cursor) {
+                        BooleanSupplier admitted, Supplier<SessionCursor.Position> cursor,
+                        Supplier<InputDiagnostics> metrics, LongSupplier clock) {
         this.session = session;
         this.scope = scope;
         this.admitted = admitted;
         this.cursor = cursor;
+        this.metrics = metrics;
+        this.clock = clock;
     }
 
     void move(int x, int y) {
-        if (!admitted.getAsBoolean()) return;
+        if (!admit()) return;
         scope.recordInteractionCoordinate(x, y);
         session.move(x, y);
     }
 
     void relative(InputSource source, float dx, float dy, float density, float areaDp, long timeMs, InputSettings input) {
-        if (admitted.getAsBoolean()) relative.move(source, dx, dy, density, areaDp, timeMs, input, session::moveRelative);
+        if (!admit()) return;
+        InputDiagnostics diagnostics = metrics.get();
+        long start = clock.getAsLong();
+        relative.move(source, dx, dy, density, areaDp, timeMs, input, (x, y) -> {
+            diagnostics.timing(Stage.CONVERSION, clock.getAsLong() - start);
+            diagnostics.motion(Math.abs(dx) + Math.abs(dy), Math.abs(x) + Math.abs(y));
+            session.moveRelative(x, y);
+        });
     }
 
     void resetMotion() {
@@ -42,11 +57,25 @@ final class SessionPointerInput {
     }
 
     void wheel(float ticks, long timeMs, InputSettings input) {
-        if (admitAtCursor()) sendScroll(false, wheel.wheel(ticks, timeMs, input));
+        if (!admitAtCursor()) return;
+        long start = clock.getAsLong();
+        var steps = wheel.wheel(ticks, timeMs, input);
+        recordScroll(false, ticks, start);
+        sendScroll(false, steps);
     }
 
     void touchScroll(float dyDp, boolean direct, long timeMs, InputSettings input) {
-        if (admitAtCursor()) sendScroll(true, touch.touch(dyDp, timeMs, direct, input));
+        if (!admitAtCursor()) return;
+        long start = clock.getAsLong();
+        var steps = touch.touch(dyDp, timeMs, direct, input);
+        recordScroll(true, dyDp, start);
+        sendScroll(true, steps);
+    }
+
+    private void recordScroll(boolean touchpad, float raw, long start) {
+        InputDiagnostics diagnostics = metrics.get();
+        diagnostics.timing(Stage.CONVERSION, clock.getAsLong() - start);
+        if (Float.isFinite(raw)) diagnostics.scroll(touchpad, Math.abs(raw));
     }
 
     private void sendScroll(boolean touchpad, ScrollMotion.Steps steps) {
@@ -84,8 +113,16 @@ final class SessionPointerInput {
         if (admitAtCursor()) session.scrollTouchpad(up, steps);
     }
 
+    private boolean admit() {
+        long start = clock.getAsLong();
+        boolean accepted = admitted.getAsBoolean();
+        InputDiagnostics diagnostics = metrics.get();
+        if (diagnostics != null) diagnostics.timing(Stage.ADMISSION, clock.getAsLong() - start);
+        return accepted;
+    }
+
     private boolean admitAtCursor() {
-        if (!admitted.getAsBoolean()) return false;
+        if (!admit()) return false;
         var position = cursor.get();
         scope.recordInteractionCoordinate(position.x(), position.y());
         return true;

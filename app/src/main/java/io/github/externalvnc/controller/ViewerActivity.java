@@ -242,7 +242,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void addKeyboard(ViewerSettings options) {
-        onscreenKeyboard = new FloatingKeyboardView(this, options.keyboard, sessions::key);
+        onscreenKeyboard = new FloatingKeyboardView(this, options.keyboard, (sym, down) -> {
+            sessions.inputCaptured(InputSource.VIRTUAL_KEYBOARD, 0, -1L);
+            return sessions.key(sym, down);
+        });
         onscreenKeyboard.setId(R.id.tools_onscreen_keyboard);
         onscreenKeyboard.setVisibility(View.GONE);
         surface.addView(onscreenKeyboard, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT));
@@ -1490,6 +1493,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override public void resetPointerMotion() { sessions.resetPointerMotion(); }
 
+    @Override public void captured(InputSource source, int history, long eventTimeMs) {
+        sessions.inputCaptured(source, history, Math.max(0L, android.os.SystemClock.uptimeMillis() - eventTimeMs));
+    }
+
     @Override public void buttons(int mask) {
         if (inputTestPresentation != null) {
             inputTestPresentation.button(mask & ~pressedButtons, true);
@@ -1517,6 +1524,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private boolean handleCapturedPointer(View view, MotionEvent event) {
         if (!controlsFocused() || keyboardVisible || (!sessions.active() && inputTestPresentation == null)) return false;
+        captured(InputSource.CAPTURED_MOUSE, event.getHistorySize(), event.getEventTime());
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_MOVE:
             case MotionEvent.ACTION_HOVER_MOVE:
@@ -1549,7 +1557,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             inputTestPresentation.key(event);
             return true;
         }
-        if (sessions != null && sessions.attachedTo(this) && KeySyms.forward(event, sessions)) return true;
+        if (sessions != null && sessions.attachedTo(this) && KeySyms.forward(event, sessions, InputSource.PHYSICAL_KEYBOARD)) return true;
         return super.dispatchKeyEvent(event);
     }
 

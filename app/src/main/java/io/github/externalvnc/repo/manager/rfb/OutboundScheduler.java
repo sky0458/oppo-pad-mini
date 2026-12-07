@@ -143,6 +143,8 @@ final class OutboundScheduler {
         return InputResult.REJECTED;
     }
 
+    synchronized boolean pending() { return !queue.isEmpty(); }
+
     synchronized void stop() {
         stopped = true;
         if (pendingWheel != 0) consumeWheel(pendingWheel, Event.WHEEL_CANCELLED);

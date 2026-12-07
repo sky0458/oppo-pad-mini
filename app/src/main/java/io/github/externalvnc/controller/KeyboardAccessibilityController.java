@@ -6,6 +6,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.service.SessionService;
 
 /** Optional hardware-key filter for VNC shortcuts (including Command/Meta combinations).
@@ -25,7 +26,7 @@ public abstract class KeyboardAccessibilityController extends AccessibilityServi
     }
 
     @Override protected boolean onKeyEvent(KeyEvent event) {
-        return KeySyms.forward(event, sessions());
+        return KeySyms.forward(event, sessions(), InputSource.ACCESSIBILITY_KEYBOARD);
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) { }

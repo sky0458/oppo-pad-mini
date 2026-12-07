@@ -7,6 +7,7 @@ import io.github.externalvnc.common.FramePerformance;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlStatus;
@@ -87,7 +88,7 @@ final class SessionTelemetry {
 
     static void publishPerformance(FrameDeliveryCoordinator target, SessionService.TransportStatus info,
                                    FramePerformance performance, QualityMode mode, EncodingMode runtimeEncoding,
-                                   int encodingFallbacks, long now, Logger logger) {
+                                   int encodingFallbacks, long now, Logger logger, InputDiagnostics input) {
         SessionMetrics.Sample sample = info.sample();
         if (sample == null) return;
         target.observer.onPerformance(sample.receiveFps(), sample.firstByteP90Ms(), sample.decodeP90Ms());
@@ -100,6 +101,7 @@ final class SessionTelemetry {
             logger.log(LogLevel.DEBUG, "FRAME_PERFORMANCE", performance
                     + " mvsDecoderEstimatedBytes=" + decoderBytes);
         }
+        if (next != previous && input != null) logger.log(LogLevel.DEBUG, "INPUT_PERFORMANCE", input.summary());
         target.setLastLogNs(next);
     }
 

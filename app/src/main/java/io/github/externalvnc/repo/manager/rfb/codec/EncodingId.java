@@ -18,6 +18,7 @@ public final class EncodingId {
     public static final int EXTENDED_DESKTOP_SIZE = -308;
 
     // Apple Screen Sharing pseudo-encodings.
+    public static final int POINTER_POS = -232;
     public static final int ARD_CURSOR_POS = 1100;
     public static final int ARD_DISPLAY_INFO = 1101;
     public static final int ARD_CURSOR_ALPHA = 1104;

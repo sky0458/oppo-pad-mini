@@ -1,17 +1,22 @@
 package io.github.externalvnc.controller;
 
+import android.os.SystemClock;
 import android.view.KeyEvent;
+import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.service.SessionService;
 
 /** Basic Android KeyEvent to X11 RFB keysym mapping for physical keyboards. */
 public final class KeySyms {
     private KeySyms() { }
 
-    static boolean forward(KeyEvent event, SessionService sessions) {
-        if (!sessions.acceptsInput()) return false;
+    static boolean forward(KeyEvent event, SessionService sessions, InputSource source) {
         int action = event.getAction();
-        return (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)
-                && sessions.key(map(event), action == KeyEvent.ACTION_DOWN);
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP || !sessions.acceptsInput()) return false;
+        sessions.inputCaptured(source, 0, Math.max(0L, SystemClock.uptimeMillis() - event.getEventTime()));
+        long start = System.nanoTime();
+        int keysym = map(event);
+        sessions.inputConverted(System.nanoTime() - start);
+        return sessions.key(keysym, action == KeyEvent.ACTION_DOWN);
     }
 
     public static int map(KeyEvent event) {

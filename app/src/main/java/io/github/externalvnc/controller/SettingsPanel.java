@@ -67,7 +67,7 @@ final class SettingsPanel extends ScrollView {
         immersiveMouse = toggle(R.string.settings_capture, initial.immersiveMouse);
         inputControls = new InputControls(context, initial.input, ignored -> publish());
         settings.addView(inputControls);
-        cursorScale = slider(R.string.settings_cursor_scale, initial.cursorScale, 2f);
+        cursorScale = slider(R.string.settings_cursor_scale, initial.cursorScale, 0f, 2f, v -> percent(v * 100));
         keyboardOpacity = percentSlider(R.string.settings_keyboard_opacity, initial.keyboard.opacity(),
                 KeyboardAppearance.MIN_OPACITY);
         keyboardScale = percentSlider(R.string.settings_keyboard_size, initial.keyboard.scale(),
@@ -104,10 +104,6 @@ final class SettingsPanel extends ScrollView {
         control.setOnCheckedChangeListener((view, checked) -> publish());
         settings.addView(control);
         return control;
-    }
-
-    private Slider slider(int label, float value, float max) {
-        return slider(label, value, .5f, max, v -> percent(v * 100));
     }
 
     private Slider percentSlider(int label, float value, float min) {

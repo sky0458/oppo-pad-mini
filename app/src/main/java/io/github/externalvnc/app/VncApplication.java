@@ -58,6 +58,8 @@ public final class VncApplication extends Application {
                         diagnostics.log(level, category, message);
                     }
 
+                    @Override public boolean includes(LogLevel level) { return diagnostics.level().includes(level); }
+
                     @Override public boolean frameTraceEnabled() {
                         return BuildConfig.RESOLUTION_DIAGNOSTIC && diagnostics.level() == LogLevel.DEBUG;
                     }
