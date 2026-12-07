@@ -21,10 +21,7 @@ public final class NativeWireSession implements AutoCloseable {
     private final DecodeContext context;
     private final int width, height;
     private final boolean apple;
-    // The reader monitor may be held during socket reads. Never use it for capture.
-    private final Object publicationLock = new Object();
-    private Publication latestPublication;
-    private boolean publicationClosed;
+    private final NativeWirePublication publication;
     private boolean closed;
     private boolean updating;
     private long affectedPixels;
@@ -46,6 +43,7 @@ public final class NativeWireSession implements AutoCloseable {
     private NativeWireSession(NativeFrameSession session, NativeWireMemory memory, NativeLosslessReader lossless,
                               DecodeContext context, int width, int height, boolean apple) {
         this.session = session;
+        this.publication = new NativeWirePublication(session, context::nowNanos);
         this.memory = memory;
         this.lossless = lossless;
         this.context = context;
@@ -165,15 +163,7 @@ public final class NativeWireSession implements AutoCloseable {
     public synchronized UpdateOutcome finishUpdate() throws IOException {
         if (!updating) throw new IOException("No native transaction");
         try {
-            // Only the commit and metadata publication are fenced against acquisition.
-            // The potentially long socket read and decoder calls never hold this lock.
-            synchronized (publicationLock) {
-                var outcome = new UpdateOutcome(session.commitAuto(), affectedPixels);
-                if (outcome.sequence() > 0) {
-                    latestPublication = new Publication(outcome, lastPixelDecodedAtNs, context.nowNanos());
-                }
-                return outcome;
-            }
+            return publication.commit(affectedPixels, lastPixelDecodedAtNs);
         } finally {
             updating = false;
         }
@@ -252,25 +242,13 @@ public final class NativeWireSession implements AutoCloseable {
 
     /** Capture cannot observe a native commit before its matching publication evidence. */
     public PublishedLease acquirePublished(long outputGeneration) {
-        synchronized (publicationLock) {
-            if (publicationClosed || latestPublication == null) return null;
-            var lease = session.acquire(outputGeneration);
-            if (lease == null) return null;
-            if (lease.sequence() != latestPublication.outcome().sequence()) {
-                lease.close();
-                throw new IllegalStateException("Native publication sequence mismatch");
-            }
-            return new PublishedLease(latestPublication, lease);
-        }
+        return publication.acquire(outputGeneration);
     }
 
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
-        synchronized (publicationLock) {
-            publicationClosed = true;
-            latestPublication = null;
-        }
+        publication.retire();
         try { abortUpdate(); }
         finally { release(); }
     }
