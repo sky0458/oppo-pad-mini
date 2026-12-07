@@ -100,33 +100,11 @@ final class OutboundScheduler {
     synchronized InputResult offer(Work next, boolean priority) {
         if (stopped) return InputResult.CLOSED;
         long now = clock.getAsLong();
-        boolean wheel = next.kind.wheel();
-        if (wheel && pendingWheel == MAX_PENDING_WHEEL) discardExpired(now);
+        if (next.kind.wheel() && pendingWheel == MAX_PENDING_WHEEL) discardExpired(now);
         Work tail = queue.peekLast();
-        boolean merge = tail != null && tail.merges(next) && (!wheel || now - tail.queuedAt <= WHEEL_MERGE_NS);
-        int limit = next.kind == Kind.CLEANUP ? CAPACITY : priority ? CAPACITY - 1 : CAPACITY - RESERVED;
-        if (!merge && queue.size() >= limit) return reject(next);
-        if (wheel) {
-            int available = MAX_PENDING_WHEEL - pendingWheel;
-            if (available == 0) return reject(next);
-            if (next.count > available) {
-                interaction.count(Event.WHEEL_REJECTED, next.count - available);
-                next.count = available;
-            }
-            pendingWheel += next.count;
-            interaction.count(Event.WHEEL_QUEUED, next.count);
-            interaction.pendingWheel(pendingWheel);
-        }
-        if (merge) {
-            if (wheel) tail.count += next.count;
-            else {
-                next.queuedAt = tail.queuedAt;
-                queue.removeLast();
-                queue.addLast(next);
-            }
-            interaction.count(Event.MERGED, 1);
-            return InputResult.COALESCED;
-        }
+        boolean merge = coalescible(tail, next, now);
+        if (!admit(next, priority, merge)) return reject(next);
+        if (merge) return coalesce(tail, next);
         next.queuedAt = now;
         queue.addLast(next);
         recordDepth();
@@ -135,6 +113,39 @@ final class OutboundScheduler {
             writer.execute(this::drain);
         }
         return InputResult.ACCEPTED;
+    }
+
+    private boolean admit(Work next, boolean priority, boolean merge) {
+        int limit = next.kind == Kind.CLEANUP ? CAPACITY : priority ? CAPACITY - 1 : CAPACITY - RESERVED;
+        return (merge || queue.size() < limit) && (!next.kind.wheel() || reserveWheel(next));
+    }
+
+    private static boolean coalescible(Work tail, Work next, long now) {
+        return tail != null && tail.merges(next) && (!next.kind.wheel() || now - tail.queuedAt <= WHEEL_MERGE_NS);
+    }
+
+    private boolean reserveWheel(Work next) {
+        int available = MAX_PENDING_WHEEL - pendingWheel;
+        if (available == 0) return false;
+        if (next.count > available) {
+            interaction.count(Event.WHEEL_REJECTED, next.count - available);
+            next.count = available;
+        }
+        pendingWheel += next.count;
+        interaction.count(Event.WHEEL_QUEUED, next.count);
+        interaction.pendingWheel(pendingWheel);
+        return true;
+    }
+
+    private InputResult coalesce(Work tail, Work next) {
+        if (next.kind.wheel()) tail.count += next.count;
+        else {
+            next.queuedAt = tail.queuedAt;
+            queue.removeLast();
+            queue.addLast(next);
+        }
+        interaction.count(Event.MERGED, 1);
+        return InputResult.COALESCED;
     }
 
     private InputResult reject(Work work) {
@@ -152,9 +163,12 @@ final class OutboundScheduler {
         recordDepth();
     }
 
+    synchronized void discardWheels() { discardWheel(null); }
+
     synchronized void discardWheel(Kind kind) {
         if (pendingWheel == 0) return;
-        if (queue.removeIf(work -> work.kind == kind && consumeWheel(work.count, Event.WHEEL_CANCELLED)))
+        if (queue.removeIf(work -> work.kind.wheel() && (kind == null || work.kind == kind)
+                && consumeWheel(work.count, Event.WHEEL_CANCELLED)))
             recordDepth();
     }
 
@@ -188,19 +202,16 @@ final class OutboundScheduler {
     }
 
     private Work nextWork() {
-        while (!queue.isEmpty()) {
-            Work first = queue.peekFirst();
-            if (!first.kind.wheel()) return queue.removeFirst();
-            if (expired(first, clock.getAsLong())) {
-                queue.removeFirst();
-                consumeWheel(first.count, Event.WHEEL_EXPIRED);
-                continue;
-            }
-            Work batch = first.count > WHEEL_BATCH ? first.takeWheelBatch() : queue.removeFirst();
-            consumeWheel(batch.count, null);
-            return batch;
+        Work first = queue.peekFirst();
+        while (first != null && first.kind.wheel() && expired(first, clock.getAsLong())) {
+            queue.removeFirst();
+            consumeWheel(first.count, Event.WHEEL_EXPIRED);
+            first = queue.peekFirst();
         }
-        return null;
+        if (first == null || !first.kind.wheel()) return queue.pollFirst();
+        Work batch = first.count > WHEEL_BATCH ? first.takeWheelBatch() : queue.removeFirst();
+        consumeWheel(batch.count, null);
+        return batch;
     }
 
     private void recordDepth() {

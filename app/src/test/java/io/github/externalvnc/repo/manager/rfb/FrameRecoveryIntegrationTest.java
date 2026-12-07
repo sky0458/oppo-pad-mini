@@ -124,7 +124,7 @@ public class FrameRecoveryIntegrationTest {
                 service.attach(observer);
                 service.setOutputState(FramePipelineProgress.OutputType.PAD, 1L, true, false);
                 service.start(profile.id, null);
-                service.focus(true);
+                service.input().focus(true);
             });
         }
 
@@ -539,7 +539,7 @@ public class FrameRecoveryIntegrationTest {
                 long seedPixelNs = h.service.pipelineSnapshot().lastActualPixelChangeNs();
                 int subsBefore = epoch1AppleSubs.get();
 
-                h.runOnUi(() -> h.service.click(1));
+                h.runOnUi(() -> h.service.input().click(1));
                 await(() -> h.service.pipelineSnapshot().lastMeaningfulInputSentNs() > 0L, "click sent");
 
                 // 6s -> L3 attempt #1 (SUSPECTED silent probe)

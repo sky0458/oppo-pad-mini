@@ -243,8 +243,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void addKeyboard(ViewerSettings options) {
         onscreenKeyboard = new FloatingKeyboardView(this, options.keyboard, (sym, down) -> {
-            sessions.inputCaptured(InputSource.VIRTUAL_KEYBOARD, 0, -1L);
-            return sessions.key(sym, down);
+            sessions.input().captured(InputSource.VIRTUAL_KEYBOARD, 0, -1L);
+            sessions.key(sym, down);
         });
         onscreenKeyboard.setId(R.id.tools_onscreen_keyboard);
         onscreenKeyboard.setVisibility(View.GONE);
@@ -359,7 +359,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             updateCaptureButton();
             if (!hasCapture) {
                 pressedButtons = 0;
-                sessions.releaseInput();
+                sessions.input().release();
             }
             if (inputTestPresentation != null) {
                 inputTestPresentation.captured(hasCapture);
@@ -438,7 +438,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             Display display = activeOutput().frame.getDisplay();
             if (display != null) sessions.setOutputRefreshRate(display.getRefreshRate());
             sessions.setOutputState(type, outputGeneration, visible, outputSwitching);
-            sessions.focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
+            sessions.input().focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
                     && !activeOutput().frame.drawFailed());
         }
     }
@@ -457,7 +457,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         capturedMotion.reset();
         if (touchpad != null) touchpad.cancelInput();
         if (onscreenKeyboard != null) onscreenKeyboard.releaseModifiers();
-        if (sessions != null && sessions.attachedTo(this)) sessions.releaseInput();
+        if (sessions != null && sessions.attachedTo(this)) sessions.input().release();
         if (inputTestPresentation != null) inputTestPresentation.button(pressedButtons, false);
         pressedButtons = 0;
     }
@@ -498,7 +498,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             requestImmersiveCapture();
         } else {
             cancelInput();
-            if (sessions != null && sessions.attachedTo(this)) sessions.focus(false);
+            if (sessions != null && sessions.attachedTo(this)) sessions.input().focus(false);
             if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
         }
     }
@@ -1488,39 +1488,39 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         }
         float density = touchpad.getResources().getDisplayMetrics().density;
         float areaDp = Math.max(touchpad.getWidth(), touchpad.getHeight()) / density;
-        sessions.movePointer(source, dx, dy, density, areaDp, timeMs);
+        sessions.input().relative(source, dx, dy, density, areaDp, timeMs);
     }
 
-    @Override public void resetPointerMotion() { sessions.resetPointerMotion(); }
+    @Override public void resetPointerMotion() { sessions.input().resetMotion(); }
 
     @Override public void captured(InputSource source, int history, long eventTimeMs) {
-        sessions.inputCaptured(source, history, Math.max(0L, android.os.SystemClock.uptimeMillis() - eventTimeMs));
+        sessions.input().captured(source, history, Math.max(0L, android.os.SystemClock.uptimeMillis() - eventTimeMs));
     }
 
     @Override public void buttons(int mask) {
         if (inputTestPresentation != null) {
             inputTestPresentation.button(mask & ~pressedButtons, true);
             inputTestPresentation.button(pressedButtons & ~mask, false);
-        } else sessions.setButtons(mask);
+        } else sessions.input().buttons(mask);
         pressedButtons = mask;
     }
 
     @Override public void click(int button) {
         if (inputTestPresentation != null) inputTestPresentation.click(button);
-        else sessions.click(button);
+        else sessions.input().click(button);
     }
 
     @Override public void wheel(float ticks, long timeMs) {
         if (inputTestPresentation != null) inputTestPresentation.scroll(ticks > 0);
-        else sessions.wheel(ticks, timeMs);
+        else sessions.input().wheel(ticks, timeMs);
     }
 
     @Override public void touchScroll(float dy, boolean direct, long timeMs) {
         if (inputTestPresentation != null) inputTestPresentation.scroll(dy > 0);
-        else sessions.touchScroll(dy / touchpad.getResources().getDisplayMetrics().density, direct, timeMs);
+        else sessions.input().touchScroll(dy / touchpad.getResources().getDisplayMetrics().density, direct, timeMs);
     }
 
-    @Override public void resetTouchScroll(boolean discardQueued) { sessions.resetScroll(true, discardQueued); }
+    @Override public void resetTouchScroll(boolean discardQueued) { sessions.input().resetScroll(true, discardQueued); }
 
     private boolean handleCapturedPointer(View view, MotionEvent event) {
         if (!controlsFocused() || keyboardVisible || (!sessions.active() && inputTestPresentation == null)) return false;

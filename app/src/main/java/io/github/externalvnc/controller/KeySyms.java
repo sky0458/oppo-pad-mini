@@ -12,10 +12,10 @@ public final class KeySyms {
     static boolean forward(KeyEvent event, SessionService sessions, InputSource source) {
         int action = event.getAction();
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP || !sessions.acceptsInput()) return false;
-        sessions.inputCaptured(source, 0, Math.max(0L, SystemClock.uptimeMillis() - event.getEventTime()));
+        sessions.input().captured(source, 0, Math.max(0L, SystemClock.uptimeMillis() - event.getEventTime()));
         long start = System.nanoTime();
         int keysym = map(event);
-        sessions.inputConverted(System.nanoTime() - start);
+        sessions.input().converted(System.nanoTime() - start);
         return sessions.key(keysym, action == KeyEvent.ACTION_DOWN);
     }
 

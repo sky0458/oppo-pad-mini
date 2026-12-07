@@ -6,7 +6,6 @@ import io.github.externalvnc.common.DisplaySelection.Crop;
 import io.github.externalvnc.common.DisplaySelection.Target;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.ResolutionEvidence;
-import io.github.externalvnc.common.TouchScrollDirection;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,7 +37,6 @@ import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
 import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.InputSettings;
-import io.github.externalvnc.common.InputSource;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.QualityAdjustmentReason;
 import io.github.externalvnc.common.QualityMode;
@@ -150,7 +148,7 @@ public final class SessionService {
     private final FrameRecoveryPolicy recoveryPolicy = new FrameRecoveryPolicy();
     private final TrafficEstimator trafficEstimator = new TrafficEstimator();
     private final DisplayScopeController displayScope = new DisplayScopeController();
-    private final SessionPointerInput pointerInput;
+    private final SessionInput input;
     private final SessionDisplayController displays;
     private final FrameSyncCoordinator frameSync = new FrameSyncCoordinator();
     private final SessionTrafficOrchestrator trafficOrchestrator;
@@ -227,8 +225,8 @@ public final class SessionService {
         this.logFailure = logFailure;
         this.clock = clock;
         displays = new SessionDisplayController(session, new DisplayActions(), delays, clock, ui, this::diagnostic);
-        pointerInput = new SessionPointerInput(session, displayScope, this::acceptsInput, () -> current.cursor.position(),
-                this::inputDiagnostics, clock);
+        input = new SessionInput(session, displayScope, this::acceptsInput, () -> current.cursor.position(),
+                this::inputDiagnostics, clock, () -> sessionSettings.input);
         statusPulse = new SessionPulse(1000, delays, this::active, this::tick);
         recoveryPulse = new SessionPulse(TimeUnit.NANOSECONDS.toMillis(healthMonitor.config().checkIntervalNs()),
                 backgroundDelays, this::active, this::evaluateFrameHealthBackground);
@@ -402,7 +400,7 @@ public final class SessionService {
         displays.newTransport();
         long now = clock.getAsLong();
         outputState.publish(events.pipeline, now);
-        pointerInput.reset();
+        input.reset();
         current = events;
         lifecycle("TRANSPORT_START", events.diagnosticContext(), "reconnecting=" + retrying);
         recoveryController.onTransportStarted(id, epoch, now);
@@ -677,10 +675,6 @@ public final class SessionService {
     private boolean hasSessionSettings() { return active() || canRetry(); }
     public ViewerSettings viewerSettings() { return hasSessionSettings() ? sessionSettings : preferences.read(); }
 
-    public void changeTouchScrollDirection(TouchScrollDirection direction) {
-        changeInputSettings(viewerSettings().input.withDirection(direction));
-    }
-
     public void changeInputSettings(InputSettings input) {
         preferences.save(preferences.read().withInput(input));
         applyInputSettings(input);
@@ -690,13 +684,7 @@ public final class SessionService {
         if (sessionSettings == null || sessionSettings.input.equals(input)) return;
         InputSettings previous = sessionSettings.input;
         sessionSettings = sessionSettings.withInput(input);
-        if (previous.mouseSpeed() != input.mouseSpeed() || previous.touchpadSpeed() != input.touchpadSpeed()
-                || previous.pointerAcceleration() != input.pointerAcceleration()) pointerInput.resetMotion();
-        if (previous.wheelSpeed() != input.wheelSpeed() || previous.scrollAcceleration() != input.scrollAcceleration())
-            pointerInput.resetScroll(false, true);
-        if (previous.touchScrollSpeed() != input.touchScrollSpeed()
-                || previous.scrollAcceleration() != input.scrollAcceleration() || previous.direction() != input.direction())
-            pointerInput.resetScroll(true, true);
+        this.input.applySettings(previous, input);
     }
 
     public void changeQuality(QualitySettings next) {
@@ -966,10 +954,6 @@ public final class SessionService {
                 && !displays.pending()
                 && frameSync.appliedGeneration() == current.generation && session.acceptsInput();
     }
-    public void focus(boolean value) {
-        if (!value) pointerInput.reset();
-        session.focus(value);
-    }
     public void expectDraws(boolean value) {
         outputState.visibility(value);
         if (!value) mainThreadHeartbeat.reset();
@@ -1034,55 +1018,19 @@ public final class SessionService {
         return sent;
     }
 
-    public void resetPointerMotion() { pointerInput.resetMotion(); }
-    public void releaseInput() {
-        pointerInput.reset();
-        session.releaseInput();
-    }
+    public SessionInput input() { return input; }
+    public void focus(boolean focused) { input.focus(focused); }
     public void trimFrameBuffers() { session.trimFrameBuffers(); }
     private InputDiagnostics inputDiagnostics() {
         Events events = current;
         return events == null ? null : events.metrics.interaction();
     }
-    public void inputCaptured(InputSource source, int history, long ageMs) {
-        InputDiagnostics input = inputDiagnostics();
-        if (input != null) input.captured(source, history, ageMs < 0 ? -1 : TimeUnit.MILLISECONDS.toNanos(ageMs));
-    }
-    public void inputConverted(long durationNs) {
-        InputDiagnostics input = inputDiagnostics();
-        if (input != null) input.timing(InputDiagnostics.Stage.CONVERSION, durationNs);
-    }
-    public boolean key(int sym, boolean down) {
-        long start = clock.getAsLong();
-        boolean accepted = acceptsInput();
-        InputDiagnostics input = inputDiagnostics();
-        if (input != null) input.timing(InputDiagnostics.Stage.ADMISSION, clock.getAsLong() - start);
-        return accepted && session.key(sym, down);
-    }
-    public void move(int x, int y) { pointerInput.move(x, y); }
-    public void sendRelativeMove(float dx, float dy) { if (acceptsInput()) session.moveRelative(dx, dy); }
-    public void movePointer(InputSource source, float dx, float dy, float density, float areaDp, long timeMs) {
-        if (sessionSettings != null) pointerInput.relative(source, dx, dy, density, areaDp, timeMs, sessionSettings.input);
-    }
-    public void wheel(float ticks, long timeMs) {
-        if (sessionSettings != null) pointerInput.wheel(ticks, timeMs, sessionSettings.input);
-    }
-    public void touchScroll(float dyDp, boolean direct, long timeMs) {
-        if (sessionSettings != null) pointerInput.touchScroll(dyDp, direct, timeMs, sessionSettings.input);
-    }
-    public void resetScroll(boolean touchpad, boolean discardQueued) { pointerInput.resetScroll(touchpad, discardQueued); }
-    public void setButtons(int mask) { pointerInput.buttons(mask); }
-    public void click(int button) { pointerInput.click(button); }
-    public void scrollSteps(boolean up, int steps) { pointerInput.scroll(up, steps); }
-    public void touchpadScroll(boolean up, int steps) { pointerInput.scrollTouchpad(up, steps); }
+    public boolean key(int sym, boolean down) { return input.key(sym, down); }
+    public void move(int x, int y) { input.move(x, y); }
+    public void scrollSteps(boolean up, int steps) { input.scroll(up, steps); }
     public int getFramebufferWidth() { return session.frameWidth(); }
     public int getFramebufferHeight() { return session.frameHeight(); }
     public int getInteractionWidth() { return session.interactionWidth(); }
-    public int getInteractionHeight() { return session.interactionHeight(); }
-    public void setPointerViewport(int x, int y, int w, int h) {
-        displayScope.setLocalCropActive(w > 0 && h > 0);
-        session.viewport(x, y, w, h);
-    }
     public boolean requestFullRefresh() { return state == State.CONNECTED && session.redraw(RefreshReason.USER_REFRESH); }
     public boolean refreshAndRebuild() {
         if (!liveConnection()) return false;
@@ -1165,8 +1113,8 @@ public final class SessionService {
         }
 
         @Override public void viewport(Crop crop) {
-            if (crop == null) setPointerViewport(0, 0, 0, 0);
-            else setPointerViewport(crop.x(), crop.y(), crop.width(), crop.height());
+            if (crop == null) input.viewport(0, 0, 0, 0);
+            else input.viewport(crop.x(), crop.y(), crop.width(), crop.height());
         }
 
         @Override public void publish(DisplaySelection selection) {
@@ -1299,7 +1247,7 @@ public final class SessionService {
             recoveryController.onGenerationChanged(epoch, next, now);
             postCurrent(() -> {
                 if (generation != next) return;
-                pointerInput.reset();
+                input.reset();
                 trafficOrchestrator.onFrameGenerationChanged(now, state == State.CONNECTED, serverPush, session);
                 if (frameSync.appliedGeneration() == next) return;
                 waitingForFrame(FrameSyncState.WAITING_SEED, false);

@@ -76,6 +76,18 @@ public final class VncApplication extends Application {
                 },
                 (context, error) -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", context, false, AppLog.safeFailure(error)));
+        observeDefaultNetwork(connectivity, main);
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try {
+                diagnostics.crash(error);
+            } finally {
+                if (previous != null) previous.uncaughtException(thread, error);
+            }
+        });
+    }
+
+    private void observeDefaultNetwork(ConnectivityManager connectivity, Handler main) {
         if (connectivity != null) {
             try {
                 connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
@@ -99,14 +111,6 @@ public final class VncApplication extends Application {
                 diagnostics.log(LogLevel.WARN, "QUALITY", "Android network change callback unavailable");
             }
         }
-        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
-        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
-            try {
-                diagnostics.crash(error);
-            } finally {
-                if (previous != null) previous.uncaughtException(thread, error);
-            }
-        });
     }
 
     public AppBuildInfo buildInfo() { return buildInfo; }

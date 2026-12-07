@@ -84,7 +84,6 @@ public final class RemoteSession {
     public int frameWidth() { return whenReady(RemoteConnection::getFramebufferWidth, 0); }
     public int frameHeight() { return whenReady(RemoteConnection::getFramebufferHeight, 0); }
     public int interactionWidth() { return whenReady(RemoteConnection::getInteractionWidth, 0); }
-    public int interactionHeight() { return whenReady(RemoteConnection::getInteractionHeight, 0); }
     public void viewport(int x, int y, int w, int h) {
         forReady(connection -> connection.setPointerViewport(x, y, w, h));
     }

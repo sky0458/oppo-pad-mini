@@ -30,7 +30,7 @@ public abstract class KeyboardAccessibilityController extends AccessibilityServi
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
-    @Override public void onInterrupt() { sessions().releaseInput(); }
+    @Override public void onInterrupt() { sessions().input().release(); }
     @Override public void onDestroy() {
         sessions().setKeyboardFilterEnabled(false);
         super.onDestroy();

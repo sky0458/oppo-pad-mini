@@ -47,6 +47,7 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
     private final CountDownLatch readerFinished = new CountDownLatch(1);
     private final long applyDelayNs;
     private int[] image;
+    private volatile java.util.function.IntConsumer drawObserver;
     private long binding;
     private Measurement measurement;
     private volatile SessionMetrics transportMetrics;
@@ -202,6 +203,8 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                     service.frameApplied(frame, elapsed);
                     service.frameDrawn(frame.epoch, frame.generation, frame.sequence, -1, frame.decodedAtNs);
                     service.focus(true);
+                    var observer = drawObserver;
+                    if (observer != null) observer.accept(image[0]);
                     onFrame.run();
                 }
             });
@@ -305,6 +308,12 @@ final class LoopbackViewer implements RfbLoopbackBenchmark.Viewer {
                 Thread.currentThread().interrupt();
             }
         });
+    }
+
+    void observeFirstPixel(java.util.function.IntConsumer observer) { drawObserver = observer; }
+
+    @Override public void scroll(int steps) throws Exception {
+        ui.submit(() -> service.scrollSteps(true, steps)).get(4, TimeUnit.SECONDS);
     }
 
     @Override public void move(int x, int y) throws Exception {

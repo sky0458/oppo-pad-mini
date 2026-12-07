@@ -35,8 +35,8 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 28
-        versionName '0.18.2'
+        versionCode 29
+        versionName '0.18.3'
         buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'false'
         manifestPlaceholders.appLabel = '@string/app_name'
     }
@@ -203,6 +203,9 @@ def jacocoDebugClasses = fileTree(
 )
 
 def coreModules = [
+        'io.github.externalvnc.domain.RelativePointer',
+        'io.github.externalvnc.domain.ScrollMotion',
+        'io.github.externalvnc.repo.manager.rfb.OutboundScheduler',
         'io.github.externalvnc.domain.TrafficEstimator',
         'io.github.externalvnc.domain.AdaptiveTrafficController',
         'io.github.externalvnc.domain.AdaptiveTrafficPolicy',

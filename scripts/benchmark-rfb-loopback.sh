@@ -25,7 +25,7 @@ compile() {
     if [[ -f "$rfb/ApplePushController.java" ]]; then
         parts+=("$rfb/ApplePushController.java")
     fi
-    for extra_rfb in RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java PixelResourceHandoff.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferCaptureLock.java CaptureRetry.java LegacyFramebufferDelivery.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
+    for extra_rfb in PointerBounds.java RfbInputWire.java RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java PixelResourceHandoff.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferCaptureLock.java CaptureRetry.java LegacyFramebufferDelivery.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java; do
         if [[ -f "$rfb/$extra_rfb" ]]; then
             parts+=("$rfb/$extra_rfb")
         fi
@@ -80,6 +80,8 @@ if [[ $baseline == --soak ]]; then
         printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --soak PROFILE SECONDS CONNECTIONS' >&2
         exit 2
     fi
+    git diff --quiet HEAD -- "$sources" scripts/benchmark scripts/benchmark-rfb-loopback.sh
+    printf 'revision=%s sourceTree=%s utcStart=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse "HEAD:$sources")" "$(date -u +%FT%TZ)"
     compile "$sources" "$scratch/soak" viewer
     java -Xmx256m -Dexternalvnc.benchmark.pixelStats="${EXTERNALVNC_SOAK_PIXEL_STATS:-false}" \
         -cp "$scratch/soak" LoopbackViewer 30 0 0 "$2" "$3" "$4"
@@ -100,13 +102,45 @@ if [[ $baseline == --presentation-sample ]]; then
     exit
 fi
 timing_agent=()
-if [[ ${EXTERNALVNC_MVS_STAGE_TIMING:-false} == true ]]; then
+if [[ ${EXTERNALVNC_MVS_STAGE_TIMING:-false} == true || $baseline == --input-compare ]]; then
     asm_export=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED
     mkdir -p "$scratch/agent"
     javac --add-exports "$asm_export" -d "$scratch/agent" scripts/benchmark/StageTiming{,Agent}.java
     printf '%s\n' 'Premain-Class: StageTimingAgent' > "$scratch/agent.mf"
     jar --create --file "$scratch/agent.jar" --manifest "$scratch/agent.mf" -C "$scratch/agent" .
     timing_agent=(--add-exports "$asm_export" "-javaagent:$scratch/agent.jar" -Dexternalvnc.benchmark.stageTiming=true)
+fi
+
+if [[ $baseline == --input-compare ]]; then
+    if (( $# < 2 || $# > 3 )); then
+        printf '%s\n' 'Usage: benchmark-rfb-loopback.sh --input-compare BASELINE [smoke]' >&2
+        exit 2
+    fi
+    declare -A revisions=( [old]="$(git rev-parse "$2^{commit}")" [new]="$(git rev-parse HEAD)" )
+    for version in old new; do
+        mkdir -p "$scratch/$version"
+        git archive "${revisions[$version]}" "$sources" | tar -x -C "$scratch/$version"
+        compile "$scratch/$version/$sources" "$scratch/$version/classes" viewer scripts/benchmark/InteractionLoopbackBenchmark.java
+    done
+    printf '%s\n' 'version,sha,scenario,offered_hz,requested_fps,cap,motion_samples,pointer_or_release_packets,wheel_presses,key_packets,tagged_draws,capture_to_peer_p95_ms,peer_to_flush_handoff_p95_ms,capture_to_simulated_draw_p95_ms'
+    matrix=()
+    for hz in 125 500 1000; do
+        for fps in 5 15 30 60 90; do matrix+=("$hz $fps mixed"); done
+    done
+    matrix+=('500 60 ui-stall' '1000 60 large-reader')
+    if [[ ${3:-} == smoke ]]; then matrix=('125 60 mixed'); fi
+    for condition in "${matrix[@]}"; do
+        read -r hz fps scenario <<< "$condition"
+        order=(old new)
+        if (( fps % 20 == 0 )); then order=(new old); fi
+        for version in "${order[@]}"; do
+            printf 'version=%s sha=%s scenario=%s hz=%s fps=%s\n' "$version" "${revisions[$version]}" "$scenario" "$hz" "$fps" >&2
+            row=$(java -Xmx256m -XX:ActiveProcessorCount=2 "${timing_agent[@]}" -cp "$scratch/$version/classes" \
+                InteractionLoopbackBenchmark "$hz" "$fps" "$scenario")
+            printf '%s,%s,%s\n' "$version" "${revisions[$version]}" "$row"
+        done
+    done
+    exit
 fi
 
 mvs_java() {

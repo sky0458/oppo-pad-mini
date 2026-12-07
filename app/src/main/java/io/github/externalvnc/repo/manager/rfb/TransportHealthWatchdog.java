@@ -2,6 +2,7 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import java.util.concurrent.TimeUnit;
 import io.github.externalvnc.common.ConnectionHealth;
+import io.github.externalvnc.common.TransportProgress;
 
 import static io.github.externalvnc.common.ConnectionHealth.HEALTHY;
 import static io.github.externalvnc.common.ConnectionHealth.IDLE;
@@ -18,6 +19,15 @@ final class TransportHealthWatchdog {
     record Progress(long read, long protocol, long readingSince, long writingSince,
                     long messageSince, long interaction, long waitingForSeedSince) {
         long inbound() { return Math.max(read, protocol); }
+
+        TransportProgress ages(long now, long pixel, long write) {
+            return new TransportProgress(age(now, read), age(now, protocol), age(now, pixel),
+                    age(now, messageSince), age(now, readingSince), age(now, writingSince), age(now, write));
+        }
+
+        private static long age(long now, long timestamp) {
+            return timestamp == 0 ? -1 : Math.max(0, TimeUnit.NANOSECONDS.toMillis(now - timestamp));
+        }
     }
     record Decision(ConnectionHealth health, boolean requestProbe) { }
 

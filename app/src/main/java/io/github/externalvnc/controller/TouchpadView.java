@@ -107,15 +107,7 @@ final class TouchpadView extends View {
                 else gesture.cancel();
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (event.getPointerCount() == 2)
-                    scrollGesture(event);
-                else if (event.getPointerCount() == 1) {
-                    for (int index = 0; index < event.getHistorySize(); index++) {
-                        gesture.move(event.getHistoricalX(index), event.getHistoricalY(index),
-                                event.getHistoricalEventTime(index));
-                    }
-                    gesture.move(x, y, event.getEventTime());
-                }
+                moveGesture(event, x, y);
                 break;
             case MotionEvent.ACTION_POINTER_UP:
                 if (event.getPointerCount() == 2) scrollGesture(event);
@@ -132,6 +124,19 @@ final class TouchpadView extends View {
                 return super.onTouchEvent(event);
         }
         return true;
+    }
+
+    private void moveGesture(MotionEvent event, float x, float y) {
+        int fingers = event.getPointerCount();
+        if (fingers == 2) {
+            scrollGesture(event);
+        } else if (fingers == 1) {
+            for (int index = 0; index < event.getHistorySize(); index++) {
+                gesture.move(event.getHistoricalX(index), event.getHistoricalY(index),
+                        event.getHistoricalEventTime(index));
+            }
+            gesture.move(x, y, event.getEventTime());
+        }
     }
 
     private void scrollGesture(MotionEvent event) {

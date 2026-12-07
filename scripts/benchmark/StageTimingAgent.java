@@ -85,6 +85,7 @@ public final class StageTimingAgent implements Opcodes {
             case "recordPixelCopy" -> measureLong(method, "copy", 3);
             case "capturePixels" -> measureLong(method, "copy", 8);
             case "applied" -> measureLong(method, "apply", 1);
+            case "inputStarted", "inputSent" -> measureLong(method, name, 1);
             case "presentationAttempt" -> {
                 method.visitVarInsn(LLOAD, 2);
                 method.visitVarInsn(LLOAD, 4);

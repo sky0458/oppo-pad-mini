@@ -17,8 +17,6 @@ import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
-import io.github.externalvnc.common.InputDiagnostics.Event;
-import io.github.externalvnc.common.InputDiagnostics.Stage;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
@@ -78,6 +76,7 @@ public final class RfbClient implements RemoteConnection {
     private final TcpDialer dialer;
     private final Predicate<TrafficExperiment> experiments;
     private final SessionMetrics metrics;
+    private final RfbInputWire inputWire;
     private final FramePipelineProgress pipeline;
     private final FramebufferPresentation presentation;
     private final ReaderFramebufferAccess readerPixels;
@@ -96,7 +95,6 @@ public final class RfbClient implements RemoteConnection {
         timers.setRemoveOnCancelPolicy(true);
     }
     private final Set<Integer> keysDown = new LinkedHashSet<>(); // Accepted, including queued keys.
-    private final Set<Integer> wireKeys = new LinkedHashSet<>(); // Writer only.
     private final ExecutorService writer = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "rfb-outbound");
         thread.setDaemon(true);
@@ -106,12 +104,11 @@ public final class RfbClient implements RemoteConnection {
     private final Object terminationLock = new Object();
     private final Object messageBoundaryLock = new Object();
     private boolean inMessage;
-    private volatile boolean closing, writingInput, wireHeld;
+    private volatile boolean closing, writingInput;
     private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince, lastPixel;
     private final TransportHealthWatchdog health = new TransportHealthWatchdog();
     private volatile ConnectionHealth healthState = ConnectionHealth.HEALTHY;
     private volatile ScheduledFuture<?> authDeadline, watchdog;
-    private int wireButtons;
     private volatile ScheduledFuture<?> closeDeadline;
     private volatile BusinessException requestedFailure;
     private volatile BusinessException failure;
@@ -119,7 +116,7 @@ public final class RfbClient implements RemoteConnection {
     private volatile DataOutputStream output;
     private volatile int width, height, cursorX, cursorY;
     private volatile FrameSize frameSize;
-    private volatile int pointerViewX, pointerViewY, pointerViewW, pointerViewH;
+    private volatile PointerBounds pointerBounds = PointerBounds.FULL;
     private float motionRemainderX, motionRemainderY;
     private long lastLocalPointerNs;
     private volatile int targetFps = 30;
@@ -184,6 +181,7 @@ public final class RfbClient implements RemoteConnection {
         this.listener = listener;
         SessionMetrics provided = listener.metrics();
         metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
+        inputWire = new RfbInputWire(() -> output, metrics);
         FramePipelineProgress providedPipeline = listener.pipelineProgress();
         pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
         readerPixels = new ReaderFramebufferAccess(metrics, pipeline);
@@ -700,9 +698,7 @@ public final class RfbClient implements RemoteConnection {
                 progress.readingSince, progress.writingSince);
         var snapshot = new TransportHealthWatchdog.Progress(progress.lastRead, lastProtocol,
                 progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
-        TransportProgress ages = new TransportProgress(age(now, snapshot.read()), age(now, snapshot.protocol()),
-                age(now, lastPixel), age(now, snapshot.messageSince()), age(now, snapshot.readingSince()),
-                age(now, snapshot.writingSince()), age(now, progress.lastWrite));
+        TransportProgress ages = snapshot.ages(now, lastPixel, progress.lastWrite);
         listener.onTransportProgress(ages);
         boolean activeLargeMessage = messageSince > 0L
                 && (progress.readingSince == 0L || now - Math.max(progress.lastRead, progress.readingSince) < 15_000_000_000L);
@@ -746,10 +742,6 @@ public final class RfbClient implements RemoteConnection {
         }
     }
 
-    private static long age(long now, long timestamp) {
-        return timestamp == 0 ? -1 : Math.max(0, TimeUnit.NANOSECONDS.toMillis(now - timestamp));
-    }
-
     private void setRefreshState(FrameRefreshState next) {
         if (refreshState == next) return;
         refreshState = next;
@@ -770,36 +762,23 @@ public final class RfbClient implements RemoteConnection {
 
     /** Limit pointer activity to the locally selected rectangle of a combined framebuffer. */
     @Override public synchronized void setPointerViewport(int x, int y, int w, int h) {
-        boolean crop = w > 0 && h > 0;
-        int left = crop ? Math.max(0, x) : 0, top = crop ? Math.max(0, y) : 0;
-        int cropWidth = crop ? w : 0, cropHeight = crop ? h : 0;
-        if (pointerViewX == left && pointerViewY == top && pointerViewW == cropWidth && pointerViewH == cropHeight) return;
+        PointerBounds next = PointerBounds.of(x, y, w, h);
+        if (pointerBounds.equals(next)) return;
         resetPointerMotion();
-        discardScroll(false);
-        discardScroll(true);
-        pointerViewX = left;
-        pointerViewY = top;
-        pointerViewW = cropWidth;
-        pointerViewH = cropHeight;
+        outbound.discardWheels();
+        pointerBounds = next;
         int adjustedX = clampPointerX(cursorX), adjustedY = clampPointerY(cursorY);
-        if (adjustedX != cursorX || adjustedY != cursorY)
-            sendPointer(adjustedX, adjustedY, buttonMask);
+        if (adjustedX != cursorX || adjustedY != cursorY) sendPointer(adjustedX, adjustedY, buttonMask);
     }
 
     private int clampPointerX(int x) {
-        int min = pointerViewW > 0 ? Math.min(width - 1, pointerViewX) : 0;
-        int max = pointerViewW > 0 ? Math.min(width - 1,
-                (long) pointerViewX + pointerViewW - 1 > Integer.MAX_VALUE
-                        ? width - 1 : pointerViewX + pointerViewW - 1) : width - 1;
-        return Math.max(min, Math.min(max, x));
+        PointerBounds bounds = pointerBounds;
+        return PointerBounds.clamp(x, bounds.x(), bounds.width(), width);
     }
 
     private int clampPointerY(int y) {
-        int min = pointerViewH > 0 ? Math.min(height - 1, pointerViewY) : 0;
-        int max = pointerViewH > 0 ? Math.min(height - 1,
-                (long) pointerViewY + pointerViewH - 1 > Integer.MAX_VALUE
-                        ? height - 1 : pointerViewY + pointerViewH - 1) : height - 1;
-        return Math.max(min, Math.min(max, y));
+        PointerBounds bounds = pointerBounds;
+        return PointerBounds.clamp(y, bounds.y(), bounds.height(), height);
     }
 
     @Override public boolean supportsRemoteResize() { return resolutions.supported(); }
@@ -918,8 +897,7 @@ public final class RfbClient implements RemoteConnection {
                 height = h;
                 frameSize = new FrameSize(w, h, nextGeneration);
                 resetPointerMotion();
-                discardScroll(false);
-                discardScroll(true);
+                outbound.discardWheels();
                 cursorX = clampPointerX(w / 2);
                 cursorY = clampPointerY(h / 2);
             }
@@ -1207,20 +1185,13 @@ public final class RfbClient implements RemoteConnection {
     private void sendWork(Work work) {
         if (!ready.get()) return;
         long start = System.nanoTime();
-        if (work.input()) {
-            metrics.inputStarted(start - work.queuedAt);
-            metrics.interaction().timing(Stage.WRITER_WAIT, start - work.queuedAt);
-        }
+        if (work.input()) inputWire.started(start - work.queuedAt);
         long readBefore = Math.max(lastProtocol, progress.lastRead);
         writingInput = work.input() || work.kind == Kind.CLEANUP;
         try {
             work.write.run(work.count);
             long sentAt = System.nanoTime();
-            if (work.input()) {
-                metrics.inputSent(sentAt - start);
-                metrics.interaction().timing(Stage.WRITE, sentAt - start);
-            }
-            if (work.kind.wheel()) metrics.interaction().count(Event.WHEEL_SENT, work.count);
+            if (work.input()) inputWire.sent(sentAt - start, work.kind.wheel() ? work.count : 0);
             if (work.meaningful) {
                 pipeline.recordMeaningfulInputSent(work.inputKind, pipeline.nowNs());
                 if (readBefore == Math.max(lastProtocol, progress.lastRead)
@@ -1253,29 +1224,9 @@ public final class RfbClient implements RemoteConnection {
         closeAfterInput();
     }
 
-    private void pointerPacket(int x, int y, int buttons) throws IOException {
-        output.writeByte(5);
-        output.writeByte(buttons);
-        output.writeShort(x);
-        output.writeShort(y);
-    }
-
-    private void flushInput() throws IOException {
-        long start = System.nanoTime();
-        output.flush();
-        metrics.interaction().timing(Stage.FLUSH, System.nanoTime() - start);
-    }
-
-    private void writePointer(int x, int y, int buttons) throws IOException {
-        pointerPacket(x, y, buttons);
-        flushInput();
-        wireButtons = buttons;
-        wireHeld = wireButtons != 0 || !wireKeys.isEmpty();
-    }
-
     private Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful, InputKind inputKind) {
         return new Work(kind, x, y, buttons, 0, 1, meaningful, inputKind,
-                ignored -> writePointer(x, y, buttons));
+                ignored -> inputWire.pointer(x, y, buttons));
     }
 
     synchronized InputResult sendPointer(int x, int y, int buttons) {
@@ -1310,10 +1261,7 @@ public final class RfbClient implements RemoteConnection {
         motionRemainderX = accumulatedX - wholeX;
         motionRemainderY = accumulatedY - wholeY;
         if (wholeX == 0 && wholeY == 0) return InputResult.IGNORED;
-        // Remote coordinates are 16-bit. Bound before narrowing unusually large device deltas.
-        int x = (int) Math.max(0L, Math.min(65535L, (long) cursorX + wholeX));
-        int y = (int) Math.max(0L, Math.min(65535L, (long) cursorY + wholeY));
-        return sendAbsoluteMove(x, y);
+        return sendAbsoluteMove(PointerBounds.advance(cursorX, wholeX), PointerBounds.advance(cursorY, wholeY));
     }
 
     @Override public synchronized InputResult sendAbsoluteMove(int x, int y) {
@@ -1327,11 +1275,8 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized InputResult click(int button) {
         lastLocalPointerNs = System.nanoTime();
         int atX = cursorX, atY = cursorY, previous = buttonMask;
-        return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, InputKind.CLICK, ignored -> {
-            pointerPacket(atX, atY, previous | button);
-            pointerPacket(atX, atY, previous);
-            flushInput();
-        }), false);
+        return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, InputKind.CLICK,
+                ignored -> inputWire.pulses(atX, atY, previous, button, 1)), false);
     }
 
     public void scroll(boolean up) { scrollSteps(up, 1); }
@@ -1351,19 +1296,14 @@ public final class RfbClient implements RemoteConnection {
     private InputResult scrollSteps(Kind kind, boolean up, int count) {
         if (count <= 0) return InputResult.IGNORED;
         int atX = cursorX, atY = cursorY, previous = buttonMask, wheel = up ? 8 : 16;
-        return submit(new Work(kind, atX, atY, previous, wheel, count, true, InputKind.WHEEL, merged -> {
-            for (int i = 0; i < merged; i++) {
-                pointerPacket(atX, atY, previous | wheel);
-                pointerPacket(atX, atY, previous);
-            }
-            flushInput();
-        }), false);
+        return submit(new Work(kind, atX, atY, previous, wheel, count, true, InputKind.WHEEL,
+                merged -> inputWire.pulses(atX, atY, previous, wheel, merged)), false);
     }
 
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
         if (keysym == 0 || (!pressed && !keysDown.contains(keysym))) return InputResult.IGNORED;
         InputResult result = submit(new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
-                ignored -> writeKey(keysym, pressed)), !pressed);
+                ignored -> inputWire.key(keysym, pressed)), !pressed);
         if (result.accepted()) {
             if (pressed) keysDown.add(keysym);
             else keysDown.remove(keysym);
@@ -1371,22 +1311,10 @@ public final class RfbClient implements RemoteConnection {
         return result;
     }
 
-    private void writeKey(int keysym, boolean pressed) throws IOException {
-        output.writeByte(4);
-        output.writeByte(pressed ? 1 : 0);
-        output.writeShort(0);
-        output.writeInt(keysym);
-        flushInput();
-        if (pressed) wireKeys.add(keysym);
-        else wireKeys.remove(keysym);
-        wireHeld = wireButtons != 0 || !wireKeys.isEmpty();
-    }
-
     @Override public synchronized void releaseInput() {
         if (closing || !ready.get()) return;
         resetPointerMotion();
-        discardScroll(false);
-        discardScroll(true);
+        outbound.discardWheels();
         if (keysDown.isEmpty() && buttonMask == 0) return;
         if (queueRelease(false)) clearInput();
         else signalBacklog();
@@ -1397,8 +1325,8 @@ public final class RfbClient implements RemoteConnection {
         int x = cursorX, y = cursorY, buttons = buttonMask;
         return outbound.offer(new Work(end ? Kind.CLEANUP : Kind.CONTROL, x, y, buttons, 0, 1,
                 false, ignored -> {
-                    if (buttons != 0) writePointer(x, y, 0);
-                    for (int key : keys) writeKey(key, false);
+                    if (buttons != 0) inputWire.pointer(x, y, 0);
+                    for (int key : keys) inputWire.key(key, false);
                     if (end) {
                         writingInput = false;
                         finish(requestedFailure);
@@ -1415,8 +1343,7 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized void closeAfterInput() {
         if (closing || closed.get()) return;
         closing = true;
-        discardScroll(false);
-        discardScroll(true);
+        outbound.discardWheels();
         if (ready.get() && queueRelease(true)) {
             clearInput();
             synchronized (terminationLock) {
@@ -1454,7 +1381,7 @@ public final class RfbClient implements RemoteConnection {
         outbound.stop();
         writer.shutdownNow();
         TransportCloseDiagnostics.record(listener, progress, failure, reason, closeRequested);
-        if (wireHeld || writingInput)
+        if (inputWire.held() || writingInput)
             listener.onDiagnostic(LogLevel.WARN, "INPUT_QUEUE", "Remote input release could not be confirmed");
     }
 }

@@ -655,7 +655,7 @@ public class AdaptiveTrafficIntegrationTest {
                         @Override public void onDisplaysChanged() { }
                     });
                     svc.start(profile.id, null);
-                    svc.focus(true);
+                    svc.input().focus(true);
                 }).get(3, TimeUnit.SECONDS);
 
                 waitUntil(() -> svc.getRemoteDisplays().size() == 2 && svc.acceptsInput()
@@ -912,7 +912,7 @@ public class AdaptiveTrafficIntegrationTest {
                         @Override public void onDisplaysChanged() { }
                     });
                     svc.start(profile.id, null);
-                    svc.focus(true);
+                    svc.input().focus(true);
                 }).get(3, TimeUnit.SECONDS);
 
                 waitUntil(() -> connections.get() == 1 && svc.transportStatus().traffic().sessionRxBytes() > 500L, 4000);

@@ -16,7 +16,6 @@ final class InputControls extends LinearLayout {
     private final MaterialSwitch pointerAcceleration, scrollAcceleration;
     private final ScrollDirectionControl direction;
     private final Consumer<InputSettings> changed;
-    private boolean resetting;
 
     InputControls(Context context, InputSettings initial, Consumer<InputSettings> changed) {
         super(context);
@@ -66,7 +65,7 @@ final class InputControls extends LinearLayout {
         control.setText(label);
         control.setMinHeight(Ui.dp(getContext(), 48));
         control.setChecked(checked);
-        control.setOnCheckedChangeListener((view, value) -> publish());
+        control.setOnClickListener(view -> publish());
         addView(control);
         return control;
     }
@@ -79,7 +78,6 @@ final class InputControls extends LinearLayout {
     }
 
     private void reset() {
-        resetting = true;
         InputSettings defaults = InputSettings.DEFAULT;
         mouse.setValue(defaults.mouseSpeed());
         touchpad.setValue(defaults.touchpadSpeed());
@@ -87,12 +85,11 @@ final class InputControls extends LinearLayout {
         twoFinger.setValue(defaults.touchScrollSpeed());
         pointerAcceleration.setChecked(defaults.pointerAcceleration());
         scrollAcceleration.setChecked(defaults.scrollAcceleration());
-        direction.check(R.id.touch_scroll_natural);
-        resetting = false;
-        publish();
+        if (direction.getCheckedRadioButtonId() == R.id.touch_scroll_natural) publish();
+        else direction.check(R.id.touch_scroll_natural);
     }
 
     private void publish() {
-        if (!resetting) changed.accept(settings());
+        changed.accept(settings());
     }
 }

@@ -315,7 +315,7 @@ public class RecoveryWrapUpFixesTest {
         while (!ui.isEmpty()) ui.remove().run();
         assertNotSame("Reader-owned framebuffer must be cloned", fb, lastFrame.get().pixels);
         service.frameApplied(lastFrame.get(), 1L);
-        service.focus(true);
+        service.input().focus(true);
 
         // FIX-08: Isolated local snapshot (pixelsOwned = true) is adopted directly without 2nd clone!
         int[] ownedSnap = new int[16];

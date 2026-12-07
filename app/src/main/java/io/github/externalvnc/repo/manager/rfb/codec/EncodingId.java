@@ -56,7 +56,6 @@ public final class EncodingId {
             case ARD_MVS -> "ARD MVS";
             case DESKTOP_SIZE -> "DesktopSize";
             case EXTENDED_DESKTOP_SIZE -> "ExtendedDesktopSize";
-            case POINTER_POS -> "PointerPos";
             case ARD_CURSOR_POS -> "ARD CursorPos";
             case ARD_DISPLAY_INFO -> "ARD DisplayInfo";
             case ARD_CURSOR_ALPHA -> "ARD CursorAlpha";

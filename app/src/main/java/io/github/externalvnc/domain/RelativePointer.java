@@ -14,8 +14,7 @@ public final class RelativePointer {
                      InputSettings settings, Move output) {
         if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(density) || density <= 0) return;
         boolean touchpad = source == InputSource.TOUCHPAD;
-        float normalization = source == InputSource.CAPTURED_MOUSE ? 1f : 1f / density;
-        if (touchpad) normalization *= Math.max(.75f, Math.min(1.5f, 900f / Math.max(1f, areaDp)));
+        float normalization = normalization(source, density, areaDp);
         x *= normalization;
         y *= normalization;
         long elapsed = source == previousSource ? timeMs - previousMs : 0;
@@ -25,6 +24,14 @@ public final class RelativePointer {
         if (settings.pointerAcceleration() && source != InputSource.SCREEN_MOUSE)
             gain *= accelerate((float) Math.hypot(x, y), elapsed, touchpad ? 1.7f : 2.4f);
         output.send(x * gain, y * gain);
+    }
+
+    private static float normalization(InputSource source, float density, float areaDp) {
+        return switch (source) {
+            case CAPTURED_MOUSE -> 1f;
+            case TOUCHPAD -> Math.max(.75f, Math.min(1.5f, 900f / Math.max(1f, areaDp))) / density;
+            default -> 1f / density;
+        };
     }
 
     static float accelerate(float displacement, long elapsed, float fast) {

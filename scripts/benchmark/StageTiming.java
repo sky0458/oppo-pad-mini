@@ -5,7 +5,7 @@ import java.util.Locale;
 public final class StageTiming {
     private enum Stage {
         PLAN, CAPTURE_WAIT, CAPTURE_HELD, READER_WAIT, READER_HELD, DECODE, PAYLOAD,
-        COPY, UI_QUEUE, APPLY, DRAW, DECODE_TO_DRAW, CAPTURE_START, CAPTURE_DURATION, INTERVAL
+        COPY, UI_QUEUE, APPLY, DRAW, DECODE_TO_DRAW, CAPTURE_START, CAPTURE_DURATION, INTERVAL, INPUT_WAIT, INPUT_WRITE
     }
 
     private static final boolean ENABLED = Boolean.getBoolean("externalvnc.benchmark.stageTiming");
@@ -84,6 +84,8 @@ public final class StageTiming {
 
     public static void copy(long nanos) { add(Stage.COPY, nanos); }
     public static void apply(long nanos) { add(Stage.APPLY, nanos); }
+    public static void inputStarted(long nanos) { add(Stage.INPUT_WAIT, nanos); }
+    public static void inputSent(long nanos) { add(Stage.INPUT_WRITE, nanos); }
 
     public static void presentation(long scheduling, long capture, long interval) {
         add(Stage.CAPTURE_START, scheduling);
