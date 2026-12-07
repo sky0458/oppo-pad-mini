@@ -1,0 +1,173 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * Adapted from noVNC-ARD (ard/decoders/mvs-tables.js)
+ * Repository: https://github.com/peetinc/noVNC-ARD
+ * Commit: d699293635083c9e0c30c8f9480993865653772a
+ * Original Copyright (c) 2026 Peet, Inc.
+ * Modifications Copyright (c) 2026 Contributors to oppo-pad-mini
+ */
+//! Rice and canonical JPEG K.5 AC decoding, matching Java wrap and run-limit semantics.
+use super::bits::{Bits,Error};
+
+const COUNTS:[u8;16]=[0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+const VALUES:[u8;162]=[0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA];
+
+const fn lookup()->[u16;256]{
+    let mut table=[0;256];
+    let mut code=0usize;
+    let mut index=0;
+    let mut len=1;
+    while len<=16{
+        let mut n=0;
+        while n<COUNTS[len-1] as usize{
+            if len<=8{
+                let base=(code+n)<<(8-len);
+                let mut i=0;
+                while i<1<<(8-len){
+                    table[base+i]=((len as u16)<<8)|VALUES[index+n] as u16;
+                    i+=1;
+                }
+            }
+            n+=1;
+        }
+        index+=n;
+        code=(code+n)<<1;
+        len+=1;
+    }
+    table
+}
+const LOOKUP:[u16;256]=lookup();
+
+pub fn symbol(bs:&mut Bits<'_>)->Result<u8,Error>{
+    if bs.remaining()>=8{
+        let hit=LOOKUP[bs.peek(8)? as usize];
+        if hit!=0{
+            bs.read(u32::from(hit>>8))?;
+            return Ok(hit as u8);
+        }
+    }
+    // Long codes and short final slices: canonical fallback consumes exact bits.
+    let mut code=0usize;
+    let mut first=0usize;
+    let mut index=0usize;
+    for count in COUNTS{
+        code=(code<<1)|bs.bit()? as usize;
+        let n=usize::from(count);
+        if code>=first && code-first<n{return Ok(VALUES[index+code-first]);}
+        index+=n;
+        first=(first+n)<<1;
+    }
+    Err(Error::InvalidCode)
+}
+
+pub fn huffman_ac(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Error>{
+    let mut k=0;
+    while k<limit.min(64){
+        let sym=symbol(bs)?;
+        let run=usize::from(sym>>4);
+        let n=u32::from(sym&15);
+        if n==0{
+            if run!=15{break;}
+            k+=16;
+            continue;
+        }
+        k+=run;
+        let raw=bs.read(n)? as i32;
+        let value=if raw<1<<(n-1){raw-(1<<n)+1}else{raw};
+        coeff[(k+1).min(63)]=value as i16;
+        k+=1;
+    }
+    Ok(())
+}
+
+fn signed(bs:&mut Bits<'_>,mag:i32)->Result<i32,Error>{
+    Ok(if bs.bit()?!=0{-mag}else{mag})
+}
+pub fn dc(bs:&mut Bits<'_>)->Result<i32,Error>{
+    let n=bs.unary_ones(8200)? as i32;
+    let mag=match n{
+        0=>{if bs.bit()?==0{return Ok(0);}1},
+        1=>2+bs.read(1)? as i32,
+        2=>4+bs.read(2)? as i32,
+        _=>(n<<3|bs.read(3)? as i32)-16,
+    };
+    signed(bs,mag)
+}
+pub fn ac_rice(bs:&mut Bits<'_>,near:bool)->Result<i32,Error>{
+    let n=bs.unary_ones(8200)? as i32;
+    let mag=if near{
+        if n<=3{2+(n<<2)+bs.read(2)? as i32}
+        else{18+((n-4)<<3)+bs.read(3)? as i32}
+    }else{
+        match n{
+            0=>2+bs.read(1)? as i32,
+            1=>4+bs.read(2)? as i32,
+            _=>(n<<3|bs.read(3)? as i32)-8,
+        }
+    };
+    signed(bs,mag)
+}
+pub fn quant_step(pos:usize,threshold:usize)->i32{
+    if threshold>14{
+        if pos<=5||pos<threshold{2}else{8}
+    }else if pos<threshold{8}else{16}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Ac{Value(i32),End,Skip(usize)}
+pub fn ac(bs:&mut Bits<'_>,pos:usize,threshold:usize)->Result<Ac,Error>{
+    if bs.bit()?!=0{return Ok(Ac::Value(ac_rice(bs,pos<=5)?*quant_step(pos,threshold)));}
+    Ok(match bs.read(2)?{
+        0=>Ac::Value(0),
+        1=>{
+            if bs.bit()?==0{Ac::End}else{
+                let ext=bs.read(2)? as usize;
+                if ext<3{Ac::Skip(ext+3)}else{
+                    let mut run=6;
+                    loop{
+                        let chunk=bs.read(3)? as usize;
+                        run+=chunk;
+                        if chunk<7||run+pos>=64{break;}
+                    }
+                    Ac::Skip(run)
+                }
+            }
+        },
+        2=>Ac::Value(quant_step(pos,threshold)),
+        _=>Ac::Value(-quant_step(pos,threshold)),
+    })
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn every_canonical_code_and_suffix(){
+        let mut code=0u32;
+        let mut index=0;
+        for (i,count) in COUNTS.into_iter().enumerate(){
+            let len=i+1;
+            for n in 0..u32::from(count){
+                let bytes=((code+n)<<(32-len)).to_be_bytes();
+                let mut bs=Bits::new(&bytes);
+                assert_eq!(symbol(&mut bs).unwrap(),VALUES[index]);
+                assert_eq!(bs.remaining(),32-len);
+                index+=1;
+            }
+            code=(code+u32::from(count))<<1;
+        }
+        assert_eq!(index,162);
+        assert_eq!(symbol(&mut Bits::new(&[255,255])),Err(Error::InvalidCode));
+    }
+    #[test]
+    fn dc_zero_and_signed_and_eob(){
+        assert_eq!(dc(&mut Bits::new(&[0])).unwrap(),0);
+        assert_eq!(dc(&mut Bits::new(&[0b01000000])).unwrap(),1);
+        assert_eq!(dc(&mut Bits::new(&[0b01100000])).unwrap(),-1);
+        let mut coeff=[0;64];
+        huffman_ac(&mut Bits::new(&[0b10100000]),&mut coeff,64).unwrap();
+        assert_eq!(coeff,[0;64]);
+    }
+}

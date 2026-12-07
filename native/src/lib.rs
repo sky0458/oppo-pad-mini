@@ -13,6 +13,7 @@
 
 pub mod pixels;
 pub mod pixel_store;
+pub mod mvs;
 #[cfg(target_arch = "aarch64")]
 mod neon_idct;
 
