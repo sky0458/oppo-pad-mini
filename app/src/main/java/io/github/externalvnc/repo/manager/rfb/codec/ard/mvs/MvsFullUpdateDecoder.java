@@ -31,6 +31,7 @@ public final class MvsFullUpdateDecoder {
     private final short[] dpcmState = new short[192];
     private final MvsRiceDecoder.AcResult acResult = new MvsRiceDecoder.AcResult();
     private final int[] tileArgb = new int[64];
+    private final int[] lastDctArgb = new int[64];
 
     private int solidColor;
     private int twoColorA;
@@ -248,17 +249,17 @@ public final class MvsFullUpdateDecoder {
     private void decodeDctTile(MvsBitStream bs, int threshold1, int threshold2,
                                MvsTileBaseline.PhaseSlab slab, int slot, int prevDctSlot,
                                MvsQuantizationTables quant) throws DecodeException {
-        Arrays.fill(coeffs, (short) 0);
         if (bs.readBit() != 0) {
             if (prevDctSlot < 0) {
                 throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
                         "MVS full DCT repeat tile without prior DCT tile");
             }
-            System.arraycopy(dpcmState, 0, coeffs, 0, 64);
-            coeffs[MvsQuantizationTables.CB_OFFSET] = dpcmState[MvsQuantizationTables.CB_OFFSET];
-            coeffs[MvsQuantizationTables.CR_OFFSET] = dpcmState[MvsQuantizationTables.CR_OFFSET];
             slab.copyDescriptor(prevDctSlot, slot);
+            // Quantization is constant within a Full packet. DPCM remains unchanged.
+            System.arraycopy(lastDctArgb, 0, tileArgb, 0, 64);
+            return;
         } else {
+            Arrays.fill(coeffs, (short) 0);
             int dcMode = bs.readBit();
             int threshold = bs.readBit() != 0 ? threshold2 : threshold1;
 
@@ -295,6 +296,7 @@ public final class MvsFullUpdateDecoder {
 
         System.arraycopy(coeffs, 0, dpcmState, 0, 192);
         quant.dequantizeAndRender(coeffs, tileArgb);
+        System.arraycopy(tileArgb, 0, lastDctArgb, 0, 64);
     }
 
     static void putTile(int[] fbPixels, int fbWidth, int tileX, int tileY, int tileW, int tileH,

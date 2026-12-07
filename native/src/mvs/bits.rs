@@ -104,9 +104,9 @@ impl<'a> Bits<'a> {
     }
 
     pub fn marker(&mut self,expected:&[u8])->Result<(),Error>{
-        for &v in expected{
-            if self.read(8)?!=u32::from(v){return Err(Error::Marker);}
-        }
+        let mut matched=true;
+        for &v in expected{matched &= self.read(8)?==u32::from(v);}
+        if !matched{return Err(Error::Marker);}
         let pad=(self.remaining()%8) as u32;
         if self.read(pad)?!=0{return Err(Error::Padding);}
         if self.remaining()>24{return Err(Error::Padding);}
@@ -161,5 +161,7 @@ mod tests{
         assert_eq!(b.marker(b"m"),Err(Error::Padding));
         let mut b=Bits::new(&[0x6c]);
         assert_eq!(b.marker(b"m"),Err(Error::Marker));
+        let mut b=Bits::new(b"xv");
+        assert_eq!(b.marker(b"mvs"),Err(Error::Truncated));
     }
 }

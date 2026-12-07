@@ -139,6 +139,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' ]]; then
+            export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
+          fi
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare frozen baseline and candidate under paired 4K workloads
         if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0')
@@ -194,6 +197,7 @@ jobs:
             ${{ runner.temp }}/native-mvs-packets-qemu.log
             ${{ runner.temp }}/native-neon-qemu.log
             ${{ runner.temp }}/native-jni-zlib.csv
+            ${{ runner.temp }}/native-mvs-jni.csv
             ${{ runner.temp }}/native-store-compare.csv
             ${{ runner.temp }}/mvs-compare-*.csv
             ${{ runner.temp }}/input-compare.csv

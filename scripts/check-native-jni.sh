@@ -35,6 +35,19 @@ java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeZlibStreamCheck
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSessionCheck
+if [[ -n ${NATIVE_MVS_JNI_CSV:-} ]]; then
+    frozen=02b6dcca48e349b1682f73124348abc09679bb70
+    mkdir -p "$scratch/mvs-reference"
+    git archive "$frozen" "$root/common/FrameRegion.java" "$rfb/FrameCoverage.java" "$rfb/FramebufferState.java" "$rfb/codec" \
+        | tar -x -C "$scratch/mvs-reference"
+    ref="$scratch/mvs-reference/$rfb"
+    mapfile -t reference_codecs < <(find "$ref/codec" -name '*.java' | sort)
+    javac -d "$scratch/mvs-classes" "$scratch/mvs-reference/$root/common/FrameRegion.java" \
+        "$ref/FrameCoverage.java" "$ref/FramebufferState.java" "${reference_codecs[@]}" \
+        "$rfb/codec/NativeFrameSession.java" scripts/benchmark/MvsBenchmark.java scripts/benchmark/NativeMvsJniBenchmark.java
+    java -Xmx512m -XX:MaxDirectMemorySize=384m -XX:ActiveProcessorCount=2 -Djava.library.path="$scratch" \
+        -cp "$scratch/mvs-classes" NativeMvsJniBenchmark 3 > "$NATIVE_MVS_JNI_CSV"
+fi
 revision=$(git rev-parse HEAD)
 echo 'backend,revision,trial,format,scene,decode_p50_ms,decode_p95_ms,wire_bytes,reported_damage_pixels,crc32,correct'
 for ((trial=1; trial<=trials; trial++)); do

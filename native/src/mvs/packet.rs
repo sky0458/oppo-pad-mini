@@ -202,6 +202,7 @@ fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
     let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
     let mut at=0;let mut previous:Option<(Rect,usize)>=None;
     let mut prev_dct:Option<usize>=None;let mut dpcm=[0i16;192];
+    let mut last_dct_pixels=[0u32;64];
     let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
     while at<total{
         let kind=head.read(3)? as usize;
@@ -238,8 +239,9 @@ fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
                     }else{
                         let (threshold,coeff)=full_coeff(&mut body,data[1],data[2],&dpcm)?;
                         dpcm=coeff;slab.descriptors[slot].record_dct(threshold,&dpcm);
+                        last_dct_pixels=quant.render(&dpcm,optimized);
                     }
-                    prev_dct=Some(slot);o.dct+=1;Some(quant.render(&dpcm,optimized))
+                    prev_dct=Some(slot);o.dct+=1;Some(last_dct_pixels)
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
