@@ -30,3 +30,6 @@ No claim of speedup based on x86 or QEMU. Reject/rework candidates that increase
 - Host JNI test compares JAVA, NATIVE_SCALAR (Java inflate + native pixel kernel), NATIVE_ZLIB_SCALAR
   (native inflate + native pixel kernel). Verify every pixel/damage and exercise malformed streams.
   Actual Android path and performance remain pending. The candidate is not a certified default.
+
+## Fused sparse kernel
+Sparse JNI updates now read only a bounded previous row, convert/compare in NEON registers, and write changed vectors back into that scratch row. Unchanged rows never create an intermediate ARGB strip or write the Java surface. Dense updates retain one whole-strip conversion and one contiguous JNI write when geometry permits. This removes a pass from sparse conversion; Android measurement still decides the winning path.

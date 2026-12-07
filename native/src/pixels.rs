@@ -53,6 +53,41 @@ pub fn convert(format: Format, src: &[u8], dst: &mut [u32]) {
     convert_scalar(format, src, dst);
 }
 
+/// Convert and compare in one pass. Unchanged vectors are never written back.
+pub fn merge_scalar(format: Format, src: &[u8], dst: &mut [u32]) -> Option<(usize, usize)> {
+    assert_eq!(src.len(), dst.len() * format.stride());
+    let mut left = dst.len();
+    let mut right = 0;
+    for (i, (s, d)) in src.chunks_exact(format.stride()).zip(dst).enumerate() {
+        let value = match format {
+            Format::Rgb565 => rgb565(u16::from_le_bytes([s[0], s[1]])),
+            Format::Rgb888 => u32::from_le_bytes([s[0], s[1], s[2], 255]),
+        };
+        if *d != value {
+            *d = value;
+            left = left.min(i);
+            right = i + 1;
+        }
+    }
+    (right != 0).then_some((left, right))
+}
+
+pub fn merge(format: Format, src: &[u8], dst: &mut [u32]) -> Option<(usize, usize)> {
+    assert_eq!(src.len(), dst.len() * format.stride());
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: checked slice sizes, no aliasing, CPU feature available.
+        let (n, head) = unsafe { neon::merge(format, src, dst) };
+        let tail = merge_scalar(format, &src[n * format.stride()..], &mut dst[n..])
+            .map(|(l, r)| (n + l, n + r));
+        return match (head, tail) {
+            (Some((l, _)), Some((_, r))) => Some((l, r)),
+            (a, b) => a.or(b),
+        };
+    }
+    merge_scalar(format, src, dst)
+}
+
 pub fn bounds_scalar(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
     assert_eq!(a.len(), b.len());
     let left = a.iter().zip(b).position(|(x, y)| x != y)?;
@@ -76,6 +111,76 @@ mod neon {
     use std::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
+    unsafe fn rgb565x8(src: *const u8) -> (uint32x4_t, uint32x4_t) {
+        // SAFETY: caller provides at least sixteen readable bytes, unaligned loads permitted.
+        unsafe {
+        let word = vreinterpretq_u16_u8(vld1q_u8(src));
+        let r = vshrq_n_u16::<11>(word);
+        let g = vandq_u16(vshrq_n_u16::<5>(word), vdupq_n_u16(63));
+        let b = vandq_u16(word, vdupq_n_u16(31));
+        let r = vorrq_u16(vshlq_n_u16::<3>(r), vshrq_n_u16::<2>(r));
+        let g = vorrq_u16(vshlq_n_u16::<2>(g), vshrq_n_u16::<4>(g));
+        let b = vorrq_u16(vshlq_n_u16::<3>(b), vshrq_n_u16::<2>(b));
+        let lo = vorrq_u32(vdupq_n_u32(0xff00_0000),
+            vorrq_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(r))),
+            vorrq_u32(vshlq_n_u32::<8>(vmovl_u16(vget_low_u16(g))), vmovl_u16(vget_low_u16(b)))));
+        let hi = vorrq_u32(vdupq_n_u32(0xff00_0000),
+            vorrq_u32(vshlq_n_u32::<16>(vmovl_u16(vget_high_u16(r))),
+            vorrq_u32(vshlq_n_u32::<8>(vmovl_u16(vget_high_u16(g))), vmovl_u16(vget_high_u16(b)))));
+            (lo, hi)
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn merge4(dst: *mut u32, value: uint32x4_t, at: usize,
+                     left: &mut usize, right: &mut usize) {
+        // SAFETY: four initialized destination elements; exclusive access from caller.
+        unsafe {
+            let eq = vceqq_u32(vld1q_u32(dst), value);
+            if vminvq_u32(eq) == u32::MAX { return; }
+            vst1q_u32(dst, value);
+            let mut lanes = [0u32; 4];
+            vst1q_u32(lanes.as_mut_ptr(), eq);
+            for (i, lane) in lanes.into_iter().enumerate() {
+                if lane == 0 {
+                    *left = (*left).min(at + i);
+                    *right = at + i + 1;
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn merge(format: Format, src: &[u8], dst: &mut [u32]) -> (usize, Option<(usize, usize)>) {
+        // SAFETY: caller checks sizes; vector loads/stores only complete chunks.
+        unsafe {
+            let mut left = dst.len();
+            let mut right = 0;
+            let n = match format {
+                Format::Rgb565 => {
+                    let n = dst.len() / 8 * 8;
+                    for i in (0..n).step_by(8) {
+                        let (lo, hi) = rgb565x8(src.as_ptr().add(i * 2));
+                        merge4(dst.as_mut_ptr().add(i), lo, i, &mut left, &mut right);
+                        merge4(dst.as_mut_ptr().add(i + 4), hi, i + 4, &mut left, &mut right);
+                    }
+                    n
+                }
+                Format::Rgb888 => {
+                    let n = dst.len() / 4 * 4;
+                    let alpha = vdupq_n_u32(0xff00_0000);
+                    for i in (0..n).step_by(4) {
+                        let word = vreinterpretq_u32_u8(vld1q_u8(src.as_ptr().add(i * 4)));
+                        merge4(dst.as_mut_ptr().add(i), vorrq_u32(word, alpha), i, &mut left, &mut right);
+                    }
+                    n
+                }
+            };
+            (n, (right != 0).then_some((left, right)))
+        }
+    }
+
+    #[target_feature(enable = "neon")]
     pub unsafe fn convert(format: Format, src: &[u8], dst: &mut [u32]) -> usize {
         // SAFETY: the caller validates lengths; vector loads/stores stay inside each
         // complete chunk. NEON vld1 supports unaligned byte addresses.
@@ -84,19 +189,7 @@ mod neon {
                 Format::Rgb565 => {
                     let n = dst.len() / 8 * 8;
                     for i in (0..n).step_by(8) {
-                        let word = vreinterpretq_u16_u8(vld1q_u8(src.as_ptr().add(i * 2)));
-                        let r = vshrq_n_u16::<11>(word);
-                        let g = vandq_u16(vshrq_n_u16::<5>(word), vdupq_n_u16(63));
-                        let b = vandq_u16(word, vdupq_n_u16(31));
-                        let r = vorrq_u16(vshlq_n_u16::<3>(r), vshrq_n_u16::<2>(r));
-                        let g = vorrq_u16(vshlq_n_u16::<2>(g), vshrq_n_u16::<4>(g));
-                        let b = vorrq_u16(vshlq_n_u16::<3>(b), vshrq_n_u16::<2>(b));
-                        let lo = vorrq_u32(vdupq_n_u32(0xff00_0000),
-                            vorrq_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(r))),
-                            vorrq_u32(vshlq_n_u32::<8>(vmovl_u16(vget_low_u16(g))), vmovl_u16(vget_low_u16(b)))));
-                        let hi = vorrq_u32(vdupq_n_u32(0xff00_0000),
-                            vorrq_u32(vshlq_n_u32::<16>(vmovl_u16(vget_high_u16(r))),
-                            vorrq_u32(vshlq_n_u32::<8>(vmovl_u16(vget_high_u16(g))), vmovl_u16(vget_high_u16(b)))));
+                        let (lo, hi) = rgb565x8(src.as_ptr().add(i * 2));
                         vst1q_u32(dst.as_mut_ptr().add(i), lo);
                         vst1q_u32(dst.as_mut_ptr().add(i + 4), hi);
                     }
@@ -171,6 +264,27 @@ pub unsafe extern "C" fn evnc_convert(format: u32, src: *const u8, dst: *mut u32
     1
 }
 
+/// Fused row conversion and comparison, used by sparse JNI writes.
+/// # Safety
+/// src is readable for count*stride bytes, dst is aligned, initialized and
+/// exclusively writable for count u32 elements. Regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_merge_row(format: u32, src: *const u8, dst: *mut u32, count: usize) -> u64 {
+    let format = match format {
+        2 => Format::Rgb565,
+        4 => Format::Rgb888,
+        _ => return 0,
+    };
+    if count == 0 || count > 16_384 || src.is_null() || dst.is_null() || !dst.is_aligned() {
+        return 0;
+    }
+    // SAFETY: the bounded C bridge validates both regions and owns the row scratch.
+    let (src, dst) = unsafe {
+        (std::slice::from_raw_parts(src, count * format.stride()), std::slice::from_raw_parts_mut(dst, count))
+    };
+    merge(format, src, dst).map_or(0, |(l, r)| ((l as u64) << 32) | r as u64)
+}
+
 /// # Safety
 /// a and b must each be aligned, readable for count u32 values.
 /// Encodes [left,right) as high/low 32-bit values; zero means identical.
@@ -204,6 +318,34 @@ mod tests {
             convert_scalar(Format::Rgb888, src, &mut a);
             convert(Format::Rgb888, src, &mut b);
             assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn fused_merge_matches_reference_for_sparse_dense_and_identical_rows() {
+        for format in [Format::Rgb565, Format::Rgb888] {
+            let stride = format.stride();
+            let bytes: Vec<_> = (0..515).map(|i| (i * 71 + 17) as u8).collect();
+            for n in 0..=128 {
+                let src = &bytes[1..1 + n * stride];
+                let mut baseline = vec![0; n];
+                convert_scalar(format, src, &mut baseline);
+                let mut identical = baseline.clone();
+                assert_eq!(merge(format, src, &mut identical), None);
+                for i in 0..n {
+                    let mut expected = baseline.clone();
+                    expected[i] ^= 1;
+                    expected[n - 1] ^= 2;
+                    let mut actual = expected.clone();
+                    assert_eq!(merge(format, src, &mut actual), merge_scalar(format, src, &mut expected));
+                    assert_eq!(actual, baseline);
+                    assert_eq!(actual, expected);
+                }
+                let mut expected = vec![0; n];
+                let mut actual = expected.clone();
+                assert_eq!(merge(format, src, &mut actual), merge_scalar(format, src, &mut expected));
+                assert_eq!(actual, baseline);
+            }
         }
     }
 

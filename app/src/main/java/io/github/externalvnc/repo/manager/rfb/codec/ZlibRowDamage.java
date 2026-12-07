@@ -19,7 +19,6 @@ final class ZlibRowDamage {
         right = bottom = 0;
         top = h;
         comparing = validBaseline && (long) w * h >= MIN_PIXELS;
-        if (comparing && rowPixels.length < w) rowPixels = new int[w];
     }
 
     void writeStrip(byte[] src, int[] dst, int dstOffset, int stride, int firstRow,
@@ -48,6 +47,7 @@ final class ZlibRowDamage {
             PixelReader.decodeRow(src, offset, dst, dstOffset, width, format);
             return;
         }
+        if (rowPixels.length < width) rowPixels = new int[width];
         PixelReader.decodeRow(src, offset, rowPixels, 0, width, format);
         int first = 0;
         while (first < width && rowPixels[first] == dst[dstOffset + first]) first++;

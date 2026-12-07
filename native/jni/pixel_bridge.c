@@ -14,7 +14,7 @@
 #define STATE_BYTES (64 * 1024)
 
 extern int32_t evnc_convert(uint32_t format, const uint8_t *src, uint32_t *dst, size_t count);
-extern uint64_t evnc_bounds(const uint32_t *a, const uint32_t *b, size_t count);
+extern uint64_t evnc_merge_row(uint32_t format, const uint8_t *src, uint32_t *dst, size_t count);
 
 JNIEXPORT jint JNICALL
 Java_io_github_externalvnc_repo_manager_rfb_codec_NativePixelBridge_nativeVersion(JNIEnv *env, jclass type) {
@@ -68,7 +68,8 @@ static jlong encode(damage_bounds b) {
 }
 
 static jlong apply_rows(JNIEnv *env, jintArray dst, jint offset, jint stride, jint width,
-                        jint rows, jboolean compare, uint32_t *pixels, uint32_t *previous) {
+                        jint rows, jint format, jboolean compare, const uint8_t *source,
+                        uint32_t *pixels, uint32_t *previous) {
     damage_bounds b = {(uint32_t)width, 0, (uint32_t)rows, 0};
     if (!compare && stride == width) {
         (*env)->SetIntArrayRegion(env, dst, offset, width * rows, (jint *)pixels);
@@ -81,8 +82,10 @@ static jlong apply_rows(JNIEnv *env, jintArray dst, jint offset, jint stride, ji
         if (compare) {
             (*env)->GetIntArrayRegion(env, dst, at, width, (jint *)previous);
             if ((*env)->ExceptionCheck(env)) return -1;
-            uint64_t range = evnc_bounds(line, previous, (size_t)width);
+            const uint8_t *raw = source + (size_t)row * (size_t)width * (size_t)format;
+            uint64_t range = evnc_merge_row((uint32_t)format, raw, previous, (size_t)width);
             if (range == 0) continue;
+            line = previous;
             left = (jint)(range >> 32);
             right = (jint)(range & UINT32_MAX);
             record(&b, (uint32_t)left, (uint32_t)right, (uint32_t)row);
@@ -114,6 +117,6 @@ Java_io_github_externalvnc_repo_manager_rfb_codec_NativePixelBridge_nativeWrite(
         (*env)->GetByteArrayRegion(env, src, 0, (jsize)bytes, (jbyte *)buffer);
         if ((*env)->ExceptionCheck(env)) return -1;
     }
-    if (!evnc_convert((uint32_t)format, buffer, pixels, (size_t)count)) return -1;
-    return apply_rows(env, dst, offset, stride, width, rows, compare, pixels, previous);
+    if (!compare && !evnc_convert((uint32_t)format, buffer, pixels, (size_t)count)) return -1;
+    return apply_rows(env, dst, offset, stride, width, rows, format, compare, buffer, pixels, previous);
 }

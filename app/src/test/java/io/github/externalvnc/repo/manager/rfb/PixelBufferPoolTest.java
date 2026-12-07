@@ -123,6 +123,7 @@ public class PixelBufferPoolTest {
         materialize(pool, patch);
         pool.release(patch, true);
         assertTrue(pool.resources().idleBytes() > 300_000);
+        assertFalse(pool.reserveCodecScratch(400_000));
         assertTrue(pool.reserveCodecScratch(200_000));
         assertEquals(0, pool.resources().idleBytes());
         assertEquals(200_000, pool.resources().reservedBytes());

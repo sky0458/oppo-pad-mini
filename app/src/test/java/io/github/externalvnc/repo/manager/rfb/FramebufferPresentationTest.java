@@ -28,6 +28,18 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
 
 public class FramebufferPresentationTest {
+    @Test public void nativeCodecReservationRequiresDeferredOwnershipAndIsReleasedWithReader() throws Exception {
+        var legacy = new Fixture(false);
+        assertFalse(legacy.presentation.reserveCodecScratch(4096));
+        var f = new Fixture(true);
+        f.resize(64, 64);
+        assertTrue(f.presentation.reserveCodecScratch(4096));
+        assertFalse(f.presentation.reserveCodecScratch(4096));
+        f.presentation.close();
+        f.presentation.readerStopped();
+        assertFalse(f.presentation.reserveCodecScratch(4096));
+    }
+
     @Test public void deferredCommitPublishesOnlyTrustedPixelsAndDoesNotCreateIdleBatches() throws Exception {
         var f = new Fixture(true);
         assertTrue(f.presentation.deferred());
