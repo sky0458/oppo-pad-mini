@@ -46,6 +46,47 @@ public class EncodingRegistryAndFramebufferTest {
         assertEquals(2, closed.get());
     }
 
+    @Test public void ownerReleaseRunsAfterAllDecoderClosuresEvenWhenOneFails() {
+        verifyOwnerRelease(false);
+        verifyOwnerRelease(true);
+    }
+
+    private static void verifyOwnerRelease(boolean fail) {
+        AtomicInteger order = new AtomicInteger();
+        IllegalStateException failure = new IllegalStateException("decoder cleanup failed");
+        var registry = new EncodingRegistry();
+        registry.register(new RectangleDecoder() {
+            @Override public int encodingId() { return EncodingId.RAW; }
+            @Override public DecodeResult decode(DataInputStream in, RectangleHeader h, DecodeContext c) {
+                throw new UnsupportedOperationException();
+            }
+            @Override public void close() {
+                assertEquals(0, order.getAndIncrement());
+                if (fail) throw failure;
+            }
+        });
+        registry.register(new RectangleDecoder() {
+            @Override public int encodingId() { return EncodingId.ZLIB; }
+            @Override public DecodeResult decode(DataInputStream in, RectangleHeader h, DecodeContext c) {
+                throw new UnsupportedOperationException();
+            }
+            @Override public void close() { assertEquals(1, order.getAndIncrement()); }
+        });
+        Runnable release = () -> {
+            assertTrue(registry.isClosed());
+            assertNull(registry.find(EncodingId.RAW));
+            assertEquals(2, order.getAndIncrement());
+        };
+        if (fail) {
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> registry.closeAndRelease(release)));
+        } else {
+            registry.closeAndRelease(release);
+        }
+        assertEquals(3, order.get());
+        registry.close();
+        assertEquals(3, order.get());
+    }
+
     @Test public void framebufferStateTracksGenerationsBoundsAndTaintIsolation() throws Exception {
         FramebufferState state = new FramebufferState();
         assertFalse(state.isComplete());

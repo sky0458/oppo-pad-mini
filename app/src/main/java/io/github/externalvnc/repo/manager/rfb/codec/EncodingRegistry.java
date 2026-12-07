@@ -49,6 +49,19 @@ public final class EncodingRegistry implements AutoCloseable {
 
     public boolean isClosed() { return closed; }
 
+    /**
+     * Reader teardown: close every decoder before releasing the owning transport's pixel budget,
+     * including when a decoder reports a cleanup failure. The reader calls this once at retirement.
+     */
+    public void closeAndRelease(Runnable releaseOwner) {
+        Objects.requireNonNull(releaseOwner, "releaseOwner");
+        try {
+            close();
+        } finally {
+            releaseOwner.run();
+        }
+    }
+
     @Override public void close() {
         if (closed) return;
         closed = true;

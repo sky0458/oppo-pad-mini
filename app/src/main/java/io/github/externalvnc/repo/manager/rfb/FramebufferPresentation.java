@@ -23,6 +23,14 @@ final class FramebufferPresentation {
     record SnapshotRequest(long generation, OperationIdentity identity) {
         boolean matches(long current) { return generation <= 0 || generation == current; }
 
+        static boolean matches(SnapshotRequest request, FramebufferState framebuffer) {
+            return request != null && request.matches(framebuffer.generation());
+        }
+
+        boolean publishable(BooleanSupplier available, FramebufferState framebuffer) {
+            return available.getAsBoolean() && matches(framebuffer.generation());
+        }
+
         static SnapshotRequest newest(SnapshotRequest previous, SnapshotRequest next) {
             if (previous == null || previous.identity() == null) return next;
             if (next.identity() == null || next.identity().operationToken() < previous.identity().operationToken()) return previous;
@@ -121,17 +129,17 @@ final class FramebufferPresentation {
 
     boolean requestSnapshot(long generation, OperationIdentity identity) {
         SnapshotRequest request = new SnapshotRequest(generation, identity);
-        if (!canPublishSnapshot(request)) return false;
+        if (!request.publishable(available, framebuffer)) return false;
         if (deferred()) {
             if (!deferSnapshot(request)) return false;
             listener.onFrameAvailable(framebuffer.generation(), true);
             return true;
         }
-        return legacy.request(request, () -> canPublishSnapshot(request), () -> deferSnapshot(request));
+        return legacy.request(request, () -> request.publishable(available, framebuffer), () -> deferSnapshot(request));
     }
 
     private boolean deferSnapshot(SnapshotRequest request) {
-        if (!canPublishSnapshot(request)) return false;
+        if (!request.publishable(available, framebuffer)) return false;
         pendingLocalSnapshot.accumulateAndGet(request, SnapshotRequest::newest);
         return true;
     }
@@ -146,7 +154,7 @@ final class FramebufferPresentation {
         try {
             if (!attempt.acquire() || !canCapture(generation)) return null;
             SnapshotRequest snapshot = pendingLocalSnapshot.get();
-            boolean rebuilding = matchesSnapshot(snapshot);
+            boolean rebuilding = SnapshotRequest.matches(snapshot, framebuffer);
             long output = pipeline.outputGeneration();
             Cause reason = lastBaseline.cause(generation, output, baseline, rebuilding);
             lease = damage.reserve(generation, reason != null, rebuilding);
@@ -225,20 +233,12 @@ final class FramebufferPresentation {
         metrics.timings().framePublished();
     }
 
-    private boolean matchesSnapshot(SnapshotRequest snapshot) {
-        return snapshot != null && snapshot.matches(framebuffer.generation());
-    }
-
     private void notifyPendingFrame(long generation) {
         if (available.getAsBoolean() && generation == framebuffer.generation()) {
             retry.woke();
             pipeline.recordPendingPixels(generation, damage.pendingPixels(), damage.pendingSince());
             listener.onFrameAvailable(generation, false);
         }
-    }
-
-    private boolean canPublishSnapshot(SnapshotRequest request) {
-        return available.getAsBoolean() && request.matches(framebuffer.generation());
     }
 
     boolean commit(FrameMetadata meta, List<FrameRegion> patches, int[] pixels) {
@@ -279,7 +279,7 @@ final class FramebufferPresentation {
     SnapshotRequest takeLegacySnapshot() {
         if (deferred()) return null;
         SnapshotRequest request = pendingLocalSnapshot.getAndSet(null);
-        return matchesSnapshot(request) ? request : null;
+        return SnapshotRequest.matches(request, framebuffer) ? request : null;
     }
 
     void updateFinished(long generation, boolean first) {

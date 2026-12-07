@@ -314,20 +314,11 @@ public final class RfbClient implements RemoteConnection {
         } catch (Exception error) {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
-            releaseReaderResources();
+            close();
+            encodings.closeAndRelease(presentation::readerStopped);
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
             listener.onDisconnected();
-        }
-    }
-
-    /** Release decoder-owned Native memory before returning the transport pixel budget. */
-    private void releaseReaderResources() {
-        close();
-        try {
-            encodings.close();
-        } finally {
-            presentation.readerStopped();
         }
     }
 
