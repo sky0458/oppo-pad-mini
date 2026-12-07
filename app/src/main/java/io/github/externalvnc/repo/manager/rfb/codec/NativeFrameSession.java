@@ -80,18 +80,28 @@ public final class NativeFrameSession implements AutoCloseable {
 
         /** Copies changed tiles into a caller-owned writable native-order ARGB direct buffer. */
         public synchronized long apply(ByteBuffer destination, int strideBytes) {
-            successful = false;
-            if (handle == 0 || destination == null || !destination.isDirect() || destination.isReadOnly()) return -1;
-            long bytes = nativeApply(handle, destination, strideBytes);
-            successful = bytes >= 0;
-            return bytes;
+            try {
+                if (handle == 0 || destination == null || !destination.isDirect() || destination.isReadOnly()) {
+                    return recordApply(-1);
+                }
+                return recordApply(nativeApply(handle, destination, strideBytes));
+            } catch (RuntimeException | Error failure) {
+                successful = false;
+                throw failure;
+            }
         }
 
         /** Android mutable software ARGB_8888 Bitmap, owned by the output thread. */
         public synchronized long applyBitmap(Object bitmap, int width, int height) {
-            successful = false;
-            if (handle == 0) return -1;
-            long bytes = nativeApplyBitmap(handle, bitmap, width, height);
+            try {
+                return recordApply(handle == 0 ? -1 : nativeApplyBitmap(handle, bitmap, width, height));
+            } catch (RuntimeException | Error failure) {
+                successful = false;
+                throw failure;
+            }
+        }
+
+        private long recordApply(long bytes) {
             successful = bytes >= 0;
             return bytes;
         }

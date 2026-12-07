@@ -83,10 +83,23 @@ public final class NativeFrameSessionCheck {
                 require(l.apply(fresh,STRIDE+4)<0,"unreserved stride");
                 require(!l.finish(true),"cannot ack invalid stride");
             }
+            // A previous successful apply must not authorize a later failed attempt.
+            try(var l=s.acquire(2)){
+                require(l.apply(fresh,STRIDE)==W*H*4L,"apply before rejected retry");
+                require(l.apply(fresh.asReadOnlyBuffer(),STRIDE)<0,"rejected retry");
+                require(!l.finish(true),"cannot ack after earlier success");
+            }
             try(var l=s.acquire(2)){
                 require(l.apply(fresh,STRIDE)==W*H*4L,"new output full");
                 require(java.util.Arrays.equals(pixels(latest),pixels(fresh)),"reconstruction");
                 require(l.finish(true),"new output ack");
+            }
+            // Host Bitmap JNI is deliberately unsupported. It must not acknowledge
+            // an earlier successful direct-buffer application of the same lease.
+            try(var l=s.acquire(3)){
+                require(l.apply(fresh,STRIDE)==W*H*4L,"apply before invalid bitmap");
+                require(l.applyBitmap(null,W,H)<0,"invalid bitmap");
+                require(!l.finish(true),"cannot ack failed bitmap");
             }
             s.begin();
             ByteBuffer raw=data("0000ff00");
