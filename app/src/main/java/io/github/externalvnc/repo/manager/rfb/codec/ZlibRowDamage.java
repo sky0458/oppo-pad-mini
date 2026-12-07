@@ -39,7 +39,7 @@ final class ZlibRowDamage {
         }
     }
 
-    String takeBackendNotice() { return nativePixels.takeNotice(); }
+    NativePixelBridge nativePixels() { return nativePixels; }
 
     String backend() { return nativePixels.backend(); }
 

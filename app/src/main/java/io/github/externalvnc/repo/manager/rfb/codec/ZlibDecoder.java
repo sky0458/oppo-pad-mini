@@ -16,7 +16,8 @@ public final class ZlibDecoder implements RectangleDecoder {
     private static final int OUTPUT_STRIP_BYTES = 256 * 1024;
     private final ZlibRowDamage damage = new ZlibRowDamage();
 
-    private Inflater inflater;
+    private ZlibInflateAccess inflater;
+    private String reportedBackend = "JAVA";
     private boolean closed;
 
     @Override public int encodingId() { return EncodingId.ZLIB; }
@@ -30,7 +31,7 @@ public final class ZlibDecoder implements RectangleDecoder {
         int compressedLength = in.readInt();
         long headerReadNs = Math.max(0L, context.nowNanos() - startNs);
         validateCompressedLength(compressedLength, expandedLong + MAX_COMPRESSED_OVERHEAD);
-        if (inflater == null) inflater = new Inflater();
+        if (inflater == null) inflater = createInflater(context.pixelFormat());
         var stream = new ZlibChunkedReader(in, inflater, context, EncodingId.ZLIB,
                 compressedLength, header.width(), header.height());
         inflateRows(stream, header, context);
@@ -39,6 +40,11 @@ public final class ZlibDecoder implements RectangleDecoder {
         long decodeNs = Math.max(0L, (doneNs - startNs) - readNs);
         context.framebuffer().markValid(header.x(), header.y(), header.width(), header.height());
         return result(header, compressedLength, readNs, decodeNs, expandedLong);
+    }
+
+    private ZlibInflateAccess createInflater(PixelFormat format) {
+        var nativeStream = NativeZlibInflater.create(damage.nativePixels(), format);
+        return nativeStream != null ? nativeStream : new ZlibInflateAccess.Java(new Inflater());
     }
 
     private static long expandedSize(RectangleHeader header, PixelFormat format) throws DecodeException {
@@ -70,8 +76,7 @@ public final class ZlibDecoder implements RectangleDecoder {
         int rowStride = w * stride;
         int rowsPerStrip = Math.max(1, Math.min(h, OUTPUT_STRIP_BYTES / rowStride));
         int stripBytes = rowsPerStrip * rowStride;
-        byte[] strip = context.stripBuffer(stripBytes > DecodeContext.STREAM_CHUNK_BYTES
-                ? Math.max(OUTPUT_STRIP_BYTES, stripBytes) : stripBytes);
+        byte[] strip = stripBuffer(context, w, rowsPerStrip, stripBytes, format);
         int[] pixels = framebuffer.pixels();
         int fbWidth = framebuffer.width();
         damage.begin(w, h, framebuffer.isComplete());
@@ -89,6 +94,11 @@ public final class ZlibDecoder implements RectangleDecoder {
 
     }
 
+    private byte[] stripBuffer(DecodeContext context, int width, int rows, int bytes, PixelFormat format) {
+        if (inflater instanceof NativeZlibInflater && damage.nativePixels().supports(width, rows, format)) return null;
+        return context.stripBuffer(bytes > DecodeContext.STREAM_CHUNK_BYTES ? Math.max(OUTPUT_STRIP_BYTES, bytes) : bytes);
+    }
+
     private DecodeResult result(RectangleHeader header, int compressedLength, long readNs,
                                 long decodeNs, long expandedLong) {
         int x = header.x(), y = header.y(), w = header.width(), h = header.height();
@@ -103,17 +113,25 @@ public final class ZlibDecoder implements RectangleDecoder {
     }
 
     /** Reports an actually executed native kernel, not simply a loaded library. */
-    public String pixelBackend() { return damage.backend(); }
+    public String pixelBackend() {
+        String pixels = damage.backend();
+        return inflater instanceof NativeZlibInflater ? "NATIVE_ZLIB_" + pixels.replace("NATIVE_", "") : pixels;
+    }
 
-    public String takeBackendNotice() { return damage.takeBackendNotice(); }
+    public String takeBackendNotice() {
+        String actual = pixelBackend();
+        if (actual.equals(reportedBackend)) return null;
+        reportedBackend = actual;
+        return actual;
+    }
 
     @Override public void close() {
         if (closed) return;
         closed = true;
-        damage.release();
         if (inflater != null) {
-            inflater.end();
+            inflater.close();
             inflater = null;
         }
+        damage.release();
     }
 }

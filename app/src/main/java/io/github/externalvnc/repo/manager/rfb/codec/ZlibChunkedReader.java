@@ -12,7 +12,7 @@ import java.util.zip.Inflater;
  */
 public final class ZlibChunkedReader {
     private final DataInputStream in;
-    private final Inflater inflater;
+    private final ZlibInflateAccess inflater;
     private final DecodeContext context;
     private final int encodingId;
     private final byte[] compressedChunk;
@@ -32,6 +32,11 @@ public final class ZlibChunkedReader {
     public ZlibChunkedReader(DataInputStream in, Inflater inflater, DecodeContext context,
                              int encodingId, long compressedLength, int rectWidth, int rectHeight)
             throws DecodeException {
+        this(in, new ZlibInflateAccess.Java(inflater), context, encodingId, compressedLength, rectWidth, rectHeight);
+    }
+
+    ZlibChunkedReader(DataInputStream in, ZlibInflateAccess inflater, DecodeContext context,
+                      int encodingId, long compressedLength, int rectWidth, int rectHeight) throws DecodeException {
         if (!inflater.needsInput()) {
             throw new DecodeException(DecodeException.Reason.CORRUPT_STREAM, encodingId,
                     "Previous rectangle has trailing compressed input");

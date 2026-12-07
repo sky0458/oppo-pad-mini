@@ -23,8 +23,8 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     env "$linker=$clang" cargo build --locked --release --lib --target "$target" --manifest-path native/Cargo.toml
     mkdir -p "$output/$abi"
     "$clang" -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror \
-        native/jni/pixel_bridge.c "native/target/$target/release/libmvs_idct_prototype.a" \
+        native/jni/pixel_bridge.c native/jni/zlib_stream.c "native/target/$target/release/libmvs_idct_prototype.a" \
         -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 \
-        -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic \
+        -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -lz \
         -o "$output/$abi/libexternal_vnc_core.so"
 done

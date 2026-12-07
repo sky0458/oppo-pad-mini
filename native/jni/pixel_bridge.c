@@ -73,20 +73,22 @@ Java_io_github_externalvnc_repo_manager_rfb_codec_NativePixelBridge_nativeWrite(
         JNIEnv *env, jclass type, jbyteArray src, jintArray dst, jint offset, jint stride,
         jint width, jint rows, jint format, jboolean compare, jobject scratch) {
     (void)type;
-    if (!src || !dst || !scratch || offset < 0 || width <= 0 || width > MAX_ROW_PIXELS
+    if (!dst || !scratch || offset < 0 || width <= 0 || width > MAX_ROW_PIXELS
             || rows <= 0 || rows > 65535 || stride < width || (format != 2 && format != 4)) return -1;
     int64_t count = (int64_t)width * rows;
     int64_t bytes = count * format;
     int64_t end = (int64_t)offset + (int64_t)(rows - 1) * stride + width;
-    if (bytes > INPUT_BYTES || bytes > (*env)->GetArrayLength(env, src)
+    if (bytes > INPUT_BYTES || (src && bytes > (*env)->GetArrayLength(env, src))
             || end > (*env)->GetArrayLength(env, dst)) return -1;
     uint8_t *buffer = (*env)->GetDirectBufferAddress(env, scratch);
     if (!buffer || (uintptr_t)buffer % _Alignof(uint32_t)
             || (*env)->GetDirectBufferCapacity(env, scratch) < SCRATCH_BYTES) return -1;
     uint32_t *pixels = (uint32_t *)(buffer + INPUT_BYTES);
     uint32_t *previous = (uint32_t *)(buffer + 3 * INPUT_BYTES);
-    (*env)->GetByteArrayRegion(env, src, 0, (jsize)bytes, (jbyte *)buffer);
-    if ((*env)->ExceptionCheck(env)) return -1;
+    if (src) {
+        (*env)->GetByteArrayRegion(env, src, 0, (jsize)bytes, (jbyte *)buffer);
+        if ((*env)->ExceptionCheck(env)) return -1;
+    }
     if (!evnc_convert((uint32_t)format, buffer, pixels, (size_t)count)) return -1;
     return apply_rows(env, dst, offset, stride, width, rows, compare, pixels, previous);
 }

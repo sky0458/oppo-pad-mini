@@ -35,7 +35,7 @@ public final class NativePixelBridgeCheck {
             } catch (IllegalStateException expectedError) {
                 if (!Arrays.equals(expected, actual)) throw new AssertionError("invalid write changed pixels");
             }
-            if (!kernel.backend().startsWith("NATIVE_") || kernel.takeNotice() == null || kernel.takeNotice() != null)
+            if (!kernel.backend().startsWith("NATIVE_"))
                 throw new AssertionError("backend evidence missing");
             kernel.close();
             System.out.println("PASS JNI exact pixel/damage and bounds " + format.label());
