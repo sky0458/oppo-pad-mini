@@ -4,18 +4,17 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.LogLevel;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
@@ -30,7 +29,6 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,7 +39,8 @@ public final class AppLog {
 
     public record Selection(Scope scope, DiagnosticContext context) { }
 
-    private static final int MAX_FILE_BYTES = 512 * 1024;
+    private static final int PERFORMANCE_SEGMENT_BYTES = 512 * 1024;
+    private static final int SESSION_SEGMENT_BYTES = 256 * 1024;
     private static final int ORDINARY_TASK_LIMIT = 512;
     private static final int SESSION_TIMES_LIMIT = 16;
     private static final DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
@@ -60,16 +59,15 @@ public final class AppLog {
     private static final Pattern IPV4 = Pattern.compile(
             "(?<![\\d.])(?:\\d{1,3}\\.){3}\\d{1,3}(?![\\d.])");
 
-    private final File directory;
+    private final DiagnosticRetention performance, sessions;
     private final Consumer<IOException> writeFailure;
     private final AppBuildInfo build;
     private final Instant runStarted = Instant.now();
     private final String runId = UUID.randomUUID().toString();
     private final String buildFields;
     private final Map<Long, SessionTimes> sessionTimes = new LinkedHashMap<>();
-    private long latestSession, rotations, evictedSegments, clearCount;
+    private long latestSession, clearCount;
     private final Semaphore ordinarySlots = new Semaphore(ORDINARY_TASK_LIMIT);
-    private final AtomicInteger dropped = new AtomicInteger();
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(ORDINARY_TASK_LIMIT + 32), task -> {
                 Thread thread = new Thread(task, "app-diagnostics");
@@ -79,7 +77,8 @@ public final class AppLog {
     private volatile LogLevel level;
 
     AppLog(File directory, LogLevel level, AppBuildInfo build, Consumer<IOException> writeFailure) {
-        this.directory = directory;
+        performance = new DiagnosticRetention(directory, "external-vnc", PERFORMANCE_SEGMENT_BYTES);
+        sessions = new DiagnosticRetention(directory, "external-vnc-session", SESSION_SEGMENT_BYTES);
         this.level = level;
         this.build = build;
         this.writeFailure = writeFailure;
@@ -100,52 +99,61 @@ public final class AppLog {
 
     public void log(LogLevel eventLevel, String category, DiagnosticContext context,
                     boolean essential, String message) {
-        if (!essential && !level.includes(eventLevel)) return;
-        if (!essential && !ordinarySlots.tryAcquire()) {
-            dropped.incrementAndGet();
+        boolean lifecycle = essential || sessionEvent(eventLevel, category);
+        DiagnosticRetention channel = lifecycle ? sessions : performance;
+        if (!lifecycle && !level.includes(eventLevel)) return;
+        if (!lifecycle && !ordinarySlots.tryAcquire()) {
+            channel.drop();
             return;
         }
         Instant time = Instant.now();
         try {
             worker.execute(() -> {
                 try {
-                    write(time, eventLevel, category, context, message);
+                    write(channel, time, eventLevel, category, context, message);
                 } finally {
-                    if (!essential) ordinarySlots.release();
+                    if (!lifecycle) ordinarySlots.release();
                 }
             });
         } catch (RejectedExecutionException full) {
-            if (!essential) ordinarySlots.release();
-            dropped.incrementAndGet();
-            if (essential) writeFailure.accept(new IOException("Diagnostic queue is full", full));
+            if (!lifecycle) ordinarySlots.release();
+            channel.drop();
+            if (lifecycle) writeFailure.accept(new IOException("Diagnostic queue is full", full));
         }
     }
 
+    private static boolean sessionEvent(LogLevel level, String category) {
+        if (level == LogLevel.DEBUG) return false;
+        return switch (category) {
+            case "CONNECT", "DISPLAY", "DISPLAY_SCOPE", "FRAME_RECOVERY", "TRANSPORT_LIVENESS",
+                    "CRASH", "SESSION_VISIBILITY", "RESOLUTION" -> true;
+            case "RFB", "INPUT_QUEUE" -> LogLevel.WARN.includes(level);
+            default -> false;
+        };
+    }
+
     void crash(Throwable error) {
-        write(Instant.now(), LogLevel.ERROR, "CRASH", DiagnosticContext.APP,
+        write(sessions, Instant.now(), LogLevel.ERROR, "CRASH", DiagnosticContext.APP,
                 safeFailure(new BusinessException(BusinessException.Code.INTERNAL_ERROR, error)));
     }
 
-    private void write(Instant time, LogLevel level, String category, DiagnosticContext context, String message) {
+    private void write(DiagnosticRetention channel, Instant time, LogLevel level, String category,
+                       DiagnosticContext context, String message) {
         try {
-            append(time, level, category, context, message);
+            append(channel, time, level, category, context, message);
         } catch (IOException error) {
+            channel.drop();
             writeFailure.accept(error);
         }
     }
 
-    private synchronized void append(Instant time, LogLevel level, String category,
+    private synchronized void append(DiagnosticRetention channel, Instant time, LogLevel level, String category,
                                      DiagnosticContext context, String message) throws IOException {
         if ("CONNECT".equals(category)) recordSessionTimes(context, message, time);
         String line = TIME.format(time) + " [" + level + "] [" + category + "] @v1 " + buildFields
                 + " runId=" + runId + " session=" + context.sessionId() + " epoch=" + context.epoch()
                 + " generation=" + context.frameGeneration() + " | " + redact(message) + "\n";
-        byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX_FILE_BYTES) throw new IOException("Diagnostic entry exceeds file limit");
-        Files.createDirectories(directory.toPath());
-        File current = file(0);
-        if (current.length() + bytes.length > MAX_FILE_BYTES) rotate();
-        Files.write(current.toPath(), bytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        channel.append(line.getBytes(StandardCharsets.UTF_8));
     }
 
     private record SessionTimes(Instant started, Instant connected, long epoch) { }
@@ -185,7 +193,7 @@ public final class AppLog {
         return awaitOrdered(() -> {
             Instant time = Instant.now();
             if (exporting) {
-                append(time, LogLevel.INFO, "LOG", selection.context(),
+                append(sessions, time, LogLevel.INFO, "LOG", selection.context(),
                         "event=EXPORT scope=" + selection.scope());
             }
             return readRetained(selection, exporting ? time : null);
@@ -200,10 +208,10 @@ public final class AppLog {
     }
 
     private synchronized void clearRetained() throws IOException {
-        for (int generation = 2; generation >= 0; generation--) Files.deleteIfExists(file(generation).toPath());
-        dropped.set(0);
+        performance.clear();
+        sessions.clear();
         clearCount++;
-        append(Instant.now(), LogLevel.INFO, "LOG", DiagnosticContext.APP, "event=LOGS_CLEARED");
+        append(sessions, Instant.now(), LogLevel.INFO, "LOG", DiagnosticContext.APP, "event=LOGS_CLEARED");
     }
 
     private <T> T awaitOrdered(Callable<T> task) throws IOException {
@@ -230,32 +238,52 @@ public final class AppLog {
 
     private synchronized String readRetained(Selection selection, Instant exportedAt) throws IOException {
         Snapshot snapshot = new Snapshot(selection);
-        for (int generation = 2; generation >= 0; generation--) {
-            File source = file(generation);
-            if (!source.isFile()) continue;
-            try (BufferedReader reader = Files.newBufferedReader(source.toPath(), StandardCharsets.UTF_8)) {
-                String line;
-                while ((line = reader.readLine()) != null) snapshot.add(line);
-            }
-        }
-        if (exportedAt == null) return snapshot.contents.toString();
+        performance.read(line -> snapshot.add(line, snapshot.performanceRange));
+        sessions.read(line -> snapshot.add(line, snapshot.sessionRange));
+        String contents = snapshot.contents();
+        if (exportedAt == null) return contents;
         return build.diagnosticSummary()
                 + "\nExport Scope: " + selection.scope() + "\nExport Time: " + TIME.format(exportedAt)
                 + "\nRun ID: " + runId + "\nApp Run Start: " + TIME.format(runStarted)
-                + "\nLog Time Range: " + snapshot.timeRange() + sessionSummary(selection)
+                + "\nLog Time Range: " + snapshot.range + sessionSummary(selection)
+                + channelSummary("Performance", snapshot.performanceRange, performance)
+                + channelSummary("Session Events", snapshot.sessionRange, sessions)
                 + "\nRun Start Record Retained In Export: " + snapshot.runStartRetained
-                + "\nRotations This Run: " + rotations + "\nEvicted Segments This Run: " + evictedSegments
+                + "\nRotations This Run: " + (performance.rotations() + sessions.rotations())
+                + "\nEvicted Segments This Run: " + (performance.evicted() + sessions.evicted())
                 + "\nClears This Run: " + clearCount
                 + "\nMixed Builds: " + (snapshot.builds.size() > 1)
-                + "\nLegacy Records: " + snapshot.legacy + "\nDropped This Run: " + dropped.get()
-                + "\n\n" + snapshot.contents;
+                + "\nLegacy Records: " + snapshot.legacy
+                + "\nDropped This Run: " + (performance.dropped() + sessions.dropped())
+                + "\n\n" + contents;
+    }
+
+    private static String channelSummary(String name, TimeRange range, DiagnosticRetention retention) {
+        return "\n" + name + " Time Range: " + range
+                + "\n" + name + " Rotations This Run: " + retention.rotations()
+                + "\n" + name + " Evicted Segments This Run: " + retention.evicted()
+                + "\n" + name + " Dropped This Run: " + retention.dropped();
+    }
+
+    private record Entry(String time, String line) { }
+
+    private static final class TimeRange {
+        private String first, last;
+
+        void include(String timestamp) {
+            if (first == null || timestamp.compareTo(first) < 0) first = timestamp;
+            if (last == null || timestamp.compareTo(last) > 0) last = timestamp;
+        }
+
+        @Override public String toString() { return first == null ? AppBuildInfo.UNKNOWN : first + " — " + last; }
     }
 
     private final class Snapshot {
         private final Selection selection;
-        private final StringBuilder contents = new StringBuilder();
+        private final List<Entry> entries = new ArrayList<>();
         private final Set<String> builds = new HashSet<>();
-        private String first, last;
+        private final TimeRange range = new TimeRange();
+        private final TimeRange performanceRange = new TimeRange(), sessionRange = new TimeRange();
         private boolean legacy, runStartRetained;
 
         Snapshot(Selection selection) { this.selection = selection; }
@@ -269,57 +297,46 @@ public final class AppLog {
             };
         }
 
-        void add(String line) {
+        void add(String line, TimeRange channel) {
             Matcher identified = IDENTIFIED_LINE.matcher(line);
             if (identified.matches()) {
                 if (includes(identified)) {
                     builds.add(identified.group(3));
                     if (runId.equals(identified.group(4)) && line.contains(" | event=APP_START"))
                         runStartRetained = true;
-                    appendLine(identified.group(1), line);
+                    appendLine(identified.group(1), line, channel);
                 }
             } else if (selection.scope() == Scope.ALL_HISTORY) {
-                addLegacy(line);
+                addLegacy(line, channel);
             }
         }
 
-        private void addLegacy(String line) {
+        private void addLegacy(String line, TimeRange channel) {
             if (CURRENT_LINE.matcher(line).matches()) {
                 legacy = true;
-                appendLine(line.substring(0, 24), "[LEGACY] " + redact(line));
+                appendLine(line.substring(0, 24), "[LEGACY] " + redact(line), channel);
                 return;
             }
             Matcher old = LEGACY_LINE.matcher(line);
             if (old.matches()) {
                 legacy = true;
                 appendLine(old.group(1), "[LEGACY] " + old.group(1) + " [" + old.group(2)
-                        + "] （旧版日志详情已隐藏）");
+                        + "] （旧版日志详情已隐藏）", channel);
             }
         }
 
-        private void appendLine(String time, String line) {
-            if (first == null || time.compareTo(first) < 0) first = time;
-            if (last == null || time.compareTo(last) > 0) last = time;
-            contents.append(line).append('\n');
+        private void appendLine(String time, String line, TimeRange channel) {
+            range.include(time);
+            channel.include(time);
+            entries.add(new Entry(time, line));
         }
 
-        String timeRange() { return first == null ? AppBuildInfo.UNKNOWN : first + " — " + last; }
-    }
-
-    private File file(int generation) {
-        return new File(directory, generation == 0 ? "external-vnc.log" : "external-vnc." + generation + ".log");
-    }
-
-    private void rotate() throws IOException {
-        boolean evicting = file(1).isFile() && file(2).isFile();
-        for (int generation = 1; generation >= 0; generation--) {
-            File source = file(generation);
-            if (source.exists()) {
-                Files.move(source.toPath(), file(generation + 1).toPath(), StandardCopyOption.REPLACE_EXISTING);
-            }
+        String contents() {
+            entries.sort(Comparator.comparing(Entry::time));
+            var contents = new StringBuilder();
+            for (Entry entry : entries) contents.append(entry.line()).append('\n');
+            return contents.toString();
         }
-        rotations++;
-        if (evicting) evictedSegments++;
     }
 
     public static String safeFailure(BusinessException failure) {

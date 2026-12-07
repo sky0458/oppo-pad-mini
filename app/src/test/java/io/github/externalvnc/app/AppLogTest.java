@@ -232,7 +232,7 @@ public class AppLogTest {
         assertFalse(cleared.contains("after-reconnect"));
     }
 
-    @Test public void rotationKeepsRunAndLatestConnectionTimesInTheExportHeader() throws Exception {
+    @Test public void performanceRotationPreservesSessionEventsAndExportRanges() throws Exception {
         var log = newLog(files.newFolder(), LogLevel.WARN);
         var session = new DiagnosticContext(12, 0, 0);
         var transport = new DiagnosticContext(12, 4, 1);
@@ -243,14 +243,17 @@ public class AppLogTest {
         for (int segment = 0; segment < 5; segment++) log.log(LogLevel.WARN, "FRAME", transport, false, payload);
 
         var current = log.snapshot(new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP), true);
-        assertFalse(current.contains("event=APP_START"));
-        assertFalse(current.contains("event=TRANSPORT_CONNECTED"));
+        assertTrue(current.contains("event=APP_START"));
+        assertTrue(current.contains("event=TRANSPORT_CONNECTED"));
         assertTrue(current.contains("App Run Start: "));
         assertTrue(current.contains("Session Timing ID: 12"));
         assertTrue(current.contains("Latest Connection Epoch: 4"));
-        assertTrue(current.contains("Run Start Record Retained In Export: false"));
-        assertTrue(current.contains("Rotations This Run: 4"));
-        assertTrue(current.contains("Evicted Segments This Run: 2"));
+        assertTrue(current.contains("Run Start Record Retained In Export: true"));
+        assertTrue(current.contains("Performance Rotations This Run: 4"));
+        assertTrue(current.contains("Session Events Rotations This Run: 0"));
+        assertTrue(current.contains("Performance Time Range: 20"));
+        assertTrue(current.contains("Session Events Time Range: 20"));
+        assertTrue(current.contains("Performance Evicted Segments This Run: 2"));
     }
 
     @Test public void concurrentExportsUseSeparateOrderedSnapshotsAroundRotation() throws Exception {
