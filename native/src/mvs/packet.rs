@@ -1,0 +1,338 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ * Adapted from MvsFullUpdateDecoder, MvsPartialUpdateDecoder, MvsTileBaseline
+ * and MvsTileCache in this repository, based on noVNC-ARD
+ * commit d699293635083c9e0c30c8f9480993865653772a.
+ * Original Copyright (c) 2026 Peet, Inc.
+ * Modifications Copyright (c) 2026 Contributors to oppo-pad-mini.
+ */
+//! Stateful MVS packet decoder. A packet writes only to an open caller-owned
+//! transaction. Any failure permanently retires the decoder for this transport.
+use super::{bits::{Bits,Error as BitError},entropy::{self,Ac},render::{self,Quant},
+    state::{Cache,Descriptor,Slab,ENTRY,FIXED_BYTES}};
+use crate::pixel_store::{Rect,Store,flat::FlatStore};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Error{Bits(BitError),Invalid,Bounds,Budget,Retired,Pixels(crate::pixel_store::Error)}
+impl From<BitError> for Error{fn from(e:BitError)->Self{Self::Bits(e)}}
+impl From<crate::pixel_store::Error> for Error{fn from(e:crate::pixel_store::Error)->Self{Self::Pixels(e)}}
+
+pub trait Surface{
+    fn write(&mut self,r:Rect,pixels:&[u32],stride:usize)->Result<(),Error>;
+    fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>;
+}
+impl Surface for Store{
+    fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_rect(r,p,stride)?)}
+    fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_rect(x,y,dst)?)}
+}
+impl Surface for FlatStore{
+    fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_rect(r,p,stride)?)}
+    fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_rect(x,y,dst)?)}
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Outcome{
+    pub decoded:usize,pub changed:usize,pub dct:usize,pub changed_pixels:u64,pub quant:bool,
+    pub full_types:[u64;8],pub partial_types:[u64;4],
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Stats{
+    pub full:u64,pub partial:u64,pub quant:u64,pub decoded:u64,pub changed:u64,pub dct:u64,
+    pub full_types:[u64;8],pub partial_types:[u64;4],
+    pub cache_slots:usize,pub cache_refs:u64,pub cache_hits:u64,pub cache_misses:u64,pub state_bytes:usize,
+}
+pub struct Decoder{
+    width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
+    slab_bytes:usize,cache:Cache,quant:Quant,optimized:bool,budget:usize,retired:bool,
+    stats:Stats,
+}
+impl Decoder{
+    pub fn new(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
+        Self::geometry(width,height)?;
+        if budget<FIXED_BYTES{return Err(Error::Budget);}
+        Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
+            slab_bytes:0,cache:Cache::default(),quant:Quant::default(),optimized,budget,retired:false,
+            stats:Stats::default()})
+    }
+    fn geometry(w:usize,h:usize)->Result<(),Error>{
+        if w==0||h==0||w>16_384||h>16_384||w.checked_mul(h).is_none_or(|n|n>16_777_216){
+            return Err(Error::Bounds);
+        }
+        Ok(())
+    }
+    pub fn retired(&self)->bool{self.retired}
+    pub fn retire(&mut self){self.retired=true;}
+    pub fn generation(&self)->u32{self.quant.generation()}
+    pub fn stats(&self)->Stats{
+        Stats{cache_slots:self.cache.populated(),cache_refs:self.cache.refs,cache_hits:self.cache.hits,
+            cache_misses:self.cache.misses,state_bytes:FIXED_BYTES+self.slab_bytes+self.cache.bytes(),..self.stats}
+    }
+    pub fn layout_changed(&mut self)->Result<(),Error>{
+        if self.retired{return Err(Error::Retired);}
+        self.layout=self.layout.wrapping_add(1);
+        if self.layout==0{self.clear_slabs();self.layout=1;}
+        Ok(())
+    }
+    pub fn resize(&mut self,w:usize,h:usize)->Result<(),Error>{
+        if self.retired{return Err(Error::Retired);}
+        Self::geometry(w,h)?;
+        self.width=w;self.height=h;self.clear_slabs();self.layout_changed()
+    }
+    fn clear_slabs(&mut self){self.slabs=std::array::from_fn(|_|None);self.slab_bytes=0;}
+    fn slab_key(r:Rect)->usize{(r.y&7)*8+(r.x&7)}
+    fn ensure_slab(&mut self,r:Rect)->Result<usize,Error>{
+        let key=Self::slab_key(r);
+        if self.slabs[key].is_none(){
+            if self.slabs.iter().filter(|s|s.is_some()).count()>=16{return Err(Error::Invalid);}
+            let required=Slab::required(r.x&7,r.y&7,self.width,self.height);
+            if required>self.budget.saturating_sub(self.stats().state_bytes){return Err(Error::Budget);}
+            let slab=Slab::new(r.x&7,r.y&7,self.width,self.height)?;
+            if slab.bytes()>self.budget.saturating_sub(self.stats().state_bytes){return Err(Error::Budget);}
+            self.slab_bytes+=slab.bytes();self.slabs[key]=Some(slab);
+        }
+        Ok(key)
+    }
+    fn check_rect(&self,r:Rect)->Result<(),Error>{
+        if r.w==0||r.h==0||r.x>=self.width||r.y>=self.height||r.w>self.width-r.x||r.h>self.height-r.y{
+            return Err(Error::Bounds);
+        }
+        Ok(())
+    }
+    pub fn decode(&mut self,data:&[u8],rect:Rect,target:&mut impl Surface)->Result<Outcome,Error>{
+        if self.retired{return Err(Error::Retired);}
+        let result=self.decode_inner(data,rect,target);
+        match result{
+            Ok(o)=>{
+                self.stats.decoded+=o.decoded as u64;self.stats.changed+=o.changed as u64;self.stats.dct+=o.dct as u64;
+                if o.quant{self.stats.quant+=1;}else if data[0]==0{self.stats.full+=1;}else{self.stats.partial+=1;}
+                for (d,s) in self.stats.full_types.iter_mut().zip(o.full_types){*d+=s;}
+                for (d,s) in self.stats.partial_types.iter_mut().zip(o.partial_types){*d+=s;}
+                Ok(o)
+            }
+            Err(e)=>{self.retired=true;Err(e)}
+        }
+    }
+    fn decode_inner(&mut self,data:&[u8],r:Rect,target:&mut impl Surface)->Result<Outcome,Error>{
+        let kind=*data.first().ok_or(Error::Invalid)?;
+        if kind==2{
+            let previous=self.quant.generation();
+            if !self.quant.update(data){return Err(Error::Invalid);}
+            if self.quant.generation()<=previous{self.cache.invalidate_render();}
+            return Ok(Outcome{quant:true,..Outcome::default()});
+        }
+        self.check_rect(r)?;
+        let cap=(r.w*r.h*4+65536).clamp(256*1024,16*1024*1024);
+        if data.len()>cap{return Err(Error::Invalid);}
+        if kind==0{
+            if data.len()<8{return Err(Error::Invalid);}
+            self.frame=self.frame.wrapping_add(1);
+            if self.frame==0{self.clear_slabs();self.frame=1;}
+            let key=self.ensure_slab(r)?;
+            let budget=self.budget-FIXED_BYTES-self.slab_bytes;
+            full(data,r,self.width,self.height,self.layout,self.frame,
+                self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target)
+        }else if kind==1{
+            if data.len()<6{return Err(Error::Invalid);}
+            let budget=self.budget-FIXED_BYTES-self.slab_bytes;
+            partial(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
+                &self.quant,&mut self.cache,budget,self.optimized,target)
+        }else{Err(Error::Invalid)}
+    }
+}
+#[inline]
+fn tile(r:Rect,cols:usize,index:usize)->Rect{
+    let x=r.x+(index%cols)*8;let y=r.y+(index/cols)*8;
+    Rect{x,y,w:8.min(r.x+r.w-x),h:8.min(r.y+r.h-y)}
+}
+fn clipped_copy(target:&mut impl Surface,x:usize,y:usize,dst:Rect,w:usize,h:usize)->Result<(),Error>{
+    if x>=w||y>=h{return Err(Error::Invalid);}
+    let clipped=Rect{w:dst.w.min(w-x),h:dst.h.min(h-y),..dst};
+    target.copy(x,y,clipped)
+}
+fn run_length(bs:&mut Bits<'_>)->Result<usize,Error>{
+    if bs.bit()?==0{return Ok(1);}
+    let v=bs.read(4)? as usize;
+    if v<15{return Ok(v+2);}
+    let a=bs.read(8)? as usize;
+    if a&128==0{return Ok(a+17);}
+    let b=bs.read(8)? as usize;
+    if b&128==0{return Ok(((b<<7)|(a&127))+17);}
+    let c=bs.read(8)? as usize;
+    Ok(((c<<14)|((b&127)<<7)|(a&127))+17)
+}
+fn color20(bs:&mut Bits<'_>)->Result<u32,Error>{
+    let y=bs.read(8)? as i32;let cb=(bs.read(6)?<<2) as i32;let cr=(bs.read(6)?<<2) as i32;
+    Ok(render::argb(y,cb,cr))
+}
+fn bitmap(bs:&mut Bits<'_>,a:u32,b:u32)->Result<[u32;64],Error>{
+    let mut pixels=[a;64];let selector=bs.read(8)?;
+    for row in 0..8{
+        if selector>>(7-row)&1!=0{continue;}
+        let bits=bs.read(8)?;
+        for col in 0..8{if bits>>(7-col)&1==0{pixels[row*8+col]=b;}}
+    }
+    Ok(pixels)
+}
+fn full_coeff(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;192])->Result<(u8,[i16;192]),Error>{
+    let dc_mode=bs.bit()?;
+    let threshold=if bs.bit()?!=0{t2}else{t1};
+    let mut coeff=[0i16;192];
+    for offset in [64,128]{
+        let old=i32::from(previous[offset]);
+        coeff[offset]=if dc_mode==0{((old/2-entropy::dc(bs)?)*2) as i16}else{previous[offset]};
+    }
+    coeff[0]=(i32::from(previous[0])-entropy::dc(bs)?) as i16;
+    let mut pos=1;
+    while pos<64{
+        match entropy::ac(bs,pos,threshold as usize)?{
+            Ac::End=>break,Ac::Skip(n)=>pos+=n,Ac::Value(v)=>{coeff[pos]=v as i16;pos+=1;}
+        }
+    }
+    Ok((threshold,coeff))
+}
+#[allow(clippy::too_many_arguments)]
+fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface)->Result<Outcome,Error>{
+    let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
+    if offset<6||offset>data.len(){return Err(Error::Invalid);}
+    let mut head=Bits::new(&data[6..offset]);let mut body=Bits::new(&data[offset..]);
+    head.bit()?;
+    let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
+    let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
+    let mut at=0;let mut previous:Option<(Rect,usize)>=None;
+    let mut prev_dct:Option<usize>=None;let mut dpcm=[0i16;192];
+    let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
+    while at<total{
+        let kind=head.read(3)? as usize;
+        let count=run_length(&mut head)?;
+        if count>total-at{return Err(Error::Invalid);}
+        o.full_types[kind]+=count as u64;
+        for _ in 0..count{
+            let d=tile(r,cols,at);let slot=slab.slot(d.x,d.y).ok_or(Error::Bounds)?;
+            slab.descriptors[slot].begin_full(frame,layout);
+            let pixels=match kind{
+                0=>Some([0xffffffff;64]),
+                1=>{
+                    let (src,ref_slot)=previous.ok_or(Error::Invalid)?;
+                    slab.descriptors[slot].record_match(Some(ref_slot),src.x,src.y);
+                    clipped_copy(target,src.x,src.y,d,w,h)?;None
+                }
+                2=>{
+                    let sy=d.y.checked_sub(8).ok_or(Error::Invalid)?;
+                    let ref_slot=slab.slot(d.x,sy);
+                    slab.descriptors[slot].record_match(ref_slot,d.x,sy);
+                    clipped_copy(target,d.x,sy,d,w,h)?;None
+                }
+                3=>Some(bitmap(&mut body,0xffffffff,0xff000000)?),
+                4=>{
+                    let two=body.bit()?!=0;let reuse=body.bit()?!=0;
+                    if !two{if !reuse{solid=color20(&mut body)?;}Some([solid;64])}
+                    else{if !reuse{a=color20(&mut body)?;b=color20(&mut body)?;}Some(bitmap(&mut body,a,b)?)}
+                }
+                5=>{
+                    if body.bit()?!=0{
+                        let prev=prev_dct.ok_or(Error::Invalid)?;
+                        let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
+                        // The previous Full DCT has only luma AC and two chroma DCs.
+                    }else{
+                        let (threshold,coeff)=full_coeff(&mut body,data[1],data[2],&dpcm)?;
+                        dpcm=coeff;slab.descriptors[slot].record_dct(threshold,&dpcm);
+                    }
+                    prev_dct=Some(slot);o.dct+=1;Some(quant.render(&dpcm,optimized))
+                }
+                6|7=>{
+                    let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
+                    Some(cache.load(idx,quant,optimized,budget)?)
+                }
+                _=>return Err(Error::Invalid),
+            };
+            if let Some(pixels)=pixels{target.write(d,&pixels,8)?;}
+            previous=Some((d,slot));at+=1;
+        }
+    }
+    head.marker(b"m")?;body.marker(b"m")?;
+    Ok(o)
+}
+fn delta(bs:&mut Bits<'_>,prev:i8,width:u32,near_high:bool)->Result<i8,Error>{
+    if prev==0{
+        if near_high{return Ok(if bs.bit()?==0{0}else if bs.bit()?!=0{-1}else{1});}
+        return Ok(entropy::dc(bs)? as i8);
+    }
+    let delta=bs.read(width)? as i32;
+    Ok((i32::from(prev)+if prev>=0{delta}else{-delta}) as i8)
+}
+fn chroma_dc(bs:&mut Bits<'_>,base:i8)->Result<i16,Error>{
+    let bit=bs.bit()? as i32;
+    if base!=0{return Ok(((i32::from(base)+if base>=0{bit}else{-bit}) as i8) as i16);}
+    Ok(if bit==0{0}else if bs.bit()?!=0{-1}else{1})
+}
+fn partial_coeff(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
+    ->Result<([i16;192],[i8;ENTRY]),Error>{
+    let mut c=[0i16;192];let mut entry=[0i8;ENTRY];
+    c[0]=i16::from(d.y[0]);entry[0]=d.y[0];
+    let count=bs.read(6)? as usize;let end=count+1;let threshold=usize::from(d.threshold);
+    let mut desc_pos=1;let mut entry_pos=1;
+    for pos in 1..end.min(threshold){
+        let prev=d.y.get(desc_pos).copied().unwrap_or(0);desc_pos+=1;
+        let v=delta(bs,prev,if threshold<15{3}else{1},threshold>=15)?;
+        c[pos]=i16::from(v);if entry_pos<64{entry[entry_pos]=v;entry_pos+=1;}
+    }
+    if count>=threshold{
+        for pos in threshold..end{
+            let prev=d.y.get(desc_pos).copied().unwrap_or(0);desc_pos+=1;
+            let v=delta(bs,prev,if threshold<15{4}else{3},false)?;
+            c[pos]=i16::from(v);if entry_pos<64{entry[entry_pos]=v;entry_pos+=1;}
+        }
+    }
+    c[128]=chroma_dc(bs,d.cr)?;
+    entropy::huffman_ac(bs,(&mut c[128..192]).try_into().unwrap(),cr_limit)?;
+    for i in 0..15{entry[64+i]=c[128+i] as i8;}
+    c[64]=chroma_dc(bs,d.cb)?;
+    entropy::huffman_ac(bs,(&mut c[64..128]).try_into().unwrap(),cb_limit)?;
+    for i in 0..20{entry[79+i]=c[64+i] as i8;}
+    Ok((c,entry))
+}
+#[allow(clippy::too_many_arguments)]
+fn partial(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
+        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface)->Result<Outcome,Error>{
+    let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
+    let mut o=Outcome{decoded:total,..Outcome::default()};
+    let mut at=0;
+    while at<total{
+        let skipped=bs.zero_tiles(total-at);
+        at+=skipped;o.partial_types[0]+=skipped as u64;
+        if at==total{break;}
+        let kind=bs.read(2)? as usize;o.partial_types[kind]+=1;
+        let d=tile(r,cols,at);at+=1;
+        let changed=match kind{
+            0=>false,
+            1=>{
+                let s=slab.ok_or(Error::Invalid)?;
+                let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
+                let desc=&s.descriptors[slot];if !desc.dct(layout){return Err(Error::Invalid);}
+                let (coeff,entry)=partial_coeff(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64))?;
+                let pixels=quant.render(&coeff,optimized);
+                cache.insert(entry,budget)?;
+                target.write(d,&pixels,8)?;o.dct+=1;true
+            }
+            2=>{
+                let s=slab.ok_or(Error::Invalid)?;
+                let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
+                let desc=&s.descriptors[slot];if !desc.matched(layout){return Err(Error::Invalid);}
+                if s.descriptors.get(desc.reference as usize).is_some_and(|other|other.frame==desc.frame){
+                    clipped_copy(target,usize::from(desc.match_x),usize::from(desc.match_y),d,w,h)?;true
+                }else{false}
+            }
+            3=>{
+                let idx=if bs.bit()?!=0{cache.next()}else{bs.read(16)? as usize};
+                let pixels=cache.load(idx,quant,optimized,budget)?;
+                target.write(d,&pixels,8)?;true
+            }
+            _=>return Err(Error::Invalid),
+        };
+        if changed{o.changed+=1;o.changed_pixels+=(d.w*d.h) as u64;}
+    }
+    bs.marker(b"mvs")?;
+    Ok(o)
+}

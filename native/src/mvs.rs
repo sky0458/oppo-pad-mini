@@ -9,7 +9,10 @@
  * Original Copyright (c) 2026 Peet, Inc.
  * Modifications Copyright (c) 2026 Contributors to oppo-pad-mini
  */
-//! MVS packet-core primitives. Full stateful packet decoder is deliberately not advertised yet.
+//! Native MVS codec and transactional session candidate; Android integration remains gated.
 pub mod bits;
 pub mod entropy;
 pub mod render;
+pub mod packet;
+pub mod session;
+mod state;
