@@ -91,6 +91,20 @@ final class NativeLosslessReader implements AutoCloseable {
         }
     }
 
+    /** Framed MVS payload progress, reported once per bounded socket chunk. */
+    static void readDirect(DataInputStream in, ByteBuffer target, int bytes, DecodeContext context) throws IOException {
+        target.clear();
+        byte[] chunk = context.compressedChunk();
+        int consumed = 0;
+        while (consumed < bytes) {
+            int n = Math.min(bytes - consumed, chunk.length);
+            in.readFully(chunk, 0, n);
+            target.put(chunk, 0, n);
+            consumed += n;
+            context.progress().onPayloadConsumed(consumed, context.nowNanos());
+        }
+    }
+
     @Override public void close() {
         try {
             if (zlib != null) zlib.close();

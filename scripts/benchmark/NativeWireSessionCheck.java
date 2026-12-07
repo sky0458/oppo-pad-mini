@@ -162,8 +162,54 @@ public final class NativeWireSessionCheck {
             try(var lease=s.acquire(1)){require(lease.sequence()==2,"metadata failure published");}
         }
     }
+    private static void publication() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(100);
+        var events = new java.util.ArrayList<String>();
+        var observer = new DecodeProgressObserver() {
+            @Override public void onRectangleStart(int id,int w,int h,long total,long now){events.add("start:"+total);}
+            @Override public void onPayloadConsumed(long n,long now){events.add("read:"+n);}
+            @Override public void onPayloadCompleted(long now){events.add("complete");}
+            @Override public void onDecodeProgress(long bytes,long units,long now){events.add("decode:"+units);}
+            @Override public void onRectangleEnd(){events.add("end");}
+        };
+        try(var s=NativeWireSession.open(1,3,3,32,16,16,16,128,PIXEL,CODEC,PixelFormat.RGB888_LE,true,
+                clock::incrementAndGet,observer)){
+            require(s!=null,"publication session");
+            require(s.acquirePublished(1)==null,"unseeded publication");
+            s.beginUpdate();
+            s.readRectangle(input(bytes(32*16*4,44)),new RectangleHeader(0,0,32,16,EncodingId.RAW),id->true);
+            require(s.acquirePublished(1)==null,"uncommitted pixels published");
+            var first=s.finishUpdate();
+            try(var held=s.acquirePublished(1)){
+                require(held!=null && held.lease().sequence()==first.sequence(),"publication identity");
+                require(held.publication().decodedAtNs()>100 &&
+                        held.publication().committedAtNs()>held.publication().decodedAtNs(),"reader timestamp evidence");
+                events.clear();
+                s.beginUpdate();
+                byte[] quant=new byte[129];Arrays.fill(quant,(byte)1);quant[0]=2;
+                s.readRectangle(input(frame(quant)),new RectangleHeader(0,0,0,0,EncodingId.ARD_MVS),id->true);
+                var second=s.finishUpdate();
+                require(second.sequence()>first.sequence()&&!second.publishable(),"state-only commit");
+                require(held.publication().outcome().equals(first),"held publication changed");
+                require(events.equals(java.util.List.of("start:129","read:129","complete","decode:0","end")),
+                        "MVS progress sequence: "+events);
+            }
+            try(var latest=s.acquirePublished(1)){
+                require(latest!=null&&latest.lease().sequence()==2&&latest.publication().decodedAtNs()==0,
+                        "state-only metadata not bound to latest lease");
+            }
+            s.beginUpdate();
+            try{
+                s.readRectangle(input(frame(new byte[]{2})),new RectangleHeader(0,0,0,0,EncodingId.ARD_MVS),id->true);
+                throw new AssertionError("invalid MVS packet accepted");
+            }catch(DecodeException expected){require(expected.encodingId()==EncodingId.ARD_MVS,"structured failure");}
+            try(var latest=s.acquirePublished(1)){
+                require(latest!=null&&latest.lease().sequence()==2,"failed commit replaced publication");
+            }
+        }
+    }
     public static void main(String[] args)throws Exception{
-        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);evidence();
+        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);evidence();publication();
         System.out.println("PASS mixed RFB wire JNI: six encodings, separate streams, >1024 ZRLE band, private baseline, held lease, failed transaction");
     }
 }

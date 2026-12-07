@@ -6,6 +6,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.function.IntPredicate;
+import java.util.function.LongSupplier;
 
 /**
  * Alpha.3 wire-to-native candidate. Owns all currently advertised pixel encodings
@@ -20,13 +21,26 @@ public final class NativeWireSession implements AutoCloseable {
     private final DecodeContext context;
     private final int width, height;
     private final boolean apple;
+    // The reader monitor may be held during socket reads. Never use it for capture.
+    private final Object publicationLock = new Object();
+    private Publication latestPublication;
+    private boolean publicationClosed;
     private boolean closed;
     private boolean updating;
     private long affectedPixels;
+    private long lastPixelDecodedAtNs;
 
     public record RectangleOutcome(DecodeEffect effect, long affectedPixels) { }
     public record UpdateOutcome(long sequence, long affectedPixels) {
         public boolean publishable() { return sequence > 0 && affectedPixels > 0; }
+    }
+
+    /** Exact native version and its reader-side timing evidence, published together. */
+    public record Publication(UpdateOutcome outcome, long decodedAtNs, long committedAtNs) { }
+
+    /** A lease and its matching immutable publication; no pixels or mutable reader state escape. */
+    public record PublishedLease(Publication publication, NativeFrameSession.Lease lease) implements AutoCloseable {
+        @Override public void close() { lease.close(); }
     }
 
     private NativeWireSession(NativeFrameSession session, NativeWireMemory memory, NativeLosslessReader lossless,
@@ -56,6 +70,15 @@ public final class NativeWireSession implements AutoCloseable {
     public static NativeWireSession open(long logical, long transport, long geometry, int width, int height,
                                          int tileWidth, int tileHeight, int outputStride,
                                          long pixelBudget, long codecBudget, PixelFormat format, boolean apple) {
+        return open(logical, transport, geometry, width, height, tileWidth, tileHeight, outputStride,
+                pixelBudget, codecBudget, format, apple, System::nanoTime, DecodeProgressObserver.NONE);
+    }
+
+    /** Production control-plane clock and progress are injected; no Java pixel surface is allocated. */
+    public static NativeWireSession open(long logical, long transport, long geometry, int width, int height,
+                                         int tileWidth, int tileHeight, int outputStride,
+                                         long pixelBudget, long codecBudget, PixelFormat format, boolean apple,
+                                         LongSupplier clock, DecodeProgressObserver progress) {
         if (!supported(format) || !Boolean.parseBoolean(System.getProperty("externalvnc.nativeZlib", "true"))) return null;
         long required = requiredBytes(width, height, tileWidth, tileHeight, outputStride);
         long budget = Math.min(pixelBudget, LIMIT);
@@ -65,17 +88,18 @@ public final class NativeWireSession implements AutoCloseable {
         var session = NativeFrameSession.open(logical, transport, geometry, width, height,
                 tileWidth, tileHeight, outputStride, remaining, codecBudget);
         if (session == null) return null;
-        return allocate(session, width, height, wire, format, apple);
+        return allocate(session, width, height, wire, format, apple, clock, progress);
     }
 
     private static NativeWireSession allocate(NativeFrameSession session, int width, int height, int wire,
-                                              PixelFormat format, boolean apple) {
+                                              PixelFormat format, boolean apple, LongSupplier clock,
+                                              DecodeProgressObserver progress) {
         NativeWireMemory memory = null;
         NativeLosslessReader lossless = null;
         try {
             memory = new NativeWireMemory(wire);
             // Metadata-only context: no resize or Java pixel allocation.
-            var context = new DecodeContext(format, new FramebufferState(), System::nanoTime, apple);
+            var context = new DecodeContext(format, new FramebufferState(), clock, apple, progress);
             lossless = new NativeLosslessReader(session, context);
             return new NativeWireSession(session, memory, lossless, context, width, height, apple);
         } catch (RuntimeException | LinkageError | OutOfMemoryError failure) {
@@ -113,6 +137,7 @@ public final class NativeWireSession implements AutoCloseable {
         if (closed || updating) throw new IOException("Invalid native transaction start");
         session.begin();
         affectedPixels = 0;
+        lastPixelDecodedAtNs = 0;
         updating = true;
     }
 
@@ -125,17 +150,30 @@ public final class NativeWireSession implements AutoCloseable {
                 throw new DecodeException(DecodeException.Reason.UNADVERTISED_ENCODING, h.encodingId(), "Unadvertised encoding");
             RectangleOutcome result = rectangle(in, h);
             affectedPixels += result.affectedPixels();
+            if (result.affectedPixels() > 0) lastPixelDecodedAtNs = context.nowNanos();
             success = true;
             return result;
+        } catch (IllegalStateException failure) {
+            throw new DecodeException(DecodeException.Reason.INVALID_DATA, h.encodingId(),
+                    "Native rectangle transaction failed", failure);
         } finally {
-            if (!success) abortUpdate();
+            try { if (!success) abortUpdate(); }
+            finally { context.progress().onRectangleEnd(); }
         }
     }
 
     public synchronized UpdateOutcome finishUpdate() throws IOException {
         if (!updating) throw new IOException("No native transaction");
         try {
-            return new UpdateOutcome(session.commitAuto(), affectedPixels);
+            // Only the commit and metadata publication are fenced against acquisition.
+            // The potentially long socket read and decoder calls never hold this lock.
+            synchronized (publicationLock) {
+                var outcome = new UpdateOutcome(session.commitAuto(), affectedPixels);
+                if (outcome.sequence() > 0) {
+                    latestPublication = new Publication(outcome, lastPixelDecodedAtNs, context.nowNanos());
+                }
+                return outcome;
+            }
         } finally {
             updating = false;
         }
@@ -158,8 +196,7 @@ public final class NativeWireSession implements AutoCloseable {
             case EncodingId.RAW -> lossless.raw(in, h, wire);
             case EncodingId.ZLIB -> lossless.compressed(in, h, false);
             case EncodingId.ZRLE -> lossless.zrle(in, h, wire);
-            case EncodingId.COPY_RECT -> session.copyRect(in.readUnsignedShort(), in.readUnsignedShort(),
-                    h.x(), h.y(), h.width(), h.height());
+            case EncodingId.COPY_RECT -> copy(in, h);
             case EncodingId.ARD_THOUSANDS -> {
                 if (!apple) throw unsupported(h);
                 lossless.compressed(in, h, true);
@@ -169,15 +206,30 @@ public final class NativeWireSession implements AutoCloseable {
         return new RectangleOutcome(DecodeEffect.PIXEL_UPDATE, (long) h.width() * h.height());
     }
 
+    private void copy(DataInputStream in, RectangleHeader h) throws IOException {
+        var progress = context.progress();
+        progress.onRectangleStart(h.encodingId(), h.width(), h.height(), 4, context.nowNanos());
+        int sourceX = in.readUnsignedShort();
+        int sourceY = in.readUnsignedShort();
+        progress.onPayloadConsumed(4, context.nowNanos());
+        progress.onPayloadCompleted(context.nowNanos());
+        session.copyRect(sourceX, sourceY, h.x(), h.y(), h.width(), h.height());
+        progress.onDecodeProgress(0, (long) h.width() * h.height(), context.nowNanos());
+    }
+
     private RectangleOutcome mvs(DataInputStream in, RectangleHeader h, ByteBuffer wire) throws IOException {
         long length = Integer.toUnsignedLong(in.readInt());
         if (length < 1 || length > MvsPacketReader.maxPayloadBytes(h.width(), h.height())
                 || length > wire.capacity())
             throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, h.encodingId(), "Invalid MVS payload");
-        NativeLosslessReader.readDirect(in, wire, (int) length, context.compressedChunk());
+        var progress = context.progress();
+        progress.onRectangleStart(h.encodingId(), h.width(), h.height(), length, context.nowNanos());
+        NativeLosslessReader.readDirect(in, wire, (int) length, context);
+        progress.onPayloadCompleted(context.nowNanos());
         boolean quant = (wire.get(0) & 255) == MvsPacketReader.UPDATE_QUANTIZATION;
         if (!quant) validate(h);
         long changed = session.mvs(h.x(), h.y(), h.width(), h.height(), wire, (int) length);
+        progress.onDecodeProgress(length, changed, context.nowNanos());
         DecodeEffect effect = quant ? DecodeEffect.STATE_UPDATE
                 : changed == 0 ? DecodeEffect.NO_PIXEL_CHANGE : DecodeEffect.PIXEL_UPDATE;
         return new RectangleOutcome(effect, changed);
@@ -194,12 +246,31 @@ public final class NativeWireSession implements AutoCloseable {
     }
 
     public NativeFrameSession.Lease acquire(long outputGeneration) {
-        return session.acquire(outputGeneration);
+        var published = acquirePublished(outputGeneration);
+        return published == null ? null : published.lease();
+    }
+
+    /** Capture cannot observe a native commit before its matching publication evidence. */
+    public PublishedLease acquirePublished(long outputGeneration) {
+        synchronized (publicationLock) {
+            if (publicationClosed || latestPublication == null) return null;
+            var lease = session.acquire(outputGeneration);
+            if (lease == null) return null;
+            if (lease.sequence() != latestPublication.outcome().sequence()) {
+                lease.close();
+                throw new IllegalStateException("Native publication sequence mismatch");
+            }
+            return new PublishedLease(latestPublication, lease);
+        }
     }
 
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
+        synchronized (publicationLock) {
+            publicationClosed = true;
+            latestPublication = null;
+        }
         try { abortUpdate(); }
         finally { release(); }
     }
