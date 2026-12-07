@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Result<Vec<_>, _>>()?;
         let block: [i32; 64] = values.try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "expected 64 coefficients"))?;
-        let samples = mvs_idct_prototype::idct(&block);
+        let samples = mvs_idct_prototype::idct_optimized(&block);
         for (i, sample) in samples.iter().enumerate() {
             if i != 0 { write!(output, " ")?; }
             write!(output, "{sample}")?;

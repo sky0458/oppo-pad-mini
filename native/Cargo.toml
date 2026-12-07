@@ -5,5 +5,10 @@ edition = "2021"
 license = "MPL-2.0"
 publish = false
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [profile.release]
 lto = "thin"
+opt-level = 3
+codegen-units = 1

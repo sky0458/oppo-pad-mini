@@ -9,7 +9,26 @@
  * Original Copyright (c) 2026 Peet, Inc.
  * Modifications Copyright (c) 2026 Contributors to oppo-pad-mini
  */
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod pixels;
+#[cfg(target_arch = "aarch64")]
+mod neon_idct;
+
+/// Dense blocks use the vectorized integer transform on ARM64; sparse DC stays scalar.
+pub fn idct_optimized(block: &[i32; 64]) -> [i32; 64] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if block[1..].iter().any(|&v| v != 0) {
+            // SAFETY: NEON is mandatory on Android AArch64; Linux AArch64 checks the feature.
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return unsafe { neon_idct::idct(block) };
+            }
+        }
+    }
+    idct(block)
+}
+
 
 use std::num::Wrapping as W;
 
@@ -97,5 +116,23 @@ mod tests {
     fn extreme_coefficients_never_panic_or_emit_out_of_range_samples() {
         let block = std::array::from_fn(|i| if i % 2 == 0 { i32::MAX } else { i32::MIN });
         assert!(idct(&block).iter().all(|v| (0..=255).contains(v)));
+    }
+}
+
+#[cfg(test)]
+mod optimized_tests {
+    use super::*;
+    #[test]
+    fn vector_path_matches_wrapping_reference() {
+        let mut seed = 0x184u32;
+        for i in 0..4096 {
+            let mut block = [0i32;64];
+            for (j, v) in block.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % 4 == 0 && j != 0 || i % 4 == 1 && j % 8 > 1 { continue; }
+                *v = if i % 4 == 2 { (seed % 8193) as i32 - 4096 } else { seed as i32 };
+            }
+            assert_eq!(idct_optimized(&block), idct(&block), "block {i}");
+        }
     }
 }
