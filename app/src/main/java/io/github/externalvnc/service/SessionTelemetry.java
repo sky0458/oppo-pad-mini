@@ -158,7 +158,9 @@ final class SessionTelemetry {
                 + " rectDecodeP95Ms=" + (enc == null ? -1 : enc.overallDecodeP95Ms())
                 + " rfbRxTotal=" + (enc == null ? 0 : enc.totalRfbRxBytes())
                 + " encFallback=" + encodingFallbackCount
-                + " retries=" + retryAttempts + " progress=" + info.progress());
+                + " retries=" + retryAttempts + " liveness="
+                + (info.progress() == null ? "UNKNOWN" : info.progress().liveness(health))
+                + " progress=" + info.progress());
 
         TrafficEstimate traffic = info.traffic();
         if (traffic != null && traffic.isValidSample()) {

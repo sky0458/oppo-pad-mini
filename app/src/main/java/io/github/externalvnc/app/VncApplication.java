@@ -79,8 +79,21 @@ public final class VncApplication extends Application {
         if (connectivity != null) {
             try {
                 connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
-                    @Override public void onAvailable(Network network) { sessions.defaultNetworkChanged(); }
-                    @Override public void onLost(Network network) { sessions.defaultNetworkChanged(); }
+                    private Network currentDefault;
+
+                    @Override public void onAvailable(Network network) {
+                        if (network.equals(currentDefault)) return;
+                        var change = currentDefault == null ? SessionService.DefaultNetworkChange.AVAILABLE
+                                : SessionService.DefaultNetworkChange.CHANGED;
+                        currentDefault = network;
+                        sessions.defaultNetworkChanged(change);
+                    }
+
+                    @Override public void onLost(Network network) {
+                        if (!network.equals(currentDefault)) return;
+                        currentDefault = null;
+                        sessions.defaultNetworkChanged(SessionService.DefaultNetworkChange.LOST);
+                    }
                 }, main);
             } catch (SecurityException error) {
                 diagnostics.log(LogLevel.WARN, "QUALITY", "Android network change callback unavailable");

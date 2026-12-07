@@ -700,9 +700,10 @@ public final class RfbClient implements RemoteConnection {
                 progress.readingSince, progress.writingSince);
         var snapshot = new TransportHealthWatchdog.Progress(progress.lastRead, lastProtocol,
                 progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
-        listener.onTransportProgress(new TransportProgress(age(now, snapshot.read()), age(now, snapshot.protocol()),
+        TransportProgress ages = new TransportProgress(age(now, snapshot.read()), age(now, snapshot.protocol()),
                 age(now, lastPixel), age(now, snapshot.messageSince()), age(now, snapshot.readingSince()),
-                age(now, snapshot.writingSince())));
+                age(now, snapshot.writingSince()), age(now, progress.lastWrite));
+        listener.onTransportProgress(ages);
         boolean activeLargeMessage = messageSince > 0L
                 && (progress.readingSince == 0L || now - Math.max(progress.lastRead, progress.readingSince) < 15_000_000_000L);
         var expired = requests.expire(pipeline.nowNs(), activeLargeMessage);
@@ -721,6 +722,9 @@ public final class RfbClient implements RemoteConnection {
         else requests.clearHealthIntent();
         if (healthState != next.health()) {
             healthState = next.health();
+            listener.onDiagnostic(LogLevel.INFO, "TRANSPORT_LIVENESS", "state=" + ages.liveness(healthState)
+                    + " readAgeMs=" + ages.readAgeMs() + " protocolAgeMs=" + ages.protocolAgeMs()
+                    + " writeAgeMs=" + ages.writeAgeMs() + " writeBlockedMs=" + ages.writeBlockedMs());
             listener.onHealthChanged(healthState);
         }
         if (next.health() == ConnectionHealth.STALLED) {

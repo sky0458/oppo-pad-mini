@@ -28,7 +28,7 @@ public final class EncodingId {
 
     public static boolean isAppleEncoding(int id) {
         return id == ARD_HALFTONE || id == ARD_GRAY16 || id == ARD_THOUSANDS || id == ARD_MVS
-                || id == ARD_CURSOR_POS || id == ARD_DISPLAY_INFO
+                || id == POINTER_POS || id == ARD_CURSOR_POS || id == ARD_DISPLAY_INFO
                 || id == ARD_CURSOR_ALPHA || id == ARD_DISPLAY_INFO_2;
     }
 
@@ -56,6 +56,7 @@ public final class EncodingId {
             case ARD_MVS -> "ARD MVS";
             case DESKTOP_SIZE -> "DesktopSize";
             case EXTENDED_DESKTOP_SIZE -> "ExtendedDesktopSize";
+            case POINTER_POS -> "PointerPos";
             case ARD_CURSOR_POS -> "ARD CursorPos";
             case ARD_DISPLAY_INFO -> "ARD DisplayInfo";
             case ARD_CURSOR_ALPHA -> "ARD CursorAlpha";

@@ -763,12 +763,15 @@ public final class SessionService {
                 serverPush, session.frameWidth(), session.frameHeight(), windows, skipNextWindow);
     }
 
-    public void defaultNetworkChanged() {
-        // Default Android network changes also occur while a VPN socket remains healthy.
-        if (state == State.CONNECTED) {
-            diagnostic(LogLevel.INFO, "CONNECT", "event=DEFAULT_NETWORK_CHANGED");
-            resetQuality(true);
-        }
+    public enum DefaultNetworkChange { AVAILABLE, CHANGED, LOST }
+
+    public void defaultNetworkChanged() { defaultNetworkChanged(DefaultNetworkChange.CHANGED); }
+
+    public void defaultNetworkChanged(DefaultNetworkChange change) {
+        if (!active() && !canRetry()) return;
+        lifecycle("DEFAULT_NETWORK_CHANGED", diagnosticContext(), "change=" + change + " state=" + state);
+        // The transport may still be routed through the same VPN. Recovery requires transport evidence.
+        if (state == State.CONNECTED) resetQuality(true);
     }
 
     private void preemptAutoTraffic(PreemptionCause cause, String detail) {
@@ -1306,6 +1309,10 @@ public final class SessionService {
 
         @Override public void onRecoveryRefreshEvent(RecoveryRefreshEvent event) {
             if (current != this || !event.identity().matchesSession(logicalId, epoch)) return;
+            onDiagnostic(LogLevel.INFO, "FRAME_RECOVERY",
+                    "event=L3_REMOTE_REFRESH phase=" + event.phase() + " reason=" + event.reason()
+                            + " token=" + event.identity().operationToken()
+                            + " stampNs=" + event.flushedAtNs() + " rearmed=" + event.appleResubscribed());
             long now = clock.getAsLong();
             recoveryController.onRemoteRefreshEvent(event, pipeline.snapshot(now), autoReconnect,
                     !budget.running() || budget.canAttempt(now));
