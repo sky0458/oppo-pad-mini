@@ -38,7 +38,7 @@
 | --- | --- |
 | `repo/database/` | 本地持久化，包含数据库、`SharedPreferences` 和文件。负责存储格式、迁移和读写。连接配置和由 Android Keystore 保护的密码存储归这里。 |
 | `repo/http/` | HTTP 接口客户端，负责请求、响应转换和 HTTP 错误。当前项目按实际 HTTP 需求引入。 |
-| `repo/manager/` | 非 HTTP 的外部能力适配。`RfbClient` 和 `AppleDhAuth` 同属 `repo/manager/rfb/` 的 RFB 适配组件，负责 Socket、握手、认证与报文编解码，保持纯 Java。 |
+| `repo/manager/` | 非 HTTP 的外部能力适配。`RfbClient` 和 `AppleDhAuth` 同属 `repo/manager/rfb/` 的 RFB 适配组件，负责 Socket、握手、认证与报文编解码。控制面保持纯 Java；可选 Native 性能内核通过该组件内部的 JNI 边界调用，保留 JVM 参考路径。 |
 
 - 每层只调用直接下一层的业务入口，**禁止跨层、反向和同级调用**。需要多个领域能力时，将组合流程定义为一个 Service 用例，由该 Service 直接编排所需的 Domain。`database`、`http`、`manager` 平级，各自访问外部系统，彼此之间禁止调用。
 - 同级约束以独立业务组件为边界。View 和协议编解码等内部实现归所属组件，其入口仅供该组件使用。

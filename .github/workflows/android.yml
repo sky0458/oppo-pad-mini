@@ -34,12 +34,23 @@ jobs:
           echo "Using $SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
+      - name: Install pinned Native candidate toolchain
+        if: ${{ hashFiles('scripts/build-native-core.sh') != '' }}
+        shell: bash
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
+          rustup toolchain install 1.85.1 --profile minimal
+          rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
       - name: Run quality gates and assemble debug APK
         id: quality
         shell: bash
         run: |
           set -o pipefail
-          gradle --no-daemon --continue --console=plain :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"
+          native_args=()
+          if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
+          gradle --no-daemon --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"
       - name: Publish quality summary
         if: always()
         run: |
@@ -80,6 +91,30 @@ jobs:
           set -o pipefail
           rustup toolchain install 1.85.1 --profile minimal
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-idct.log"
+      - name: Verify Native APK ABI coverage and 16 KiB alignment
+        if: steps.quality.outcome == 'success' && hashFiles('scripts/build-native-core.sh') != ''
+        shell: bash
+        run: |
+          python3 scripts/verify-native-apk.py app/build/outputs/apk/debug/app-debug.apk
+          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
+      - name: Exercise ARM64 NEON against scalar and Java under QEMU (correctness only)
+        if: ${{ hashFiles('native/src/neon_idct.rs') != '' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
+          export RUSTUP_TOOLCHAIN=1.85.1
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu"
+          NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-neon-qemu.log"
+      - name: Verify actual JNI path and compare complete Zlib decode
+        if: steps.quality.outcome == 'success' && hashFiles('scripts/check-native-jni.sh') != ''
+        shell: bash
+        run: |
+          set -o pipefail
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare v0.18.2, v0.18.3 and candidate under paired 4K workloads
         if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/fix/interaction-latency-v0.18.4'
         shell: bash
@@ -120,6 +155,8 @@ jobs:
             ${{ runner.temp }}/mvs-presentation.csv
             ${{ runner.temp }}/mvs-fragmented-presentation.csv
             ${{ runner.temp }}/native-idct.log
+            ${{ runner.temp }}/native-neon-qemu.log
+            ${{ runner.temp }}/native-jni-zlib.csv
             ${{ runner.temp }}/mvs-compare-*.csv
             ${{ runner.temp }}/input-compare.csv
             ${{ runner.temp }}/zlib-damage-compare.csv

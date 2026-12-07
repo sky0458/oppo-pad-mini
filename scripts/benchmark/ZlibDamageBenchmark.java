@@ -60,6 +60,11 @@ public final class ZlibDamageBenchmark {
                     damage += result.pixelCount();
                 }
             }
+            // Reflection keeps this harness source compatible with archived Java-only baselines.
+            if (args.length > 3) {
+                String actual = (String) ZlibDecoder.class.getMethod("pixelBackend").invoke(decoder);
+                if (!args[3].equals(actual)) throw new AssertionError("Expected " + args[3] + ", got " + actual);
+            }
         } finally {
             def.end();
         }
