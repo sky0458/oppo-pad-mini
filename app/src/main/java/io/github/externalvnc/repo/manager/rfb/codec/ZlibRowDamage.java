@@ -8,6 +8,7 @@ package io.github.externalvnc.repo.manager.rfb.codec;
 final class ZlibRowDamage {
     private static final int MIN_PIXELS = 65_536;
     private int[] rowPixels = new int[0];
+    private final NativePixelBridge nativePixels = new NativePixelBridge();
     private int width, height, left, right, top, bottom;
     private boolean comparing;
 
@@ -21,7 +22,28 @@ final class ZlibRowDamage {
         if (comparing && rowPixels.length < w) rowPixels = new int[w];
     }
 
-    void writeRow(byte[] src, int offset, int[] dst, int dstOffset, int row, PixelFormat format) {
+    void writeStrip(byte[] src, int[] dst, int dstOffset, int stride, int firstRow,
+                    int rows, PixelFormat format) {
+        if (nativePixels.supports(width, rows, format)) {
+            long bounds = nativePixels.write(src, dst, dstOffset, stride, width, rows, format, comparing);
+            if (comparing && bounds != 0L) {
+                record((int) (bounds >>> 48), (int) (bounds >>> 32) & 65535,
+                        firstRow + ((int) (bounds >>> 16) & 65535),
+                        firstRow + ((int) bounds & 65535));
+            }
+            return;
+        }
+        int rowStride = width * format.bytesPerPixel();
+        for (int r = 0; r < rows; r++) {
+            writeRow(src, r * rowStride, dst, dstOffset + r * stride, firstRow + r, format);
+        }
+    }
+
+    String takeBackendNotice() { return nativePixels.takeNotice(); }
+
+    String backend() { return nativePixels.backend(); }
+
+    private void writeRow(byte[] src, int offset, int[] dst, int dstOffset, int row, PixelFormat format) {
         if (!comparing) {
             PixelReader.decodeRow(src, offset, dst, dstOffset, width, format);
             return;
@@ -33,10 +55,14 @@ final class ZlibRowDamage {
         int end = width;
         while (end > first + 1 && rowPixels[end - 1] == dst[dstOffset + end - 1]) end--;
         System.arraycopy(rowPixels, first, dst, dstOffset + first, end - first);
+        record(first, end, row, row + 1);
+    }
+
+    private void record(int first, int end, int fromRow, int toRow) {
         left = Math.min(left, first);
         right = Math.max(right, end);
-        top = Math.min(top, row);
-        bottom = row + 1;
+        top = Math.min(top, fromRow);
+        bottom = toRow;
         // Once the bounding region is dense, stop comparing and use the original fast path.
         if (2L * (right - left) * (bottom - top) >= (long) width * height) comparing = false;
     }
@@ -48,6 +74,7 @@ final class ZlibRowDamage {
 
     void release() {
         rowPixels = new int[0];
+        nativePixels.close();
         comparing = false;
     }
 }

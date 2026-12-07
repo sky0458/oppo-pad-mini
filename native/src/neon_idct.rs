@@ -4,7 +4,9 @@ use std::arch::aarch64::*;
 use crate::range_limit;
 
 #[target_feature(enable = "neon")]
-fn transform(v: [int32x4_t; 8], shift: int32x4_t, round: int32x4_t) -> [int32x4_t; 8] {
+unsafe fn transform(v: [int32x4_t; 8], shift: int32x4_t, round: int32x4_t) -> [int32x4_t; 8] {
+    // SAFETY: caller establishes NEON availability; operations are register-only.
+    unsafe {
     let [a,b,c,d,e,f,g,h] = v;
     let z1 = vmulq_n_s32(vaddq_s32(c,g),4433);
     let t2 = vsubq_s32(z1,vmulq_n_s32(g,15137));
@@ -27,6 +29,7 @@ fn transform(v: [int32x4_t; 8], shift: int32x4_t, round: int32x4_t) -> [int32x4_
     [vaddq_s32(t10,t3), vaddq_s32(t11,t2), vaddq_s32(t12,t1), vaddq_s32(t13,t0),
      vsubq_s32(t13,t0), vsubq_s32(t12,t1), vsubq_s32(t11,t2), vsubq_s32(t10,t3)]
         .map(|x| vshlq_s32(vaddq_s32(x,round),shift))
+    }
 }
 
 #[target_feature(enable = "neon")]

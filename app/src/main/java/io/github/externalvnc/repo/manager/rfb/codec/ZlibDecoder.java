@@ -79,9 +79,7 @@ public final class ZlibDecoder implements RectangleDecoder {
             for (int row = 0; row < h; row += rowsPerStrip) {
                 int count = Math.min(rowsPerStrip, h - row);
                 stream.inflateFully(strip, count * rowStride);
-                for (int r = 0; r < count; r++) {
-                    damage.writeRow(strip, r * rowStride, pixels, (y + row + r) * fbWidth + x, row + r, format);
-                }
+                damage.writeStrip(strip, pixels, (y + row) * fbWidth + x, fbWidth, row, count, format);
             }
             stream.finishAndVerifyBoundary();
         } catch (DataFormatException error) {
@@ -103,6 +101,11 @@ public final class ZlibDecoder implements RectangleDecoder {
         return new DecodeResult(EncodingId.ZLIB, x, y, w, h, 4L + compressedLength,
                 readNs, decodeNs, expandedLong);
     }
+
+    /** Reports an actually executed native kernel, not simply a loaded library. */
+    public String pixelBackend() { return damage.backend(); }
+
+    public String takeBackendNotice() { return damage.takeBackendNotice(); }
 
     @Override public void close() {
         if (closed) return;

@@ -150,8 +150,16 @@ final class RectangleDecodeDispatcher {
         long decodedPixels = encoding == EncodingId.ZLIB ? (long) w * h : result.pixelCount();
         metrics.decodedRectangle(result.encodingId(), decodedPixels, result.payloadBytes(),
                 result.rawReferenceBytes(), result.readNs(), result.decodeNs(), result.tilesDecoded(), result.tilesChanged());
+        reportPixelBackend(decoder, listener);
         pipeline.recordObservedEncoding(EncodingId.name(encoding));
         return result;
+    }
+
+    private static void reportPixelBackend(RectangleDecoder decoder, DesktopEvents listener) {
+        if (decoder instanceof ZlibDecoder zlib) {
+            String backend = zlib.takeBackendNotice();
+            if (backend != null) listener.onDiagnostic(LogLevel.INFO, "CODEC", "Zlib pixel kernel=" + backend);
+        }
     }
 
     /** Reject unregistered or unadvertised codecs before starting a rectangle transaction. */
