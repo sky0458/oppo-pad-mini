@@ -52,6 +52,7 @@ impl Quant{
 struct Plane{flat:Option<i32>,values:[i32;64]}
 impl Plane{
     fn at(&self,i:usize)->i32{self.flat.unwrap_or(self.values[i])}
+    #[cfg(target_arch="aarch64")]
     fn materialize(&self)->[i32;64]{match self.flat{Some(v)=>[v;64],None=>self.values}}
 }
 fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{

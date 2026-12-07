@@ -648,7 +648,9 @@ mod tests {
         let bytes = Store::required_bytes(67,39,32,16).unwrap();
         assert!(matches!(Store::new(id(),67,39,32,16,bytes-1),Err(Error::Budget)));
         assert!(matches!(Store::new(id(),0,39,32,16,bytes),Err(Error::Geometry)));
-        assert!(matches!(Store::new(id(),16384,16384,32,16,PIXEL_BUDGET),Err(Error::Budget)));
+        assert!(matches!(Store::new(id(),16384,16384,32,16,PIXEL_BUDGET),Err(Error::Geometry)));
+        // Geometrically valid 4096x4096 still exceeds three-plane budget.
+        assert!(matches!(Store::new(id(),4096,4096,32,16,PIXEL_BUDGET),Err(Error::Budget)));
         let mut s = Store::new(id(),67,39,32,16,bytes).unwrap();
         assert_eq!(s.reservation_bytes(),bytes);
         let reader = s.reader();
