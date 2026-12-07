@@ -126,6 +126,54 @@ public class MvsCoreComponentsTest {
     }
 
     @Test
+    public void reservoirMatchesIndependentBitLoopAtEveryWidthAndTruncation() throws Exception {
+        byte[] data = new byte[19];
+        new java.util.Random(190).nextBytes(data);
+        for (int length = 1; length <= 17; length++) {
+            for (int offset = 0; offset < length * 8; offset++) {
+                for (int width = 0; width <= 31; width++) {
+                    var bs = new MvsBitStream(data, 1, length);
+                    for (int k = 0; k < offset; k++) bs.readBit();
+                    int remaining = length * 8 - offset;
+                    final int count = width;
+                    if (width > remaining) {
+                        assertEquals(DecodeException.Reason.TRUNCATED_STREAM,
+                                assertThrows(DecodeException.class, () -> bs.readBits(count)).reason());
+                        assertEquals(remaining, bs.remainingBits());
+                    } else {
+                        int expected = 0;
+                        for (int k = offset; k < offset + width; k++) {
+                            expected = (expected << 1) | ((data[1 + k / 8] >>> (7 - k % 8)) & 1);
+                        }
+                        assertEquals(expected, bs.peekBits(width));
+                        assertEquals(remaining, bs.remainingBits());
+                        assertEquals(expected, bs.readBits(width));
+                        assertEquals(remaining - width, bs.remainingBits());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unaryPrefixSpanningRefillsPreservesTerminatorAndLimits() throws Exception {
+        byte[] data = new byte[10];
+        Arrays.fill(data, (byte) 0xff);
+        data[8] = (byte) 0x80;
+        var bs = new MvsBitStream(data, 0, data.length);
+        assertEquals(65, bs.readLeadingOnes(100));
+        assertEquals(14, bs.remainingBits());
+        assertEquals(0, bs.readBits(6));
+        assertEquals(255, bs.readByte());
+        var over = new MvsBitStream(data, 0, data.length);
+        assertEquals(DecodeException.Reason.INVALID_DATA,
+                assertThrows(DecodeException.class, () -> over.readLeadingOnes(64)).reason());
+        var truncated = new MvsBitStream(data, 0, 8);
+        assertEquals(DecodeException.Reason.TRUNCATED_STREAM,
+                assertThrows(DecodeException.class, () -> truncated.readLeadingOnes(100)).reason());
+    }
+
+    @Test
     public void dcAndAcRiceDecodingMatchesReferenceSpec() throws Exception {
         // DC Rice: 0, +1, -1, +2, -3, +4, -7, +8, -10
         MvsBitStream bs = new MvsBitStream(bits(

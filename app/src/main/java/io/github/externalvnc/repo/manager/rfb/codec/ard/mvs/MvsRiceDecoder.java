@@ -32,15 +32,7 @@ public final class MvsRiceDecoder {
     private MvsRiceDecoder() { }
 
     private static int readLeadingOnes(MvsBitStream bs) throws DecodeException {
-        int count = 0;
-        while (bs.readBit() == 1) {
-            count++;
-            if (count > MAX_LEADING_ONES) {
-                throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
-                        "MVS Rice unary prefix exceeded limit");
-            }
-        }
-        return count;
+        return bs.readLeadingOnes(MAX_LEADING_ONES);
     }
 
     /** Decodes a signed DC Rice value. */

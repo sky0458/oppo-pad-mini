@@ -70,9 +70,34 @@ public final class MvsHuffmanDecoder {
         }
     }
 
+    private static final int[] PREFIX = buildPrefixTable();
+
     private MvsHuffmanDecoder() { }
 
+    private static int[] buildPrefixTable() {
+        int[] table = new int[256];
+        for (int len = 1; len <= 8; len++) {
+            for (int j = 0; j < AC_LUMINANCE_BITS[len - 1]; j++) {
+                int base = (MIN_CODE[len] + j) << (8 - len);
+                Arrays.fill(table, base, base + (1 << (8 - len)),
+                        (len << 8) | AC_LUMINANCE_VALUES[VAL_PTR[len] + j]);
+            }
+        }
+        return table;
+    }
+
     public static int decodeSymbol(MvsBitStream bs) throws DecodeException {
+        if (bs.remainingBits() >= 8) {
+            int fast = PREFIX[bs.peekBits(8)];
+            if (fast != 0) {
+                bs.readBits(fast >>> 8);
+                return fast & 255;
+            }
+        }
+        return decodeLongSymbol(bs);
+    }
+
+    private static int decodeLongSymbol(MvsBitStream bs) throws DecodeException {
         int code = 0;
         for (int len = 1; len <= 16; len++) {
             code = (code << 1) | bs.readBit();

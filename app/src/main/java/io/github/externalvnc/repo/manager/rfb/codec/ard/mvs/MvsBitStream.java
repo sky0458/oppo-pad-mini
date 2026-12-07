@@ -25,8 +25,9 @@ public final class MvsBitStream {
     private byte[] data;
     private int offset;
     private int length;
-    private int bytePos;
-    private int bitPos; // 0 = MSB, 7 = LSB
+    private int bytePos; // Next unread backing byte, not the logical bit position.
+    private long word;
+    private int available; // Valid bits left-aligned in word.
 
     public MvsBitStream() {
         this.data = new byte[0];
@@ -46,69 +47,80 @@ public final class MvsBitStream {
         this.offset = offset;
         this.length = length;
         this.bytePos = 0;
-        this.bitPos = 0;
+        this.word = 0L;
+        this.available = 0;
     }
 
     public int remainingBits() {
-        return ((length - bytePos) << 3) - bitPos;
+        return ((length - bytePos) << 3) + available;
     }
 
     public int readBit() throws DecodeException {
-        if (bytePos >= length) {
-            throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ARD_MVS,
-                    "MVS bitstream read past end");
-        }
-        int bit = (data[offset + bytePos] >>> (7 - bitPos)) & 1;
-        bitPos++;
-        if (bitPos == 8) {
-            bitPos = 0;
-            bytePos++;
-        }
-        return bit;
+        return readBits(1);
     }
 
     public int readBits(int count) throws DecodeException {
+        int value = peekBits(count);
+        word <<= count;
+        available -= count;
+        return value;
+    }
+
+    /** Non-consuming bounded lookahead for the short Huffman-code table. */
+    int peekBits(int count) throws DecodeException {
         if (count < 0 || count > 31) {
             throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
                     "Invalid MVS bit read width=" + count);
         }
         if (count == 0) return 0;
-        int avail = 8 - bitPos;
-        if (count <= avail) {
-            if (bytePos >= length) {
+        if (available < count) {
+            if (count > remainingBits()) {
                 throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ARD_MVS,
                         "MVS bitstream truncated while reading " + count + " bits");
             }
-            int shift = avail - count;
-            int value = ((data[offset + bytePos] & 0xff) >>> shift) & ((1 << count) - 1);
-            bitPos += count;
-            if (bitPos == 8) {
-                bitPos = 0;
-                bytePos++;
+            refill();
+        }
+        return (int) (word >>> (64 - count));
+    }
+
+    /** Called only with fewer than 31 available bits. Four-byte refill fits without overflow. */
+    private void refill() {
+        int at = offset + bytePos;
+        int tail = length - bytePos;
+        if (tail >= 4) {
+            long next = ((data[at] & 255L) << 24) | ((data[at + 1] & 255L) << 16)
+                    | ((data[at + 2] & 255L) << 8) | (data[at + 3] & 255L);
+            word |= next << (32 - available);
+            available += 32;
+            bytePos += 4;
+            return;
+        }
+        for (int i = 0; i < tail; i++) {
+            word |= (data[at + i] & 255L) << (56 - available);
+            available += 8;
+            bytePos++;
+        }
+    }
+
+    int readLeadingOnes(int max) throws DecodeException {
+        int total = 0;
+        while (true) {
+            if (available == 0) peekBits(1);
+            int run = Math.min(Long.numberOfLeadingZeros(~word), available);
+            if (run > max - total) {
+                throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
+                        "MVS Rice unary prefix exceeded limit");
             }
-            return value;
-        }
-        if (count > remainingBits()) {
-            throw new DecodeException(DecodeException.Reason.TRUNCATED_STREAM, EncodingId.ARD_MVS,
-                    "MVS bitstream truncated while reading " + count + " bits");
-        }
-        int value = 0;
-        int remaining = count;
-        while (remaining > 0) {
-            int curAvail = 8 - bitPos;
-            int take = Math.min(remaining, curAvail);
-            int cur = data[offset + bytePos] & 0xff;
-            int shift = curAvail - take;
-            int mask = (1 << take) - 1;
-            value = (value << take) | ((cur >>> shift) & mask);
-            bitPos += take;
-            if (bitPos == 8) {
-                bitPos = 0;
-                bytePos++;
+            total += run;
+            if (run < available) {
+                int consumed = run + 1;
+                word <<= consumed;
+                available -= consumed;
+                return total;
             }
-            remaining -= take;
+            word = 0L;
+            available = 0;
         }
-        return value;
     }
 
     public int readByte() throws DecodeException {
@@ -116,12 +128,7 @@ public final class MvsBitStream {
     }
 
     int readTileType() throws DecodeException {
-        int next = bitPos + 2;
-        if (next > 8 || bytePos >= length) return readBits(2);
-        int type = (data[offset + bytePos] >>> (8 - next)) & 3;
-        bytePos += next >>> 3;
-        bitPos = next & 7;
-        return type;
+        return readBits(2);
     }
 
     /**
@@ -156,26 +163,21 @@ public final class MvsBitStream {
     }
 
     private void verifyTrailingPadding(String section) throws DecodeException {
-        if (bitPos != 0) {
-            int remBits = 8 - bitPos;
-            int pad = readBits(remBits);
-            if (pad != 0) {
-                throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
-                        "Non-zero trailing padding bits after MVS " + section + " marker");
-            }
+        int remBits = remainingBits() & 7;
+        if (readBits(remBits) != 0) {
+            throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
+                    "Non-zero trailing padding bits after MVS " + section + " marker");
         }
-        int trailingBytes = length - bytePos;
+        int trailingBytes = remainingBits() >>> 3;
         if (trailingBytes > MAX_ALIGNMENT_PADDING_BYTES) {
             throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
                     "Unexpected trailing bytes after MVS " + section + " marker count=" + trailingBytes);
         }
-        for (int i = bytePos; i < length; i++) {
-            if (data[offset + i] != 0) {
+        for (int i = 0; i < trailingBytes; i++) {
+            if (readByte() != 0) {
                 throw new DecodeException(DecodeException.Reason.INVALID_DATA, EncodingId.ARD_MVS,
                         "Non-zero trailing alignment byte after MVS " + section + " marker");
             }
         }
-        bytePos = length;
-        bitPos = 0;
     }
 }
