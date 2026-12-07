@@ -31,8 +31,8 @@ final class PresentationScheduler<T> {
         long startDelay() { return capturedFrom == UNSET ? -1 : capturedFrom - captureDue; }
         long captureTime() { return capturedAt == UNSET ? -1 : capturedAt - capturedFrom; }
         long appliedInterval() { return applied && previousApply != UNSET ? appliedFrom - previousApply : -1; }
-        long overrun() { return applied && !priority ? Math.max(0, appliedFrom - deadline) : 0; }
-        long skippedSlots() { return overrun() / interval; }
+        long overrun() { return applied && !priority ? Math.max(0, appliedFrom - deadline) : -1; }
+        long skippedSlots() { return Math.max(0, overrun()) / interval; }
     }
 
     private record Slot(long available, long captureDue, long deadline, long interval, long previousApply, boolean priority) { }

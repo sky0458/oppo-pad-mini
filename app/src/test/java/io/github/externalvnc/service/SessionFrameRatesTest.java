@@ -240,12 +240,12 @@ public class SessionFrameRatesTest {
         assertEquals(TrafficControlStatus.State.CONTROL_LIMIT_REACHED, TrafficActionCoordinator.displayedStatus(
                 TrafficControlStatus.initial(), null, h.rates).state());
         var changes = new ArrayList<String>();
-        h.rates.reportRestrictions((axis, limit) -> changes.add(axis + " " + limit.result()));
+        h.rates.reportRestrictions((axis, previous, limit) -> changes.add(axis + " " + limit.result()));
         assertEquals(List.of("PRESENTATION REGRESSED"), changes);
-        h.rates.reportRestrictions((axis, limit) -> fail("An unchanged restriction must not emit another log"));
+        h.rates.reportRestrictions((axis, previous, limit) -> fail("An unchanged restriction must not emit another log"));
         h.pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false, h.now.get());
         h.liveWindow(2, 0, 3, 0);
-        h.rates.reportRestrictions((axis, limit) -> {
+        h.rates.reportRestrictions((axis, previous, limit) -> {
             assertNull(limit);
             changes.add(axis + " CLEARED");
         });
@@ -262,7 +262,7 @@ public class SessionFrameRatesTest {
         assertEquals(30, h.requestFps);
         assertEquals(30, h.presentationFps);
         var restrictions = new ArrayList<String>();
-        h.rates.reportRestrictions((axis, limit) -> restrictions.add(axis + " " + limit.result()));
+        h.rates.reportRestrictions((axis, previous, limit) -> restrictions.add(axis + " " + limit.result()));
         assertEquals(List.of("REQUEST REGRESSED"), restrictions);
     }
 

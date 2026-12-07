@@ -180,18 +180,47 @@ public class FramebufferDamageTest {
         third.finish(true);
     }
 
+    @Test public void concurrentWritesMayGrowTheDamageAndRemainInsideThePreparedCopyPlan() throws Exception {
+        resize(128, 96);
+        edit(1, 1, 1, 1, 41, 10);
+        edit(5, 4, 1, 1, 55, 12);
+        var lease = damage.reserve(pixels.generation(), false, false);
+        var plan = damage.plan(lease, null, metrics.timings());
+        assertEquals(1, plan.rectangles().size());
+        assertTrue(damage.prepare(lease, plan, metrics.timings()));
+        edit(2, 2, 1, 1, 42, 20);
+        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease, plan));
+        var frame = FrameMetadata.trusted(1, pixels.generation(), 8, 31, 31, true, false, true, 0);
+        var batch = damage.copy(pixels, frame, lease, plan, metrics.timings(), wakes::incrementAndGet);
+        assertEquals(42, capturedPixel(batch, 2, 2));
+        batch.finish(true);
+    }
+
+    @Test public void coverageRequiresAllRowsAndAllPixelsAcrossAdjacentPatches() {
+        var writes = new DamageTiles(64, 64);
+        writes.mark(2, 4, 20, 30);
+        var left = new DamageTiles.Rect(2, 4, 7, 30);
+        var upperRight = new DamageTiles.Rect(9, 4, 13, 10);
+        var lowerRight = new DamageTiles.Rect(9, 14, 13, 20);
+        assertTrue(writes.coveredBy(java.util.List.of(left, upperRight, lowerRight)));
+        assertFalse(writes.coveredBy(java.util.List.of(left, upperRight)));
+        assertFalse(writes.coveredBy(java.util.List.of(new DamageTiles.Rect(0, 0, 21, 64))));
+        writes.mark(39, 60, 1, 1);
+        assertFalse(writes.coveredBy(java.util.List.of(left, upperRight, lowerRight)));
+    }
+
     @Test public void committedWritesThatArriveDuringPlanningJoinTheSameFrame() throws Exception {
         resize(128, 96);
         edit(1, 0, 1, 1, 41, 10);
         var lease = damage.reserve(pixels.generation(), false, false);
         var plan = damage.plan(lease, null, metrics.timings());
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
-        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease));
+        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease, plan));
         edit(1, 0, 1, 1, 42, 20);
-        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease));
+        assertEquals(FramebufferDamage.Merge.COVERED, damage.mergeCommitted(lease, plan));
         assertTrue(damage.prepare(lease, plan, metrics.timings()));
         edit(65, 65, 1, 1, 81, 30);
-        assertEquals(FramebufferDamage.Merge.GREW, damage.mergeCommitted(lease));
+        assertEquals(FramebufferDamage.Merge.GREW, damage.mergeCommitted(lease, plan));
         var both = damage.plan(lease, null, metrics.timings());
         assertTrue(damage.prepare(lease, both, metrics.timings()));
         var frame = FrameMetadata.trusted(1, pixels.generation(), 8, 31, 31, true, false, true, 0);

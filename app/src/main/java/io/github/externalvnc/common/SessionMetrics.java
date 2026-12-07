@@ -26,7 +26,8 @@ public final class SessionMetrics {
     private static final int SLOT_OTHER = TRACKED_ENCODINGS.length - 1;
 
     public enum Stage { PAYLOAD_READ, DECODE, LOCK_WAIT, LOCK_HELD, COPY, UI_QUEUE, DRAW, DECODE_TO_DRAW,
-        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT, PIXEL_PLAN, CAPTURE_START_DELAY, CAPTURE_DURATION, PRESENTATION_INTERVAL }
+        READER_LOCK_WAIT, READER_LOCK_HELD, CAPTURE_LOCK_WAIT, CAPTURE_LOCK_HELD, PIXEL_COMMIT, PIXEL_PLAN, CAPTURE_START_DELAY, CAPTURE_DURATION,
+        PRESENTATION_INTERVAL, PRESENTATION_OVERRUN }
 
     public record Performance(long elapsedNs, long payloadP95Ms, long decodeP50Ms, long decodeP95Ms,
                               long decodeP99Ms, long lockWaitP95Ms, long lockHeldP95Ms, long copyP95Ms,
@@ -39,7 +40,8 @@ public final class SessionMetrics {
 
     public record Presentation(int targetFps, float captureFps, float applyFps, float drawFps, int attempts,
                                long schedulingDelayP95Ms, long captureP95Ms, long intervalP95Ms,
-                               int deadlineMisses, long skippedSlots, int captureRetryExhaustions) { }
+                               int deadlineMisses, long skippedSlots, int captureRetryExhaustions,
+                               long overrunP50Ms, long overrunP95Ms, long overrunP99Ms) { }
 
     public record ControlWindow(long number, long startedAtNs, Sample rates, Performance stages) { }
 
@@ -354,8 +356,9 @@ public final class SessionMetrics {
                 Bucket bucket = current();
                 if (captured) bucket.captures++;
                 if (startDelayNs >= 0) bucket.captureAttempts++;
-                if (overrunNs > 0) bucket.deadlineMisses++;
+                if (overrunNs > 2_000_000L) bucket.deadlineMisses++;
                 bucket.skippedSlots += skippedSlots;
+                record(bucket.stages[Stage.PRESENTATION_OVERRUN.ordinal()], overrunNs);
                 record(bucket.stages[Stage.CAPTURE_START_DELAY.ordinal()], startDelayNs);
                 record(bucket.stages[Stage.CAPTURE_DURATION.ordinal()], captureNs);
                 record(bucket.stages[Stage.PRESENTATION_INTERVAL.ordinal()], intervalNs);
@@ -418,7 +421,10 @@ public final class SessionMetrics {
             return new Presentation(target, total.captures * rate, total.applied * rate, total.drawn * rate,
                     total.captureAttempts, stagePercentile(total, Stage.CAPTURE_START_DELAY, 95),
                     stagePercentile(total, Stage.CAPTURE_DURATION, 95), stagePercentile(total, Stage.PRESENTATION_INTERVAL, 95),
-                    total.deadlineMisses, total.skippedSlots, total.captureRetryExhaustions);
+                    total.deadlineMisses, total.skippedSlots, total.captureRetryExhaustions,
+                    stagePercentile(total, Stage.PRESENTATION_OVERRUN, 50),
+                    stagePercentile(total, Stage.PRESENTATION_OVERRUN, 95),
+                    stagePercentile(total, Stage.PRESENTATION_OVERRUN, 99));
         }
 
         private static long stagePercentile(Bucket bucket, Stage stage, int percentile) {

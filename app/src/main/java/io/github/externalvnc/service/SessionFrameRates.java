@@ -128,12 +128,16 @@ final class SessionFrameRates {
         if (decision != null && decision != previous) listener.accept(decision);
     }
 
-    void reportRestrictions(java.util.function.BiConsumer<Axis, Restriction> listener) {
+    @FunctionalInterface interface RestrictionObserver {
+        void changed(Axis axis, Restriction previous, Restriction current);
+    }
+
+    void reportRestrictions(RestrictionObserver listener) {
         if (presentation == null) return;
         var local = presentation.restriction();
         var remote = request.restriction();
-        if (local != reportedLocal) listener.accept(Axis.PRESENTATION, local);
-        if (remote != reportedRequest) listener.accept(Axis.REQUEST, remote);
+        if (local != reportedLocal) listener.changed(Axis.PRESENTATION, reportedLocal, local);
+        if (remote != reportedRequest) listener.changed(Axis.REQUEST, reportedRequest, remote);
         reportedLocal = local;
         reportedRequest = remote;
     }

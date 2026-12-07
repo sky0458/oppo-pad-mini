@@ -166,9 +166,9 @@ final class FramebufferPresentation {
             var plan = damage.plan(lease, full, metrics.timings());
             if (!prepare(lease, plan, attempt)) return null;
             if (!attempt.acquire() || !canCapture(lease.generation) || pipeline.outputGeneration() != output) return null;
-            var merge = damage.mergeCommitted(lease);
+            var merge = damage.mergeCommitted(lease, plan);
             if (merge == FramebufferDamage.Merge.RETIRED) return null;
-            if (merge == FramebufferDamage.Merge.COVERED || plan.cause().full())
+            if (merge == FramebufferDamage.Merge.COVERED)
                 return copyCommitted(lease, plan, baseline, output, snapshot);
             metrics.timings().captureReplanned();
             attempt.unlock();

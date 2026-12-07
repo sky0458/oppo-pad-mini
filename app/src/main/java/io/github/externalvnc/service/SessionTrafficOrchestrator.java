@@ -359,7 +359,8 @@ final class SessionTrafficOrchestrator {
     }
 
     private void recordRateDecision(AdaptiveRateDecision previous, long now) {
-        frameRates.reportRestrictions((axis, limit) -> SessionTelemetry.logAdaptiveRestriction(host::log, axis, limit));
+        frameRates.reportRestrictions((axis, prior, limit) ->
+                SessionTelemetry.logAdaptiveRestriction(host::log, axis, prior, limit, assessment));
         frameRates.reportChange(previous, decision -> {
             SessionTelemetry.logAdaptiveRate(host::log, decision);
             controller.budgetOutcome(decision.budgetToken(), decision.result().trafficResult(),

@@ -172,16 +172,16 @@ final class FramebufferDamage {
                 applied -> release(lease, applied, timings, wake));
     }
 
-    /** Absorb only committed writes. A partial plan can be reused if its exact damage did not grow. */
-    synchronized Merge mergeCommitted(Lease lease) {
+    /** Absorb committed writes and reuse the prepared buffers when their copy patches cover those writes. */
+    synchronized Merge mergeCommitted(Lease lease, PatchPlanner.Plan plan) {
         if (!current(lease)) return Merge.RETIRED;
         if (lease.tiles == null || pending.empty()) return Merge.COVERED;
-        int before = lease.tiles.pixels();
+        boolean covered = plan.cause().full() || pending.coveredBy(plan.rectangles());
         lease.tiles.merge(pending);
         lease.since = lease.since == 0 ? pendingSince : Math.min(pendingSince, lease.since);
         pending.clear();
         pendingSince = 0;
-        return lease.tiles.pixels() == before ? Merge.COVERED : Merge.GREW;
+        return covered ? Merge.COVERED : Merge.GREW;
     }
 
     synchronized boolean current(Lease lease) { return !closed && inFlight == lease && generation == lease.generation; }

@@ -44,8 +44,12 @@ final class SessionTelemetry {
         return new SessionService.AdaptiveStatus(pressure.primary(), pressure.secondary(), pressure.level(), decision);
     }
 
-    static void logAdaptiveRestriction(Logger log, AdaptiveRateDecision.Axis axis, AdaptiveRateDecision.Restriction restriction) {
-        log.log(LogLevel.INFO, "ADAPTIVE_LIMIT", "axis=" + axis + " restriction=" + (restriction == null ? "CLEARED" : restriction));
+    static void logAdaptiveRestriction(Logger log, AdaptiveRateDecision.Axis axis, AdaptiveRateDecision.Restriction previous,
+                                       AdaptiveRateDecision.Restriction current, Assessment pressure) {
+        log.log(LogLevel.INFO, "ADAPTIVE_LIMIT", "axis=" + axis + " observedPressure=" + pressure.level()
+                + " currentDriver=" + pressure.primary() + " secondary=" + pressure.secondary()
+                + " previous=" + previous + " current=" + current
+                + " nextEvaluation=" + (current == null ? "settled_comparable_window" : "retry_after_and_comparable_window"));
     }
 
     static void logAdaptiveRate(Logger log, AdaptiveRateDecision decision) {
@@ -118,6 +122,10 @@ final class SessionTelemetry {
         return true;
     }
 
+    private static String liveness(TransportProgress progress, ConnectionHealth health) {
+        return progress == null ? "UNKNOWN" : progress.liveness(health).name();
+    }
+
     static long maybeEmitPeriodicLogs(long nowNs, long lastLogNs,
                                       SessionService.TransportStatus info,
                                       QualityMode qualityMode,
@@ -159,7 +167,7 @@ final class SessionTelemetry {
                 + " rfbRxTotal=" + (enc == null ? 0 : enc.totalRfbRxBytes())
                 + " encFallback=" + encodingFallbackCount
                 + " retries=" + retryAttempts + " liveness="
-                + (info.progress() == null ? "UNKNOWN" : info.progress().liveness(health))
+                + liveness(info.progress(), health)
                 + " progress=" + info.progress());
 
         TrafficEstimate traffic = info.traffic();

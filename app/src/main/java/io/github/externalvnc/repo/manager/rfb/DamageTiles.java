@@ -2,6 +2,7 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import java.util.BitSet;
+import java.util.List;
 
 /** Union of the pixels written since the last capture. Two reusable maps separate pending and leased damage. */
 final class DamageTiles {
@@ -66,6 +67,53 @@ final class DamageTiles {
     boolean matchesRun(int start, int end, int rowStart, int rowEnd) {
         return written.get(start) && (start == rowStart || !written.get(start - 1))
                 && endOfRun(start, rowEnd) == end;
+    }
+
+    /** Checks full run coverage, allowing adjacent patches to cover a single write. */
+    boolean coveredBy(List<Rect> patches) {
+        var budget = new CoverageBudget(patches);
+        for (int start = next(0); start >= 0; ) {
+            int y = start / width;
+            int rowStart = y * width, rowEnd = rowStart + width;
+            int bottom = bandEnd(y);
+            while (start >= 0 && start < rowEnd) {
+                int end = endOfRun(start, rowEnd);
+                bottom = budget.coverRun(start - rowStart, end - rowStart, y, bottom);
+                if (bottom < 0) return false;
+                start = next(end);
+            }
+            start = next(bottom * width);
+        }
+        return true;
+    }
+
+    private static final class CoverageBudget {
+        private int checksLeft = 8192;
+        private final List<Rect> patches;
+
+        CoverageBudget(List<Rect> patches) { this.patches = patches; }
+
+        int coverRun(int x, int end, int y, int bottom) {
+            while (x < end) {
+                Rect covering = find(x, y);
+                if (covering == null) return -1;
+                x = covering.x() + covering.width();
+                bottom = Math.min(bottom, covering.y() + covering.height());
+            }
+            return bottom;
+        }
+
+        private Rect find(int x, int y) {
+            for (Rect patch : patches) {
+                if (--checksLeft < 0) return null;
+                if (contains(patch, x, y)) return patch;
+            }
+            return null;
+        }
+    }
+
+    private static boolean contains(Rect rect, int x, int y) {
+        return x >= rect.x() && x < rect.x() + rect.width() && y >= rect.y() && y < rect.y() + rect.height();
     }
 
     boolean empty() { return written.isEmpty(); }
