@@ -8,7 +8,7 @@ final class SessionOutputState {
     private OutputType type = OutputType.PAD;
     private long viewerGeneration;
     private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
-    private volatile boolean visible, visibilityKnown;
+    private volatile boolean visible, visibilityKnown, nativeSurfaceCapable;
     private boolean switching;
     private int refreshLimit = 90;
 
@@ -28,6 +28,9 @@ final class SessionOutputState {
         visible = value;
         visibilityKnown = true;
     }
+
+    void enableNativeSurfaceDelivery() { nativeSurfaceCapable = true; }
+    boolean nativeSurfaceCapable() { return nativeSurfaceCapable; }
 
     void hideWhileDetached() { visible = false; }
     void rebind() { revision.incrementAndGet(); }

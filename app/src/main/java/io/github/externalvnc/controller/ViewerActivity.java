@@ -83,6 +83,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private final List<Display> displays = new ArrayList<>();
     private final DesktopImage image = new DesktopImage();
     private SessionService sessions;
+    private ViewerFramePresenter framePresenter;
     private DesktopOutput padOutput;
     private Button touchModeButton, patternButton;
     private boolean directTouch, resumed, restoring, serverPush;
@@ -124,6 +125,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         super.onCreate(savedInstanceState);
         VncApplication application = (VncApplication) getApplication();
         sessions = application.sessions();
+        framePresenter = new ViewerFramePresenter(sessions, image, this::activeOutput,
+                this::cancelInput, this::updateInputFocus, this::showDrawingFailure);
         diagnostics = application.diagnostics();
         sessionId = getIntent().getLongExtra(EXTRA_SESSION_ID, 0);
         diagnosticMode = getIntent().getBooleanExtra(EXTRA_DIAGNOSTICS, false);
@@ -823,65 +826,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             sessions.nativeOutputChanged(this);
     }
 
-    private void onNativeFrame(SessionService.Frame frame) {
-        boolean resized = !image.hasFrame() || image.width() != frame.width || image.height() != frame.height
-                || image.frameEpoch != frame.epoch || image.frameGeneration != frame.generation;
-        if (resized) cancelInput();
-        long started = System.nanoTime();
-        long bytes;
-        try {
-            bytes = activeOutput().postNative(frame);
-        } catch (OutOfMemoryError error) {
-            image.clear();
-            sessions.frameMemoryLimit(frame, error);
-            return;
-        } catch (RuntimeException error) {
-            showDrawingFailure(new BusinessException(Code.RENDER_FAILED, error));
-            return;
-        }
-        if (bytes == -2) {
-            showDrawingFailure(new BusinessException(Code.RENDER_FAILED,
-                    new IllegalStateException("NativeWindow post rejected")));
-            return;
-        }
-        if (bytes < 0 || !sessions.acceptsFrame(frame)) return;
-        image.appliedNative(frame);
-        image.frameStalled = false;
-        long elapsed = System.nanoTime() - started;
-        sessions.frameApplied(frame, elapsed);
-        if (bytes > 0) activeOutput().frame.nativePosted(elapsed);
-        else sessions.nativeFrameUnchanged(frame);
-        activeOutput().frame.invalidate();
-        if (resized) updateInputFocus();
-    }
-
     @Override public void onFrame(SessionService.Frame frame) {
-        if (!sessions.acceptsFrame(frame)) return;
-        if (frame.nativeDelivery != null) {
-            onNativeFrame(frame);
-            return;
-        }
-        boolean resized = !image.hasFrame() || image.width() != frame.width
-                || image.height() != frame.height || image.frameEpoch != frame.epoch
-                || image.frameGeneration != frame.generation;
-        if (resized) cancelInput();
-        long started = System.nanoTime();
-        try {
-            image.apply(frame);
-            activeOutput().redraw();
-        } catch (OutOfMemoryError error) {
-            image.clear();
-            sessions.frameMemoryLimit(frame, error);
-            return;
-        } catch (RuntimeException error) {
-            showDrawingFailure(new BusinessException(Code.RENDER_FAILED, error));
-            return;
-        }
-        image.frameStalled = false;
-        long applyNs = System.nanoTime() - started;
-        sessions.frameApplied(frame, applyNs);
-        activeOutput().frame.postInvalidateOnAnimation();
-        if (resized) updateInputFocus();
+        framePresenter.present(frame);
     }
 
     @Override public void onRenderRecovery() {

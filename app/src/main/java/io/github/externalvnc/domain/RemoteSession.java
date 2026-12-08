@@ -9,7 +9,6 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
-import io.github.externalvnc.common.FrameCapture;
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.RemoteDisplay;
@@ -104,10 +103,6 @@ public final class RemoteSession {
     }
     public boolean supportsFrameCapture() {
         return whenReady(RemoteConnection::supportsFrameCapture, false);
-    }
-
-    public FrameCapture captureFrame(OperationIdentity.SessionIdentity identity, long generation, boolean baseline) {
-        return whenReady(connection -> connection.captureFrame(identity, generation, baseline), null);
     }
 
     public FrameDelivery captureDelivery(OperationIdentity.SessionIdentity identity, long generation, long output, boolean baseline) {

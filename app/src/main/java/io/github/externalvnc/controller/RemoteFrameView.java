@@ -55,7 +55,7 @@ final class RemoteFrameView extends View {
         invalidate();
     }
 
-    void nativePosted(long durationNs) {
+    void recordPosted(long durationNs) {
         if (lastDrawnFrame == image.frameSequence && lastDrawnEpoch == image.frameEpoch
                 && lastDrawnGeneration == image.frameGeneration) return;
         lastDrawnEpoch = image.frameEpoch;
@@ -73,57 +73,61 @@ final class RemoteFrameView extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (diagnosticPattern) {
-            for (int i = 0; i < PATTERN_COLORS.length; i++) {
-                paint.setColor(PATTERN_COLORS[i]);
-                canvas.drawRect(i * getWidth() / 4f, 0, (i + 1) * getWidth() / 4f, getHeight(), paint);
-            }
-            return;
+            drawPattern(canvas);
+        } else if (nativeMode) {
+            drawNativeOverlay(canvas);
+        } else if (!drawJavaBitmap(canvas)) {
+            drawEmpty(canvas);
         }
-        if (nativeMode) {
-            if (image.overlay != null || image.frameStalled) drawStallMessage(canvas);
-            else if (!image.hasFrame() && image.message != null) {
-                paint.setColor(0xff80ebd0);
-                paint.setTextSize(Math.max(24, getWidth() / 42f));
-                canvas.drawText(image.message, getWidth() * .05f, getHeight() / 2f, paint);
-            }
-            return;
+    }
+
+    private void drawPattern(Canvas canvas) {
+        for (int i = 0; i < PATTERN_COLORS.length; i++) {
+            paint.setColor(PATTERN_COLORS[i]);
+            canvas.drawRect(i * getWidth() / 4f, 0, (i + 1) * getWidth() / 4f, getHeight(), paint);
         }
-        if (image.bitmap != null && !drawFailed()) {
-            long started = System.nanoTime();
-            DesktopViewport v = image.viewport(getWidth(), getHeight());
-            paint.setColor(Color.WHITE);
-            try {
-                bitmapSource.set(v.x, v.y, v.x + v.width, v.y + v.height);
-                bitmapDestination.set(v.left, v.top, v.right, v.bottom);
-                canvas.drawBitmap(image.bitmap, bitmapSource, bitmapDestination, paint);
-                failedImage = null;
-            } catch (RuntimeException error) {
-                failedImage = image.bitmap;
-                post(() -> reportDrawFailure(error));
-            }
-            if (!drawFailed()) {
-                if (lastDrawnFrame != image.frameSequence || lastDrawnEpoch != image.frameEpoch
-                        || lastDrawnGeneration != image.frameGeneration) {
-                    lastDrawnEpoch = image.frameEpoch;
-                    lastDrawnGeneration = image.frameGeneration;
-                    lastDrawnFrame = image.frameSequence;
-                    lastDrawDurationNs = System.nanoTime() - started;
-                    drawn.drawn(this, lastDrawnFrame);
-                }
-                if (image.overlay != null || image.frameStalled) drawStallMessage(canvas);
-                return;
-            }
+    }
+
+    private void drawNativeOverlay(Canvas canvas) {
+        if (hasStallMessage()) drawStallMessage(canvas);
+        else if (!image.hasFrame()) drawMessage(canvas, image.message);
+    }
+
+    private boolean drawJavaBitmap(Canvas canvas) {
+        if (image.bitmap == null || drawFailed()) return false;
+        long started = System.nanoTime();
+        DesktopViewport v = image.viewport(getWidth(), getHeight());
+        paint.setColor(Color.WHITE);
+        try {
+            bitmapSource.set(v.x, v.y, v.x + v.width, v.y + v.height);
+            bitmapDestination.set(v.left, v.top, v.right, v.bottom);
+            canvas.drawBitmap(image.bitmap, bitmapSource, bitmapDestination, paint);
+            failedImage = null;
+        } catch (RuntimeException error) {
+            failedImage = image.bitmap;
+            post(() -> reportDrawFailure(error));
+            return false;
         }
-        if ((image.overlay != null || image.frameStalled) && !drawFailed()) {
+        recordPosted(System.nanoTime() - started);
+        if (hasStallMessage()) drawStallMessage(canvas);
+        return true;
+    }
+
+    private boolean hasStallMessage() { return image.overlay != null || image.frameStalled; }
+
+    private void drawEmpty(Canvas canvas) {
+        if (hasStallMessage() && !drawFailed()) {
             drawStallMessage(canvas);
-            return;
+        } else {
+            drawMessage(canvas, drawFailed() ? getResources().getString(R.string.error_render) : image.message);
         }
-        String message = drawFailed() ? getResources().getString(R.string.error_render) : image.message;
-        if (message != null) {
-            paint.setColor(0xff80ebd0);
-            paint.setTextSize(Math.max(24, getWidth() / 42f));
-            canvas.drawText(message, getWidth() * .05f, getHeight() / 2f, paint);
-        }
+    }
+
+    private void drawMessage(Canvas canvas, String message) {
+        if (message == null) return;
+        paint.setColor(0xff80ebd0);
+        paint.setTextSize(Math.max(24, getWidth() / 42f));
+        canvas.drawText(message, getWidth() * .05f, getHeight() / 2f, paint);
     }
 
     private void reportDrawFailure(RuntimeException error) {

@@ -4,6 +4,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
@@ -43,21 +44,26 @@ final class PixelBackendSelector {
         var id = listener.sessionIdentity();
         if (id == null || id.logicalSessionId() <= 0 || id.transportEpoch() <= 0)
             return unavailable(policy, reference, "missing-session-identity");
+        return openNative(policy, reference, context, width, height, id);
+    }
+
+    private PixelDataPlane openNative(Policy policy, PixelDataPlane reference, DecodeContext context,
+                                      int width, int height, OperationIdentity.SessionIdentity id) throws IOException {
         Object reservation = new Object();
         handoff.enter(reservation, cancelled);
         NativeWireSession wire = null;
         boolean transferred = false;
+        boolean surface = listener.usesNativeSurfaceDelivery();
+        int stride = surface ? 0 : width * Integer.BYTES;
         try {
             wire = NativeWireSession.open(id.logicalSessionId(), id.transportEpoch(), geometry.generation() + 1,
-                    width, height, TILE, TILE, listener.usesNativeSurfaceDelivery() ? 0 : width * Integer.BYTES, PIXELS, CODEC,
+                    width, height, TILE, TILE, stride, PIXELS, CODEC,
                     context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress());
             if (wire == null) return unavailable(policy, reference, "ABI-format-budget-or-owner-rejected");
             if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
                     reservation, id.transportEpoch());
-            listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
-                    + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x64 output="
-                    + (listener.usesNativeSurfaceDelivery() ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
+            reportNative(policy, surface);
             transferred = true;
             return selected;
         } finally {
@@ -66,6 +72,12 @@ final class PixelBackendSelector {
                 finally { handoff.release(reservation); }
             }
         }
+    }
+
+    private void reportNative(Policy policy, boolean surface) {
+        listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
+                + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x64 output="
+                + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
     }
 
     private PixelDataPlane unavailable(Policy policy, PixelDataPlane reference, String reason) {

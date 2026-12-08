@@ -26,6 +26,11 @@ final class DesktopImage {
     int width() { return nativeMode ? nativeWidth : bitmap == null ? 0 : bitmap.getWidth(); }
     int height() { return nativeMode ? nativeHeight : bitmap == null ? 0 : bitmap.getHeight(); }
 
+    boolean matches(Frame frame) {
+        return hasFrame() && width() == frame.width && height() == frame.height
+                && frameEpoch == frame.epoch && frameGeneration == frame.generation;
+    }
+
     void prepareNative(Frame frame) {
         if (!nativeMode || nativeWidth != frame.width || nativeHeight != frame.height
                 || frameEpoch != frame.epoch || frameGeneration != frame.generation) nativeFrame = false;

@@ -15,7 +15,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final boolean baseline;
     private final BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
-    private boolean finished;
+    private boolean finished, noVisibleChange;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
                         int width, int height, long output, long commitSequence, boolean baseline,
@@ -39,6 +39,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     long output() { return output; }
     long commitSequence() { return commitSequence; }
     @Override public boolean completeBaseline() { return baseline; }
+    @Override public synchronized boolean noVisibleChange() { return noVisibleChange; }
 
     @Override public synchronized long applyNative(ByteBuffer destination, int strideBytes) {
         if (finished) return -1;
@@ -51,6 +52,7 @@ final class NativeFrameDelivery implements FrameDelivery {
         if (finished) return -1;
         long started = System.nanoTime();
         long copied = published.lease().applySurface(surface, x, y, width, height);
+        noVisibleChange = copied == 0;
         metrics.surface(copied, published.lease().surfaceBufferBytes(), System.nanoTime() - started);
         metrics.delivery(copied);
         return copied;

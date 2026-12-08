@@ -1,7 +1,5 @@
 package io.github.externalvnc.service;
 
-import io.github.externalvnc.common.FrameMetadata;
-
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.DisplaySelection;
 import io.github.externalvnc.common.DisplaySelection.Crop;
@@ -106,25 +104,16 @@ public final class SessionService {
 
     /** Frame delivered to an attached viewer. */
     public static final class Frame extends SessionFrame {
-        public final io.github.externalvnc.common.FrameDelivery nativeDelivery;
         Frame(long epoch, long generation, long sequence, int width, int height,
               int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
               long decodedAtNs, long publishedAtNs, boolean completeBaseline,
               boolean pixelUpdateObserved, long encodingObservationGeneration, OperationIdentity snapshotIdentity) {
             super(epoch, generation, sequence, width, height, pixels, regions, queuedAt, storedPixels, decodedAtNs,
                     publishedAtNs, completeBaseline, pixelUpdateObserved, encodingObservationGeneration, snapshotIdentity);
-            nativeDelivery = null;
         }
 
         Frame(io.github.externalvnc.common.FrameDelivery delivery, long queuedAt) {
-            this(delivery, delivery.metadata(), queuedAt);
-        }
-
-        private Frame(io.github.externalvnc.common.FrameDelivery delivery, FrameMetadata meta, long queuedAt) {
-            super(meta.transportEpoch(), meta.frameGeneration(), meta.frameSequence(), delivery.width(), delivery.height(),
-                    null, null, queuedAt, 0, meta.decodedAtNs(), meta.publishedAtNs(), delivery.completeBaseline(),
-                    meta.pixelUpdateObserved(), meta.encodingObservationGeneration(), meta.snapshotIdentity());
-            nativeDelivery = delivery;
+            super(delivery, queuedAt);
         }
     }
 
@@ -172,7 +161,6 @@ public final class SessionService {
     private final FrameRecoveryController recoveryController;
     private final MainThreadHeartbeat mainThreadHeartbeat;
     private volatile Events current;
-    private volatile boolean nativeSurfaceCapable;
     private volatile FrameDeliveryCoordinator output;
     private volatile State state = State.IDLE;
     private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush;
@@ -436,16 +424,7 @@ public final class SessionService {
             diagnostic(LogLevel.DEBUG, retrying ? "RECONNECT" : "RFB", "TCP dial mode=" + connectionMode
                     + " epoch=" + epoch + " retry=" + budget.attempts() + " encMode=" + effectiveEncoding);
             publish(retrying ? State.RECONNECTING : State.CONNECTING);
-            reader.execute(() -> {
-                if (current != events) return;
-                try {
-                    run.run();
-                } catch (RuntimeException error) {
-                    events.onError(new BusinessException(Code.INTERNAL_ERROR, error));
-                } finally {
-                    events.postTermination(() -> transportEnded(events));
-                }
-            });
+            reader.execute(() -> events.runReader(run, () -> transportEnded(events)));
         } catch (BusinessException error) {
             fail(error);
         } catch (RuntimeException error) {
@@ -851,13 +830,11 @@ public final class SessionService {
     }
 
     /** Android installs the NativeWindow consumer before any transport starts. */
-    public void enableNativeSurfaceDelivery() { nativeSurfaceCapable = true; }
+    public void enableNativeSurfaceDelivery() { outputState.enableNativeSurfaceDelivery(); }
 
     /** Surface creation/reconfiguration changes output identity, not remote geometry. */
     public void nativeOutputChanged(Observer observer) {
-        if (!attachedTo(observer) || current == null) return;
-        newOutputBinding(clock.getAsLong());
-        current.presentation.request(true);
+        if (attachedTo(observer) && current != null) newOutputBinding(clock.getAsLong());
     }
 
     public void attach(Observer observer) {
@@ -893,8 +870,7 @@ public final class SessionService {
             displays.initialize(false);
             if (current != null) {
                 current.presentation.suspend();
-                current.metrics.renderQueue(0, 0);
-                current.pipeline.recordRenderQueueState(0, 0);
+                current.resetRenderQueue();
             }
         }
     }
@@ -909,8 +885,7 @@ public final class SessionService {
     private void resetOutput(FrameSyncState next) {
         if (output != null) output = new FrameDeliveryCoordinator(output.observer, ui, clock, frameSync);
         if (current != null) {
-            current.metrics.renderQueue(0, 0);
-            current.pipeline.recordRenderQueueState(0, 0);
+            current.resetRenderQueue();
         }
         waitingForFrame(next, true);
     }
@@ -941,11 +916,6 @@ public final class SessionService {
         diagnostic(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=" + frame.generation
                 + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
         notifyTransport(false);
-    }
-
-    public void nativeFrameUnchanged(Frame frame) {
-        if (!acceptsFrame(frame) || current == null || frame.nativeDelivery == null) return;
-        current.presentation.onNativeUnchanged(frame, outputState.revision());
     }
 
     public void frameDrawn(long epoch, long generation, long sequence) {
@@ -1202,8 +1172,6 @@ public final class SessionService {
             presentation.limit(presentationLimit());
         }
 
-        @Override public boolean usesNativeFrameDelivery() { return nativeSurfaceCapable; }
-        @Override public boolean usesNativeSurfaceDelivery() { return nativeSurfaceCapable; }
         @Override boolean isCurrent() { return current == this; }
         @Override FrameDeliveryCoordinator output() { return output; }
         @Override SessionPresentation presentation() { return presentation; }

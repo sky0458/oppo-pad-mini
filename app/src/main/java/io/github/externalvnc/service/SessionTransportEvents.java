@@ -104,6 +104,24 @@ abstract class SessionTransportEvents implements DesktopEvents {
     }
 
     @Override public boolean usesFrameCapture() { return true; }
+    @Override public boolean usesNativeFrameDelivery() { return outputState.nativeSurfaceCapable(); }
+    @Override public boolean usesNativeSurfaceDelivery() { return outputState.nativeSurfaceCapable(); }
+
+    final void runReader(Runnable run, Runnable terminated) {
+        if (!isCurrent()) return;
+        try {
+            run.run();
+        } catch (RuntimeException error) {
+            onError(new BusinessException(BusinessException.Code.INTERNAL_ERROR, error));
+        } finally {
+            postTermination(terminated);
+        }
+    }
+
+    final void resetRenderQueue() {
+        metrics.renderQueue(0, 0);
+        pipeline.recordRenderQueueState(0, 0);
+    }
 
     @Override public void onFrameAvailable(long nextGeneration, boolean priority) {
         if (!isCurrent() || generation != nextGeneration) return;

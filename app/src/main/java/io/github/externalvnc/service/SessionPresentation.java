@@ -119,6 +119,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         long pixelChange = frame.pixelUpdateObserved ? frame.decodedAtNs : 0;
         recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, baseline, pixelChange, now);
         session.notifyFrameAppliedForEncodingSwitch(frame.encodingObservationGeneration, frame.generation, frame.sequence);
+        if (frame.nativeDelivery != null && frame.nativeDelivery.noVisibleChange())
+            onNativeUnchanged(frame, pipeline.outputGeneration());
     }
 
     void onDrawn(long generation, long outputRevision, long sequence, long drawNs, long decodedAtNs) {
@@ -135,7 +137,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     /** A crop-external update changed no displayed pixel. Retire logical progress
      * without incrementing physical draw FPS or recording decode-to-draw latency. */
-    void onNativeUnchanged(Frame frame, long outputRevision) {
+    private void onNativeUnchanged(Frame frame, long outputRevision) {
         long now = clock.getAsLong();
         if (!frameSync.onFrameDrawn(frame.sequence, now)) return;
         pipeline.recordFrameDrawn(frame.generation, frame.sequence, now);

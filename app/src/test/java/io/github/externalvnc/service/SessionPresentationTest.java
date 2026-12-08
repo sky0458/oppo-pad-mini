@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.OperationIdentity;
@@ -48,6 +49,21 @@ public class SessionPresentationTest {
         assertEquals(2, pipeline.snapshot().publishedSequence());
     }
 
+    @Test public void cancelledJavaDeliveryFinishesUnderlyingCaptureExactlyOnce() {
+        var count = new java.util.concurrent.atomic.AtomicInteger();
+        var applied = new AtomicBoolean(true);
+        var capture = new FrameCapture(FrameMetadata.legacy(2, 1, 1, true, NOW),
+                8, 4, new int[32], null, accepted -> {
+                    applied.set(accepted);
+                    count.incrementAndGet();
+                });
+        var lease = FrameDelivery.of(capture);
+        lease.close();
+        lease.finish(true);
+        assertFalse(applied.get());
+        assertEquals(1, count.get());
+    }
+
     @Test public void detachedAndSupersededOutputsCannotConsumePixels() {
         assertNull(presentation.capture());
         var delivery = new FrameDeliveryCoordinator(new SessionService.Observer() {
@@ -61,7 +77,8 @@ public class SessionPresentationTest {
         var output = new SessionPresentation.Output(delivery, 1, 1);
         var meta = FrameMetadata.legacy(2, 1, 1, true, NOW);
         var capture = new FrameCapture(meta, 8, 4, new int[32], null, accepted -> { });
-        var batch = new SessionPresentation.Batch(output, capture, delivery.prepare(2, capture));
+        var lease = FrameDelivery.of(capture);
+        var batch = new SessionPresentation.Batch(output, lease, delivery.prepare(2, lease));
         target.set(new SessionPresentation.Output(delivery, 2, 1));
         assertFalse(presentation.apply(batch));
         target.set(output);

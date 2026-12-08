@@ -1,6 +1,8 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.OperationIdentity;
 import java.util.List;
 
@@ -9,6 +11,7 @@ class SessionFrame {
     public final long epoch, generation, sequence;
     public final int width, height;
     public final int[] pixels;
+    public final FrameDelivery nativeDelivery;
     public final List<FrameRegion> regions;
     public final long decodedAtNs;
     public final long publishedAtNs;
@@ -23,6 +26,26 @@ class SessionFrame {
           int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
           long decodedAtNs, long publishedAtNs, boolean completeBaseline,
           boolean pixelUpdateObserved, long encodingObservationGeneration, OperationIdentity snapshotIdentity) {
+        this(epoch, generation, sequence, width, height, pixels, regions, queuedAt, storedPixels, decodedAtNs,
+                publishedAtNs, completeBaseline, pixelUpdateObserved, encodingObservationGeneration, snapshotIdentity, null);
+    }
+
+    SessionFrame(FrameDelivery delivery, long queuedAt) {
+        this(delivery, delivery.metadata(), queuedAt);
+    }
+
+    private SessionFrame(FrameDelivery delivery, FrameMetadata meta, long queuedAt) {
+        this(meta.transportEpoch(), meta.frameGeneration(), meta.frameSequence(), delivery.width(), delivery.height(),
+                null, null, queuedAt, 0, meta.decodedAtNs(), meta.publishedAtNs(), delivery.completeBaseline(),
+                meta.pixelUpdateObserved(), meta.encodingObservationGeneration(), meta.snapshotIdentity(), delivery);
+    }
+
+    private SessionFrame(long epoch, long generation, long sequence, int width, int height,
+                         int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
+                         long decodedAtNs, long publishedAtNs, boolean completeBaseline,
+                         boolean pixelUpdateObserved, long encodingObservationGeneration, OperationIdentity snapshotIdentity,
+                         FrameDelivery nativeDelivery) {
+        this.nativeDelivery = nativeDelivery;
         this.epoch = epoch;
         this.generation = generation;
         this.sequence = sequence;

@@ -10,6 +10,8 @@ public interface FrameDelivery extends AutoCloseable {
 
     default FrameCapture javaCapture() { return null; }
     default boolean nativePixels() { return false; }
+    /** True only after a successful application that changed no displayed pixels. */
+    default boolean noVisibleChange() { return false; }
     default boolean completeBaseline() { return javaCapture() != null && javaCapture().pixels() != null; }
     /** Source crop in remote pixels; only the system-owned output is writable. */
     default long applyNativeSurface(Object surface, int x, int y, int width, int height) { return -1; }
