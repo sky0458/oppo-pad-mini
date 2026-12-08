@@ -23,7 +23,9 @@ struct Owner{
     writer:Mutex<Writer>,geometry:Mutex<Geometry>,applied:Mutex<Option<Applied>>,
     closed:AtomicBool,
 }
-struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool}
+#[derive(Clone,Copy)]
+struct SurfacePlan{crop:Rect,damage:Option<Rect>,token:Applied}
+struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool,plan:Option<SurfacePlan>}
 struct Capture{owner:Arc<Owner>,held:Mutex<Held>,output:u64,width:usize,height:usize,output_stride:usize}
 #[derive(Default)]
 struct Registry{
@@ -221,7 +223,7 @@ pub extern "C" fn evnc_frame_acquire(id:u64,output:u64)->i64{
         if o.closed.load(Ordering::Acquire)||!r.owner.as_ref().is_some_and(|(n,_)|*n==id)
             ||r.capture.is_some(){return 0;}
         let Some(n)=r.id() else{return FAILED;};
-        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false}),output,width,height,output_stride})));
+        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false,plan:None}),output,width,height,output_stride})));
         n as i64
     })
 }
@@ -283,10 +285,11 @@ fn surface_crop(c:&Capture,x:u32,y:u32,w:u32,h:u32)->Option<Rect>{
     if c.output_stride!=0||r.w==0||r.h==0||r.x>=c.width||r.y>=c.height
         ||r.w>c.width-r.x||r.h>c.height-r.y{None}else{Some(r)}
 }
-fn surface_damage(c:&Capture,h:&Held,crop:Rect)->Result<Option<Rect>,i64>{
+fn surface_damage(c:&Capture,h:&mut Held,crop:Rect)->Result<SurfacePlan,i64>{
+    if let Some(plan)=h.plan.filter(|plan|plan.crop==crop){return Ok(plan);}
     let previous=*c.owner.applied.lock().map_err(|_|FAILED)?;
     let mut damage:Option<Rect>=None;
-    h.lease.apply(previous,c.output,|r,_|{
+    let token=h.lease.apply(previous,c.output,|r,_|{
         if let Some(n)=intersection(r,crop){
             damage=Some(match damage{
                 None=>n,
@@ -296,7 +299,9 @@ fn surface_damage(c:&Capture,h:&Held,crop:Rect)->Result<Option<Rect>,i64>{
         }
         Ok::<_,i64>(())
     })?;
-    Ok(damage)
+    let plan=SurfacePlan{crop,damage,token};
+    h.plan=Some(plan);
+    Ok(plan)
 }
 /// SAFETY: caller provides four writable int32 values. Damage is crop-relative.
 #[no_mangle]
@@ -305,9 +310,10 @@ pub unsafe extern "C" fn evnc_frame_surface_plan(id:u64,x:u32,y:u32,w:u32,h:u32,
         if out.is_null(){return INVALID;}
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
-        let Ok(held)=c.held.lock() else{return FAILED;};
+        let Ok(mut held)=c.held.lock() else{return FAILED;};
         if held.attempted||held.finished{return INVALID;}
-        let Ok(damage)=surface_damage(&c,&held,crop) else{return FAILED;};
+        let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
+        let damage=plan.damage;
         let values=damage.map_or([0;4],|d|[(d.x-crop.x) as i32,(d.y-crop.y) as i32,
             (d.x+d.w-crop.x) as i32,(d.y+d.h-crop.y) as i32]);
         unsafe{std::ptr::copy_nonoverlapping(values.as_ptr(),out,4);}
@@ -325,11 +331,10 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
         if held.attempted||held.finished{return INVALID;}
-        let Ok(damage)=surface_damage(&c,&held,crop) else{return FAILED;};
-        if damage.is_none()&&left==right&&top==bottom{
+        let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
+        if plan.damage.is_none()&&left==right&&top==bottom{
             held.attempted=true;
-            let applied=held.lease.apply(None,c.output,|_,_|Ok::<_,()>(())).unwrap();
-            held.applied=Some(applied);
+            held.applied=Some(plan.token);
             return 0;
         }
         let (l,t,r,b)=(left as usize,top as usize,right as usize,bottom as usize);
@@ -339,13 +344,13 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         // Separate system buffer bound, including stride padding; no app allocation.
         if needed>len||needed>72*1024*1024{return INVALID;}
         let expanded=Rect{x:crop.x+l,y:crop.y+t,w:r-l,h:b-t};
-        if damage.is_some_and(|d|intersection(d,expanded)!=Some(d)){return INVALID;}
+        if plan.damage.is_some_and(|d|intersection(d,expanded)!=Some(d)){return INVALID;}
         held.attempted=true;
         // A newly dequeued system buffer can be uninitialized. Write through the
         // validated raw pointer; never construct a reference to its uninitialized pixels.
         let stride=stride/4;
         let mut bytes=0u64;
-        let applied=held.lease.apply(None,c.output,|tile,src|{
+        let applied=held.lease.apply_region(expanded,c.output,|tile,src|{
             if let Some(r)=intersection(tile,expanded){
                 for y in 0..r.h{
                     let from=(r.y-tile.y+y)*tile.w+r.x-tile.x;
@@ -357,8 +362,8 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
                 }
                 bytes+=(r.w*r.h*4) as u64;
             }
-            Ok::<_,()>(())
-        }).unwrap();
+        });
+        let Ok(applied)=applied else{return FAILED;};
         held.applied=Some(applied);
         bytes as i64
     })
@@ -410,6 +415,9 @@ mod surface_tests {
         let cap=evnc_frame_acquire(id,1) as u64;
         assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
         assert_eq!(damage,[0,0,32,32]);
+        // A repeated plan uses the same immutable capture and crop.
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
         // Android may expand the dirty region. Restore unchanged pixels there too.
         output.fill(0);
         assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
@@ -418,6 +426,11 @@ mod surface_tests {
         assert_eq!(evnc_frame_finish(cap,1),0);
         // New crop/output identity forces a full baseline of the crop, not the old window.
         let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        // Changing crop invalidates the cached plan rather than reusing its coordinates.
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,64,64]);
         assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
         assert_eq!(damage,[0,0,32,32]);
         let mut cropped=vec![0u32;40*32];

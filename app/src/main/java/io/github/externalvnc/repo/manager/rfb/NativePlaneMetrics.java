@@ -18,6 +18,8 @@ final class NativePlaneMetrics {
     private final AtomicLong surfacePosts = new AtomicLong(), surfaceBytes = new AtomicLong();
     private final AtomicLong surfaceFailures = new AtomicLong(), surfaceUnchanged = new AtomicLong();
     private final AtomicLong surfacePeakBuffer = new AtomicLong(), surfaceNs = new AtomicLong();
+    private final AtomicLong surfacePostNs = new AtomicLong(), surfaceUnchangedNs = new AtomicLong();
+    private final AtomicLong surfaceFailedNs = new AtomicLong();
 
     void begin() { transactions++; }
     void committed(long sequence) { if (sequence > 0) commits++; }
@@ -44,11 +46,17 @@ final class NativePlaneMetrics {
     void surface(long bytes, long bufferBytes, long nanos) {
         if (bytes > 0) {
             surfacePosts.incrementAndGet();
+            surfacePostNs.addAndGet(nanos);
             surfaceBytes.addAndGet(bytes);
             surfacePeakBuffer.accumulateAndGet(bufferBytes, Math::max);
         }
-        if (bytes < 0) surfaceFailures.incrementAndGet();
-        else if (bytes == 0) surfaceUnchanged.incrementAndGet();
+        if (bytes < 0) {
+            surfaceFailures.incrementAndGet();
+            surfaceFailedNs.addAndGet(nanos);
+        } else if (bytes == 0) {
+            surfaceUnchanged.incrementAndGet();
+            surfaceUnchangedNs.addAndGet(nanos);
+        }
         surfaceNs.addAndGet(nanos);
     }
     void legacyCapture() { legacyCapture.incrementAndGet(); }
@@ -70,6 +78,8 @@ final class NativePlaneMetrics {
                 + " nativePeakBytes=" + peakReserved + " legacyCaptureAttempts=" + legacyCapture.get()
                 + " surfacePosts=" + surfacePosts.get() + " surfaceUploadBytes=" + surfaceBytes.get()
                 + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get()
-                + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get());
+                + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
+                + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
+                + " surfaceFailedNs=" + surfaceFailedNs.get());
     }
 }

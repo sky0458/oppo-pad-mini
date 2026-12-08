@@ -61,6 +61,25 @@ struct Version {
     entries: Vec<Entry>,
 }
 
+impl Version {
+    /// Retired tables are private. Refresh only entries whose committed tile
+    /// version differs, dropping all stale block references before any write.
+    /// An aborted table is empty and must be seeded again.
+    fn refresh_from(&mut self, source: &Self) {
+        if self.entries.is_empty() {
+            self.entries.extend(source.entries.iter().cloned());
+        } else {
+            debug_assert_eq!(self.entries.len(), source.entries.len());
+            for (entry, latest) in self.entries.iter_mut().zip(&source.entries) {
+                if entry.version != latest.version {
+                    *entry = latest.clone();
+                }
+            }
+        }
+        self.sequence = source.sequence;
+    }
+}
+
 struct Published {
     latest: Mutex<Option<Arc<Version>>>,
     leased: AtomicBool,
@@ -294,31 +313,28 @@ impl Store {
     pub fn begin(&mut self) -> Result<(), Error> {
         if self.working.is_some() { return Err(Error::Busy); }
         if self.versions[self.current].sequence == u64::MAX { return Err(Error::Sequence); }
-        // Clear references in retired tables before selecting a reusable version. Arc
-        // strong_count==1 is safe here: only the current published table can be acquired
-        // by a new renderer, and current is excluded.
+        // Only the current published table can be acquired by a new reader.
+        // Synchronize every reusable retired table to the current entries before
+        // mutation: neither retired metadata nor a slow lease may strand a
+        // fourth distinct block in a three-slot tile pool.
+        let current = self.current;
         let mut free = None;
         for i in 0..SLOTS {
-            if i != self.current {
-                if let Some(v) = Arc::get_mut(&mut self.versions[i]) {
-                    v.entries.clear();
-                    free = Some(i);
-                }
+            if i == current { continue; }
+            let (src, dst) = if current < i {
+                let (a, b) = self.versions.split_at_mut(i);
+                (&a[current], &mut b[0])
+            } else {
+                let (a, b) = self.versions.split_at_mut(current);
+                (&b[0], &mut a[i])
+            };
+            if let Some(table) = Arc::get_mut(dst) {
+                table.refresh_from(src);
+                free = Some(i);
             }
         }
         let i = free.ok_or(Error::Busy)?;
-        let current = self.current;
-        // Disjoint table access avoids a temporary full metadata allocation.
-        let (src, dst) = if current < i {
-            let (a, b) = self.versions.split_at_mut(i);
-            (&a[current], &mut b[0])
-        } else {
-            let (a, b) = self.versions.split_at_mut(current);
-            (&b[0], &mut a[i])
-        };
-        let dst = Arc::get_mut(dst).expect("exclusive retired table");
-        dst.entries.extend(src.entries.iter().cloned());
-        dst.sequence = src.sequence + 1;
+        Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table").sequence += 1;
         self.working = Some(i);
         self.trust.begin();
         self.dirty.clear();
@@ -416,6 +432,16 @@ impl Store {
         self.g.check(source)?;
         self.trust.check_source(source)?;
         if self.working.is_none() { return Err(Error::NoTransaction); }
+        // MVS match tiles are at most 8x8. Snapshot the complete small source
+        // before mutation, so overlap is safe and one rectangle write replaces
+        // up to eight repeated tile comparisons/COW lookups.
+        if dst.w <= 8 && dst.h <= 8 {
+            let mut tile = [0u32; 64];
+            for y in 0..dst.h {
+                self.read_row(src_x, src_y + y, &mut tile[y*dst.w..(y+1)*dst.w])?;
+            }
+            return self.write_inner(dst, &tile, dst.w);
+        }
         let mut row = std::mem::take(&mut self.row);
         let result = (|| {
             for n in 0..dst.h {
@@ -525,6 +551,23 @@ impl Lease {
         for (tile, entry) in v.entries.iter().enumerate() {
             if since.is_none_or(|s| entry.version > s) {
                 visit(self.owner.geometry.rect(tile), &entry.block.pixels)?;
+            }
+        }
+        Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
+    }
+
+    /// Restore the system-expanded dirty rectangle from the immutable version.
+    /// Visit only intersecting tiles, including unchanged tiles inside the rect.
+    /// No publication lock or extra pixel storage is involved.
+    pub(crate) fn apply_region(&self, region: Rect, output: u64,
+                              mut visit: impl FnMut(Rect, &[u32])) -> Result<Applied, Error> {
+        let g = self.owner.geometry;
+        g.check(region)?;
+        let v = self.version.as_ref().unwrap();
+        for ty in region.y/g.th..=(region.y+region.h-1)/g.th {
+            for tx in region.x/g.tw..=(region.x+region.w-1)/g.tw {
+                let tile = ty*g.cols+tx;
+                visit(g.rect(tile), &v.entries[tile].block.pixels);
             }
         }
         Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
@@ -658,6 +701,64 @@ mod tests {
         let mut out = vec![0;67*39];
         snapshot(&s.reader().acquire().unwrap(), &mut out, None, 1);
         assert_eq!(expected,out);
+    }
+
+    #[test]
+    fn refreshed_tables_release_stale_blocks_across_abort_and_held_lease() {
+        let mut s = store();
+        let reader = s.reader();
+        let mut expected = vec![1u32;67*39];
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39), &expected,67).unwrap();
+        s.commit(true).unwrap();
+        let old = reader.acquire().unwrap();
+        for frame in 2..=180 {
+            let x = (frame*7)%60;
+            let y = (frame*11)%32;
+            s.begin().unwrap();
+            s.write_rect(rect(x,y,7,7), &[frame as u32;49],7).unwrap();
+            if frame%7==0 {
+                s.abort().unwrap();
+            } else {
+                for yy in y..y+7 { expected[yy*67+x..yy*67+x+7].fill(frame as u32); }
+                s.commit(true).unwrap();
+            }
+        }
+        let mut output = vec![0;67*39];
+        snapshot(&old,&mut output,None,1);
+        assert!(output.iter().all(|&p|p==1));
+        drop(old);
+        let lease = reader.acquire().unwrap();
+        snapshot(&lease,&mut output,None,1);
+        assert_eq!(output,expected);
+        let mut count=0;
+        let applied = lease.apply_region(rect(31,15,2,2),1,|tile,pixels|{
+            assert_eq!(pixels.len(),tile.w*tile.h);
+            count+=1;
+        }).unwrap();
+        assert_eq!(count,4);
+        assert_eq!(applied,lease.apply(None,1,|_,_|Ok::<_,()>(())).unwrap());
+        assert_eq!(lease.apply_region(rect(66,38,2,1),1,|_,_|panic!("out of bounds")),Err(Error::Bounds));
+    }
+
+    #[test]
+    fn small_match_copy_preserves_overlap_and_edge_pixels() {
+        let mut s=store();
+        let mut expected:Vec<u32>=(0..67*39).collect();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39),&expected,67).unwrap();
+        for (sx,sy,dx,dy,w,h) in [(28,12,31,15,8,8),(31,15,28,12,8,8),(60,32,64,36,3,3)] {
+            let before=expected.clone();
+            for y in 0..h {
+                expected[(dy+y)*67+dx..(dy+y)*67+dx+w]
+                    .copy_from_slice(&before[(sy+y)*67+sx..(sy+y)*67+sx+w]);
+            }
+            s.copy_rect(sx,sy,rect(dx,dy,w,h)).unwrap();
+        }
+        s.commit(true).unwrap();
+        let mut output=vec![0;67*39];
+        snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
+        assert_eq!(output,expected);
     }
 
     #[test]
