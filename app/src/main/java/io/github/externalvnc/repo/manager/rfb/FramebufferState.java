@@ -76,6 +76,12 @@ public final class FramebufferState {
         return ++generation;
     }
 
+    /** Native canonical owner: geometry and identity only, without Java coverage or pixels. */
+    long installMetadata(int nextWidth, int nextHeight) throws DecodeException {
+        checkedPixels(nextWidth, nextHeight);
+        return install(new Surface(nextWidth, nextHeight, null, null));
+    }
+
     void releaseStorage() {
         pixels = null;
         coverage = null;

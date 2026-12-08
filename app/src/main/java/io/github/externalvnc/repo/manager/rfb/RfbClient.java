@@ -12,11 +12,11 @@ import io.github.externalvnc.common.EncodingSwitchEvent;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import io.github.externalvnc.common.FrameRate;
 import io.github.externalvnc.common.FrameRefreshState;
-import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
@@ -78,8 +78,8 @@ public final class RfbClient implements RemoteConnection {
     private final SessionMetrics metrics;
     private final RfbInputWire inputWire;
     private final FramePipelineProgress pipeline;
-    private final FramebufferPresentation presentation;
-    private final ReaderFramebufferAccess readerPixels;
+    private volatile PixelDataPlane pixelPlane;
+    private final PixelBackendSelector backendSelector;
     private final SocketProgress progress;
     private final Object writeLock = new Object();
     private final AtomicBoolean active = new AtomicBoolean();
@@ -184,7 +184,7 @@ public final class RfbClient implements RemoteConnection {
         inputWire = new RfbInputWire(() -> output, metrics);
         FramePipelineProgress providedPipeline = listener.pipelineProgress();
         pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
-        readerPixels = new ReaderFramebufferAccess(metrics, pipeline);
+        var readerPixels = new ReaderFramebufferAccess(metrics, pipeline);
         framebuffer = readerPixels.framebuffer();
         sessionIdentity = listener.sessionIdentity();
         resolutions = new RfbResolution(sessionIdentity, listener,
@@ -198,8 +198,10 @@ public final class RfbClient implements RemoteConnection {
         displayRequests = new RfbDisplayRequests(sessionIdentity, pipeline, framebuffer::generation, writeLock,
                 () -> output, this::displayAllowed, task -> enqueueOutbound(task, false), timers,
                 error -> finish(error, TransportCloseReason.WATCHDOG), requests);
-        presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
+        var presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
                 () -> ready.get() && !closing, task -> timers.schedule(task, 48, TimeUnit.MILLISECONDS), pixelHandoff);
+        pixelPlane = new JavaPixelDataPlane(readerPixels, presentation, listener, pipeline, metrics);
+        backendSelector = new PixelBackendSelector(framebuffer, listener, pipeline, metrics, pixelHandoff, closed::get);
         progress = new SocketProgress(metrics, System::nanoTime);
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
     }
@@ -315,7 +317,7 @@ public final class RfbClient implements RemoteConnection {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
             close();
-            encodings.closeAndRelease(presentation::readerStopped);
+            encodings.closeAndRelease(pixelPlane::readerStopped);
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
             listener.onDisconnected();
@@ -327,10 +329,10 @@ public final class RfbClient implements RemoteConnection {
                 in, output, writeLock, authMode, username, password, listener);
         appleServer = hs.appleServer();
         pixelFormat = PixelFormat.forFastColor(fastColor);
-        RectangleDecodeDispatcher.registerDecoders(encodings, appleServer, listener, metrics, readerPixels,
-                presentation::reserveCodecScratch);
         decodeContext = RectangleDecodeDispatcher.createContext(
                 pixelFormat, framebuffer, appleServer, pipeline);
+        pixelPlane = backendSelector.select(pixelPlane, decodeContext, hs.width(), hs.height());
+        pixelPlane.register(encodings, decodeContext);
         resize(hs.width(), hs.height());
         setPixelFormat();
         setEncodings();
@@ -859,15 +861,15 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public boolean requestLocalFrameSnapshot(long expectedGeneration) {
-        return presentation.requestSnapshot(expectedGeneration, null);
+        return pixelPlane.requestSnapshot(expectedGeneration, null);
     }
 
     @Override public boolean requestLocalFrameSnapshot(OperationIdentity identity) {
         return identity.session().equals(sessionIdentity)
-                && presentation.requestSnapshot(identity.frame().frameGeneration(), identity);
+                && pixelPlane.requestSnapshot(identity.frame().frameGeneration(), identity);
     }
 
-    @Override public boolean supportsFrameCapture() { return presentation.deferred(); }
+    @Override public boolean supportsFrameCapture() { return pixelPlane.deferred(); }
 
     @Override public FrameCapture captureFrame(OperationIdentity.SessionIdentity expected, long generation, boolean baseline) {
         return expected.equals(sessionIdentity) ? captureFrame(generation, baseline) : null;
@@ -875,7 +877,7 @@ public final class RfbClient implements RemoteConnection {
 
     @Override public FrameCapture captureFrame(long generation, boolean baseline) {
         try {
-            return presentation.capture(generation, baseline);
+            return pixelPlane.capture(generation, baseline);
         } catch (BusinessException error) {
             finish(error);
         } catch (OutOfMemoryError exhausted) {
@@ -884,13 +886,18 @@ public final class RfbClient implements RemoteConnection {
         return null;
     }
 
-    @Override public void trimFrameBuffers() { presentation.trimBuffers(); }
+    @Override public FrameDelivery captureDelivery(OperationIdentity.SessionIdentity expected, long generation,
+                                                   long outputGeneration, boolean baseline) {
+        if (!ready.get() || closing || !expected.equals(sessionIdentity)) return null;
+        return pixelPlane.delivery(generation, outputGeneration, baseline);
+    }
+
+    @Override public void trimFrameBuffers() { pixelPlane.trimBuffers(); }
 
     private void resize(int w, int h) throws IOException {
-        var layout = readerPixels.prepareResize(() -> presentation.prepareResize(w, h));
+        long nextGeneration = pixelPlane.resize(w, h);
         framebuffer.lock();
         try {
-            long nextGeneration = presentation.install(layout);
             long now = System.nanoTime();
             synchronized (this) {
                 width = w;
@@ -980,7 +987,7 @@ public final class RfbClient implements RemoteConnection {
         if (outcome.needsResizeRefresh()) requests.offer(RefreshReason.DESKTOP_RESIZE, framebuffer.generation());
         else if (appleServer && outcome.first() && outcome.generation() > 1)
             requests.offer(RefreshReason.APPLE_REARM, outcome.generation());
-        presentation.updateFinished(outcome.generation(), outcome.first());
+        pixelPlane.updateFinished(outcome.generation(), outcome.first());
         updateStats.finish(listener, outcome.rectangles(), width, height);
     }
 
@@ -989,20 +996,14 @@ public final class RfbClient implements RemoteConnection {
             throws IOException {
         in.readUnsignedByte(); // pad
         int count = in.readUnsignedShort();
-        readerPixels.begin();
+        pixelPlane.begin();
         boolean parsed = false;
         try {
             boolean resized = false;
-            List<FrameRegion> patches = presentation.legacyPatches();
-            int[] initialBuffer = framebuffer.pixels();
-            int[] lastPixelBuffer = null;
-            int[] targetPixelBuffer = null;
-            long targetSwitchGeneration = 0;
-            long dirtyPixels = 0;
-            long framePixelDecodedAtNs = 0L;
+            var evidence = new FrameUpdateEvidence();
             boolean pixelMessageStarted = false;
             for (int i = 0; i < count; i++) {
-                readerPixels.rectangle(i);
+                pixelPlane.rectangle(i);
                 int x = in.readUnsignedShort(), y = in.readUnsignedShort();
                 int w = in.readUnsignedShort(), h = in.readUnsignedShort();
                 int encoding = in.readInt();
@@ -1018,85 +1019,63 @@ public final class RfbClient implements RemoteConnection {
                     pixelMessageStarted = true;
                     pipeline.recordMessageStarted(pipeline.nowNs());
                 }
-                EncodingCapabilities before = encodingSwitch.capabilities();
-                DecodeResult result = RectangleDecodeDispatcher.decodePixelRectangle(
-                        in, x, y, w, h, encoding, appleServer, before.effectiveMode(), before,
-                        encodings, framebuffer, decodeContext, pipeline, metrics, listener);
-                long verified = encodingSwitch.observeRectangle(encoding, result.updatesPixels());
-                if (verified != 0) {
-                    targetSwitchGeneration = verified;
-                    targetPixelBuffer = framebuffer.pixels();
-                }
-                updateStats.pixelRectangle(encoding);
-
-                EncodingCapabilities current = encodingSwitch.capabilities();
-                if (current != before) {
-                    if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
-                        listener.onDiagnostic(LogLevel.INFO, "MVS", "MVS first observed effect=" + result.effect());
-                    }
-                    publishEncodingCapabilities();
-                }
-
-                if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
-                    pipeline.recordMvsStateUpdate(pipeline.nowNs());
-                } else if (result.updatesPixels()) {
-                    pixelsSincePushSwitch.set(true);
-                    if (applePush.isOutsideRestrictedRegion(x, y, w, h)) {
-                        rectOutsideRegionSincePushSwitch.set(true);
-                    }
-                    framePixelDecodedAtNs = pipeline.nowNs();
-                    pipeline.recordValidPixelDecoded(framePixelDecodedAtNs, true, encoding == EncodingId.ARD_MVS);
-                    int[] currentPixels = framebuffer.pixels();
-                    if (lastPixelBuffer != currentPixels) dirtyPixels = 0;
-                    lastPixelBuffer = currentPixels;
-                    dirtyPixels += result.pixelCount();
-                    presentation.mark(result, framePixelDecodedAtNs);
-                    patches = presentation.appendLegacyPatches(patches, result, initialBuffer == currentPixels, dirtyPixels);
-                }
+                decodeAndObserve(in, x, y, w, h, encoding, evidence);
             }
-            int[] currentPixels = framebuffer.pixels();
-            boolean hasPixels = lastPixelBuffer == currentPixels;
-            long now = System.nanoTime();
-            long elapsed = now - decodeStart;
-            if (hasPixels) {
-                lastPixel = now;
-                metrics.received(elapsed, firstByteNs, (int) Math.min(100, dirtyPixels * 100 / currentPixels.length));
-            }
-            listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
-                    TimeUnit.NANOSECONDS.toMillis(elapsed), count);
-            metrics.timings().updateParsed();
-            var snapshot = presentation.takeLegacySnapshot();
-            boolean snapshotRequested = snapshot != null;
-            if ((hasPixels || snapshotRequested) && framebuffer.isComplete()) {
-                waitingForSeedSince = 0;
-                if (hasPixels) onTrustedPixels(now);
-                if (initialBuffer != currentPixels || snapshotRequested) patches = null;
-                long seq = framebuffer.nextSequence();
-                long publishedAtNs = pipeline.nowNs();
-                long encodingEvidence = hasPixels && targetPixelBuffer == currentPixels ? targetSwitchGeneration : 0L;
-                if (encodingEvidence > 0L) {
-                    encodingSwitch.onTargetFramePublished(encodingEvidence, framebuffer.generation(), seq, now);
-                }
-                FrameMetadata meta = FrameMetadata.trusted(
-                        0L, framebuffer.generation(), seq,
-                        hasPixels ? framePixelDecodedAtNs : 0L,
-                        publishedAtNs,
-                        true,
-                        false,
-                        hasPixels,
-                        encodingEvidence);
-                if (!hasPixels && snapshotRequested) meta = meta.forSnapshot(snapshot.identity());
-                boolean first = presentation.commit(meta, patches, currentPixels);
-                boolean deferred = presentation.deferred();
-                parsed = true;
-                return new UpdateOutcome(resized && (!deferred || !hasPixels),
-                        hasPixels, deferred ? meta.frameGeneration() : 0, first, count);
-            }
+            var current = evidence.snapshot(framebuffer.generation());
+            recordUpdateTiming(current, firstByteNs, decodeStart, count);
+            var committed = pixelPlane.commit(current, this::beforePixelPublication);
             parsed = true;
-            return new UpdateOutcome(resized, hasPixels, 0, false, count);
+            return new UpdateOutcome(resized && (!committed.published() || !pixelPlane.deferred() || !current.hasPixels()),
+                    current.hasPixels(), committed.notifyGeneration(), committed.first(), count);
         } finally {
-            readerPixels.end(parsed);
+            pixelPlane.end(parsed);
         }
+    }
+
+    private void decodeAndObserve(DataInputStream in, int x, int y, int w, int h, int encoding,
+                                  FrameUpdateEvidence evidence) throws IOException {
+        EncodingCapabilities before = encodingSwitch.capabilities();
+        DecodeResult result = RectangleDecodeDispatcher.decodePixelRectangle(
+                in, x, y, w, h, encoding, appleServer, before.effectiveMode(), before,
+                encodings, framebuffer, decodeContext, pipeline, metrics, listener);
+        long verified = encodingSwitch.observeRectangle(encoding, result.updatesPixels());
+        updateStats.pixelRectangle(encoding);
+        if (encodingSwitch.capabilities() != before) {
+            if (encoding == EncodingId.ARD_MVS && !before.observedArdMvs()) {
+                listener.onDiagnostic(LogLevel.INFO, "MVS", "MVS first observed effect=" + result.effect());
+            }
+            publishEncodingCapabilities();
+        }
+        if (result.effect() == DecodeEffect.STATE_UPDATE && encoding == EncodingId.ARD_MVS) {
+            pipeline.recordMvsStateUpdate(pipeline.nowNs());
+        } else if (result.updatesPixels()) {
+            pixelsSincePushSwitch.set(true);
+            if (applePush.isOutsideRestrictedRegion(x, y, w, h)) rectOutsideRegionSincePushSwitch.set(true);
+            long decodedAt = pipeline.nowNs();
+            pipeline.recordValidPixelDecoded(decodedAt, true, encoding == EncodingId.ARD_MVS);
+            evidence.observe(framebuffer.generation(), result.pixelCount(), decodedAt, verified);
+            pixelPlane.mark(result, evidence.snapshot(framebuffer.generation()));
+        }
+    }
+
+    private void recordUpdateTiming(FrameUpdateEvidence.Snapshot evidence, long firstByteNs, long decodeStart, int count) {
+        long now = System.nanoTime();
+        long elapsed = now - decodeStart;
+        if (evidence.hasPixels()) {
+            lastPixel = now;
+            metrics.received(elapsed, firstByteNs, (int) Math.min(100, evidence.pixels() * 100 / ((long) width * height)));
+        }
+        listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
+                TimeUnit.NANOSECONDS.toMillis(elapsed), count);
+        metrics.timings().updateParsed();
+    }
+
+    private void beforePixelPublication(FrameMetadata metadata) {
+        waitingForSeedSince = 0;
+        if (metadata.pixelUpdateObserved()) onTrustedPixels(metadata.publishedAtNs());
+        if (metadata.encodingObservationGeneration() > 0)
+            encodingSwitch.onTargetFramePublished(metadata.encodingObservationGeneration(),
+                    metadata.frameGeneration(), metadata.frameSequence(), metadata.publishedAtNs());
     }
 
     private enum RectangleMetadata {
@@ -1372,7 +1351,7 @@ public final class RfbClient implements RemoteConnection {
             if (authDeadline != null) authDeadline.cancel(false);
             if (watchdog != null) watchdog.cancel(false);
         }
-        presentation.close();
+        pixelPlane.close();
         dialer.close();
         encodingSwitch.transportClosed(System.nanoTime());
         requests.stop();

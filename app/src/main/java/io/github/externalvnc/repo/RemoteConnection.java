@@ -6,6 +6,7 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.ResolutionEvidence;
@@ -56,6 +57,11 @@ public interface RemoteConnection extends AutoCloseable {
 
     default FrameCapture captureFrame(OperationIdentity.SessionIdentity session, long generation, boolean baseline) {
         return captureFrame(generation, baseline);
+    }
+    /** Native-capable consumers provide the actual output allocation generation. */
+    default FrameDelivery captureDelivery(OperationIdentity.SessionIdentity session, long generation,
+                                          long outputGeneration, boolean baseline) {
+        return FrameDelivery.of(captureFrame(session, generation, baseline));
     }
     default void trimFrameBuffers() { }
     void setPointerViewport(int x, int y, int width, int height);

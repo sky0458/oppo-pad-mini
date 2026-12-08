@@ -1,0 +1,40 @@
+package io.github.externalvnc.common;
+
+import java.nio.ByteBuffer;
+
+/** A bounded output lease. No backend-specific class crosses the common boundary. */
+public interface FrameDelivery extends AutoCloseable {
+    FrameMetadata metadata();
+    int width();
+    int height();
+
+    default FrameCapture javaCapture() { return null; }
+    default boolean nativePixels() { return false; }
+
+    /** Host output consumes a writable native-order ARGB buffer; no intermediate Java surface. */
+    default long applyNative(ByteBuffer destination, int strideBytes) { return -1; }
+
+    void finish(boolean applied);
+    @Override default void close() { finish(false); }
+
+    static FrameDelivery of(FrameCapture capture) {
+        return capture == null ? null : new JavaDelivery(capture);
+    }
+
+    final class JavaDelivery implements FrameDelivery {
+        private final FrameCapture capture;
+        private boolean finished;
+
+        JavaDelivery(FrameCapture capture) { this.capture = capture; }
+
+        @Override public FrameMetadata metadata() { return capture.metadata(); }
+        @Override public int width() { return capture.width(); }
+        @Override public int height() { return capture.height(); }
+        @Override public FrameCapture javaCapture() { return capture; }
+        @Override public synchronized void finish(boolean applied) {
+            if (finished) return;
+            finished = true;
+            capture.finish(applied);
+        }
+    }
+}
