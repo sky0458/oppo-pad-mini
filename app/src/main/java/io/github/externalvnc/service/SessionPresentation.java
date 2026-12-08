@@ -171,7 +171,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         Frame frame = batch.frame;
         if (!batch.output.equals(output.get()) || !accepts.test(frame)) return false;
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
-        return batch.output.delivery().apply(frame);
+        boolean applied = batch.output.delivery().apply(frame);
+        return applied && batch.output.equals(output.get());
     }
 
     @Override public void release(Batch batch, boolean applied) {

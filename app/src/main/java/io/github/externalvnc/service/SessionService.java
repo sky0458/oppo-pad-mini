@@ -363,7 +363,7 @@ public final class SessionService {
             if (profileSnapshot == null || profileSnapshot.host.trim().isEmpty())
                 throw new BusinessException(Code.INVALID_PROFILE);
             connectionMode = profileSnapshot.connectionMode;
-            credentials = credentialsFor(profileSnapshot.authMode, overrides);
+            credentials = SessionCredentials.resolve(profileSnapshot.authMode, overrides, profileSnapshot, profileId, passwords);
             effectiveAuth = credentials.mode;
             sessionSettings = preferences.read();
             fastColor = sessionSettings.fastColor;
@@ -378,16 +378,6 @@ public final class SessionService {
             fail(error);
         }
         return attempt;
-    }
-
-    private ConnectionCredentials credentialsFor(AuthMode configured, ConnectionCredentials overrides) {
-        AuthMode mode = configured == AuthMode.AUTO && overrides != null && overrides.mode != null
-                ? overrides.mode : configured;
-        String username = overrides != null && overrides.username != null
-                ? overrides.username.trim() : profileSnapshot.username.trim();
-        if (mode == AuthMode.VNC_PASSWORD) username = "";
-        return new ConnectionCredentials(mode, username,
-                passwords.forConnection(profileId, overrides == null ? null : overrides.password));
     }
 
     private void startTransport(boolean retrying) {
@@ -519,7 +509,7 @@ public final class SessionService {
                         && sessionSettings.encodingMode != encodingFallback.configuredMode()) {
                     encodingFallback.reset(sessionSettings.encodingMode);
                 }
-                credentials = credentialsFor(effectiveAuth, null);
+                credentials = SessionCredentials.resolve(effectiveAuth, null, profileSnapshot, profileId, passwords);
                 failure = null;
                 budget.reset();
                 budget.begin(clock.getAsLong());
@@ -958,7 +948,7 @@ public final class SessionService {
     public void expectDraws(boolean value) {
         outputState.visibility(value);
         if (!value) mainThreadHeartbeat.reset();
-        updateOutputProgress(current, clock.getAsLong(), true);
+        SessionTransportEvents.updateOutputProgress(current, clock.getAsLong(), true);
     }
 
     public void setOutputState(FramePipelineProgress.OutputType type, long generation,
@@ -968,14 +958,8 @@ public final class SessionService {
         if (!visible) mainThreadHeartbeat.reset();
         long now = clock.getAsLong();
         if (changed) outputBindingChanged(now);
-        else updateOutputProgress(current, now, wasVisible != visible);
+        else SessionTransportEvents.updateOutputProgress(current, now, wasVisible != visible);
         if (changed) notifyTransport(false);
-    }
-
-    private void updateOutputProgress(Events events, long now, boolean wake) {
-        if (events == null) return;
-        outputState.publish(events.pipeline, now);
-        if (wake) events.presentation.visibility(outputState.canPresent());
     }
 
     public void setOutputRefreshRate(float refreshRate) {
@@ -993,7 +977,7 @@ public final class SessionService {
 
     private void outputBindingChanged(long now) {
         displays.outputChanged();
-        updateOutputProgress(current, now, true);
+        SessionTransportEvents.updateOutputProgress(current, now, true);
         snapshotCoordinator.cancel();
         recoveryController.onOutputGenerationChanged(outputState.revision(), now);
     }

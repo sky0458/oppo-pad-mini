@@ -118,6 +118,12 @@ abstract class SessionTransportEvents implements DesktopEvents {
         }
     }
 
+    static void updateOutputProgress(SessionTransportEvents events, long now, boolean wake) {
+        if (events == null) return;
+        events.outputState.publish(events.pipeline, now);
+        if (wake) events.presentation().visibility(events.outputState.canPresent());
+    }
+
     final void resetRenderQueue() {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);
