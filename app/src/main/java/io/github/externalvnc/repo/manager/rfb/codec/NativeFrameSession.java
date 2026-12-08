@@ -12,10 +12,13 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class NativeFrameSession implements AutoCloseable {
     private static final boolean AVAILABLE = available();
     private final AtomicLong handle;
+    // One native lease at a time. Reuse the small JNI telemetry buffer for the
+    // owner's lifetime, and consume it before finishing that lease.
+    private final long[] surfaceStages = new long[7];
 
     private static boolean available() {
         if (!NativePixelBridge.available()) return false;
-        try { return nativeFrameVersion() == 3; }
+        try { return nativeFrameVersion() == 4; }
         catch (LinkageError | SecurityException unavailable) { return false; }
     }
 
@@ -66,7 +69,7 @@ public final class NativeFrameSession implements AutoCloseable {
 
     public Lease acquire(long outputGeneration) {
         long id = nativeAcquire(handle.get(), outputGeneration);
-        return id > 0 ? new Lease(id) : null;
+        return id > 0 ? new Lease(id, surfaceStages) : null;
     }
 
     private long checked(long result) {
@@ -85,8 +88,12 @@ public final class NativeFrameSession implements AutoCloseable {
         private long handle;
         private boolean successful;
         private long surfaceBufferBytes;
+        private final long[] surfaceStages;
 
-        private Lease(long id) { handle = id; }
+        private Lease(long id, long[] surfaceStages) {
+            handle = id;
+            this.surfaceStages = surfaceStages;
+        }
 
         public synchronized long sequence() { return nativeSequence(handle); }
 
@@ -116,7 +123,7 @@ public final class NativeFrameSession implements AutoCloseable {
         /** Synchronous NativeWindow lock/dirty restore/post. No intermediate framebuffer. */
         public synchronized long applySurface(Object surface, int x, int y, int width, int height) {
             try {
-                long packed = handle == 0 ? -1 : nativeApplySurface(handle, surface, x, y, width, height);
+                long packed = handle == 0 ? -1 : nativeApplySurface(handle, surface, x, y, width, height, surfaceStages);
                 surfaceBufferBytes = packed < 0 ? 0 : packed >>> 32;
                 return recordApply(packed < 0 ? packed : packed & 0xffffffffL);
             } catch (RuntimeException | Error failure) {
@@ -126,6 +133,10 @@ public final class NativeFrameSession implements AutoCloseable {
         }
 
         public synchronized long surfaceBufferBytes() { return surfaceBufferBytes; }
+
+        /** ABI 4 stage sample: plan/acquire/lock/copy/post ns, requested/expanded area.
+         * Read only after a positive surface apply and before lease finish. */
+        public synchronized long surfaceStage(int stage) { return surfaceStages[stage]; }
 
         private long recordApply(long bytes) {
             successful = bytes >= 0;
@@ -160,6 +171,7 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeSequence(long id);
     private static native long nativeApply(long id, ByteBuffer destination, int strideBytes);
     private static native long nativeApplyBitmap(long id, Object bitmap, int width, int height);
-    private static native long nativeApplySurface(long id, Object surface, int x, int y, int width, int height);
+    private static native long nativeApplySurface(long id, Object surface, int x, int y, int width, int height,
+                                                  long[] stages);
     private static native long nativeFinish(long id, boolean applied);
 }

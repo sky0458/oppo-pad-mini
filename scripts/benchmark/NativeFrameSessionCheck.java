@@ -101,6 +101,13 @@ public final class NativeFrameSessionCheck {
                 require(l.applyBitmap(null,W,H)<0,"invalid bitmap");
                 require(!l.finish(true),"cannot ack failed bitmap");
             }
+            // Host Surface JNI must reject without acknowledging and must not
+            // expose stale timing from another apply.
+            try(var l=s.acquire(3)){
+                require(l.applySurface(null,0,0,W,H)<0,"unsupported host surface");
+                require(l.surfaceStage(0)==-1&&l.surfaceStage(6)==-1,"missing surface stages");
+                require(!l.finish(true),"cannot ack failed surface");
+            }
             s.begin();
             ByteBuffer raw=data("0000ff00");
             s.raw(0,0,1,1,4,raw,4);

@@ -242,11 +242,9 @@ fn rgba(p:u32)->u32{(p&0xff00ff00)|((p&0xff)<<16)|((p>>16)&0xff)}
 // construct &mut [u32] from that memory. ARM64 Android guarantees ASIMD.
 #[inline]
 unsafe fn rgba_row(src:&[u32], dst:*mut u32){
-    #[cfg(all(target_arch="aarch64",target_endian="little"))]
-    if std::arch::is_aarch64_feature_detected!("neon"){
-        unsafe{rgba_row_neon(src,dst);}
-        return;
-    }
+    #[cfg(all(target_arch="aarch64",target_endian="little",target_feature="neon"))]
+    unsafe{rgba_row_neon(src,dst);}
+    #[cfg(not(all(target_arch="aarch64",target_endian="little",target_feature="neon")))]
     unsafe{rgba_row_scalar(src,dst);}
 }
 #[inline]

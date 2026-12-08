@@ -1,4 +1,5 @@
 /* Packet-sized JNI bridge. No Java arrays pinned, no per-tile JNI, no retained Java pointers. */
+#define _POSIX_C_SOURCE 200809L
 #include <jni.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -6,6 +7,7 @@
 #ifdef __ANDROID__
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
+#include <time.h>
 #endif
 
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
@@ -31,7 +33,7 @@ extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint
 #define UNUSED (void)env; (void)type
 #define BAD (-1)
 JNIEXPORT jint JNICALL JNI_NAME(nativeFrameVersion)(JNIEnv *env,jclass type) {
-    UNUSED;return 3;
+    UNUSED;return 4;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
     UNUSED;
@@ -126,15 +128,31 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyBitmap)(JNIEnv *env,jclass type,jlon
     return BAD;
 #endif
 }
-JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlong id,jobject surface,
-        jint x,jint y,jint w,jint h) {
-    (void)type;
+/* ABI 4: one reused Java array per native owner. No per-frame Java allocation.
+ * Stage order: plan, window acquire/validation, lock, copy, post, requested
+ * bounding area, expanded bounding area. Negative means not measured. */
+#define SURFACE_STAGE_COUNT 7
 #ifdef __ANDROID__
+static int64_t monotonic_ns(void) {
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return -1;
+    return (int64_t)t.tv_sec*1000000000LL+t.tv_nsec;
+}
+static jlong elapsed_ns(int64_t start) {
+    int64_t end=monotonic_ns();
+    return start<0||end<start?-1:end-start;
+}
+static jlong apply_surface(JNIEnv *env,jlong id,jobject surface,
+        jint x,jint y,jint w,jint h,jlong *stages) {
     if(!surface||id<=0||x<0||y<0||w<=0||h<=0)return BAD;
+    int64_t start=monotonic_ns();
     int32_t requested[4];
     int64_t plan=evnc_frame_surface_plan(id,x,y,w,h,requested);
+    stages[0]=elapsed_ns(start);
     if(plan<0)return BAD;
+    stages[5]=(jlong)(requested[2]-requested[0])*(requested[3]-requested[1]);
     if(plan==0)return evnc_frame_surface_apply(id,x,y,w,h,0,0,0,0,NULL,0,0);
+    start=monotonic_ns();
     jclass surface_class=(*env)->FindClass(env,"android/view/Surface");
     if(!surface_class)return BAD;
     jboolean valid=(*env)->IsInstanceOf(env,surface,surface_class);
@@ -145,29 +163,49 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlo
     if(ANativeWindow_getWidth(window)!=w||ANativeWindow_getHeight(window)!=h){
         ANativeWindow_release(window);return BAD;
     }
+    stages[1]=elapsed_ns(start);
     ARect dirty={requested[0],requested[1],requested[2],requested[3]};
     ANativeWindow_Buffer buffer;
+    start=monotonic_ns();
     if(ANativeWindow_lock(window,&buffer,&dirty)!=0){ANativeWindow_release(window);return BAD;}
+    stages[2]=elapsed_ns(start);
     int64_t result=BAD;
     uint64_t bytes=0;
     if(buffer.width==w&&buffer.height==h&&buffer.stride>=w&&buffer.bits
             &&(buffer.format==WINDOW_FORMAT_RGBA_8888||buffer.format==WINDOW_FORMAT_RGBX_8888)
-            &&dirty.left>=0&&dirty.top>=0&&dirty.right<=w&&dirty.bottom<=h){
+            &&dirty.left>=0&&dirty.top>=0&&dirty.right<=w&&dirty.bottom<=h
+            &&dirty.right>dirty.left&&dirty.bottom>dirty.top){
+        stages[6]=(jlong)(dirty.right-dirty.left)*(dirty.bottom-dirty.top);
         bytes=(uint64_t)buffer.stride*4*(uint64_t)buffer.height;
         if(bytes<=72ULL*1024*1024){
+            start=monotonic_ns();
             result=evnc_frame_surface_apply(id,x,y,w,h,dirty.left,dirty.top,dirty.right,dirty.bottom,
                     buffer.bits,(size_t)bytes,(size_t)buffer.stride*4);
+            stages[3]=elapsed_ns(start);
         }
     }
+    start=monotonic_ns();
     int posted=ANativeWindow_unlockAndPost(window);
+    stages[4]=elapsed_ns(start);
     ANativeWindow_release(window);
     if(result<0||posted!=0)return BAD;
-    // Upper 32 bits = actual system buffer bytes, lower 32 = application upload.
     return (jlong)((bytes<<32)|(uint64_t)result);
-#else
-    (void)env;(void)id;(void)surface;(void)x;(void)y;(void)w;(void)h;
-    return BAD;
+}
 #endif
+JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlong id,jobject surface,
+        jint x,jint y,jint w,jint h,jlongArray stage_array) {
+    (void)type;
+    if(!stage_array||(*env)->GetArrayLength(env,stage_array)!=SURFACE_STAGE_COUNT)return BAD;
+    jlong stages[SURFACE_STAGE_COUNT]={-1,-1,-1,-1,-1,-1,-1};
+#ifdef __ANDROID__
+    jlong result=apply_surface(env,id,surface,x,y,w,h,stages);
+#else
+    (void)id;(void)surface;(void)x;(void)y;(void)w;(void)h;
+    jlong result=BAD;
+#endif
+    if((*env)->ExceptionCheck(env))return BAD;
+    (*env)->SetLongArrayRegion(env,stage_array,0,SURFACE_STAGE_COUNT,stages);
+    return result;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeFinish)(JNIEnv *env,jclass type,jlong id,jboolean applied) {
     UNUSED;return evnc_frame_finish(id,applied);

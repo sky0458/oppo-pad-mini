@@ -607,10 +607,10 @@ impl Lease {
         let since = previous.filter(|p| p.identity == self.owner.identity && p.output == output
             && p.sequence <= v.sequence).map(|p| p.sequence);
         for (tile, entry) in v.entries.iter().enumerate() {
-            let rect = self.owner.geometry.rect(tile);
             match since {
-                None => visit(rect),
+                None => visit(self.owner.geometry.rect(tile)),
                 Some(s) if entry.version > s => {
+                    let rect = self.owner.geometry.rect(tile);
                     // A changed entry always has both changed bands. A full
                     // tile fallback is conservative even if that invariant fails.
                     visit(entry.block.damage(rect, s).unwrap_or(rect));

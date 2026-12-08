@@ -54,6 +54,7 @@ final class NativeFrameDelivery implements FrameDelivery {
         long copied = published.lease().applySurface(surface, x, y, width, height);
         noVisibleChange = copied == 0;
         metrics.surface(copied, published.lease().surfaceBufferBytes(), System.nanoTime() - started);
+        if (copied > 0) metrics.surfaceStages(published.lease());
         metrics.delivery(copied);
         return copied;
     }

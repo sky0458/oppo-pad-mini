@@ -4,6 +4,8 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSession.Lease;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -20,6 +22,8 @@ final class NativePlaneMetrics {
     private final AtomicLong surfacePeakBuffer = new AtomicLong(), surfaceNs = new AtomicLong();
     private final AtomicLong surfacePostNs = new AtomicLong(), surfaceUnchangedNs = new AtomicLong();
     private final AtomicLong surfaceFailedNs = new AtomicLong();
+    private final AtomicLongArray stages = new AtomicLongArray(7);
+    private final AtomicLong stageSamples = new AtomicLong();
 
     void begin() { transactions++; }
     void committed(long sequence) { if (sequence > 0) commits++; }
@@ -59,6 +63,27 @@ final class NativePlaneMetrics {
         }
         surfaceNs.addAndGet(nanos);
     }
+    /** Only successful nonempty posts. Negative or missing stage measurements
+     * invalidate the entire sample; no fabricated zero-duration stages. */
+    void surfaceStages(Lease lease) {
+        for (int i = 0; i < stages.length(); i++) {
+            if (lease.surfaceStage(i) < 0) return;
+        }
+        for (int i = 0; i < stages.length(); i++) stages.addAndGet(i, lease.surfaceStage(i));
+        stageSamples.incrementAndGet();
+    }
+
+    private String stageReport() {
+        return " surfaceStageSamples=" + stageSamples.get()
+                + " surfaceDamagePlanNs=" + stages.get(0)
+                + " surfaceWindowAcquireNs=" + stages.get(1)
+                + " surfaceWindowLockNs=" + stages.get(2)
+                + " surfaceConvertCopyNs=" + stages.get(3)
+                + " surfaceWindowPostNs=" + stages.get(4)
+                + " surfaceRequestedDamagePixels=" + stages.get(5)
+                + " surfaceExpandedDamagePixels=" + stages.get(6);
+    }
+
     void legacyCapture() { legacyCapture.incrementAndGet(); }
 
     void report(DesktopEvents listener, FramebufferState geometry, boolean finalReport) {
@@ -80,6 +105,6 @@ final class NativePlaneMetrics {
                 + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get()
                 + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
-                + " surfaceFailedNs=" + surfaceFailedNs.get());
+                + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport());
     }
 }
