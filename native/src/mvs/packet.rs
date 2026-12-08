@@ -25,8 +25,8 @@ pub trait Surface{
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>;
 }
 impl Surface for Store{
-    fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_rect(r,p,stride)?)}
-    fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_rect(x,y,dst)?)}
+    fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_mvs_tile(r,p,stride)?)}
+    fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_mvs_tile(x,y,dst)?)}
 }
 impl Surface for FlatStore{
     fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_rect(r,p,stride)?)}

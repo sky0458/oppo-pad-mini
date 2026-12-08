@@ -31,6 +31,7 @@ jobs:
           {
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs_fast_path_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
@@ -148,6 +149,7 @@ jobs:
         run: |
           set -o pipefail
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/benchmark-native-store.sh 5 60 | tee "$RUNNER_TEMP/native-store-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-tile-compare -- 5 24 | tee "$RUNNER_TEMP/mvs-tile-compare.csv"
       - name: Verify Native APK ABI coverage and 16 KiB alignment
         if: steps.quality.outcome == 'success' && hashFiles('scripts/build-native-core.sh') != ''
         shell: bash
@@ -170,6 +172,7 @@ jobs:
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml surface_tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs_fast_path_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
       - name: Verify actual JNI path and compare complete Zlib decode
@@ -239,6 +242,7 @@ jobs:
             ${{ runner.temp }}/native-mvs-jni.csv
             ${{ runner.temp }}/native-mvs-profile.csv
             ${{ runner.temp }}/native-store-compare.csv
+            ${{ runner.temp }}/mvs-tile-compare.csv
             ${{ runner.temp }}/mvs-compare-*.csv
             ${{ runner.temp }}/input-compare.csv
             ${{ runner.temp }}/zlib-damage-compare.csv

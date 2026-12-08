@@ -410,6 +410,49 @@ impl Store {
         self.trust.record_write(r, result)
     }
 
+    /// MVS aligned 8x8 write, preserving the same trust/poisoning contract
+    /// as write_rect. Other rectangles use the generic reference path.
+    pub fn write_mvs_tile(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.write_mvs_inner(r, src, stride);
+        self.trust.record_write(r, result)
+    }
+
+    #[inline]
+    fn write_mvs_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if r.w != 8 || r.h != 8 || stride != 8 || (r.x | r.y) & 7 != 0 {
+            return self.write_inner(r, src, stride);
+        }
+        self.g.check(r)?;
+        let src = src.get(..64).ok_or(Error::Bounds)?;
+        // Geometry guarantees power-of-two block dimensions >=8. An aligned
+        // complete 8x8 rectangle is wholly within a single (possibly edge) block.
+        let g = self.g;
+        let tx = r.x / g.tw;
+        let ty = r.y / g.th;
+        let tile = ty * g.cols + tx;
+        let b = Rect { x: tx*g.tw, y: ty*g.th,
+            w: g.tw.min(g.width-tx*g.tw), h: g.th.min(g.height-ty*g.th) };
+        let d0 = (r.y-b.y)*b.w + r.x-b.x;
+        let i = self.working.ok_or(Error::NoTransaction)?;
+        let old = &self.versions[i].entries[tile].block.pixels;
+        if old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+            .all(|(row, pixels)| &row[..8] == pixels) {
+            return Ok(());
+        }
+        let sequence = self.versions[i].sequence;
+        let block = self.writable(tile, b.w == 8 && b.h == 8)?;
+        // Aligned 8x8 changes exactly one column and one row damage band.
+        block.bands[(r.x-b.x)/8] = sequence;
+        block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
+        for (row, pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)) {
+            row[..8].copy_from_slice(pixels);
+        }
+        self.traffic.written_bytes += 256;
+        Ok(())
+    }
+
     fn write_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         self.g.check(r)?;
         let i = self.working.ok_or(Error::NoTransaction)?;
@@ -465,11 +508,41 @@ impl Store {
     pub fn copy_rect(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
         if self.working.is_none() { return Err(Error::NoTransaction); }
         self.trust.usable()?;
-        let result = self.copy_inner(src_x, src_y, dst);
+        let result = self.copy_inner(src_x, src_y, dst, false);
         self.trust.record_write(dst, result)
     }
 
-    fn copy_inner(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
+    /// MVS spatial copy: snapshot a small source before any mutation.
+    /// A single-block source is located once; cross-block and clipped sources
+    /// retain the original read_row path and complete coverage checks.
+    pub fn copy_mvs_tile(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.copy_inner(src_x, src_y, dst, true);
+        self.trust.record_write(dst, result)
+    }
+
+    fn read_mvs_source(&self, source: Rect, pixels: &mut [u32;64]) -> bool {
+        if source.w != 8 || source.h != 8 { return false; }
+        let g = self.g;
+        let tx = source.x / g.tw;
+        let ty = source.y / g.th;
+        let tile = ty*g.cols+tx;
+        let b = Rect { x:tx*g.tw,y:ty*g.th,w:g.tw.min(g.width-tx*g.tw),h:g.th.min(g.height-ty*g.th) };
+        let x = source.x-b.x;
+        let y = source.y-b.y;
+        if x+8>b.w || y+8>b.h { return false; }
+        // Caller already validated the whole source and working transaction.
+        let i = self.working.expect("checked working transaction");
+        let src = &self.versions[i].entries[tile].block.pixels;
+        let start = y*b.w+x;
+        for (row, dst) in src[start..].chunks(b.w).take(8).zip(pixels.chunks_exact_mut(8)) {
+            dst.copy_from_slice(&row[..8]);
+        }
+        true
+    }
+
+    fn copy_inner(&mut self, src_x: usize, src_y: usize, dst: Rect, mvs: bool) -> Result<(), Error> {
         self.g.check(dst)?;
         let source = Rect { x: src_x, y: src_y, w: dst.w, h: dst.h };
         self.g.check(source)?;
@@ -480,10 +553,13 @@ impl Store {
         // up to eight repeated tile comparisons/COW lookups.
         if dst.w <= 8 && dst.h <= 8 {
             let mut tile = [0u32; 64];
-            for y in 0..dst.h {
-                self.read_row(src_x, src_y + y, &mut tile[y*dst.w..(y+1)*dst.w])?;
+            if !mvs || !self.read_mvs_source(source, &mut tile) {
+                for y in 0..dst.h {
+                    self.read_row(src_x, src_y + y, &mut tile[y*dst.w..(y+1)*dst.w])?;
+                }
             }
-            return self.write_inner(dst, &tile, dst.w);
+            return if mvs { self.write_mvs_inner(dst, &tile, dst.w) }
+                else { self.write_inner(dst, &tile, dst.w) };
         }
         let mut row = std::mem::take(&mut self.row);
         let result = (|| {
@@ -948,6 +1024,79 @@ mod tests {
         let mut output=vec![0;67*39];
         snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
         assert_eq!(output,expected);
+    }
+
+    #[test]
+    fn mvs_fast_path_matches_generic_pixels_damage_traffic_and_held_lease() {
+        for (tw,th) in [(8,8),(16,16),(16,32),(32,64),(64,64),(128,128)] {
+            let mut fast=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
+            let mut slow=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
+            let initial:Vec<u32>=(0..67*39).collect();
+            for s in [&mut fast,&mut slow] {
+                s.begin().unwrap();
+                s.write_rect(rect(0,0,67,39),&initial,67).unwrap();
+                s.commit(true).unwrap();
+            }
+            let old_fast=fast.reader().acquire().unwrap();
+            let old_slow=slow.reader().acquire().unwrap();
+            for frame in 1..=30 {
+                fast.begin().unwrap();slow.begin().unwrap();
+                for (r,stride) in [(rect(0,0,8,8),8),(rect(8,8,8,8),8),
+                    (rect(56,24,8,8),8),(rect(29,13,8,8),8),(rect(64,32,3,7),8),
+                    (rect(16,16,8,8),10)] {
+                    let pixels=[frame;80];
+                    fast.write_mvs_tile(r,&pixels,stride).unwrap();
+                    slow.write_rect(r,&pixels,stride).unwrap();
+                    let before=fast.traffic();
+                    fast.write_mvs_tile(r,&pixels,stride).unwrap();
+                    slow.write_rect(r,&pixels,stride).unwrap();
+                    assert_eq!(before,fast.traffic());
+                }
+                for (sx,sy,dst) in [(0,0,rect(8,0,8,8)),(3,3,rect(8,8,8,8)),
+                    (29,13,rect(24,8,8,8)),(56,24,rect(64,32,3,7))] {
+                    fast.copy_mvs_tile(sx,sy,dst).unwrap();
+                    slow.copy_rect(sx,sy,dst).unwrap();
+                }
+                assert_eq!(fast.traffic(),slow.traffic());
+                if frame%7==0{fast.abort().unwrap();slow.abort().unwrap();}
+                else{assert_eq!(fast.commit(true),slow.commit(true));}
+            }
+            let mut a=vec![0;67*39];let mut b=a.clone();
+            let ta=snapshot(&old_fast,&mut a,None,1);
+            let tb=snapshot(&old_slow,&mut b,None,1);
+            assert_eq!(a,initial);assert_eq!(a,b);
+            drop(old_fast);drop(old_slow);
+            let fa=fast.reader().acquire().unwrap();let fb=slow.reader().acquire().unwrap();
+            let mut da=Vec::new();let mut db=Vec::new();
+            assert_eq!(fa.visit_damage(Some(ta),1,|r|da.push(r)),fb.visit_damage(Some(tb),1,|r|db.push(r)));
+            assert_eq!(da,db);
+            snapshot(&fa,&mut a,Some(ta),1);snapshot(&fb,&mut b,Some(tb),1);
+            assert_eq!(a,b);
+        }
+    }
+
+    #[test]
+    fn mvs_fast_path_preserves_private_coverage_bounds_and_poisoning() {
+        let mut s=Store::new(id(),16,16,16,16,PIXEL_BUDGET).unwrap();
+        let r=rect(0,0,8,8);
+        assert_eq!(s.write_mvs_tile(r,&[0;64],8),Err(Error::NoTransaction));
+        s.begin().unwrap();
+        assert_eq!(s.copy_mvs_tile(0,0,rect(8,0,8,8)),Err(Error::Untrusted));
+        assert_eq!(s.commit_auto(),Err(Error::Poisoned));s.abort().unwrap();
+        s.begin().unwrap();
+        assert_eq!(s.write_mvs_tile(r,&[0;63],8),Err(Error::Bounds));
+        assert_eq!(s.commit_auto(),Err(Error::Poisoned));s.abort().unwrap();
+        s.begin().unwrap();
+        assert_eq!(s.write_mvs_tile(rect(usize::MAX-7,0,8,8),&[0;64],8),Err(Error::Bounds));
+        assert_eq!(s.commit_auto(),Err(Error::Poisoned));s.abort().unwrap();
+        s.begin().unwrap();
+        s.write_mvs_tile(r,&[0;64],8).unwrap();
+        s.copy_mvs_tile(0,0,rect(8,0,8,8)).unwrap();
+        s.copy_mvs_tile(0,0,rect(0,8,8,8)).unwrap();
+        s.copy_mvs_tile(8,0,rect(8,8,8,8)).unwrap();
+        assert_eq!(s.traffic(),Traffic::default());
+        assert_eq!(s.commit_auto(),Ok(1));
+        assert!(s.reader().acquire().is_some());
     }
 
     #[test]
