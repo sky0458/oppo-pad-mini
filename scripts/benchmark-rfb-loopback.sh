@@ -14,22 +14,12 @@ compile() {
     local root=$1
     local classes=$2
     local rfb=$root/repo/manager/rfb
-    local parts=("$rfb/RfbClient.java" "$rfb/AppleDhAuth.java")
-    if [[ -f "$rfb/TcpDialer.java" ]]; then
-        parts+=("$rfb/TcpDialer.java" "$rfb/FrameCoverage.java" "$rfb/SocketProgress.java"
-                "$rfb/FramebufferRequestCoordinator.java" "$rfb/OutboundScheduler.java" "$rfb/TransportHealthWatchdog.java")
-    fi
-    if [[ -f "$rfb/FramebufferState.java" ]]; then
-        parts+=("$rfb/FramebufferState.java")
-    fi
-    if [[ -f "$rfb/ApplePushController.java" ]]; then
-        parts+=("$rfb/ApplePushController.java")
-    fi
-    for extra_rfb in PointerBounds.java RfbInputWire.java RfbHandshake.java AppleDisplayProtocol.java RectangleDecodeDispatcher.java DamageTiles.java PatchPlanner.java PixelBufferPool.java PixelResourceHandoff.java ReaderFramebufferAccess.java FramebufferDamage.java FramebufferPresentation.java FramebufferCaptureLock.java CaptureRetry.java LegacyFramebufferDelivery.java FramebufferUpdateStats.java ResolutionController.java RfbResolution.java RfbResizeRequests.java RfbDisplayRequests.java TransportCloseDiagnostics.java PixelDataPlane.java JavaPixelDataPlane.java NativePixelDataPlane.java PixelBackendSelector.java FrameUpdateEvidence.java NativeFrameDelivery.java NativeFramePublication.java NativePlaneMetrics.java; do
-        if [[ -f "$rfb/$extra_rfb" ]]; then
-            parts+=("$rfb/$extra_rfb")
-        fi
-    done
+    # Discover the pure-JVM transport sources from the revision being tested.
+    # Keep Android connectivity adapters out, as in the Native JNI preflight.
+    # A new transport helper must not require a second hand-maintained list.
+    local -a parts=()
+    mapfile -t parts < <(find "$rfb" -maxdepth 1 -name '*.java' \
+        ! -name RfbConnections.java ! -name TailnetNetwork.java | sort)
     while IFS= read -r extra; do
         parts+=("$extra")
     done < <(find "$rfb/codec" "$rfb/quality" -name '*.java' 2>/dev/null | sort || true)
