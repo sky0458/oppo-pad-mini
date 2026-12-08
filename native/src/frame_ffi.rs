@@ -154,6 +154,29 @@ pub unsafe extern "C" fn evnc_frame_packet(id:u64,x:u32,y:u32,w:u32,h:u32,p:*con
             .and_then(|v|i64::try_from(v.changed_pixels).ok()).unwrap_or(FAILED))
     })
 }
+/// Reader-owned diagnostic snapshot, including a retired decoder after a failed packet.
+    /// SAFETY: caller provides 32 writable i64 values. No pointer retained.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_mvs_stats(id:u64,out:*mut i64,len:usize)->i64{
+    boundary(||{
+        if out.is_null()||len!=32{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        let s=w.session.stats();
+        let mut v=[0u64;32];
+        v[..20].copy_from_slice(&[1,s.full,s.partial,s.quant,s.decoded,s.changed,s.dct,
+            s.cache_slots as u64,s.cache_refs,s.cache_hits,s.cache_misses,s.state_bytes as u64,
+            s.slab_count as u64,s.slab_bytes as u64,s.quant_generation as u64,s.peak_state_bytes as u64,
+            s.attempts,s.payload_bytes,s.failures,s.invalid_cache_refs]);
+        v[20..28].copy_from_slice(&s.full_types);
+        v[28..32].copy_from_slice(&s.partial_types);
+        for (i,n) in v.iter().enumerate(){
+            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        }
+        0
+    })
+}
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_raw(id:u64,x:u32,y:u32,w:u32,h:u32,format:u32,p:*const u8,n:usize)->i64{
     boundary(||{

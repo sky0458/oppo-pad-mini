@@ -18,7 +18,7 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static boolean available() {
         if (!NativePixelBridge.available()) return false;
-        try { return nativeFrameVersion() == 5; }
+        try { return nativeFrameVersion() == 6; }
         catch (LinkageError | SecurityException unavailable) { return false; }
     }
 
@@ -46,6 +46,11 @@ public final class NativeFrameSession implements AutoCloseable {
     }
 
     public void begin() { checked(nativeBegin(handle.get())); }
+
+    /** Reader-only fixed-size snapshot; false leaves the destination untouched. */
+    public boolean mvsStats(long[] destination) {
+        return destination != null && destination.length == 32 && nativeMvsStats(handle.get(), destination);
+    }
 
     /** Returns the number of pixel positions updated by this packet, not changed color equality. */
     public long mvs(int x, int y, int width, int height, ByteBuffer input, int length) {
@@ -198,6 +203,7 @@ public final class NativeFrameSession implements AutoCloseable {
                                             boolean optimized);
     private static native long nativeResize(long id, long generation, int w, int h, int tw, int th,
                                             int stride, long pixelBudget);
+    private static native boolean nativeMvsStats(long id, long[] destination);
     private static native long nativeBegin(long id);
     private static native long nativePacket(long id, int x, int y, int w, int h, ByteBuffer input, int length);
     private static native long nativeRaw(long id, int x, int y, int w, int h, int format, ByteBuffer input, int length);

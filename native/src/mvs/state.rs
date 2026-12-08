@@ -99,7 +99,7 @@ pub struct Cache{
     coeff:Vec<[i8;ENTRY]>,
     render:Vec<RenderLine>,
     write:usize,last:usize,inserts:u64,
-    pub refs:u64,pub hits:u64,pub misses:u64,
+    pub refs:u64,pub hits:u64,pub misses:u64,pub invalid_refs:u64,
 }
 impl Cache{
     pub fn bytes(&self)->usize{
@@ -122,7 +122,9 @@ impl Cache{
         Ok(())
     }
     pub fn load(&mut self,idx:usize,quant:&Quant,optimized:bool,budget:usize)->Result<[u32;64],Error>{
-        if idx==0||idx>=SLOTS||idx>self.populated()||self.coeff.is_empty(){return Err(Error::Invalid);}
+        if idx==0||idx>=SLOTS||idx>self.populated()||self.coeff.is_empty(){
+            self.invalid_refs+=1;return Err(Error::Invalid);
+        }
         self.refs+=1;
         // Render cache is optional. Never consume the mandatory coefficient budget.
         if self.render.is_empty()&&RENDER_SLOTS*size_of::<RenderLine>()<=budget.saturating_sub(self.bytes()){

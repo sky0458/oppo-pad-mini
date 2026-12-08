@@ -38,6 +38,9 @@ public final class NativeFrameSessionCheck {
         require(open(1,required-1)==null,"over-budget");
         try(var s=open(1,PIXEL)){
             require(s!=null,"create");
+            long[] stats=new long[32];
+            require(s.mvsStats(stats)&&stats[0]==1&&stats[16]==0,"initial stats schema");
+            require(!s.mvsStats(new long[31]),"short stats buffer");
             require(open(2,PIXEL)==null,"exclusive owner");
             require(s.acquire(1)==null,"no baseline");
             s.begin();
@@ -59,6 +62,9 @@ public final class NativeFrameSessionCheck {
             writer.setUncaughtExceptionHandler((t,e)->failure.set(e));
             writer.start();writer.join(5000);
             require(!writer.isAlive()&&failure.get()==null,"writer blocked or failed: "+failure.get());
+            require(s.mvsStats(stats)&&stats[1]==1&&stats[2]==2&&stats[16]==3,"packet totals");
+            require(stats[4]>=stats[5]&&stats[11]>0&&stats[15]>=stats[11],"tile/memory stats");
+            require(stats[8]==stats[9]+stats[10]&&stats[18]==0,"cache and failure stats");
             ByteBuffer first=output();
             require(old.apply(first,STRIDE)==W*H*4L,"old full");
             int[] original=pixels(first);
@@ -131,9 +137,11 @@ public final class NativeFrameSessionCheck {
                 s.mvs(0,0,W,H,data("01"),1);
                 throw new AssertionError("bad packet accepted");
             }catch(IllegalStateException expected){/* retired */}
+            require(s.mvsStats(stats)&&stats[16]==4&&stats[18]==1,"retired decoder stats");
             var retired=s.acquire(2);
             require(retired.sequence()==4,"bad packet unpublished");
             s.close();
+            require(!s.mvsStats(stats),"closed stats rejected");
             require(open(2,PIXEL)==null,"retired lease keeps reservation");
             require(retired.apply(fresh,STRIDE)==0,"retired lease valid");
             retired.close();

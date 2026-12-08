@@ -185,6 +185,11 @@ public final class NativeWireSession implements AutoCloseable {
         session.abort();
     }
 
+    /** Invoked by the socket reader, not a presentation or input thread. */
+    public synchronized boolean mvsStats(long[] destination) {
+        return !closed && session.mvsStats(destination);
+    }
+
     public NativeFrameSession.Lease acquire(long outputGeneration) {
         var published = acquirePublished(outputGeneration);
         return published == null ? null : published.lease();

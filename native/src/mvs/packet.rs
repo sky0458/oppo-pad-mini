@@ -41,6 +41,8 @@ pub struct Stats{
     pub full:u64,pub partial:u64,pub quant:u64,pub decoded:u64,pub changed:u64,pub dct:u64,
     pub full_types:[u64;8],pub partial_types:[u64;4],
     pub cache_slots:usize,pub cache_refs:u64,pub cache_hits:u64,pub cache_misses:u64,pub state_bytes:usize,
+    pub slab_count:usize,pub slab_bytes:usize,pub quant_generation:u32,pub peak_state_bytes:usize,
+    pub attempts:u64,pub payload_bytes:u64,pub failures:u64,pub invalid_cache_refs:u64,
 }
 pub struct Decoder{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
@@ -53,7 +55,7 @@ impl Decoder{
         if budget<FIXED_BYTES{return Err(Error::Budget);}
         Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
             slab_bytes:0,cache:Cache::default(),quant:Quant::default(),optimized,budget,retired:false,
-            stats:Stats::default()})
+            stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()}})
     }
     fn geometry(w:usize,h:usize)->Result<(),Error>{
         if w==0||h==0||w>16_384||h>16_384||w.checked_mul(h).is_none_or(|n|n>16_777_216){
@@ -66,8 +68,11 @@ impl Decoder{
     pub fn generation(&self)->u32{self.quant.generation()}
     pub fn stats(&self)->Stats{
         Stats{cache_slots:self.cache.populated(),cache_refs:self.cache.refs,cache_hits:self.cache.hits,
-            cache_misses:self.cache.misses,state_bytes:FIXED_BYTES+self.slab_bytes+self.cache.bytes(),..self.stats}
+            cache_misses:self.cache.misses,state_bytes:self.state_bytes(),
+            slab_count:self.slabs.iter().filter(|s|s.is_some()).count(),slab_bytes:self.slab_bytes,
+            quant_generation:self.quant.generation(),invalid_cache_refs:self.cache.invalid_refs,..self.stats}
     }
+    fn state_bytes(&self)->usize{FIXED_BYTES+self.slab_bytes+self.cache.bytes()}
     pub fn layout_changed(&mut self)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
         self.layout=self.layout.wrapping_add(1);
@@ -86,9 +91,9 @@ impl Decoder{
         if self.slabs[key].is_none(){
             if self.slabs.iter().filter(|s|s.is_some()).count()>=16{return Err(Error::Invalid);}
             let required=Slab::required(r.x&7,r.y&7,self.width,self.height);
-            if required>self.budget.saturating_sub(self.stats().state_bytes){return Err(Error::Budget);}
+            if required>self.budget.saturating_sub(self.state_bytes()){return Err(Error::Budget);}
             let slab=Slab::new(r.x&7,r.y&7,self.width,self.height)?;
-            if slab.bytes()>self.budget.saturating_sub(self.stats().state_bytes){return Err(Error::Budget);}
+            if slab.bytes()>self.budget.saturating_sub(self.state_bytes()){return Err(Error::Budget);}
             self.slab_bytes+=slab.bytes();self.slabs[key]=Some(slab);
         }
         Ok(key)
@@ -101,7 +106,10 @@ impl Decoder{
     }
     pub fn decode(&mut self,data:&[u8],rect:Rect,target:&mut impl Surface)->Result<Outcome,Error>{
         if self.retired{return Err(Error::Retired);}
+        self.stats.attempts+=1;
+        self.stats.payload_bytes+=data.len() as u64;
         let result=self.decode_inner(data,rect,target);
+        self.stats.peak_state_bytes=self.stats.peak_state_bytes.max(self.state_bytes());
         match result{
             Ok(o)=>{
                 self.stats.decoded+=o.decoded as u64;self.stats.changed+=o.changed as u64;self.stats.dct+=o.dct as u64;
@@ -110,7 +118,7 @@ impl Decoder{
                 for (d,s) in self.stats.partial_types.iter_mut().zip(o.partial_types){*d+=s;}
                 Ok(o)
             }
-            Err(e)=>{self.retired=true;Err(e)}
+            Err(e)=>{self.stats.failures+=1;self.retired=true;Err(e)}
         }
     }
     fn decode_inner(&mut self,data:&[u8],r:Rect,target:&mut impl Surface)->Result<Outcome,Error>{

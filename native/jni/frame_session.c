@@ -15,6 +15,7 @@ extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,ui
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
 extern int64_t evnc_frame_begin(uint64_t);
 extern int64_t evnc_frame_packet(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
+extern int64_t evnc_frame_mvs_stats(uint64_t,int64_t*,size_t);
 extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
 extern int64_t evnc_frame_copy(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_commit(uint64_t,int32_t);
@@ -33,7 +34,7 @@ extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint
 #define UNUSED (void)env; (void)type
 #define BAD (-1)
 JNIEXPORT jint JNICALL JNI_NAME(nativeFrameVersion)(JNIEnv *env,jclass type) {
-    UNUSED;return 5;
+    UNUSED;return 6;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
     UNUSED;
@@ -52,6 +53,16 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeResize)(JNIEnv *env,jclass type,jlong id,
     UNUSED;
     if(id<=0||generation<=0||w<=0||h<=0||tw<=0||th<=0||stride<0||pixel<=0||pixel>160LL*1024*1024)return BAD;
     return evnc_frame_resize(id,generation,w,h,tw,th,stride,(size_t)pixel);
+}
+JNIEXPORT jboolean JNICALL JNI_NAME(nativeMvsStats)(JNIEnv *env,jclass type,jlong id,jlongArray target) {
+    (void)type;
+    if(!target||(*env)->GetArrayLength(env,target)!=32)return JNI_FALSE;
+    int64_t values[32];
+    if(evnc_frame_mvs_stats(id,values,32)!=0)return JNI_FALSE;
+    jlong copy[32];
+    for(size_t i=0;i<32;i++)copy[i]=(jlong)values[i];
+    (*env)->SetLongArrayRegion(env,target,0,32,copy);
+    return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeBegin)(JNIEnv *env,jclass type,jlong id) {
     UNUSED; return evnc_frame_begin(id);

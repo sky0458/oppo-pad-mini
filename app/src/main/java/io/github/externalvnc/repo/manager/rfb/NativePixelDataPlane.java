@@ -25,12 +25,16 @@ final class NativePixelDataPlane implements PixelDataPlane {
     private final FramePipelineProgress pipeline;
     private final DesktopEvents listener;
     private final NativePlaneMetrics nativeMetrics = new NativePlaneMetrics();
+    private final NativeMvsTelemetry mvsMetrics;
+    private final long epoch;
     private boolean installed;
 
     NativePixelDataPlane(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
                          FramePipelineProgress pipeline, SessionMetrics metrics,
                          PixelResourceHandoff handoff, Object reservation, long epoch) {
         this.wire = wire;
+        this.epoch = epoch;
+        mvsMetrics = new NativeMvsTelemetry(epoch);
         this.geometry = geometry;
         this.listener = listener;
         this.pipeline = pipeline;
@@ -43,14 +47,16 @@ final class NativePixelDataPlane implements PixelDataPlane {
     }
 
     private void register(EncodingRegistry registry, int... ids) {
-        for (int id : ids) registry.register(new NativeRectangle(id, wire, nativeMetrics));
+        for (int id : ids) registry.register(new NativeRectangle(id, wire, nativeMetrics, mvsMetrics));
     }
 
-    private record NativeRectangle(int encodingId, NativeWireSession wire, NativePlaneMetrics metrics) implements RectangleDecoder {
+    private record NativeRectangle(int encodingId, NativeWireSession wire, NativePlaneMetrics metrics,
+                                   NativeMvsTelemetry mvsMetrics) implements RectangleDecoder {
         @Override public DecodeResult decode(DataInputStream in, RectangleHeader header, DecodeContext context)
                 throws IOException {
             var result = wire.readRectangle(in, header, id -> id == encodingId).result();
             metrics.rectangle(result);
+            mvsMetrics.record(result);
             return result;
         }
     }
@@ -97,15 +103,20 @@ final class NativePixelDataPlane implements PixelDataPlane {
     }
     @Override public void updateFinished(long generation, boolean first) {
         if (generation > 0) listener.onFrameAvailable(generation, first);
-        nativeMetrics.report(listener, geometry, false);
+        nativeMetrics.report(listener, geometry, epoch, false);
+        mvsMetrics.report(listener, wire, geometry.generation(), false);
     }
     /** Called from the cancelling thread; do not wait on the socket reader's monitor. */
     @Override public void close() { publication.close(); }
     @Override public void readerStopped() {
-        try { wire.close(); }
-        finally {
-            publication.readerStopped();
-            nativeMetrics.report(listener, geometry, true);
+        try {
+            mvsMetrics.report(listener, wire, geometry.generation(), true);
+        } finally {
+            try { wire.close(); }
+            finally {
+                publication.readerStopped();
+                nativeMetrics.report(listener, geometry, epoch, true);
+            }
         }
     }
 }

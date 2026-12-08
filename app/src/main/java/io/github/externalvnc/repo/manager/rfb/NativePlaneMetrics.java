@@ -133,7 +133,7 @@ final class NativePlaneMetrics {
 
     private String rateReport(long now) {
         long posts = surfacePosts.get(), acknowledgements = applied.get();
-        long elapsed = now - lastRateReport;
+        long elapsed = lastRateReport == 0 ? 0 : now - lastRateReport;
         double postFps = lastRateReport == 0 || elapsed <= 0 ? -1 : (posts - lastReportedPosts) * 1e9 / elapsed;
         double ackFps = lastRateReport == 0 || elapsed <= 0 ? -1 : (acknowledgements - lastReportedApplied) * 1e9 / elapsed;
         lastRateReport = now;
@@ -175,13 +175,15 @@ final class NativePlaneMetrics {
 
     void legacyCapture() { legacyCapture.incrementAndGet(); }
 
-    void report(DesktopEvents listener, FramebufferState geometry, boolean finalReport) {
+    void report(DesktopEvents listener, FramebufferState geometry, long epoch, boolean finalReport) {
         long now = System.nanoTime();
         if (!finalReport && now < nextReport) return;
         nextReport = now + TimeUnit.SECONDS.toNanos(2);
         int[] java = geometry.pixels();
         long javaBytes = java == null ? 0 : (long) java.length * Integer.BYTES;
         listener.onDiagnostic(LogLevel.INFO, "NATIVE_PLANE", "pixelBackend=NATIVE canonicalOwner=NATIVE"
+                + " schemaVersion=1 transportEpoch=" + epoch + " frameGeneration=" + geometry.generation()
+                + " sampledAtNs=" + now + " counterScope=transport finalReport=" + finalReport
                 + " javaCanonicalBytes=" + javaBytes + " nativeTransactions=" + transactions
                 + " nativeCommittedVersions=" + commits + " nativeAbortedUpdates=" + aborted
                 + " nativeMvsPackets=" + mvsPackets + " nativeAffectedPixels=" + affectedPixels
