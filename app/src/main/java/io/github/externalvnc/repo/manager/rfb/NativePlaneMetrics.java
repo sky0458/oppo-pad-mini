@@ -1,6 +1,7 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
@@ -176,7 +177,7 @@ final class NativePlaneMetrics {
 
     void legacyCapture() { legacyCapture.incrementAndGet(); }
 
-    void report(DesktopEvents listener, FramebufferState geometry, long epoch, boolean finalReport) {
+    void report(DesktopEvents listener, FramebufferState geometry, FramePipelineProgress pipeline, long epoch, boolean finalReport) {
         long now = System.nanoTime();
         if (!finalReport && now < nextReport) return;
         nextReport = now + TimeUnit.SECONDS.toNanos(2);
@@ -199,5 +200,7 @@ final class NativePlaneMetrics {
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
                 + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport()
                 + lifecycleReport() + rateReport(now));
+        listener.onDiagnostic(LogLevel.INFO, "INPUT_FEEDBACK", "schemaVersion=1 transportEpoch=" + epoch
+                + " frameGeneration=" + geometry.generation() + " sampledAtNs=" + now + " " + pipeline.inputFeedbackSummary());
     }
 }

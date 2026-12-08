@@ -92,6 +92,7 @@ public final class FramePipelineProgress {
     private final long epoch;
     private final LongSupplier clock;
     private final RectangleProgress rectangleProgress = new RectangleProgress();
+    private final InputFeedbackProbe inputFeedback = new InputFeedbackProbe();
 
     private long generation;
     private boolean serverPush;
@@ -197,6 +198,7 @@ public final class FramePipelineProgress {
     public synchronized void recordGenerationChanged(long nextGeneration, long nowNs) {
         if (nextGeneration == this.generation && nextGeneration != 0) return;
         this.generation = nextGeneration;
+        inputFeedback.invalidate();
         this.framebufferComplete = false;
         this.lastCompleteSeedNs = 0L;
         this.latestValidFrameSequence = 0L;
@@ -338,14 +340,17 @@ public final class FramePipelineProgress {
 
     /** Native Post/logical progress, not physical compositor presentation.
      * Output revision and generation are checked under the progress monitor. */
-    public synchronized boolean recordNativePost(long frameGeneration, long outputRevision, long sequence, long nowNs) {
+    public synchronized boolean recordNativePost(long frameGeneration, long outputRevision, long sequence, long nowNs,
+                                                  long decodedAtNs, long postReturnedAtNs, long postedBytes) {
         if (frameGeneration != generation || outputRevision != outputGeneration || !outputVisible
                 || sequence <= appliedSequence) return false;
         recordFrameDrawn(frameGeneration, sequence, nowNs);
+        inputFeedback.post(frameGeneration, outputRevision, decodedAtNs, postReturnedAtNs, postedBytes);
         return true;
     }
 
     public synchronized void resetOutputSequences(long nowNs) {
+        inputFeedback.invalidate();
         this.enqueuedSequence = 0L;
         this.lastEnqueuedNs = 0L;
         this.applyLagSinceNs = 0L;
@@ -370,6 +375,7 @@ public final class FramePipelineProgress {
         this.outputVisible = visible;
         this.outputSwitching = switching;
         if (changed) {
+            inputFeedback.invalidate();
             this.outputChangedNs = nowNs;
             if (visible && this.lastDrawnNs == 0L) {
                 this.lastDrawnNs = nowNs;
@@ -379,6 +385,7 @@ public final class FramePipelineProgress {
 
     public synchronized void recordOutputVisible(boolean visible, long nowNs) {
         if (this.outputVisible != visible) {
+            inputFeedback.invalidate();
             this.outputVisible = visible;
             this.outputChangedNs = nowNs;
         }
@@ -397,12 +404,9 @@ public final class FramePipelineProgress {
     public synchronized void recordMeaningfulInputSent(InputKind kind, long nowNs) {
         if (kind == null || kind == InputKind.NONE) return;
         this.lastMeaningfulInputKind = kind;
-        if (nowNs > this.lastMeaningfulInputSentNs) {
-            this.lastMeaningfulInputSentNs = nowNs;
-        }
-        if (nowNs > this.lastNetWriteNs) {
-            this.lastNetWriteNs = nowNs;
-        }
+        this.lastMeaningfulInputSentNs = Math.max(this.lastMeaningfulInputSentNs, nowNs);
+        this.lastNetWriteNs = Math.max(this.lastNetWriteNs, nowNs);
+        inputFeedback.flushed(kind, generation, outputGeneration, outputVisible && !outputSwitching, nowNs);
     }
 
     public synchronized void recordInputQueueState(int queueDepth, long oldestQueuedNs) {
@@ -411,6 +415,8 @@ public final class FramePipelineProgress {
     }
 
     public synchronized long outputGeneration() { return outputGeneration; }
+
+    public String inputFeedbackSummary() { return inputFeedback.summary(); }
 
     public Snapshot snapshot() {
         return snapshot(clock.getAsLong());

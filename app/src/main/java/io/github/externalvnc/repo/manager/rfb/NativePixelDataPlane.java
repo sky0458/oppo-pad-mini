@@ -103,7 +103,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
     }
     @Override public void updateFinished(long generation, boolean first) {
         if (generation > 0) listener.onFrameAvailable(generation, first);
-        nativeMetrics.report(listener, geometry, epoch, false);
+        nativeMetrics.report(listener, geometry, pipeline, epoch, false);
         mvsMetrics.report(listener, wire, geometry.generation(), false);
     }
     /** Called from the cancelling thread; do not wait on the socket reader's monitor. */
@@ -115,7 +115,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
             try { wire.close(); }
             finally {
                 publication.readerStopped();
-                nativeMetrics.report(listener, geometry, epoch, true);
+                nativeMetrics.report(listener, geometry, pipeline, epoch, true);
             }
         }
     }

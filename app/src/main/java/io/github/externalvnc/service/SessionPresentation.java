@@ -29,7 +29,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         long enqueuedAt;
         boolean workerOwned;
         SessionService.NativePostResult preparedPost;
-        long workerBytes = -1, workerDuration;
+        long workerBytes = -1, workerDuration, workerPostReturnedAt;
 
         Batch(Output output, FrameDelivery capture, Frame frame) {
             this.output = output;
@@ -233,7 +233,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         batch.capture.recordPresentationRoute(true, true);
         long started = clock.getAsLong();
         batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
-        batch.workerDuration = clock.getAsLong() - started;
+        batch.workerPostReturnedAt = clock.getAsLong();
+        batch.workerDuration = batch.workerPostReturnedAt - started;
         return batch.workerBytes >= 0 && valid(batch);
     }
 
@@ -271,7 +272,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     private void publishWorkerProgress(Batch batch) {
         Frame frame = batch.frame;
         long now = clock.getAsLong();
-        if (!valid(batch) || !pipeline.recordNativePost(frame.generation, batch.output.revision(), frame.sequence, now)) return;
+        if (!valid(batch) || !pipeline.recordNativePost(frame.generation, batch.output.revision(), frame.sequence, now,
+                frame.decodedAtNs, batch.workerPostReturnedAt, batch.workerBytes)) return;
         metrics.applied(batch.workerDuration);
         if (batch.workerBytes > 0) {
             metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Surface Post for Native.

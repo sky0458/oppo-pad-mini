@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCHEMA = 1
-CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "INPUT_PERFORMANCE", "INPUT_ACTIVITY"}
+CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK"}
 IDENTITY = ("buildSha", "runId", "session", "epoch", "generation")
 ENVELOPE = re.compile(r"^(?:\[LEGACY\] )?(\S+) \[(?:DEBUG|INFO|WARN|ERROR)\] \[([A-Z_]+)\] (.*)$")
 KV = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
@@ -41,7 +41,12 @@ TIMINGS = (
 INPUT_STAGES = ("CAPTURE_AGE", "CONVERSION", "ADMISSION", "WRITER_WAIT", "WRITE", "FLUSH", "CURSOR_CALLBACK")
 INPUT_FIELDS = tuple(stage + suffix for stage in INPUT_STAGES
                      for suffix in ("P95Ms", "Samples", "Overflow")) + ("WRITER_WAITP99Ms",)
-NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + (
+PROXY_FIELDS = ("inputProxyFlushSerial", "inputProxyMatched", "inputProxyReplaced", "inputProxyExpired",
+                "inputProxyInvalidated", "inputProxyPending") + tuple(
+    "inputProxy" + kind + stage + suffix
+    for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG")
+    for stage in ("Decode", "Post") for suffix in ("Samples", "P95Ms", "P99Ms"))
+NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + (
     "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs",
     "capturedSamples", "WHEEL_QUEUED", "WHEEL_SENT", "WHEEL_CANCELLED", "WHEEL_EXPIRED",
     "WHEEL_REJECTED", "WHEEL_PREEMPTED", "MERGED", "REJECTED",
@@ -154,7 +159,7 @@ def summarize_group(records):
         for name in TIMINGS:
             if name in values:
                 per_window[name].append(values[name][2])
-        for name in INPUT_FIELDS:
+        for name in INPUT_FIELDS + PROXY_FIELDS:
             if name.endswith(("P95Ms", "P99Ms")) and name in values:
                 per_window[name].append(values[name])
         for name in GAUGES:
