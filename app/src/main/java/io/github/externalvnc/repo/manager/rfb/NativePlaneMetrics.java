@@ -24,6 +24,13 @@ final class NativePlaneMetrics {
     private final AtomicLong surfaceFailedNs = new AtomicLong();
     private final AtomicLongArray stages = new AtomicLongArray(7);
     private final AtomicLong stageSamples = new AtomicLong();
+    private final NativeLatencySamples[] recent = new NativeLatencySamples[9];
+    private long lastPostNs, lastPostOutput;
+    private volatile String presentationThread = "unavailable";
+
+    NativePlaneMetrics() {
+        for (int i = 0; i < recent.length; i++) recent[i] = new NativeLatencySamples();
+    }
 
     void begin() { transactions++; }
     void committed(long sequence) { if (sequence > 0) commits++; }
@@ -36,8 +43,9 @@ final class NativePlaneMetrics {
         reserved = bytes;
         peakReserved = Math.max(peakReserved, bytes);
     }
-    void acquired(boolean success) {
+    void acquired(boolean success, long nanos) {
         (success ? acquired : rejected).incrementAndGet();
+        if (success) recent[5].record(nanos);
     }
     void applied(boolean success) {
         (success ? applied : failedApply).incrementAndGet();
@@ -69,8 +77,37 @@ final class NativePlaneMetrics {
         for (int i = 0; i < stages.length(); i++) {
             if (lease.surfaceStage(i) < 0) return;
         }
-        for (int i = 0; i < stages.length(); i++) stages.addAndGet(i, lease.surfaceStage(i));
+        for (int i = 0; i < stages.length(); i++) {
+            long value = lease.surfaceStage(i);
+            stages.addAndGet(i, value);
+            if (i < 5) recent[i].record(value);
+        }
         stageSamples.incrementAndGet();
+    }
+
+    /** JNI return is a proxy for Post completion, never physical presentation. */
+    void postTiming(long output, long postReturnNs, long durationNs, long leaseAgeNs) {
+        presentationThread = Thread.currentThread().getName();
+        recent[6].record(durationNs);
+        recent[7].record(leaseAgeNs);
+        if (lastPostNs != 0 && output == lastPostOutput) recent[8].record(postReturnNs - lastPostNs);
+        lastPostNs = postReturnNs;
+        lastPostOutput = output;
+    }
+
+    private String latencyReport() {
+        return " presentationWorker=" + presentationThread
+                + " nativeLatencyScope=last256SamplesPerMetric nativeLatencyTuple=count/p50us/p95us/p99us"
+                + " damagePlan=" + recent[0].summary()
+                + " windowAcquire=" + recent[1].summary()
+                + " windowLock=" + recent[2].summary()
+                + " pixelConvertCopy=" + recent[3].summary()
+                + " windowPost=" + recent[4].summary()
+                + " leaseAcquire=" + recent[5].summary()
+                + " nativePresentation=" + recent[6].summary()
+                + " leaseAgeAtPostReturn=" + recent[7].summary()
+                + " postReturnInterval=" + recent[8].summary()
+                + " actualPresentedFps=unavailable";
     }
 
     private String stageReport() {
@@ -105,6 +142,6 @@ final class NativePlaneMetrics {
                 + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get()
                 + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
-                + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport());
+                + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport());
     }
 }

@@ -26,6 +26,9 @@ final class FrameDeliveryCoordinator {
     private final FrameSyncCoordinator syncState;
     private final ArrayDeque<SessionService.Frame> frames = new ArrayDeque<>(4);
     private boolean scheduled;
+    private final NativeStatusMailbox nativeStatus;
+
+    private record NativeStatus(SessionService.Frame frame, long revision, long atNs) { }
     private long lastLog;
     private long generation = -1L;
     private long lastEnqueuedSequence;
@@ -37,6 +40,7 @@ final class FrameDeliveryCoordinator {
         this.ui = ui;
         this.clock = clock;
         this.syncState = syncState;
+        nativeStatus = new NativeStatusMailbox(ui);
     }
 
     long lastLogNs() { return lastLog; }
@@ -66,6 +70,20 @@ final class FrameDeliveryCoordinator {
                     java.util.function.Consumer<Boolean> done) {
         observer.onFrameAsync(frame, worker, ui, current,
                 applied -> done.accept(applied && acknowledged(frame)));
+    }
+
+    boolean workerReady(long revision) { return observer.nativeWorkerReady(revision); }
+
+    long postWorker(SessionService.Frame frame, long revision, BooleanSupplier current) {
+        return observer.onNativeFrameWorker(frame, revision, current);
+    }
+
+    void publishWorkerStatus(SessionService.Frame frame, long revision, long atNs) {
+        nativeStatus.publish(() -> deliverNativeStatus(new NativeStatus(frame, revision, atNs)));
+    }
+
+    private void deliverNativeStatus(NativeStatus status) {
+        observer.onNativeFrameStatus(status.frame(), status.revision(), status.atNs());
     }
 
     private boolean acknowledged(SessionService.Frame frame) {

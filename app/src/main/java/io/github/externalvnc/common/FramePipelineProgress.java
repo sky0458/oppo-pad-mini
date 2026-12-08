@@ -348,6 +348,16 @@ public final class FramePipelineProgress {
         }
     }
 
+    /** Native Post/logical progress, not physical compositor presentation.
+     * Output revision and generation are checked under the progress monitor. */
+    public synchronized boolean recordNativePost(long frameGeneration, long outputRevision, long sequence, long nowNs) {
+        if (frameGeneration != generation || outputRevision != outputGeneration || !outputVisible
+                || sequence <= appliedSequence) return false;
+        recordFrameApplied(frameGeneration, sequence, nowNs);
+        recordFrameDrawn(frameGeneration, sequence, nowNs);
+        return true;
+    }
+
     public synchronized void resetOutputSequences(long nowNs) {
         this.enqueuedSequence = 0L;
         this.lastEnqueuedNs = 0L;

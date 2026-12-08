@@ -26,6 +26,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         final FrameDelivery capture;
         final Frame frame;
         long enqueuedAt;
+        boolean workerOwned;
+        long workerBytes = -1, workerDuration;
 
         Batch(Output output, FrameDelivery capture, Frame frame) {
             this.output = output;
@@ -194,13 +196,63 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         return batch.output.equals(output.get()) && accepts.test(batch.frame);
     }
 
+    @Override public boolean workerReady() {
+        Output binding = output.get();
+        return binding != null && !frameSync.needsBaseline(binding.generation())
+                && binding.delivery().workerReady(binding.revision());
+    }
+
+    @Override public boolean workerEligible(Batch batch) {
+        Frame frame = batch.frame;
+        return frame.nativeDelivery != null && !frame.completeBaseline && frame.snapshotIdentity == null
+                && frame.encodingObservationGeneration == 0 && !frameSync.needsBaseline(frame.generation)
+                && batch.output.delivery().workerReady(batch.output.revision());
+    }
+
+    @Override public boolean applyWorker(Batch batch) {
+        batch.workerOwned = true;
+        if (!valid(batch)) return false;
+        long started = clock.getAsLong();
+        batch.workerBytes = batch.output.delivery().postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
+        batch.workerDuration = clock.getAsLong() - started;
+        return batch.workerBytes >= 0 && valid(batch);
+    }
+
     @Override public boolean workerRelease(Batch batch) { return batch.frame.nativeDelivery != null; }
 
     @Override public void release(Batch batch, boolean applied) {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);
         // The binding may change after UI acknowledgement but before worker release.
-        batch.capture.finish(applied && (!workerRelease(batch) || batch.output.equals(output.get())));
+        boolean accepted = applied && (!workerRelease(batch) || batch.output.equals(output.get()));
+        if (!batch.workerOwned) {
+            batch.capture.finish(accepted);
+            return;
+        }
+        if (batch.capture.finishAcknowledged(accepted) && accepted) publishWorkerProgress(batch);
+    }
+
+    private void publishWorkerProgress(Batch batch) {
+        Frame frame = batch.frame;
+        long now = clock.getAsLong();
+        if (!valid(batch) || !pipeline.recordNativePost(frame.generation, batch.output.revision(), frame.sequence, now)) return;
+        metrics.applied(batch.workerDuration);
+        if (batch.workerBytes > 0) {
+            metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Surface Post for Native.
+            metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
+            if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
+        }
+        batch.output.delivery().publishWorkerStatus(frame, batch.output.revision(), now);
+    }
+
+    /** Coalesced UI-only state, not a lease acknowledgement or a pacing prerequisite. */
+    void onWorkerStatus(Frame frame, long revision, long now) {
+        if (frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return;
+        frameSync.onFrameApplied(frame.generation, frame.sequence, false, now);
+        frameSync.onFrameDrawn(frame.sequence, now);
+        recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, false,
+                frame.pixelUpdateObserved ? frame.decodedAtNs : 0, now);
+        recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
     }
 
     @Override public void observed(Batch batch, PresentationScheduler.Timing timing) {

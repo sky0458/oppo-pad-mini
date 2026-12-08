@@ -9,13 +9,22 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
-/** UI prepares output identity and acknowledges; the existing worker owns native pixel posting. */
+/** UI establishes a stable output; ordinary frames post and retire on the worker. */
 final class ViewerFramePresenter {
     private final SessionService sessions;
     private final DesktopImage image;
     private final Supplier<DesktopOutput> output;
     private final Runnable cancelInput, updateFocus;
     private final Consumer<BusinessException> failure;
+    private volatile NativeBinding binding;
+
+    private record NativeBinding(DesktopOutput output, NativeSurfaceTarget surface,
+                                 long revision, long epoch, long generation, int width, int height) {
+        boolean matches(Frame frame, long currentRevision) {
+            return revision == currentRevision && epoch == frame.epoch && generation == frame.generation
+                    && width == frame.width && height == frame.height;
+        }
+    }
 
     ViewerFramePresenter(SessionService sessions, DesktopImage image, Supplier<DesktopOutput> output,
                          Runnable cancelInput, Runnable updateFocus, Consumer<BusinessException> failure) {
@@ -29,6 +38,7 @@ final class ViewerFramePresenter {
 
     void present(Frame frame) {
         if (!sessions.acceptsFrame(frame)) return;
+        binding = null;
         boolean resized = !image.matches(frame);
         if (resized) cancelInput.run();
         long started = System.nanoTime();
@@ -55,6 +65,7 @@ final class ViewerFramePresenter {
             done.accept(false);
             return;
         }
+        binding = null;
         boolean resized = !image.matches(frame);
         if (resized) cancelInput.run();
         DesktopOutput target = output.get();
@@ -64,6 +75,34 @@ final class ViewerFramePresenter {
             return;
         }
         worker.execute(() -> postNative(frame, target, surface, resized, completion, current, done));
+    }
+
+    boolean nativeWorkerReady(long revision) {
+        NativeBinding selected = binding;
+        return selected != null && selected.revision() == revision;
+    }
+
+    long presentWorker(Frame frame, long revision, BooleanSupplier current) {
+        NativeBinding selected = binding;
+        if (selected == null || !selected.matches(frame, revision)) return -1;
+        // Target retirement drains a running producer. No View access on this path.
+        long bytes = selected.surface().post(frame.nativeDelivery,
+                () -> binding == selected && current.getAsBoolean());
+        if (bytes == -2) throw new IllegalStateException("NativeWindow post rejected");
+        return bytes;
+    }
+
+    void workerStatus(Frame frame, long revision) {
+        NativeBinding selected = binding;
+        if (selected == null || !selected.matches(frame, revision) || output.get() != selected.output()
+                || !selected.output().owns(selected.surface()) || frame.sequence <= image.frameSequence) return;
+        boolean redraw = image.frameStalled;
+        image.appliedNative(frame);
+        image.frameStalled = false;
+        if (redraw) {
+            selected.output().frame.invalidate();
+            selected.output().cursor.invalidate();
+        }
     }
 
     private void postNative(Frame frame, DesktopOutput target, NativeSurfaceTarget surface, boolean resized,
@@ -116,6 +155,9 @@ final class ViewerFramePresenter {
                 target.cursor.invalidate();
             }
             if (resized) updateFocus.run();
+            if (!current.getAsBoolean() || output.get() != target || !target.owns(surface)) return;
+            binding = new NativeBinding(target, surface, sessions.nativeOutputRevision(), frame.epoch,
+                    frame.generation, frame.width, frame.height);
             applied = true;
         } finally {
             done.accept(applied);

@@ -96,7 +96,7 @@ final class NativeFramePublication {
             long entered = System.nanoTime();
             try {
                 var delivery = acquireLocked(generation, output, baseline);
-                nativeMetrics.acquired(delivery != null);
+                nativeMetrics.acquired(delivery != null, System.nanoTime() - start);
                 return delivery;
             } finally {
                 long held = System.nanoTime() - entered;

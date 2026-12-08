@@ -98,6 +98,9 @@ public final class SessionService {
             onFrame(frame);
             done.accept(true);
         }
+        default boolean nativeWorkerReady(long revision) { return false; }
+        default long onNativeFrameWorker(Frame frame, long revision, java.util.function.BooleanSupplier current) { return -1; }
+        default void onNativeFrameStatus(Frame frame, long revision, long atNs) { }
         void onCursor(int x, int y);
         void onDisplaysChanged();
         default void onDisplaySelectionChanged(DisplaySelection selection) { }
@@ -898,6 +901,18 @@ public final class SessionService {
         Events events = current;
         return events != null && frame.epoch == events.epoch && frame.generation == events.generation
                 && (frame.snapshotIdentity == null || liveRecovery(frame.snapshotIdentity));
+    }
+
+    public long nativeOutputRevision() { return outputState.revision(); }
+
+    /** UI consumes a coalesced status only; Native ack and progress already completed. */
+    public boolean nativeFrameStatus(Observer observer, Frame frame, long revision, long atNs) {
+        Events events = current;
+        if (!attachedTo(observer) || events == null || state != State.CONNECTED
+                || revision != outputState.revision() || !acceptsFrame(frame)
+                || frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return false;
+        events.presentation.onWorkerStatus(frame, revision, atNs);
+        return true;
     }
 
     public void frameApplied(Frame frame, long durationNs) {

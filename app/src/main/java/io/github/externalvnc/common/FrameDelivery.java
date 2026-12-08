@@ -20,6 +20,11 @@ public interface FrameDelivery extends AutoCloseable {
     default long applyNative(ByteBuffer destination, int strideBytes) { return -1; }
 
     void finish(boolean applied);
+    /** Native implementations return the exact applied-token result after retirement. */
+    default boolean finishAcknowledged(boolean applied) {
+        finish(applied);
+        return applied;
+    }
     @Override default void close() { finish(false); }
 
     static FrameDelivery of(FrameCapture capture) {

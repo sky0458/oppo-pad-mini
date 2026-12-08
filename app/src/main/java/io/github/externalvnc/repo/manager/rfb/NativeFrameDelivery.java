@@ -12,6 +12,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final FrameMetadata metadata;
     private final int width, height;
     private final long output, commitSequence;
+    private final long acquiredAtNs = System.nanoTime();
     private final boolean baseline;
     private final BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
@@ -53,14 +54,20 @@ final class NativeFrameDelivery implements FrameDelivery {
         long started = System.nanoTime();
         long copied = published.lease().applySurface(surface, x, y, width, height);
         noVisibleChange = copied == 0;
-        metrics.surface(copied, published.lease().surfaceBufferBytes(), System.nanoTime() - started);
-        if (copied > 0) metrics.surfaceStages(published.lease());
+        long returned = System.nanoTime();
+        metrics.surface(copied, published.lease().surfaceBufferBytes(), returned - started);
+        if (copied > 0) {
+            metrics.postTiming(output, returned, returned - started, returned - acquiredAtNs);
+            metrics.surfaceStages(published.lease());
+        }
         metrics.delivery(copied);
         return copied;
     }
 
-    @Override public synchronized void finish(boolean applied) {
-        if (finished) return;
+    @Override public void finish(boolean applied) { finishAcknowledged(applied); }
+
+    @Override public synchronized boolean finishAcknowledged(boolean applied) {
+        if (finished) return false;
         finished = true;
         boolean acknowledged = false;
         try {
@@ -69,5 +76,6 @@ final class NativeFrameDelivery implements FrameDelivery {
             metrics.applied(acknowledged);
             completed.accept(this, acknowledged);
         }
+        return acknowledged;
     }
 }

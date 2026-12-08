@@ -354,6 +354,42 @@ public class PresentationSchedulerTest {
         assertEquals(1, h.target.captures);
     }
 
+    @Test public void stableWorkerDoesNotWaitForUiAndCoalescesToLatest() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.target.async = true;
+        h.captureMs = 3;
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        assertEquals(List.of(1), h.target.frames);
+        assertEquals(1, h.target.released);
+        assertTrue(h.ui.isEmpty());
+        h.offer(2, false);
+        h.offer(3, false);
+        h.advanceTo(100);
+        assertEquals(List.of(1, 3), h.target.frames);
+        assertEquals(2, h.target.released);
+        assertTrue(h.ui.isEmpty());
+        assertEquals(h.target.observations.get(1).deadline(), h.target.observations.get(1).captureDue());
+    }
+
+    @Test public void directWorkerFailureStillRetiresExactlyOnce() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.target.throwOnApply = true;
+        h.offer(1, false);
+        h.drain();
+        assertEquals(1, h.target.released);
+        assertEquals(1, h.target.failures);
+        assertFalse(h.target.lastAccepted);
+        h.target.throwOnApply = false;
+        h.offer(2, false);
+        h.advanceTo(100);
+        assertEquals(List.of(2), h.target.frames);
+        assertEquals(2, h.target.released);
+    }
+
     private static final class Harness {
         long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
         long captureMs;
@@ -414,7 +450,7 @@ public class PresentationSchedulerTest {
         final List<Integer> frames = new ArrayList<>();
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
-        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async;
+        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct;
         int latest, lastCaptured, captures, released, failures;
         long due;
         Runnable duringRelease = () -> { };
@@ -455,6 +491,9 @@ public class PresentationSchedulerTest {
                 });
             });
         }
+        @Override public boolean workerReady() { return direct; }
+        @Override public boolean workerEligible(Integer batch) { return direct; }
+        @Override public boolean applyWorker(Integer batch) { return apply(batch); }
         @Override public boolean workerRelease(Integer batch) { return async; }
         @Override public void release(Integer batch, boolean applied) {
             lastAccepted = applied;
