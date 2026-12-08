@@ -11,19 +11,23 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final NativeWireSession.PublishedLease published;
     private final FrameMetadata metadata;
     private final int width, height;
-    private final long output;
+    private final long output, sourceSequence;
+    private final boolean baseline;
     private final BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
-                        int width, int height, long output, BiConsumer<NativeFrameDelivery, Boolean> completed,
+                        int width, int height, long output, long sourceSequence, boolean baseline,
+                        BiConsumer<NativeFrameDelivery, Boolean> completed,
                         NativePlaneMetrics metrics) {
         this.published = published;
         this.metadata = metadata;
         this.width = width;
         this.height = height;
         this.output = output;
+        this.sourceSequence = sourceSequence;
+        this.baseline = baseline;
         this.completed = completed;
         this.metrics = metrics;
     }
@@ -33,10 +37,21 @@ final class NativeFrameDelivery implements FrameDelivery {
     @Override public int height() { return height; }
     @Override public boolean nativePixels() { return true; }
     long output() { return output; }
+    long sourceSequence() { return sourceSequence; }
+    @Override public boolean completeBaseline() { return baseline; }
 
     @Override public synchronized long applyNative(ByteBuffer destination, int strideBytes) {
         if (finished) return -1;
         long copied = published.lease().apply(destination, strideBytes);
+        metrics.delivery(copied);
+        return copied;
+    }
+
+    @Override public synchronized long applyNativeSurface(Object surface, int x, int y, int width, int height) {
+        if (finished) return -1;
+        long started = System.nanoTime();
+        long copied = published.lease().applySurface(surface, x, y, width, height);
+        metrics.surface(copied, published.lease().surfaceBufferBytes(), System.nanoTime() - started);
         metrics.delivery(copied);
         return copied;
     }

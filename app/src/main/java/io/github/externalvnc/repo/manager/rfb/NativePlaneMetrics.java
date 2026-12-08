@@ -15,6 +15,8 @@ final class NativePlaneMetrics {
     private final AtomicLong applied = new AtomicLong(), failedApply = new AtomicLong(), deliveryBytes = new AtomicLong();
     private final AtomicLong publicationWait = new AtomicLong(), publicationHeld = new AtomicLong();
     private final AtomicLong legacyCapture = new AtomicLong();
+    private final AtomicLong surfacePosts = new AtomicLong(), surfaceBytes = new AtomicLong();
+    private final AtomicLong surfacePeakBuffer = new AtomicLong(), surfaceNs = new AtomicLong();
 
     void begin() { transactions++; }
     void committed(long sequence) { if (sequence > 0) commits++; }
@@ -38,6 +40,14 @@ final class NativePlaneMetrics {
         publicationWait.addAndGet(waitNs);
         publicationHeld.addAndGet(heldNs);
     }
+    void surface(long bytes, long bufferBytes, long nanos) {
+        if (bytes > 0) {
+            surfacePosts.incrementAndGet();
+            surfaceBytes.addAndGet(bytes);
+            surfacePeakBuffer.accumulateAndGet(bufferBytes, Math::max);
+        }
+        surfaceNs.addAndGet(nanos);
+    }
     void legacyCapture() { legacyCapture.incrementAndGet(); }
 
     void report(DesktopEvents listener, FramebufferState geometry, boolean finalReport) {
@@ -54,6 +64,8 @@ final class NativePlaneMetrics {
                 + " nativeLeaseApplied=" + applied.get() + " nativeLeaseFailed=" + failedApply.get()
                 + " nativeDeliveryBytes=" + deliveryBytes.get() + " nativePublicationWaitNs=" + publicationWait.get()
                 + " nativePublicationHeldNs=" + publicationHeld.get() + " nativeReservedBytes=" + reserved
-                + " nativePeakBytes=" + peakReserved + " legacyCaptureAttempts=" + legacyCapture.get());
+                + " nativePeakBytes=" + peakReserved + " legacyCaptureAttempts=" + legacyCapture.get()
+                + " surfacePosts=" + surfacePosts.get() + " surfaceUploadBytes=" + surfaceBytes.get()
+                + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get());
     }
 }

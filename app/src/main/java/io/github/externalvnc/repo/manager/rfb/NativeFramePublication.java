@@ -27,6 +27,7 @@ final class NativeFramePublication {
     private FramebufferPresentation.SnapshotRequest snapshot, inFlightSnapshot;
     private long pixelSequence, pixelAt, encodingSequence, encodingObservation;
     private long appliedSequence, appliedOutput, outputToken;
+    private long sourceSequence, logicalSequence, lastDeliverySequence;
     private int pendingPixels;
     private boolean closed, readerStopped, geometryChanging;
 
@@ -64,7 +65,8 @@ final class NativeFramePublication {
         nativeMetrics.committed(outcome.sequence());
         if (outcome.affectedPixels() != evidence.pixels()) throw new IOException("Native transaction evidence mismatch");
         if (closed || outcome.sequence() == 0) return PixelDataPlane.Commit.none();
-        long sequence = outcome.sequence();
+        sourceSequence = outcome.sequence();
+        long sequence = logicalSequence = Math.max(sourceSequence, logicalSequence + 1);
         boolean first = latest == null;
         long now = pipeline.nowNs();
         var meta = FrameMetadata.trusted(epoch, evidence.generation(), sequence, evidence.decodedAtNs(), now,
@@ -106,9 +108,10 @@ final class NativeFramePublication {
 
     private FrameDelivery acquireLocked(long generation, long output, boolean baseline) {
         if (!canAcquire(generation, output)) return null;
-        if (!prepareOutput(output, baseline)) return null;
+        boolean rebuild = baseline || output != appliedOutput || snapshot != null;
+        if (!prepareOutput(rebuild)) return null;
         var held = acquireVerifiedLease();
-        return held == null ? null : publishDelivery(held, generation, output);
+        return held == null ? null : publishDelivery(held, generation, output, rebuild);
     }
 
     /** Admission is independent of output rebuild and native lease ownership. */
@@ -117,8 +120,7 @@ final class NativeFramePublication {
                 && output > 0 && inFlight == null;
     }
 
-    private boolean prepareOutput(long output, boolean baseline) {
-        boolean rebuild = baseline || output != appliedOutput || snapshot != null;
+    private boolean prepareOutput(boolean rebuild) {
         if (!rebuild && pixelSequence <= appliedSequence) return false;
         if (rebuild || outputToken == 0) outputToken++;
         return true;
@@ -127,18 +129,18 @@ final class NativeFramePublication {
     private NativeWireSession.PublishedLease acquireVerifiedLease() {
         var held = wire.acquirePublished(outputToken);
         if (held == null) return null;
-        if (held.lease().sequence() == latest.frameSequence()) return held;
+        if (held.lease().sequence() == sourceSequence) return held;
         held.close();
         throw new IllegalStateException("Native production metadata mismatch");
     }
 
     /** Transfer the lease only after metadata and publication accounting succeed. */
-    private FrameDelivery publishDelivery(NativeWireSession.PublishedLease held, long generation, long output) {
+    private FrameDelivery publishDelivery(NativeWireSession.PublishedLease held, long generation, long output, boolean rebuild) {
         boolean transferred = false;
         try {
             var meta = deliveryMetadata();
             var delivery = new NativeFrameDelivery(held, meta, geometry.width(), geometry.height(), output,
-                    this::finished, nativeMetrics);
+                    latest.frameSequence(), rebuild, this::finished, nativeMetrics);
             pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
             metrics.timings().framePublished();
             inFlightSnapshot = snapshot;
@@ -153,7 +155,10 @@ final class NativeFramePublication {
     private FrameMetadata deliveryMetadata() {
         boolean pixels = pixelSequence > appliedSequence;
         long observed = encodingSequence > appliedSequence ? encodingObservation : 0;
-        var meta = FrameMetadata.trusted(epoch, latest.frameGeneration(), latest.frameSequence(),
+        long sequence = Math.max(latest.frameSequence(), lastDeliverySequence + 1);
+        logicalSequence = Math.max(logicalSequence, sequence);
+        lastDeliverySequence = sequence;
+        var meta = FrameMetadata.trusted(epoch, latest.frameGeneration(), sequence,
                 pixels ? pixelAt : 0, pipeline.nowNs(), true, false, pixels, observed);
         return snapshot == null ? meta : meta.forSnapshot(snapshot.identity());
     }
@@ -163,10 +168,15 @@ final class NativeFramePublication {
         synchronized (this) {
             if (inFlight != delivery) return;
             inFlight = null;
-            if (applied && current(delivery)) acknowledge(delivery);
+            if (current(delivery)) {
+                if (applied) acknowledge(delivery);
+                else appliedOutput = 0; // failed/abandoned system post invalidates output history
+            }
+            boolean newerSnapshot = snapshot != null && snapshot != inFlightSnapshot;
             inFlightSnapshot = null;
             releaseIfRetired();
-            if (!closed && latest != null && (pixelSequence > appliedSequence || snapshot != null))
+            if (!closed && latest != null && (applied ? pixelSequence > appliedSequence || snapshot != null
+                    : pixelSequence > delivery.sourceSequence() || newerSnapshot))
                 wake = latest.frameGeneration();
         }
         if (wake > 0) listener.onFrameAvailable(wake, false);
@@ -178,7 +188,7 @@ final class NativeFramePublication {
 
     private void acknowledge(NativeFrameDelivery delivery) {
         var meta = delivery.metadata();
-        appliedSequence = meta.frameSequence();
+        appliedSequence = delivery.sourceSequence();
         appliedOutput = delivery.output();
         if (pixelSequence <= appliedSequence) pendingPixels = 0;
         if (snapshot == inFlightSnapshot) snapshot = null;
@@ -213,6 +223,7 @@ final class NativeFramePublication {
         snapshot = null;
         pixelSequence = pixelAt = encodingSequence = encodingObservation = appliedSequence = appliedOutput = 0;
         pendingPixels = 0;
+        sourceSequence = logicalSequence = lastDeliverySequence = 0;
     }
 
     synchronized void close() {

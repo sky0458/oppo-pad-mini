@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #ifdef __ANDROID__
 #include <android/bitmap.h>
+#include <android/native_window_jni.h>
 #endif
 
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
@@ -22,22 +23,25 @@ extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
 extern int64_t evnc_frame_sequence(uint64_t);
 extern int64_t evnc_frame_apply(uint64_t,uint32_t*,size_t,size_t,int32_t);
 extern int64_t evnc_frame_finish(uint64_t,int32_t);
+extern int64_t evnc_frame_surface_plan(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t*);
+extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
+        uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*,size_t,size_t);
 
 #define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
 #define UNUSED (void)env; (void)type
 #define BAD (-1)
 JNIEXPORT jint JNICALL JNI_NAME(nativeFrameVersion)(JNIEnv *env,jclass type) {
-    UNUSED;return 2;
+    UNUSED;return 3;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
     UNUSED;
-    if(w<=0||h<=0||tw<=0||th<=0||stride<=0)return BAD;
+    if(w<=0||h<=0||tw<=0||th<=0||stride<0)return BAD;
     return evnc_frame_required(w,h,tw,th,stride);
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCreate)(JNIEnv *env,jclass type,jlong session,jlong transport,jlong geometry,
         jint w,jint h,jint tw,jint th,jint stride,jlong pixel,jlong codec,jboolean optimized) {
     UNUSED;
-    if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<=0
+    if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<0
             ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024)return BAD;
     return evnc_frame_create(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,optimized);
 }
@@ -119,6 +123,41 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyBitmap)(JNIEnv *env,jclass type,jlon
     return result;
 #else
     (void)env;(void)id;(void)bitmap;(void)width;(void)height;
+    return BAD;
+#endif
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlong id,jobject surface,
+        jint x,jint y,jint w,jint h) {
+    (void)type;
+#ifdef __ANDROID__
+    if(!surface||id<=0||x<0||y<0||w<=0||h<=0)return BAD;
+    int32_t requested[4];
+    int64_t plan=evnc_frame_surface_plan(id,x,y,w,h,requested);
+    if(plan<0)return BAD;
+    if(plan==0)return evnc_frame_surface_apply(id,x,y,w,h,0,0,0,0,NULL,0,0);
+    ANativeWindow *window=ANativeWindow_fromSurface(env,surface);
+    if(!window)return BAD;
+    ARect dirty={requested[0],requested[1],requested[2],requested[3]};
+    ANativeWindow_Buffer buffer;
+    if(ANativeWindow_lock(window,&buffer,&dirty)!=0){ANativeWindow_release(window);return BAD;}
+    int64_t result=BAD;
+    uint64_t bytes=0;
+    if(buffer.width==w&&buffer.height==h&&buffer.stride>=w&&buffer.bits
+            &&(buffer.format==WINDOW_FORMAT_RGBA_8888||buffer.format==WINDOW_FORMAT_RGBX_8888)
+            &&dirty.left>=0&&dirty.top>=0&&dirty.right<=w&&dirty.bottom<=h){
+        bytes=(uint64_t)buffer.stride*4*(uint64_t)buffer.height;
+        if(bytes<=72ULL*1024*1024){
+            result=evnc_frame_surface_apply(id,x,y,w,h,dirty.left,dirty.top,dirty.right,dirty.bottom,
+                    buffer.bits,(size_t)bytes,(size_t)buffer.stride*4);
+        }
+    }
+    int posted=ANativeWindow_unlockAndPost(window);
+    ANativeWindow_release(window);
+    if(result<0||posted!=0)return BAD;
+    // Upper 32 bits = actual system buffer bytes, lower 32 = application upload.
+    return (jlong)((bytes<<32)|(uint64_t)result);
+#else
+    (void)env;(void)id;(void)surface;(void)x;(void)y;(void)w;(void)h;
     return BAD;
 #endif
 }

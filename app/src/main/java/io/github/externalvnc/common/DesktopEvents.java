@@ -15,6 +15,8 @@ public interface DesktopEvents {
     default boolean usesFrameCapture() { return false; }
     /** Explicit consumer capability; Android opts in only after safe output integration. */
     default boolean usesNativeFrameDelivery() { return false; }
+    /** System-owned Android NativeWindow, not an app-owned direct buffer. */
+    default boolean usesNativeSurfaceDelivery() { return false; }
     default void onFrameAvailable(long generation, boolean priority) { }
     /** currentPixels is reader-owned, usable synchronously to seed or recover the render queue. */
     default void onFrameRegions(int width, int height, List<FrameRegion> regions,

@@ -10,6 +10,9 @@ public interface FrameDelivery extends AutoCloseable {
 
     default FrameCapture javaCapture() { return null; }
     default boolean nativePixels() { return false; }
+    default boolean completeBaseline() { return javaCapture() != null && javaCapture().pixels() != null; }
+    /** Source crop in remote pixels; only the system-owned output is writable. */
+    default long applyNativeSurface(Object surface, int x, int y, int width, int height) { return -1; }
 
     /** Host output consumes a writable native-order ARGB buffer; no intermediate Java surface. */
     default long applyNative(ByteBuffer destination, int strideBytes) { return -1; }

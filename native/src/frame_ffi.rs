@@ -74,8 +74,10 @@ pub extern "C" fn evnc_frame_required(w:u32,h:u32,tw:u32,th:u32,stride:u32)->i64
         .map_or(INVALID,|n|n as i64))
 }
 fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize)->Option<usize>{
-    if stride<w.checked_mul(4)?||stride%4!=0{return None;}
+    if stride!=0&&(stride<w.checked_mul(4)?||stride%4!=0){return None;}
     let pixels=Store::required_bytes(w,h,tw,th).ok()?;
+    // Zero stride is exclusively the Android system-owned NativeWindow target.
+    // No application-owned full output allocation exists in this mode.
     pixels.checked_add(stride.checked_mul(h)?)?.checked_add(RAW_PIXELS*4+FIXED)
 }
 #[no_mangle]
@@ -242,7 +244,7 @@ pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usi
         let Some(c)=capture(id) else{return INVALID;};
         let o=&c.owner;
         let Some(needed)=stride.checked_mul(c.height) else{return INVALID;};
-        if p.is_null()||!p.is_aligned()||stride%4!=0||stride<c.width*4
+        if c.output_stride==0||p.is_null()||!p.is_aligned()||stride%4!=0||stride<c.width*4
             ||stride>c.output_stride||needed>len||needed>PIXEL_BUDGET||!(0..=1).contains(&format){
             return INVALID;
         }
@@ -269,6 +271,94 @@ pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usi
         bytes as i64
     })
 }
+// NativeWindow buffers are managed by Android. Each lock returns a dirty rectangle
+// which may expand the requested damage; every pixel in that expanded region is restored.
+fn intersection(a:Rect,b:Rect)->Option<Rect>{
+    let x=a.x.max(b.x);let y=a.y.max(b.y);
+    let r=(a.x+a.w).min(b.x+b.w);let d=(a.y+a.h).min(b.y+b.h);
+    if r<=x||d<=y{None}else{Some(Rect{x,y,w:r-x,h:d-y})}
+}
+fn surface_crop(c:&Capture,x:u32,y:u32,w:u32,h:u32)->Option<Rect>{
+    let r=rect(x,y,w,h);
+    if c.output_stride!=0||r.w==0||r.h==0||r.x>=c.width||r.y>=c.height
+        ||r.w>c.width-r.x||r.h>c.height-r.y{None}else{Some(r)}
+}
+fn surface_damage(c:&Capture,h:&Held,crop:Rect)->Result<Option<Rect>,i64>{
+    let previous=*c.owner.applied.lock().map_err(|_|FAILED)?;
+    let mut damage:Option<Rect>=None;
+    h.lease.apply(previous,c.output,|r,_|{
+        if let Some(n)=intersection(r,crop){
+            damage=Some(match damage{
+                None=>n,
+                Some(d)=>{let x=d.x.min(n.x);let y=d.y.min(n.y);
+                    Rect{x,y,w:(d.x+d.w).max(n.x+n.w)-x,h:(d.y+d.h).max(n.y+n.h)-y}}
+            });
+        }
+        Ok::<_,i64>(())
+    })?;
+    Ok(damage)
+}
+/// SAFETY: caller provides four writable int32 values. Damage is crop-relative.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_surface_plan(id:u64,x:u32,y:u32,w:u32,h:u32,out:*mut i32)->i64{
+    boundary(||{
+        if out.is_null(){return INVALID;}
+        let Some(c)=capture(id) else{return INVALID;};
+        let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
+        let Ok(held)=c.held.lock() else{return FAILED;};
+        if held.attempted||held.finished{return INVALID;}
+        let Ok(damage)=surface_damage(&c,&held,crop) else{return FAILED;};
+        let values=damage.map_or([0;4],|d|[(d.x-crop.x) as i32,(d.y-crop.y) as i32,
+            (d.x+d.w-crop.x) as i32,(d.y+d.h-crop.y) as i32]);
+        unsafe{std::ptr::copy_nonoverlapping(values.as_ptr(),out,4);}
+        if damage.is_some(){1}else{0}
+    })
+}
+/// SAFETY: caller owns an exclusive Android buffer for len bytes, with RGBA8888
+/// pixels. No Java or Native pointers are retained. A zero-area call acknowledges
+/// a version with no changes inside the output crop without posting a fake frame.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32,
+    left:u32,top:u32,right:u32,bottom:u32,p:*mut u32,len:usize,stride:usize)->i64{
+    boundary(||{
+        let Some(c)=capture(id) else{return INVALID;};
+        let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
+        let Ok(mut held)=c.held.lock() else{return FAILED;};
+        if held.attempted||held.finished{return INVALID;}
+        let Ok(damage)=surface_damage(&c,&held,crop) else{return FAILED;};
+        if damage.is_none()&&left==right&&top==bottom{
+            held.attempted=true;
+            let applied=held.lease.apply(None,c.output,|_,_|Ok::<_,()>(())).unwrap();
+            held.applied=Some(applied);
+            return 0;
+        }
+        let (l,t,r,b)=(left as usize,top as usize,right as usize,bottom as usize);
+        if l>=r||t>=b||r>crop.w||b>crop.h||p.is_null()||!p.is_aligned()
+            ||stride%4!=0||stride<crop.w*4{return INVALID;}
+        let Some(needed)=stride.checked_mul(crop.h) else{return INVALID;};
+        // Separate system buffer bound, including stride padding; no app allocation.
+        if needed>len||needed>72*1024*1024{return INVALID;}
+        let expanded=Rect{x:crop.x+l,y:crop.y+t,w:r-l,h:b-t};
+        if damage.is_some_and(|d|intersection(d,expanded)!=Some(d)){return INVALID;}
+        held.attempted=true;
+        let dst=unsafe{std::slice::from_raw_parts_mut(p,needed/4)};
+        let stride=stride/4;
+        let mut bytes=0u64;
+        let applied=held.lease.apply(None,c.output,|tile,src|{
+            if let Some(r)=intersection(tile,expanded){
+                for y in 0..r.h{
+                    let from=(r.y-tile.y+y)*tile.w+r.x-tile.x;
+                    let to=(r.y-crop.y+y)*stride+r.x-crop.x;
+                    for (d,&s) in dst[to..to+r.w].iter_mut().zip(&src[from..from+r.w]){*d=rgba(s);}
+                }
+                bytes+=(r.w*r.h*4) as u64;
+            }
+            Ok::<_,()>(())
+        }).unwrap();
+        held.applied=Some(applied);
+        bytes as i64
+    })
+}
 #[no_mangle]
 pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
     boundary(||{
@@ -286,4 +376,42 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
         }
         0
     })
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    #[test]
+    fn system_output_damage_and_expansion_preserve_pixels() {
+        let w=64;let h=64;let required=evnc_frame_required(w,h,32,32,0);
+        assert!(required>0);
+        assert_eq!(evnc_frame_required(w,h,32,32,w*4)-required,(w*h*4) as i64);
+        let id=evnc_frame_create(9,9,1,w,h,32,32,0,required as usize,16*1024*1024,0) as u64;
+        assert!(id>0);
+        let raw=vec![0x21u8;(w*h*4) as usize];
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(unsafe{evnc_frame_raw(id,0,0,w,h,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),1);
+        let cap=evnc_frame_acquire(id,1) as u64;
+        let mut damage=[0;4];
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,64,64]);
+        let mut output=vec![0u32;(w*h) as usize];
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        assert_eq!(evnc_frame_begin(id),0);
+        let raw=[0u8,0,0xff,0];
+        assert_eq!(unsafe{evnc_frame_raw(id,1,1,1,1,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),2);
+        let cap=evnc_frame_acquire(id,1) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        // Android may expand the dirty region. Restore unchanged pixels there too.
+        output.fill(0);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
+        assert_eq!(output[0],0xff212121);
+        assert_eq!(output[65],0xff0000ff);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        assert_eq!(evnc_frame_close(id),0);
+    }
 }

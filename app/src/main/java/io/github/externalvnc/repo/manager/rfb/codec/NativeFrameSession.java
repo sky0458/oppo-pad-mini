@@ -15,7 +15,7 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static boolean available() {
         if (!NativePixelBridge.available()) return false;
-        try { return nativeFrameVersion() == 2; }
+        try { return nativeFrameVersion() == 3; }
         catch (LinkageError | SecurityException unavailable) { return false; }
     }
 
@@ -84,6 +84,7 @@ public final class NativeFrameSession implements AutoCloseable {
     public static final class Lease implements AutoCloseable {
         private long handle;
         private boolean successful;
+        private long surfaceBufferBytes;
 
         private Lease(long id) { handle = id; }
 
@@ -111,6 +112,20 @@ public final class NativeFrameSession implements AutoCloseable {
                 throw failure;
             }
         }
+
+        /** Synchronous NativeWindow lock/dirty restore/post. No intermediate framebuffer. */
+        public synchronized long applySurface(Object surface, int x, int y, int width, int height) {
+            try {
+                long packed = handle == 0 ? -1 : nativeApplySurface(handle, surface, x, y, width, height);
+                surfaceBufferBytes = packed < 0 ? 0 : packed >>> 32;
+                return recordApply(packed < 0 ? packed : packed & 0xffffffffL);
+            } catch (RuntimeException | Error failure) {
+                successful = false;
+                throw failure;
+            }
+        }
+
+        public synchronized long surfaceBufferBytes() { return surfaceBufferBytes; }
 
         private long recordApply(long bytes) {
             successful = bytes >= 0;
@@ -145,5 +160,6 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeSequence(long id);
     private static native long nativeApply(long id, ByteBuffer destination, int strideBytes);
     private static native long nativeApplyBitmap(long id, Object bitmap, int width, int height);
+    private static native long nativeApplySurface(long id, Object surface, int x, int y, int width, int height);
     private static native long nativeFinish(long id, boolean applied);
 }

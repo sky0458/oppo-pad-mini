@@ -49,14 +49,15 @@ final class PixelBackendSelector {
         boolean transferred = false;
         try {
             wire = NativeWireSession.open(id.logicalSessionId(), id.transportEpoch(), geometry.generation() + 1,
-                    width, height, TILE, TILE, width * Integer.BYTES, PIXELS, CODEC,
+                    width, height, TILE, TILE, listener.usesNativeSurfaceDelivery() ? 0 : width * Integer.BYTES, PIXELS, CODEC,
                     context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress());
             if (wire == null) return unavailable(policy, reference, "ABI-format-budget-or-owner-rejected");
             if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
                     reservation, id.transportEpoch());
             listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
-                    + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x64");
+                    + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x64 output="
+                    + (listener.usesNativeSurfaceDelivery() ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
             transferred = true;
             return selected;
         } finally {

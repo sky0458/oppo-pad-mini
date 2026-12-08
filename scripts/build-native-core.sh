@@ -25,6 +25,6 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     "$clang" -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror \
         native/jni/pixel_bridge.c native/jni/zlib_stream.c native/jni/frame_session.c "native/target/$target/release/libmvs_idct_prototype.a" \
         -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 \
-        -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -lz -ljnigraphics \
+        -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -lz -ljnigraphics -landroid \
         -o "$output/$abi/libexternal_vnc_core.so"
 done
