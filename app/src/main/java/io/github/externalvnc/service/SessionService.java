@@ -90,7 +90,9 @@ public final class SessionService {
                                   TrafficControlStatus trafficControl) { }
 
     /** Result from the worker. The optional UI action owns only status, never a live lease. */
-    public record NativePostResult(long bytes, Runnable status) { }
+    public record NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure) {
+        public NativePostResult(long bytes, Runnable status) { this(bytes, status, false); }
+    }
 
     public interface Observer extends NativePresentationObserver {
         void onState(State state);

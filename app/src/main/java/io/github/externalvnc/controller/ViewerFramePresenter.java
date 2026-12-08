@@ -92,7 +92,8 @@ final class ViewerFramePresenter {
         // Target retirement drains a running producer. No View access on this path.
         long bytes = selected.surface().post(frame.nativeDelivery,
                 () -> binding == selected && current.getAsBoolean());
-        if (bytes == -2) throw new IllegalStateException("NativeWindow post rejected");
+        // -2 is a confirmed system post rejection, not stale admission (-1).
+        // The scheduler retries only after retiring this lease.
         return bytes;
     }
 
@@ -121,7 +122,8 @@ final class ViewerFramePresenter {
         }
         long elapsed = System.nanoTime() - started;
         // Return ownership to the service before posting the UI status.
-        done.accept(new NativePostResult(bytes, () -> acknowledge(frame, prepared, resized, current, bytes, elapsed)));
+        done.accept(new NativePostResult(bytes, () -> acknowledge(frame, prepared, resized, current, bytes, elapsed),
+                bytes == -2));
     }
 
     private NativePostResult failedPost(Throwable error) {

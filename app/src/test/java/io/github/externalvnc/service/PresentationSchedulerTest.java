@@ -460,6 +460,44 @@ public class PresentationSchedulerTest {
         assertTrue(h.target.observations.get(1).applied());
     }
 
+    @Test public void retryBackoffRecapturesLatestAfterRetirementAndDoesNotBypassDelay() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.target.rejectAck = true;
+        h.target.retryDelay = TimeUnit.MILLISECONDS.toNanos(50);
+        h.offer(1, false);
+        h.drain();
+        assertEquals(1, h.target.released);
+        h.target.rejectAck = false;
+        h.target.retryDelay = 0;
+        h.offer(2, true);
+        h.advanceTo(50);
+        assertEquals(List.of(1), h.target.frames);
+        h.advanceTo(51);
+        assertEquals(List.of(1, 2), h.target.frames);
+        assertEquals(2, h.target.released);
+        h.advanceTo(500);
+        assertEquals(2, h.target.released);
+    }
+
+    @Test public void resetAndCloseFencePendingRetryAndWakePendingDoesNotCreateWork() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.target.rejectAck = true;
+        h.target.retryDelay = TimeUnit.MILLISECONDS.toNanos(50);
+        h.scheduler.wakePending();
+        assertTrue(h.timers.isEmpty());
+        h.offer(1, false);h.drain();
+        h.scheduler.reset();
+        h.target.rejectAck = false;
+        h.target.retryDelay = 0;
+        h.offer(2, false);h.drain();
+        assertEquals(List.of(1, 2), h.target.frames);
+        h.scheduler.close();
+        h.advanceTo(500);
+        assertEquals(2, h.target.released);
+    }
+
     private static final class Harness {
         long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
         long captureMs;
@@ -522,7 +560,7 @@ public class PresentationSchedulerTest {
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
         boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct, rejectAck;
         int latest, lastCaptured, captures, released, failures;
-        long due;
+        long due, retryDelay;
         Runnable duringRelease = () -> { };
         Runnable duringApply = () -> { };
 
@@ -576,6 +614,7 @@ public class PresentationSchedulerTest {
             release(batch, applied && !rejectAck);
             return lastAccepted;
         }
+        @Override public long retryDelayNs(Integer batch) { return retryDelay; }
         @Override public void due(long atNs) { due = atNs; }
         @Override public void failed(RuntimeException error) { failures++; }
         @Override public void observed(Integer batch, PresentationScheduler.Timing timing) { observations.add(timing); }

@@ -266,6 +266,32 @@ fn main(){
                 }
             }
         }
-        _=>panic!("--budget | --verify | --compare trials frames writer_rate presenter_rate | --refresh-compare trials frames writer_rate presenter_rate"),
+        Some("--layout-compare")=>{
+            assert_eq!(args.len(),6,"--layout-compare trials frames writer_rate presenter_rate");
+            let trials:usize=args[2].parse().unwrap();
+            let c=Config{width:3840,height:2160,frames:args[3].parse().unwrap(),
+                writer_rate:args[4].parse().unwrap(),presenter_rate:args[5].parse().unwrap(),verify:false,incremental:false};
+            assert!(trials>=5&&c.frames>=24);
+            println!("candidate_width,candidate_height,incremental,scene,trial,tile_width,tile_height,writer_rate,presenter_rate,writer_samples,presenter_samples,commits_per_s,writer_p50_ms,writer_p95_ms,writer_p99_ms,begin_p95_ms,commit_p95_ms,presenter_p95_ms,presenter_p99_ms,acquire_p95_ms,presenter_intervals_with_commit,presenter_copied_bytes,refreshes,scanned_entries,replaced_entries,seeded_entries,estimated_entry_update_bytes,store_written_bytes,cow_bytes,changed_blocks,reserved_bytes,checksum,correct");
+            for scene in SCENES{
+                let reference=run(scene,64,64,c);
+                for (tw,th) in LAYOUTS {
+                    if Store::required_bytes_with_refresh(3840,2160,tw,th,true).unwrap()>PIXEL_BUDGET{continue;}
+                    let warm=run(scene,tw,th,Config{incremental:true,..c});
+                    assert_eq!(warm.presenter.checksum,reference.presenter.checksum);
+                    for trial in 1..=trials{
+                        for incremental in [trial%2==0,trial%2!=0]{
+                            let (w,h)=if incremental{(tw,th)}else{(64,64)};
+                            let cfg=Config{incremental,..c};
+                            let result=run(scene,w,h,cfg);
+                            assert_eq!(reference.presenter.checksum,result.presenter.checksum);
+                            print!("{tw},{th},{incremental},");
+                            print(scene,trial,w,h,cfg,&result);
+                        }
+                    }
+                }
+            }
+        }
+        _=>panic!("--budget | --verify | --compare | --refresh-compare | --layout-compare (trials frames writer_rate presenter_rate)"),
     }
 }

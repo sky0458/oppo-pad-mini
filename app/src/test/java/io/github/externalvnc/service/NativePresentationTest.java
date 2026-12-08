@@ -98,6 +98,7 @@ public class NativePresentationTest {
                 new SessionPresentation.Trace(() -> false, (message, generation) -> { }));
         boolean ignore, rebindDuringApply, acceptFrame = true, workerEnabled, specialEnabled, blockUi;
         int received, workerPosts, workerStatuses;
+        boolean rejectSurface;
         SessionService.NativePostResult overridePrepared;
 
         Harness() {
@@ -167,6 +168,7 @@ public class NativePresentationTest {
                                                   java.util.function.BooleanSupplier current) {
             if (!current.getAsBoolean() || ignore) return -1;
             workerPosts++;
+            if (rejectSurface) return -2;
             long bytes = frame.nativeDelivery.applyNativeSurface(this, 0, 0, frame.width, frame.height);
             if (rebindDuringApply) binding.set(new SessionPresentation.Output(delivery, revision + 1, 1));
             return bytes;
@@ -487,6 +489,47 @@ public class NativePresentationTest {
         });
         assertEquals(1, statuses.get());
         assertEquals(0, h.sync.appliedSequence());
+    }
+
+    @Test public void explicitNativeFailureRetriesAfterLeaseRetirementButStaleOrAckFailureDoesNot() {
+        var h = new Harness();
+        assertTrue(h.submit(new Lease(1, 1, true, false)));
+        h.workerEnabled = true;
+        h.rejectSurface = true;
+        var failed = h.capture(new Lease(1, 2, false, false));
+        assertFalse(h.presentation.applyWorker(failed));
+        assertFalse(h.presentation.releaseAccepted(failed, false));
+        assertEquals(50_000_000L, h.presentation.retryDelayNs(failed));
+        assertTrue(((Lease) failed.capture).finished);
+        h.binding.set(new SessionPresentation.Output(h.delivery, 2, 1));
+        var stale = h.capture(new Lease(1, 3, false, false));
+        assertFalse(h.presentation.applyWorker(stale));
+        h.acceptFrame = false;
+        assertFalse(h.presentation.releaseAccepted(stale, false));
+        assertEquals(0L, h.presentation.retryDelayNs(stale));
+        h.acceptFrame = true;
+        h.rejectSurface = false;
+        var lease = new Lease(1, 4, false, false);
+        lease.rejectAck = true;
+        var ack = h.capture(lease);
+        assertTrue(h.presentation.applyWorker(ack));
+        assertFalse(h.presentation.releaseAccepted(ack, true));
+        assertEquals(0L, h.presentation.retryDelayNs(ack));
+    }
+
+    @Test public void specialExplicitPostRejectionUsesBoundedRetryWithoutRepeatedFailureUiWake() {
+        var h = new Harness();
+        h.specialEnabled = true;
+        var statuses = new java.util.concurrent.atomic.AtomicInteger();
+        h.overridePrepared = new SessionService.NativePostResult(-2, statuses::incrementAndGet, true);
+        for (int i = 0; i < 5; i++) {
+            var batch = h.capture(new Lease(1, i + 1, true, false));
+            h.presentation.applyAsync(batch, Runnable::run, applied -> h.presentation.release(batch, applied));
+            assertEquals(i < 3 ? 50_000_000L << i : 0L, h.presentation.retryDelayNs(batch));
+            assertEquals(i < 3 ? 0 : 1, statuses.get());
+            assertTrue(h.presentation.ready());
+            assertEquals(1, ((Lease) batch.capture).releases);
+        }
     }
 
     @Test public void retiredBindingAndPreparationFailureReleaseWithoutAcknowledging() {

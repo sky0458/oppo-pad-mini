@@ -50,6 +50,7 @@ final class PresentationScheduler<T> {
             }
             retire.run();
         }
+        default long retryDelayNs(T batch) { return 0; }
         void due(long atNs);
         void failed(RuntimeException error);
         default void observed(T batch, Timing timing) { }
@@ -109,7 +110,7 @@ final class PresentationScheduler<T> {
     private boolean pending, priority, suspended, closed, uiWakeQueued;
     private int limit = 30;
     private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
-    private long lastApplied = UNSET, lastPriority = UNSET;
+    private long lastApplied = UNSET, lastPriority = UNSET, retryNotBefore = UNSET;
     private Runnable cancelWake;
     private Flight<T> active;
 
@@ -130,6 +131,8 @@ final class PresentationScheduler<T> {
         if (urgent && active == null) cancelTimer();
         arm();
     }
+
+    synchronized void wakePending() { arm(); }
 
     void limit(int fps) {
         Runnable discard;
@@ -169,6 +172,7 @@ final class PresentationScheduler<T> {
         if (resetPacing) {
             lastApplied = UNSET;
             preparationNs = 0;
+            retryNotBefore = UNSET;
         }
         var flight = active;
         T batch = null;
@@ -193,7 +197,8 @@ final class PresentationScheduler<T> {
         long deadline = urgent || lastApplied == UNSET ? now : Math.max(now, lastApplied + interval);
         long preparation = target.workerReady() ? 0
                 : Math.min(preparationNs, Math.min(interval, MAX_PREPARATION_NS));
-        long started = Math.max(now, deadline - preparation);
+        deadline = Math.max(deadline, retryNotBefore);
+        long started = Math.max(Math.max(now, deadline - preparation), retryNotBefore);
         var slot = new Slot(availableAt, started, deadline, interval, lastApplied, urgent);
         long revision = ++wakeId;
         nextCaptureDue = started;
@@ -222,6 +227,7 @@ final class PresentationScheduler<T> {
             }
             active = flight = new Flight<>(slot);
             pending = priority = false;
+            retryNotBefore = UNSET;
             if (slot.priority()) lastPriority = clock.getAsLong();
         }
         try {
@@ -394,13 +400,19 @@ final class PresentationScheduler<T> {
     }
 
     private void observeCompletion(Flight<T> flight, T batch, boolean acknowledged) {
-        long next = complete(flight, acknowledged);
+        long next = complete(flight, acknowledged, batch == null ? 0 : target.retryDelayNs(batch));
         target.observed(batch, flight.timing(acknowledged, next));
     }
 
-    private synchronized long complete(Flight<T> flight, boolean applied) {
+    private synchronized long complete(Flight<T> flight, boolean applied, long retryDelay) {
         if (active != flight) return UNSET;
         if (applied && !flight.resetPacing) lastApplied = flight.appliedFrom;
+        if (!applied && retryDelay > 0 && !flight.retired && !closed && !suspended) {
+            long now = clock.getAsLong();
+            if (!pending) availableAt = now;
+            pending = true;
+            retryNotBefore = now + retryDelay;
+        }
         active = null;
         target.due(0);
         arm();

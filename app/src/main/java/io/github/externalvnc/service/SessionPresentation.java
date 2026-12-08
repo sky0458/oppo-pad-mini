@@ -29,7 +29,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         long enqueuedAt;
         boolean workerOwned;
         SessionService.NativePostResult preparedPost;
-        long workerBytes = -1, workerDuration, workerPostReturnedAt;
+        long workerBytes = -1, workerDuration, workerPostReturnedAt, retryDelayNs;
 
         Batch(Output output, FrameDelivery capture, Frame frame) {
             this.output = output;
@@ -56,6 +56,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     private final Trace trace;
     private final AtomicInteger traceRemaining = new AtomicInteger(256);
     private final AtomicReference<Batch> pendingSpecial = new AtomicReference<>();
+    private final NativePostRetry nativeRetry = new NativePostRetry();
 
     SessionPresentation(LongSupplier clock, PresentationScheduler.Timer timer, Executor worker, Executor ui,
                         RemoteSession session, FrameSyncCoordinator frameSync, SessionMetrics metrics,
@@ -249,8 +250,15 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         boolean accepted = applied && (!workerRelease(batch) || valid(batch));
         if (batch.preparedPost != null) return releasePrepared(batch, accepted);
         boolean acknowledged = batch.capture.finishAcknowledged(accepted);
-        if (batch.workerOwned && acknowledged) return publishWorkerProgress(batch);
-        return acknowledged;
+        if (!batch.workerOwned) return acknowledged;
+        if (acknowledged) {
+            resetNativeRetry(batch);
+            return publishWorkerProgress(batch);
+        }
+        if (batch.workerBytes == -2 && valid(batch)) {
+            if (scheduleNativeRetry(batch) < 0) failed(new IllegalStateException("NativeWindow retry budget exhausted"));
+        }
+        return false;
     }
 
     private boolean releasePrepared(Batch batch, boolean accepted) {
@@ -258,14 +266,33 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         boolean acknowledged = batch.capture.finishAcknowledged(accepted && result.status() != null);
         if (result.status() == null || !valid(batch)) return false;
         if (!acknowledged && result.bytes() >= 0) return false;
+        if (acknowledged) resetNativeRetry(batch);
+        else if (result.retryableSurfaceFailure() && scheduleNativeRetry(batch) >= 0) return false;
         pendingSpecial.set(batch);
         batch.output.delivery().nativeOutput.dispatchSpecialStatus(() -> {
             if (valid(batch)) result.status().run();
         }, () -> {
-            if (pendingSpecial.compareAndSet(batch, null)) scheduler.request(false);
+            if (pendingSpecial.compareAndSet(batch, null)) resumeAfterSpecial(acknowledged);
         });
         return acknowledged;
     }
+
+    private void resumeAfterSpecial(boolean acknowledged) {
+        if (acknowledged) scheduler.request(false);
+        else scheduler.wakePending();
+    }
+
+    private void resetNativeRetry(Batch batch) {
+        nativeRetry.acknowledged(batch.output.generation(), batch.output.revision());
+    }
+
+    private long scheduleNativeRetry(Batch batch) {
+        long decision = nativeRetry.rejected(batch.output.generation(), batch.output.revision());
+        batch.retryDelayNs = Math.max(0, decision);
+        return decision;
+    }
+
+    @Override public long retryDelayNs(Batch batch) { return batch.retryDelayNs; }
 
     private boolean publishWorkerProgress(Batch batch) {
         Frame frame = batch.frame;
