@@ -301,12 +301,14 @@ public class PresentationSchedulerTest {
         h.worker.removeFirst().run();
         assertEquals(List.of(1), h.target.frames);
         assertEquals(0, h.target.released);
+        long firstCompletion = h.timeNs;
         h.ui.removeFirst().run();
         assertEquals(1, h.worker.size());
         h.worker.removeFirst().run();
         assertEquals(1, h.target.released);
         assertTrue(h.target.lastAccepted);
         assertEquals(1, h.target.observations.size());
+        assertEquals(firstCompletion, h.target.observations.get(0).appliedAt());
         h.timeNs = Math.max(h.timeNs, h.timers.peek().at());
         h.runTimer();
         h.worker.removeFirst().run();
@@ -448,7 +450,8 @@ public class PresentationSchedulerTest {
                 boolean result = apply(batch);
                 h.ui.addLast(() -> {
                     done.accept(result);
-                    done.accept(result); // A duplicate callback must not double-release.
+                    h.timeNs++; // A later, contradictory duplicate cannot change the outcome or timestamp.
+                    done.accept(!result);
                 });
             });
         }

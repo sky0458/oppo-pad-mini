@@ -2,6 +2,7 @@ package io.github.externalvnc.service;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /** Coordinates one capture and its delivery against a monotonic presentation deadline. */
@@ -64,29 +65,29 @@ final class PresentationScheduler<T> {
 
     private record Slot(long available, long captureDue, long deadline, long interval, long previousApply, boolean priority) { }
 
-    /** The scheduler monitor owns the flight and any batch awaiting the output. */
+    /** Scheduler monitor owns retirement, pacing and the queued batch.
+     * Timestamps are published across executor handoffs; the terminal timestamp also
+     * claims completion exactly once, without a separate Flight monitor. */
     private static final class Flight<T> {
         final Slot slot;
-        long capturedFrom = UNSET, capturedAt = UNSET, enqueued = UNSET;
-        long appliedFrom = UNSET, appliedAt = UNSET;
+        volatile long capturedFrom = UNSET, capturedAt = UNSET, enqueued = UNSET;
+        volatile long appliedFrom = UNSET;
+        private final AtomicLong appliedAt = new AtomicLong(UNSET);
         boolean retired;
         boolean resetPacing;
-        boolean completed;
         T batch;
 
         Flight(Slot slot) { this.slot = slot; }
 
-        synchronized boolean finishApply(long now) {
-            if (completed) return false;
-            completed = true;
-            appliedAt = now;
-            return true;
+        boolean finishApply(long now) {
+            return appliedAt.compareAndSet(UNSET, now);
         }
 
-        // Read the completion timestamp under the same monitor used by finishApply.
-        synchronized Timing timing(boolean applied, long nextCaptureDue) {
+        // Called only by the owner completing the flight after release. The slot and
+        // stage timestamps are final for this flight; duplicate callbacks cannot alter them.
+        Timing timing(boolean applied, long nextCaptureDue) {
             return new Timing(slot.available(), slot.captureDue(), slot.deadline(), capturedFrom, capturedAt,
-                    enqueued, appliedFrom, appliedAt, nextCaptureDue, slot.interval(), slot.previousApply(), slot.priority(), applied);
+                    enqueued, appliedFrom, appliedAt.get(), nextCaptureDue, slot.interval(), slot.previousApply(), slot.priority(), applied);
         }
     }
 
