@@ -172,6 +172,7 @@ public final class NativeProductionLoopback {
              var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events);
              var reference = new Reference(format)) {
             client.setFastColor(format.isRgb565Le()); client.setEncodingMode(EncodingMode.ARD_MVS_PREFERRED);
+            server.setSoTimeout(8000);
             Future<?> running = reader.submit(client::runBlocking);
             try (var peer = server.accept()) {
                 peer.setSoTimeout(8000); peer.setTcpNoDelay(true);
@@ -199,16 +200,26 @@ public final class NativeProductionLoopback {
                 byte[] quant = new byte[129]; Arrays.fill(quant, (byte)1); quant[0] = 2;
                 send(output, reference, rect(EncodingId.ARD_MVS, 0, 0, 0, 0, framed(quant)));
                 events.committed(1, 4);
-                var held = acquire(client, 1, 1, false);
-                require(held.metadata().frameSequence() == 4 && held.metadata().pixelUpdateObserved()
-                        && held.metadata().decodedAtNs() > 0, "state-only commit lost unacknowledged pixel evidence");
-                int[] previous = reference.frame.pixels().clone();
-                send(output, reference, rect(EncodingId.ARD_MVS, 0, 0, W, H,
-                        packet("01141400050d6008b38aff97a474c4f092d4d36bb398")));
-                events.committed(1, 5);
-                require(client.captureDelivery(ID, 1, 1, false) == null, "multiple leases");
-                apply(held, surface, previous);
-                apply(acquire(client, 1, 1, false), surface, reference.frame.pixels());
+                try (var held = acquire(client, 1, 1, false)) {
+                    require(held.metadata().frameSequence() == 4 && held.metadata().pixelUpdateObserved()
+                            && held.metadata().decodedAtNs() > 0, "state-only commit lost unacknowledged pixel evidence");
+                    int[] previous = reference.frame.pixels().clone();
+                    send(output, reference, rect(EncodingId.ARD_MVS, 0, 0, W, H,
+                            packet("01141400050d6008b38aff97a474c4f092d4d36bb398")));
+                    events.committed(1, 5);
+                    require(client.captureDelivery(ID, 1, 1, false) == null, "multiple leases");
+                    apply(held, surface, previous);
+                }
+                // Invalid output must release the in-flight lease without acknowledging damage.
+                try (var rejected = acquire(client, 1, 1, false)) {
+                    require(rejected.applyNative(ByteBuffer.allocate(4), W * 4) < 0, "invalid output accepted");
+                    rejected.finish(true);
+                }
+                try (var retry = acquire(client, 1, 1, false)) {
+                    require(retry.metadata().pixelUpdateObserved(), "failed apply consumed pending pixel evidence");
+                    apply(retry, surface, reference.frame.pixels());
+                }
+                require(client.captureDelivery(ID, 1, 1, false) == null, "already applied version replayed");
                 // Mid-update resize discards old private writes, preserves all three persistent streams.
                 send(output, reference, rect(EncodingId.RAW, 0, 0, 1, 1, random(bpp, 7)),
                         rect(EncodingId.DESKTOP_SIZE, 0, 0, 16, 16, new byte[0]),
@@ -225,13 +236,14 @@ public final class NativeProductionLoopback {
                     apply(rebound, resized, reference.frame.pixels());
                 }
                 // Final malformed rectangle must not replace last trusted version.
-                var trusted = acquire(client, 2, 4, true);
-                send(output, null, rect(EncodingId.RAW, 0, 0, 1, 1, random(bpp, 11)),
-                        rect(EncodingId.RAW, 16, 0, 1, 1, random(bpp, 12)));
-                await(() -> events.error.get() != null, "invalid rectangle accepted");
-                running.get(5, TimeUnit.SECONDS);
-                require(events.pipeline.snapshot().latestValidFrameSequence() == 1, "failed update published");
-                apply(trusted, resized, reference.frame.pixels());
+                try (var trusted = acquire(client, 2, 4, true)) {
+                    send(output, null, rect(EncodingId.RAW, 0, 0, 1, 1, random(bpp, 11)),
+                            rect(EncodingId.RAW, 16, 0, 1, 1, random(bpp, 12)));
+                    await(() -> events.error.get() != null, "invalid rectangle accepted");
+                    running.get(5, TimeUnit.SECONDS);
+                    require(events.pipeline.snapshot().latestValidFrameSequence() == 1, "failed update published");
+                    apply(trusted, resized, reference.frame.pixels());
+                }
                 require(events.logs.stream().anyMatch(l -> l.contains("pixelBackend=NATIVE policy=NATIVE_REQUIRED")), "no native selection evidence");
                 require(events.logs.stream().anyMatch(l -> l.contains("nativeTransactions=")
                         && l.contains("javaCanonicalBytes=0") && l.contains("legacyCaptureAttempts=0")), "no native resource evidence");
@@ -248,6 +260,7 @@ public final class NativeProductionLoopback {
         ExecutorService reader = Executors.newSingleThreadExecutor();
         try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
              var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events)) {
+            server.setSoTimeout(8000);
             var running = reader.submit(client::runBlocking);
             try (var peer = server.accept()) {
                 peer.setSoTimeout(8000);
@@ -273,6 +286,7 @@ public final class NativeProductionLoopback {
              var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events);
              var reference = new Reference(PixelFormat.RGB565_LE)) {
             client.setFastColor(true); client.setEncodingMode(EncodingMode.ARD_MVS_PREFERRED);
+            server.setSoTimeout(8000);
             var running = reader.submit(client::runBlocking);
             try (var peer = server.accept()) {
                 peer.setSoTimeout(8000);

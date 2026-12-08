@@ -105,23 +105,49 @@ final class NativeFramePublication {
     }
 
     private FrameDelivery acquireLocked(long generation, long output, boolean baseline) {
-        if (closed || latest == null || latest.frameGeneration() != generation || output <= 0 || inFlight != null)
-            return null;
+        if (!canAcquire(generation, output)) return null;
+        if (!prepareOutput(output, baseline)) return null;
+        var held = acquireVerifiedLease();
+        return held == null ? null : publishDelivery(held, generation, output);
+    }
+
+    /** Admission is independent of output rebuild and native lease ownership. */
+    private boolean canAcquire(long generation, long output) {
+        return !closed && latest != null && latest.frameGeneration() == generation
+                && output > 0 && inFlight == null;
+    }
+
+    private boolean prepareOutput(long output, boolean baseline) {
         boolean rebuild = baseline || output != appliedOutput || snapshot != null;
-        if (!rebuild && pixelSequence <= appliedSequence) return null;
+        if (!rebuild && pixelSequence <= appliedSequence) return false;
         if (rebuild || outputToken == 0) outputToken++;
+        return true;
+    }
+
+    private NativeWireSession.PublishedLease acquireVerifiedLease() {
         var held = wire.acquirePublished(outputToken);
         if (held == null) return null;
-        if (held.lease().sequence() != latest.frameSequence()) {
-            held.close();
-            throw new IllegalStateException("Native production metadata mismatch");
+        if (held.lease().sequence() == latest.frameSequence()) return held;
+        held.close();
+        throw new IllegalStateException("Native production metadata mismatch");
+    }
+
+    /** Transfer the lease only after metadata and publication accounting succeed. */
+    private FrameDelivery publishDelivery(NativeWireSession.PublishedLease held, long generation, long output) {
+        boolean transferred = false;
+        try {
+            var meta = deliveryMetadata();
+            var delivery = new NativeFrameDelivery(held, meta, geometry.width(), geometry.height(), output,
+                    this::finished, nativeMetrics);
+            pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
+            metrics.timings().framePublished();
+            inFlightSnapshot = snapshot;
+            inFlight = delivery;
+            transferred = true;
+            return delivery;
+        } finally {
+            if (!transferred) held.close();
         }
-        var meta = deliveryMetadata();
-        inFlightSnapshot = snapshot;
-        inFlight = new NativeFrameDelivery(held, meta, geometry.width(), geometry.height(), output, this::finished, nativeMetrics);
-        pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
-        metrics.timings().framePublished();
-        return inFlight;
     }
 
     private FrameMetadata deliveryMetadata() {

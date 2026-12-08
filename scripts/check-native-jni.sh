@@ -3,6 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 trials=${1:-5}
 baseline=${2:-}
+correctness_only=false
+if [[ "$trials" == --correctness-only ]]; then
+    correctness_only=true
+    baseline=
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.85.1}
@@ -43,6 +48,10 @@ mapfile -t quality_parts < <(find "$rfb/quality" -name '*.java' | sort)
 javac -d "$scratch/production" "$root"/common/*.java "$root/repo/RemoteConnection.java" \
     "${rfb_parts[@]}" "${codecs[@]}" "${quality_parts[@]}" scripts/benchmark/NativeProductionLoopback.java
 java -Xmx256m -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/production" NativeProductionLoopback
+if [[ "$correctness_only" == true ]]; then
+    echo "PASS Native JNI correctness preflight"
+    exit 0
+fi
 if [[ -n ${NATIVE_MVS_JNI_CSV:-} ]]; then
     frozen=02b6dcca48e349b1682f73124348abc09679bb70
     mkdir -p "$scratch/mvs-reference"
