@@ -212,7 +212,8 @@ public class ConnectionsActivityTest {
             assertEquals(100f, buttons.getValueTo(), 0);
             assertEquals(50f, buttons.getValue(), 0);
             assertEquals(.25f, scrolling.getValueFrom(), 0);
-            assertEquals(20f, scrolling.getValueTo(), 0);
+            assertEquals(48f, scrolling.getValueTo(), 0);
+            assertEquals(48f, settingsSlider(activity, R.string.settings_scroll_speed).getValueTo(), 0);
             assertEquals(8f, scrolling.getValue(), 0);
 
             KeyEvent right = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);

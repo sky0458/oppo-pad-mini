@@ -85,9 +85,9 @@ public class NativePresentationTest {
                 (delay, wake) -> () -> { }, Runnable::run, Runnable::run, remote, sync, metrics, pipeline,
                 new OperationIdentity.SessionIdentity(1, 2), binding::get,
                 new FrameSnapshotCoordinator(Runnable::run, (delay, task) -> () -> { }), recovery,
-                (frame, at) -> { }, frame -> true, error -> { throw new AssertionError(error); },
+                (frame, at) -> { }, this::acceptsFrame, error -> { throw new AssertionError(error); },
                 new SessionPresentation.Trace(() -> false, (message, generation) -> { }));
-        boolean ignore, rebindDuringApply;
+        boolean ignore, rebindDuringApply, acceptFrame = true;
         int received;
 
         Harness() {
@@ -99,6 +99,8 @@ public class NativePresentationTest {
             pipeline.recordGenerationChanged(1, NOW);
             pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false, NOW);
         }
+
+        private boolean acceptsFrame(SessionService.Frame frame) { return acceptFrame; }
 
         SessionPresentation.Batch capture(Lease lease) {
             next.set(lease);
@@ -172,6 +174,51 @@ public class NativePresentationTest {
         h.rebindDuringApply = true;
         assertFalse(h.submit(new Lease(1, 3, true, false)));
         assertEquals(3, h.received);
+    }
+
+    @Test public void asyncDeliveryChecksBindingAdmissionAndAcknowledgement() {
+        var h = new Harness();
+        var result = new AtomicReference<Boolean>();
+        var lease = new Lease(1, 1, true, false);
+        var batch = h.capture(lease);
+        assertTrue(h.presentation.workerRelease(batch));
+        h.acceptFrame = false;
+        h.presentation.applyAsync(batch, Runnable::run, result::set);
+        assertEquals(Boolean.FALSE, result.get());
+        assertFalse(lease.posted);
+        h.acceptFrame = true;
+        h.presentation.applyAsync(batch, Runnable::run, result::set);
+        assertEquals(Boolean.TRUE, result.get());
+        assertTrue(lease.posted);
+        h.presentation.release(batch, true);
+        assertTrue(lease.acknowledged);
+
+        h.ignore = true;
+        var ignored = new Lease(1, 2, false, false);
+        var ignoredBatch = h.capture(ignored);
+        h.presentation.applyAsync(ignoredBatch, Runnable::run, result::set);
+        assertEquals(Boolean.FALSE, result.get());
+        h.presentation.release(ignoredBatch, false);
+        assertEquals(1, ignored.releases);
+        h.ignore = false;
+
+        var stale = new Lease(1, 3, false, false);
+        var staleBatch = h.capture(stale);
+        h.rebindDuringApply = true;
+        h.presentation.applyAsync(staleBatch, Runnable::run, result::set);
+        assertEquals(Boolean.FALSE, result.get());
+        h.presentation.release(staleBatch, true);
+        assertFalse(stale.acknowledged);
+        assertEquals(1, stale.releases);
+
+        var retired = new Lease(1, 4, false, false);
+        var retiredBatch = h.capture(retired);
+        h.binding.set(new SessionPresentation.Output(h.delivery, 3, 1));
+        h.presentation.applyAsync(retiredBatch, Runnable::run, result::set);
+        assertEquals(Boolean.FALSE, result.get());
+        assertFalse(retired.posted);
+        h.presentation.release(retiredBatch, false);
+        assertEquals(1, retired.releases);
     }
 
     @Test public void retiredBindingAndPreparationFailureReleaseWithoutAcknowledging() {

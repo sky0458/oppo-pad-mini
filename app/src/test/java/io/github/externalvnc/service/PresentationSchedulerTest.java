@@ -287,6 +287,70 @@ public class PresentationSchedulerTest {
         assertEquals(List.of(7), h.target.frames);
     }
 
+    @Test public void asyncApplyRetainsOneFlightAndReleasesOnWorkerExactlyOnce() {
+        Harness h = new Harness();
+        h.target.async = true;
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        assertTrue(h.target.frames.isEmpty());
+        assertEquals(1, h.worker.size());
+        for (int frame = 2; frame <= 20; frame++) h.offer(frame, false);
+        assertEquals(1, h.target.captures);
+        h.worker.removeFirst().run();
+        assertEquals(List.of(1), h.target.frames);
+        assertEquals(0, h.target.released);
+        h.ui.removeFirst().run();
+        assertEquals(1, h.worker.size());
+        h.worker.removeFirst().run();
+        assertEquals(1, h.target.released);
+        assertTrue(h.target.lastAccepted);
+        assertEquals(1, h.target.observations.size());
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        assertEquals(List.of(1, 20), h.target.frames);
+        assertEquals(2, h.target.released);
+    }
+
+    @Test public void rejectedReleaseExecutorStillRetiresLeaseAndReportsFailure() {
+        Harness h = new Harness();
+        h.target.async = true;
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        h.rejectWorker = true;
+        h.ui.removeFirst().run();
+        assertEquals(1, h.target.failures);
+        assertEquals(1, h.target.released);
+        assertTrue(h.worker.isEmpty());
+        assertEquals(1, h.target.observations.size());
+    }
+
+    @Test public void closedAsyncFlightDoesNotAdmitAnotherCaptureBeforeCompletion() {
+        Harness h = new Harness();
+        h.target.async = true;
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.scheduler.close();
+        h.offer(2, true);
+        assertEquals(1, h.target.captures);
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        assertEquals(1, h.target.released);
+        assertTrue(h.timers.isEmpty());
+        assertEquals(1, h.target.captures);
+    }
+
     private static final class Harness {
         long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
         long captureMs;
@@ -347,7 +411,7 @@ public class PresentationSchedulerTest {
         final List<Integer> frames = new ArrayList<>();
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
-        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue;
+        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async;
         int latest, lastCaptured, captures, released, failures;
         long due;
         Runnable duringRelease = () -> { };
@@ -373,6 +437,21 @@ public class PresentationSchedulerTest {
             starts.add(TimeUnit.NANOSECONDS.toMillis(h.timeNs));
             return true;
         }
+        @Override public void applyAsync(Integer batch, java.util.concurrent.Executor worker,
+                                         java.util.function.Consumer<Boolean> done) {
+            if (!async) {
+                PresentationScheduler.Target.super.applyAsync(batch, worker, done);
+                return;
+            }
+            worker.execute(() -> {
+                boolean result = apply(batch);
+                h.ui.addLast(() -> {
+                    done.accept(result);
+                    done.accept(result); // A duplicate callback must not double-release.
+                });
+            });
+        }
+        @Override public boolean workerRelease(Integer batch) { return async; }
         @Override public void release(Integer batch, boolean applied) {
             lastAccepted = applied;
             released++;

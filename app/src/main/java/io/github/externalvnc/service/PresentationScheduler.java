@@ -16,6 +16,21 @@ final class PresentationScheduler<T> {
         }
         default boolean workerRelease(T batch) { return false; }
         void release(T batch, boolean applied);
+
+        /** Dispatch a native lease release without making the UI wait for the producer.
+         * The completion owns the scheduler transition even if submission is rejected. */
+        default void dispatchRelease(T batch, Executor worker, Runnable complete) {
+            if (batch != null && workerRelease(batch)) {
+                try {
+                    worker.execute(complete);
+                    return;
+                } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                    // Shutdown cannot abandon a lease.
+                    failed(rejected);
+                }
+            }
+            complete.run();
+        }
         void due(long atNs);
         void failed(RuntimeException error);
         default void observed(T batch, Timing timing) { }
@@ -52,6 +67,13 @@ final class PresentationScheduler<T> {
         T batch;
 
         Flight(Slot slot) { this.slot = slot; }
+
+        synchronized boolean finishApply(long now) {
+            if (completed) return false;
+            completed = true;
+            appliedAt = now;
+            return true;
+        }
 
         Timing timing(boolean applied, long nextCaptureDue) {
             return new Timing(slot.available(), slot.captureDue(), slot.deadline(), capturedFrom, capturedAt,
@@ -285,12 +307,7 @@ final class PresentationScheduler<T> {
     }
 
     private void finishApply(Flight<T> flight, T batch, boolean applied) {
-        synchronized (this) {
-            if (flight.completed) return;
-            flight.completed = true;
-            flight.appliedAt = clock.getAsLong();
-        }
-        finish(flight, batch, applied);
+        if (flight.finishApply(clock.getAsLong())) finish(flight, batch, applied);
     }
 
     private synchronized boolean ready(Flight<T> flight) {
@@ -298,16 +315,7 @@ final class PresentationScheduler<T> {
     }
 
     private void finish(Flight<T> flight, T batch, boolean applied) {
-        if (batch != null && target.workerRelease(batch)) {
-            try {
-                worker.execute(() -> releaseAndComplete(flight, batch, applied));
-                return;
-            } catch (java.util.concurrent.RejectedExecutionException rejected) {
-                // Shutdown must still retire the lease, even if the worker is unavailable.
-                target.failed(rejected);
-            }
-        }
-        releaseAndComplete(flight, batch, applied);
+        target.dispatchRelease(batch, worker, () -> releaseAndComplete(flight, batch, applied));
     }
 
     private void releaseAndComplete(Flight<T> flight, T batch, boolean applied) {

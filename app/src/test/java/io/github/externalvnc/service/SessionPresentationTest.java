@@ -84,5 +84,10 @@ public class SessionPresentationTest {
         target.set(output);
         currentFrame.set(false);
         assertFalse(presentation.apply(batch));
+        assertFalse(presentation.workerRelease(batch));
+        var asyncResult = new AtomicReference<Boolean>();
+        presentation.applyAsync(batch, Runnable::run, asyncResult::set);
+        assertEquals(Boolean.FALSE, asyncResult.get());
+        presentation.release(batch, false);
     }
 }

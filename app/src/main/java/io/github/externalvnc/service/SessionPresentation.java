@@ -169,7 +169,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     @Override public boolean apply(Batch batch) {
         Frame frame = batch.frame;
-        if (!batch.output.equals(output.get()) || !accepts.test(frame)) return false;
+        if (!valid(batch)) return false;
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
         boolean applied = batch.output.delivery().apply(frame);
         return applied && batch.output.equals(output.get());
@@ -181,7 +181,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             done.accept(apply(batch));
             return;
         }
-        if (!batch.output.equals(output.get()) || !accepts.test(frame)) {
+        if (!valid(batch)) {
             done.accept(false);
             return;
         }
@@ -190,12 +190,17 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
                 applied -> done.accept(applied && batch.output.equals(output.get())));
     }
 
+    private boolean valid(Batch batch) {
+        return batch.output.equals(output.get()) && accepts.test(batch.frame);
+    }
+
     @Override public boolean workerRelease(Batch batch) { return batch.frame.nativeDelivery != null; }
 
     @Override public void release(Batch batch, boolean applied) {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);
-        batch.capture.finish(applied);
+        // The binding may change after UI acknowledgement but before worker release.
+        batch.capture.finish(applied && (!workerRelease(batch) || batch.output.equals(output.get())));
     }
 
     @Override public void observed(Batch batch, PresentationScheduler.Timing timing) {

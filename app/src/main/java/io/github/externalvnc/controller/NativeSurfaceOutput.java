@@ -56,7 +56,7 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     NativeSurfaceTarget target() { return target; }
 
     private void publishTarget() {
-        if (ready()) target = new NativeSurfaceTarget(getHolder().getSurface(), geometry);
+        if (target == null && ready()) target = new NativeSurfaceTarget(getHolder().getSurface(), geometry);
     }
 
     private void retireTarget() {
