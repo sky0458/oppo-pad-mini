@@ -24,6 +24,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
     private final FramebufferState geometry;
     private final FramePipelineProgress pipeline;
     private final DesktopEvents listener;
+    private final NativePlaneMetrics nativeMetrics = new NativePlaneMetrics();
     private boolean installed;
 
     NativePixelDataPlane(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
@@ -33,7 +34,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
         this.geometry = geometry;
         this.listener = listener;
         this.pipeline = pipeline;
-        publication = new NativeFramePublication(wire, geometry, listener, pipeline, metrics, handoff, reservation, epoch);
+        publication = new NativeFramePublication(wire, geometry, listener, pipeline, metrics, handoff, reservation, epoch, nativeMetrics);
     }
 
     @Override public void register(EncodingRegistry registry, DecodeContext context) {
@@ -42,17 +43,22 @@ final class NativePixelDataPlane implements PixelDataPlane {
     }
 
     private void register(EncodingRegistry registry, int... ids) {
-        for (int id : ids) registry.register(new NativeRectangle(id, wire));
+        for (int id : ids) registry.register(new NativeRectangle(id, wire, nativeMetrics));
     }
 
-    private record NativeRectangle(int encodingId, NativeWireSession wire) implements RectangleDecoder {
+    private record NativeRectangle(int encodingId, NativeWireSession wire, NativePlaneMetrics metrics) implements RectangleDecoder {
         @Override public DecodeResult decode(DataInputStream in, RectangleHeader header, DecodeContext context)
                 throws IOException {
-            return wire.readRectangle(in, header, id -> id == encodingId).result();
+            var result = wire.readRectangle(in, header, id -> id == encodingId).result();
+            metrics.rectangle(result);
+            return result;
         }
     }
 
-    @Override public void begin() throws IOException { wire.beginUpdate(); }
+    @Override public void begin() throws IOException {
+        wire.beginUpdate();
+        nativeMetrics.begin();
+    }
 
     @Override public Commit commit(FrameUpdateEvidence.Snapshot evidence, Consumer<FrameMetadata> beforePublish)
             throws IOException {
@@ -62,6 +68,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
     @Override public void end(boolean parsed) {
         if (parsed) return;
         wire.abortUpdate();
+        nativeMetrics.aborted();
         geometry.markTainted();
         pipeline.recordFramebufferTainted();
     }
@@ -71,23 +78,33 @@ final class NativePixelDataPlane implements PixelDataPlane {
         publication.invalidate();
         if (installed) wire.resize(geometry.generation() + 1, width, height, width * Integer.BYTES);
         installed = true;
-        return geometry.installMetadata(width, height);
+        long generation = geometry.installMetadata(width, height);
+        nativeMetrics.reserved(NativeWireSession.requiredBytes(width, height, 64, 64, width * Integer.BYTES));
+        return generation;
     }
 
     @Override public boolean requestSnapshot(long generation, OperationIdentity identity) {
         return publication.requestSnapshot(generation, identity);
     }
     @Override public boolean deferred() { return true; }
+    @Override public io.github.externalvnc.common.FrameCapture capture(long generation, boolean baseline) {
+        nativeMetrics.legacyCapture();
+        return null;
+    }
     @Override public FrameDelivery delivery(long generation, long output, boolean baseline) {
         return publication.acquire(generation, output, baseline);
     }
     @Override public void updateFinished(long generation, boolean first) {
         if (generation > 0) listener.onFrameAvailable(generation, first);
+        nativeMetrics.report(listener, geometry, false);
     }
     /** Called from the cancelling thread; do not wait on the socket reader's monitor. */
     @Override public void close() { publication.close(); }
     @Override public void readerStopped() {
         try { wire.close(); }
-        finally { publication.readerStopped(); }
+        finally {
+            publication.readerStopped();
+            nativeMetrics.report(listener, geometry, true);
+        }
     }
 }

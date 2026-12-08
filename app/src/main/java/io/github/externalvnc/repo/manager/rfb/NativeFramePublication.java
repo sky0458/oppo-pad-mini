@@ -20,9 +20,10 @@ final class NativeFramePublication {
     private final PixelResourceHandoff handoff;
     private final Object reservation;
     private final long epoch;
+    private final NativePlaneMetrics nativeMetrics;
     private FrameMetadata latest;
     private NativeFrameDelivery inFlight;
-    private FramebufferPresentation.SnapshotRequest snapshot;
+    private FramebufferPresentation.SnapshotRequest snapshot, inFlightSnapshot;
     private long pixelSequence, pixelAt, encodingSequence, encodingObservation;
     private long appliedSequence, appliedOutput, outputToken;
     private int pendingPixels;
@@ -30,7 +31,7 @@ final class NativeFramePublication {
 
     NativeFramePublication(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
                            FramePipelineProgress pipeline, SessionMetrics metrics, PixelResourceHandoff handoff,
-                           Object reservation, long epoch) {
+                           Object reservation, long epoch, NativePlaneMetrics nativeMetrics) {
         this.wire = wire;
         this.geometry = geometry;
         this.listener = listener;
@@ -39,11 +40,27 @@ final class NativeFramePublication {
         this.handoff = handoff;
         this.reservation = reservation;
         this.epoch = epoch;
+        this.nativeMetrics = nativeMetrics;
     }
 
-    synchronized PixelDataPlane.Commit commit(FrameUpdateEvidence.Snapshot evidence,
+    PixelDataPlane.Commit commit(FrameUpdateEvidence.Snapshot evidence,
+                                 Consumer<FrameMetadata> beforePublish) throws IOException {
+        long start = System.nanoTime();
+        synchronized (this) {
+            long entered = System.nanoTime();
+            try { return commitLocked(evidence, beforePublish); }
+            finally {
+                long held = System.nanoTime() - entered;
+                nativeMetrics.publication(entered - start, held);
+                metrics.timings().recordStage(SessionMetrics.Stage.PIXEL_COMMIT, held);
+            }
+        }
+    }
+
+    private PixelDataPlane.Commit commitLocked(FrameUpdateEvidence.Snapshot evidence,
                                                Consumer<FrameMetadata> beforePublish) throws IOException {
         var outcome = wire.finishUpdate();
+        nativeMetrics.committed(outcome.sequence());
         if (closed || outcome.sequence() == 0) return PixelDataPlane.Commit.none();
         long sequence = outcome.sequence();
         boolean first = latest == null;
@@ -69,7 +86,23 @@ final class NativeFramePublication {
         return new PixelDataPlane.Commit(notify, first, notify ? meta.frameGeneration() : 0);
     }
 
-    synchronized FrameDelivery acquire(long generation, long output, boolean baseline) {
+    FrameDelivery acquire(long generation, long output, boolean baseline) {
+        long start = System.nanoTime();
+        synchronized (this) {
+            long entered = System.nanoTime();
+            try {
+                var delivery = acquireLocked(generation, output, baseline);
+                nativeMetrics.acquired(delivery != null);
+                return delivery;
+            } finally {
+                long held = System.nanoTime() - entered;
+                nativeMetrics.publication(entered - start, held);
+                metrics.timings().recordLock(entered - start, held, false);
+            }
+        }
+    }
+
+    private FrameDelivery acquireLocked(long generation, long output, boolean baseline) {
         if (closed || latest == null || latest.frameGeneration() != generation || output <= 0 || inFlight != null)
             return null;
         boolean rebuild = baseline || output != appliedOutput || snapshot != null;
@@ -82,7 +115,8 @@ final class NativeFramePublication {
             throw new IllegalStateException("Native production metadata mismatch");
         }
         var meta = deliveryMetadata();
-        inFlight = new NativeFrameDelivery(held, meta, geometry.width(), geometry.height(), output, this::finished);
+        inFlightSnapshot = snapshot;
+        inFlight = new NativeFrameDelivery(held, meta, geometry.width(), geometry.height(), output, this::finished, nativeMetrics);
         pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
         metrics.timings().framePublished();
         return inFlight;
@@ -97,15 +131,17 @@ final class NativeFramePublication {
     }
 
     private void finished(NativeFrameDelivery delivery, boolean applied) {
-        boolean wake;
+        long wake = 0;
         synchronized (this) {
             if (inFlight != delivery) return;
             inFlight = null;
             if (applied && current(delivery)) acknowledge(delivery);
+            inFlightSnapshot = null;
             releaseIfRetired();
-            wake = !closed && latest != null && (pixelSequence > appliedSequence || snapshot != null);
+            if (!closed && latest != null && (pixelSequence > appliedSequence || snapshot != null))
+                wake = latest.frameGeneration();
         }
-        if (wake) listener.onFrameAvailable(delivery.metadata().frameGeneration(), false);
+        if (wake > 0) listener.onFrameAvailable(wake, false);
     }
 
     private boolean current(NativeFrameDelivery delivery) {
@@ -117,7 +153,7 @@ final class NativeFramePublication {
         appliedSequence = meta.frameSequence();
         appliedOutput = delivery.output();
         if (pixelSequence <= appliedSequence) pendingPixels = 0;
-        if (snapshot != null && meta.snapshotIdentity() == snapshot.identity()) snapshot = null;
+        if (snapshot == inFlightSnapshot) snapshot = null;
         pipeline.recordPendingPixels(meta.frameGeneration(), pendingPixels, pendingPixels == 0 ? 0 : pixelAt);
     }
 

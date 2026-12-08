@@ -68,6 +68,8 @@ final class FramebufferPresentation {
     }
 
     private final FramebufferState framebuffer;
+    private final PixelResourceHandoff handoff;
+    private volatile boolean closed;
     private final DesktopEvents listener;
     private final FramePipelineProgress pipeline;
     private final SessionMetrics metrics;
@@ -111,6 +113,7 @@ final class FramebufferPresentation {
                             SessionMetrics metrics, BooleanSupplier available, Consumer<Runnable> delayRetry,
                             PixelResourceHandoff handoff) {
         this.framebuffer = framebuffer;
+        this.handoff = handoff;
         this.listener = listener;
         this.pipeline = pipeline;
         this.metrics = metrics;
@@ -293,6 +296,7 @@ final class FramebufferPresentation {
     }
 
     Layout prepareResize(int width, int height) throws InterruptedIOException {
+        if (!deferred()) handoff.enter(this, () -> closed);
         return Layout.prepare(width, height, damage, metrics.timings());
     }
 
@@ -315,9 +319,12 @@ final class FramebufferPresentation {
             framebuffer.unlock();
         }
         if (damage != null) damage.readerStopped(metrics.timings());
+        else handoff.release(this);
     }
 
     void close() {
+        closed = true;
+        handoff.cancelled();
         if (deferred()) damage.close(metrics.timings());
         pendingLocalSnapshot.set(null);
     }

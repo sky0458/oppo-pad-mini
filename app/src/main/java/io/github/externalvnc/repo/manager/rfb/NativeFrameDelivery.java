@@ -13,16 +13,19 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final int width, height;
     private final long output;
     private final BiConsumer<NativeFrameDelivery, Boolean> completed;
+    private final NativePlaneMetrics metrics;
     private boolean finished;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
-                        int width, int height, long output, BiConsumer<NativeFrameDelivery, Boolean> completed) {
+                        int width, int height, long output, BiConsumer<NativeFrameDelivery, Boolean> completed,
+                        NativePlaneMetrics metrics) {
         this.published = published;
         this.metadata = metadata;
         this.width = width;
         this.height = height;
         this.output = output;
         this.completed = completed;
+        this.metrics = metrics;
     }
 
     @Override public FrameMetadata metadata() { return metadata; }
@@ -32,7 +35,10 @@ final class NativeFrameDelivery implements FrameDelivery {
     long output() { return output; }
 
     @Override public synchronized long applyNative(ByteBuffer destination, int strideBytes) {
-        return finished ? -1 : published.lease().apply(destination, strideBytes);
+        if (finished) return -1;
+        long copied = published.lease().apply(destination, strideBytes);
+        metrics.delivery(copied);
+        return copied;
     }
 
     @Override public synchronized void finish(boolean applied) {
@@ -42,6 +48,7 @@ final class NativeFrameDelivery implements FrameDelivery {
         try {
             acknowledged = published.lease().finish(applied) && applied;
         } finally {
+            metrics.applied(acknowledged);
             completed.accept(this, acknowledged);
         }
     }

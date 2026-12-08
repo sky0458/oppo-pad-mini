@@ -1,0 +1,59 @@
+package io.github.externalvnc.repo.manager.rfb;
+
+import io.github.externalvnc.common.DesktopEvents;
+import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
+import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Bounded transport counters, with no per-rectangle logging or pixel allocations. */
+final class NativePlaneMetrics {
+    private long transactions, commits, aborted, mvsPackets, affectedPixels;
+    private long reserved, peakReserved, nextReport;
+    private final AtomicLong acquired = new AtomicLong(), rejected = new AtomicLong();
+    private final AtomicLong applied = new AtomicLong(), failedApply = new AtomicLong(), deliveryBytes = new AtomicLong();
+    private final AtomicLong publicationWait = new AtomicLong(), publicationHeld = new AtomicLong();
+    private final AtomicLong legacyCapture = new AtomicLong();
+
+    void begin() { transactions++; }
+    void committed(long sequence) { if (sequence > 0) commits++; }
+    void aborted() { aborted++; }
+    void rectangle(DecodeResult result) {
+        if (result.encodingId() == EncodingId.ARD_MVS) mvsPackets++;
+        affectedPixels += result.pixelCount();
+    }
+    void reserved(long bytes) {
+        reserved = bytes;
+        peakReserved = Math.max(peakReserved, bytes);
+    }
+    void acquired(boolean success) {
+        (success ? acquired : rejected).incrementAndGet();
+    }
+    void applied(boolean success) {
+        (success ? applied : failedApply).incrementAndGet();
+    }
+    void delivery(long bytes) { if (bytes >= 0) deliveryBytes.addAndGet(bytes); }
+    void publication(long waitNs, long heldNs) {
+        publicationWait.addAndGet(waitNs);
+        publicationHeld.addAndGet(heldNs);
+    }
+    void legacyCapture() { legacyCapture.incrementAndGet(); }
+
+    void report(DesktopEvents listener, FramebufferState geometry, boolean finalReport) {
+        long now = System.nanoTime();
+        if (!finalReport && now < nextReport) return;
+        nextReport = now + TimeUnit.SECONDS.toNanos(2);
+        int[] java = geometry.pixels();
+        long javaBytes = java == null ? 0 : (long) java.length * Integer.BYTES;
+        listener.onDiagnostic(LogLevel.INFO, "NATIVE_PLANE", "pixelBackend=NATIVE canonicalOwner=NATIVE"
+                + " javaCanonicalBytes=" + javaBytes + " nativeTransactions=" + transactions
+                + " nativeCommittedVersions=" + commits + " nativeAbortedUpdates=" + aborted
+                + " nativeMvsPackets=" + mvsPackets + " nativeAffectedPixels=" + affectedPixels
+                + " nativeLeaseAcquired=" + acquired.get() + " nativeLeaseRejected=" + rejected.get()
+                + " nativeLeaseApplied=" + applied.get() + " nativeLeaseFailed=" + failedApply.get()
+                + " nativeDeliveryBytes=" + deliveryBytes.get() + " nativePublicationWaitNs=" + publicationWait.get()
+                + " nativePublicationHeldNs=" + publicationHeld.get() + " nativeReservedBytes=" + reserved
+                + " nativePeakBytes=" + peakReserved + " legacyCaptureAttempts=" + legacyCapture.get());
+    }
+}

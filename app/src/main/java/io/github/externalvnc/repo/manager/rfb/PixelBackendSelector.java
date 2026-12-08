@@ -46,6 +46,7 @@ final class PixelBackendSelector {
         Object reservation = new Object();
         handoff.enter(reservation, cancelled);
         NativeWireSession wire = null;
+        boolean transferred = false;
         try {
             wire = NativeWireSession.open(id.logicalSessionId(), id.transportEpoch(), geometry.generation() + 1,
                     width, height, TILE, TILE, width * Integer.BYTES, PIXELS, CODEC,
@@ -55,9 +56,13 @@ final class PixelBackendSelector {
                     reservation, id.transportEpoch());
             listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
                     + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x64");
+            transferred = true;
             return selected;
         } finally {
-            if (wire == null) handoff.release(reservation);
+            if (!transferred) {
+                try { if (wire != null) wire.close(); }
+                finally { handoff.release(reservation); }
+            }
         }
     }
 

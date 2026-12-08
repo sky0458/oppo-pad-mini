@@ -861,11 +861,11 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public boolean requestLocalFrameSnapshot(long expectedGeneration) {
-        return pixelPlane.requestSnapshot(expectedGeneration, null);
+        return ready.get() && !closing && pixelPlane.requestSnapshot(expectedGeneration, null);
     }
 
     @Override public boolean requestLocalFrameSnapshot(OperationIdentity identity) {
-        return identity.session().equals(sessionIdentity)
+        return ready.get() && !closing && identity.session().equals(sessionIdentity)
                 && pixelPlane.requestSnapshot(identity.frame().frameGeneration(), identity);
     }
 
@@ -1072,10 +1072,11 @@ public final class RfbClient implements RemoteConnection {
 
     private void beforePixelPublication(FrameMetadata metadata) {
         waitingForSeedSince = 0;
-        if (metadata.pixelUpdateObserved()) onTrustedPixels(metadata.publishedAtNs());
+        long now = System.nanoTime();
+        if (metadata.pixelUpdateObserved()) onTrustedPixels(now);
         if (metadata.encodingObservationGeneration() > 0)
             encodingSwitch.onTargetFramePublished(metadata.encodingObservationGeneration(),
-                    metadata.frameGeneration(), metadata.frameSequence(), metadata.publishedAtNs());
+                    metadata.frameGeneration(), metadata.frameSequence(), now);
     }
 
     private enum RectangleMetadata {

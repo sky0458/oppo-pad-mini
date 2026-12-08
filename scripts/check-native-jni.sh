@@ -37,6 +37,12 @@ java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSessionCheck
 java -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/classes" \
     io.github.externalvnc.repo.manager.rfb.codec.NativeWireSessionCheck
+# Production Socket -> RfbClient -> selected Native data plane -> direct-buffer lease.
+mapfile -t rfb_parts < <(find "$rfb" -maxdepth 1 -name '*.java' ! -name RfbConnections.java ! -name TailnetNetwork.java | sort)
+mapfile -t quality_parts < <(find "$rfb/quality" -name '*.java' | sort)
+javac -d "$scratch/production" "$root"/common/*.java "$root/repo/RemoteConnection.java" \
+    "${rfb_parts[@]}" "${codecs[@]}" "${quality_parts[@]}" scripts/benchmark/NativeProductionLoopback.java
+java -Xmx256m -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/production" NativeProductionLoopback
 if [[ -n ${NATIVE_MVS_JNI_CSV:-} ]]; then
     frozen=02b6dcca48e349b1682f73124348abc09679bb70
     mkdir -p "$scratch/mvs-reference"
