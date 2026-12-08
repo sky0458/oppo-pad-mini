@@ -30,6 +30,7 @@ jobs:
           rustup toolchain install 1.85.1 --profile minimal
           {
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
           } | tee "$RUNNER_TEMP/native-preflight.log"
       - name: Upload preflight report
@@ -162,6 +163,8 @@ jobs:
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-neon-qemu.log"
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-qemu.log"
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml surface_tests::
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
       - name: Verify actual JNI path and compare complete Zlib decode
         if: steps.quality.outcome == 'success' && hashFiles('scripts/check-native-jni.sh') != ''
         shell: bash

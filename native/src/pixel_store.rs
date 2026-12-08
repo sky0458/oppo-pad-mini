@@ -45,8 +45,42 @@ pub struct Traffic {
     pub changed_tiles: u64,
 }
 
+// Separate COW storage granularity (up to 128x128) from damage granularity.
+// Column/row bands retain the last write version, not just the last rectangle.
+// Their Cartesian bounding rectangle can overestimate damage but cannot omit
+// any changed pixel, even if the renderer skips arbitrarily many commits.
+const DAMAGE_BAND: usize = 8;
+
 struct Block {
     pixels: Box<[u32]>,
+    bands: Box<[u64]>,
+}
+
+impl Block {
+    fn new(r: Rect) -> Result<Self, Error> {
+        let n = r.w.div_ceil(DAMAGE_BAND) + r.h.div_ceil(DAMAGE_BAND);
+        let mut bands = capacity(n)?;
+        bands.resize(n, 0);
+        Ok(Self { pixels: zero_pixels(r.w*r.h)?, bands: bands.into_boxed_slice() })
+    }
+
+    fn mark(&mut self, tile: Rect, r: Rect, sequence: u64) {
+        let cols = tile.w.div_ceil(DAMAGE_BAND);
+        let x = r.x-tile.x;
+        let y = r.y-tile.y;
+        self.bands[x/DAMAGE_BAND..=(x+r.w-1)/DAMAGE_BAND].fill(sequence);
+        self.bands[cols+y/DAMAGE_BAND..=cols+(y+r.h-1)/DAMAGE_BAND].fill(sequence);
+    }
+
+    fn damage(&self, tile: Rect, since: u64) -> Option<Rect> {
+        let cols = tile.w.div_ceil(DAMAGE_BAND);
+        let (xs, ys) = self.bands.split_at(cols);
+        let x0 = xs.iter().position(|&v| v>since)?*DAMAGE_BAND;
+        let x1 = ((xs.iter().rposition(|&v| v>since)?+1)*DAMAGE_BAND).min(tile.w);
+        let y0 = ys.iter().position(|&v| v>since)?*DAMAGE_BAND;
+        let y1 = ((ys.iter().rposition(|&v| v>since)?+1)*DAMAGE_BAND).min(tile.h);
+        Some(Rect { x: tile.x+x0, y: tile.y+y0, w: x1-x0, h: y1-y0 })
+    }
 }
 
 #[derive(Clone)]
@@ -129,8 +163,11 @@ impl Geometry {
     fn reservation(self) -> Result<usize, Error> {
         let pixels = self.width.checked_mul(self.height)
             .and_then(|n| n.checked_mul(size_of::<u32>() * SLOTS)).ok_or(Error::Budget)?;
+        // Charge the band backing and one additional allocation conservatively
+        // at full tile dimensions, including partially clipped edge tiles.
+        let band_bytes = (self.tw.div_ceil(DAMAGE_BAND)+self.th.div_ceil(DAMAGE_BAND))*size_of::<u64>();
         let per_tile = size_of::<[Option<Arc<Block>>; SLOTS]>()
-            + SLOTS * (size_of::<Entry>() + size_of::<Block>() + 2 * size_of::<usize>() + 128)
+            + SLOTS * (size_of::<Entry>() + size_of::<Block>() + 2 * size_of::<usize>() + 128 + band_bytes + 128)
             + size_of::<usize>();
         pixels.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
             .and_then(|n| n.checked_add(self.width * size_of::<u32>()))
@@ -278,7 +315,7 @@ impl Store {
         for tile in 0..n {
             let r = g.rect(tile);
             let make = || -> Result<Option<Arc<Block>>, Error> {
-                Ok(Some(Arc::new(Block { pixels: zero_pixels(r.w * r.h)? })))
+                Ok(Some(Arc::new(Block::new(r)?)))
             };
             let slots = [make()?, make()?, make()?];
             initial.push(Entry { slot: 0, version: 0, block: slots[0].as_ref().unwrap().clone() });
@@ -351,7 +388,9 @@ impl Store {
                 .ok_or(Error::Busy)?;
             let mut block = slots[slot].take().expect("free slot");
             if !overwrite {
-                Arc::get_mut(&mut block).expect("exclusive free block").pixels.copy_from_slice(&entry.block.pixels);
+                let next = Arc::get_mut(&mut block).expect("exclusive free block");
+                next.pixels.copy_from_slice(&entry.block.pixels);
+                next.bands.copy_from_slice(&entry.block.bands);
                 self.traffic.cow_bytes += (block.pixels.len() * size_of::<u32>()) as u64;
             }
             *entry = Entry { slot, version: v.sequence, block };
@@ -389,7 +428,11 @@ impl Store {
                 let old = &self.versions[i].entries[tile].block.pixels;
                 if (0..h).all(|row| old[d0 + row*b.w..d0 + row*b.w+w]
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
+                let sequence = self.versions[i].sequence;
                 let block = self.writable(tile, w == b.w && h == b.h)?;
+                // Full overwrite marks every band; partial COW preserves the
+                // preceding versions for bands outside the actual write span.
+                block.mark(b, Rect { x, y, w, h }, sequence);
                 for row in 0..h {
                     block.pixels[d0 + row*b.w..d0 + row*b.w+w]
                         .copy_from_slice(&src[s0 + row*stride..s0 + row*stride+w]);
@@ -554,6 +597,28 @@ impl Lease {
             }
         }
         Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
+    }
+
+    /// Native output damage only. Keep the original whole-tile visitor for
+    /// direct-buffer and reference outputs, whose copy contracts are unchanged.
+    pub(crate) fn visit_damage(&self, previous: Option<Applied>, output: u64,
+                               mut visit: impl FnMut(Rect)) -> Applied {
+        let v = self.version.as_ref().unwrap();
+        let since = previous.filter(|p| p.identity == self.owner.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        for (tile, entry) in v.entries.iter().enumerate() {
+            let rect = self.owner.geometry.rect(tile);
+            match since {
+                None => visit(rect),
+                Some(s) if entry.version > s => {
+                    // A changed entry always has both changed bands. A full
+                    // tile fallback is conservative even if that invariant fails.
+                    visit(entry.block.damage(rect, s).unwrap_or(rect));
+                }
+                _ => {}
+            }
+        }
+        Applied { identity: self.owner.identity, output, sequence: v.sequence }
     }
 
     /// Restore the system-expanded dirty rectangle from the immutable version.
@@ -739,6 +804,47 @@ mod tests {
         assert_eq!(count,4);
         assert_eq!(applied,lease.apply(None,1,|_,_|Ok::<_,()>(())).unwrap());
         assert_eq!(lease.apply_region(rect(66,38,2,1),1,|_,_|panic!("out of bounds")),Err(Error::Bounds));
+    }
+
+    #[test]
+    fn fine_damage_survives_skipped_commits_abort_and_old_lease() {
+        let mut s=Store::new(id(),67,39,64,32,PIXEL_BUDGET).unwrap();
+        let reader=s.reader();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39),&[1;67*39],67).unwrap();
+        s.commit(true).unwrap();
+        let first=reader.acquire().unwrap();
+        let mut baseline=Vec::new();
+        let token=first.visit_damage(None,1,|r|baseline.push(r));
+        assert_eq!(baseline.len(),4);
+        for (r,v) in [(rect(1,1,1,1),2),(rect(23,17,2,1),3),(rect(64,38,3,1),4)] {
+            s.begin().unwrap();
+            s.write_rect(r,&[v;3],r.w).unwrap();
+            s.commit(true).unwrap();
+        }
+        s.begin().unwrap();
+        s.write_rect(rect(48,8,8,8),&[9;64],8).unwrap();
+        s.abort().unwrap();
+        // The old immutable lease must still contain its own baseline.
+        let mut none=0;
+        first.visit_damage(Some(token),1,|_|none+=1);
+        assert_eq!(none,0);
+        drop(first);
+        let latest=reader.acquire().unwrap();
+        let mut damage=Vec::new();
+        let next=latest.visit_damage(Some(token),1,|r|damage.push(r));
+        assert_eq!(damage,vec![rect(0,0,32,24),rect(64,32,3,7)]);
+        let mut rebound=0;
+        latest.visit_damage(Some(token),2,|_|rebound+=1);
+        assert_eq!(rebound,4);
+        drop(latest);
+        s.begin().unwrap();
+        s.write_rect(rect(8,8,1,1),&[5],1).unwrap();
+        s.commit(true).unwrap();
+        let latest=reader.acquire().unwrap();
+        damage.clear();
+        latest.visit_damage(Some(next),1,|r|damage.push(r));
+        assert_eq!(damage,vec![rect(8,8,8,8)]);
     }
 
     #[test]

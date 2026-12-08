@@ -237,6 +237,38 @@ pub extern "C" fn evnc_frame_sequence(id:u64)->i64{
 }
 #[inline]
 fn rgba(p:u32)->u32{(p&0xff00ff00)|((p&0xff)<<16)|((p>>16)&0xff)}
+
+// The system buffer may be uninitialized. Store through raw pointers, never
+// construct &mut [u32] from that memory. ARM64 Android guarantees ASIMD.
+#[inline]
+unsafe fn rgba_row(src:&[u32], dst:*mut u32){
+    #[cfg(all(target_arch="aarch64",target_endian="little"))]
+    if std::arch::is_aarch64_feature_detected!("neon"){
+        unsafe{rgba_row_neon(src,dst);}
+        return;
+    }
+    unsafe{rgba_row_scalar(src,dst);}
+}
+#[inline]
+unsafe fn rgba_row_scalar(src:&[u32],dst:*mut u32){
+    for (i,&s) in src.iter().enumerate(){unsafe{dst.add(i).write(rgba(s));}}
+}
+#[cfg(all(target_arch="aarch64",target_endian="little"))]
+#[target_feature(enable="neon")]
+unsafe fn rgba_row_neon(src:&[u32],dst:*mut u32){
+    use std::arch::aarch64::*;
+    // Four BGRA pixels in memory -> four RGBA pixels. Same alpha and green.
+    let order=[2u8,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15];
+    let groups=src.len()/4;
+    unsafe{
+        let indices=vld1q_u8(order.as_ptr());
+        for i in 0..groups{
+            let pixels=vld1q_u8(src.as_ptr().add(i*4).cast());
+            vst1q_u8(dst.add(i*4).cast(),vqtbl1q_u8(pixels,indices));
+        }
+        rgba_row_scalar(&src[groups*4..],dst.add(groups*4));
+    }
+}
 /// Output format 0 = native u32 ARGB; 1 = little-endian RGBA bytes for Android Bitmap.
 /// SAFETY: caller supplies exclusive writable initialized memory for len bytes. No alias with
 /// native store; output belongs to caller and must not be concurrently rendered/mutated.
@@ -289,7 +321,7 @@ fn surface_damage(c:&Capture,h:&mut Held,crop:Rect)->Result<SurfacePlan,i64>{
     if let Some(plan)=h.plan.filter(|plan|plan.crop==crop){return Ok(plan);}
     let previous=*c.owner.applied.lock().map_err(|_|FAILED)?;
     let mut damage:Option<Rect>=None;
-    let token=h.lease.apply(previous,c.output,|r,_|{
+    let token=h.lease.visit_damage(previous,c.output,|r|{
         if let Some(n)=intersection(r,crop){
             damage=Some(match damage{
                 None=>n,
@@ -297,8 +329,7 @@ fn surface_damage(c:&Capture,h:&mut Held,crop:Rect)->Result<SurfacePlan,i64>{
                     Rect{x,y,w:(d.x+d.w).max(n.x+n.w)-x,h:(d.y+d.h).max(n.y+n.h)-y}}
             });
         }
-        Ok::<_,i64>(())
-    })?;
+    });
     let plan=SurfacePlan{crop,damage,token};
     h.plan=Some(plan);
     Ok(plan)
@@ -355,10 +386,9 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
                 for y in 0..r.h{
                     let from=(r.y-tile.y+y)*tile.w+r.x-tile.x;
                     let to=(r.y-crop.y+y)*stride+r.x-crop.x;
-                    for (i,&s) in src[from..from+r.w].iter().enumerate(){
-                        // SAFETY: crop, expanded region, stride, alignment and total length validated.
-                        unsafe{p.add(to+i).write(rgba(s));}
-                    }
+                    // SAFETY: crop, expanded region, stride, alignment and total
+                    // length validated; source and system buffer cannot alias.
+                    unsafe{rgba_row(&src[from..from+r.w],p.add(to));}
                 }
                 bytes+=(r.w*r.h*4) as u64;
             }
@@ -391,6 +421,23 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
 mod surface_tests {
     use super::*;
     #[test]
+    fn surface_row_conversion_matches_scalar_for_all_alignment_and_tail_lengths(){
+        let mut seed=9u32;
+        let mut input=[0u32;137];
+        for p in &mut input{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);*p=seed;}
+        for offset in 0..4{
+            for len in 0..=129{
+                let mut output=[0x12345678u32;137];
+                unsafe{rgba_row(&input[offset..offset+len],output.as_mut_ptr().add(offset));}
+                for i in 0..output.len(){
+                    let expected=if i>=offset&&i<offset+len{rgba(input[i])}else{0x12345678};
+                    assert_eq!(output[i],expected,"offset={offset} len={len} index={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn system_output_damage_and_expansion_preserve_pixels() {
         let w=64;let h=64;let required=evnc_frame_required(w,h,32,32,0);
         assert!(required>0);
@@ -414,10 +461,10 @@ mod surface_tests {
         assert_eq!(evnc_frame_commit_auto(id),2);
         let cap=evnc_frame_acquire(id,1) as u64;
         assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
-        assert_eq!(damage,[0,0,32,32]);
+        assert_eq!(damage,[0,0,8,8]);
         // A repeated plan uses the same immutable capture and crop.
         assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
-        assert_eq!(damage,[0,0,32,32]);
+        assert_eq!(damage,[0,0,8,8]);
         // Android may expand the dirty region. Restore unchanged pixels there too.
         output.fill(0);
         assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
