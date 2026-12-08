@@ -107,6 +107,7 @@ final class PresentationScheduler<T> {
     private final Executor worker, ui;
     private final Target<T> target;
     private final CaptureDelivery captureDelivery = new CaptureDelivery();
+    private final QueuedDelivery queuedDelivery = new QueuedDelivery();
     private boolean pending, priority, suspended, closed, uiWakeQueued;
     private int limit = 30;
     private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
@@ -313,56 +314,12 @@ final class PresentationScheduler<T> {
             long observed = Math.min(MAX_PREPARATION_NS, flight.capturedAt - flight.slot.captureDue());
             preparationNs = Math.max(observed, (3 * preparationNs + observed) / 4);
             long delay = flight.slot.deadline() - clock.getAsLong();
-            if (delay > 0) cancelWake = timer.schedule(delay, () -> enqueue(flight));
+            if (delay > 0) cancelWake = timer.schedule(delay, () -> queuedDelivery.enqueue(flight));
             flight.batch = batch;
             if (delay > 0) return true;
         }
-        enqueue(flight);
+        queuedDelivery.enqueue(flight);
         return true;
-    }
-
-    private void enqueue(Flight<T> flight) {
-        boolean post;
-        try {
-            post = markQueued(flight);
-        } catch (RuntimeException error) {
-            rejectDelivery(flight, error);
-            return;
-        }
-        if (!post) return;
-        try {
-            ui.execute(this::applyQueued);
-        } catch (RuntimeException error) {
-            rejectDelivery(consumeUiWake(), error);
-        }
-    }
-
-    private synchronized boolean markQueued(Flight<T> flight) {
-        if (active != flight || flight.retired) return false;
-        cancelWake = null;
-        flight.enqueued = clock.getAsLong();
-        target.queued(flight.batch);
-        if (uiWakeQueued) return false;
-        uiWakeQueued = true;
-        return true;
-    }
-
-    // A cancelled delivery leaves at most one runnable on a blocked UI queue.
-    private synchronized Flight<T> consumeUiWake() {
-        uiWakeQueued = false;
-        return active != null && active.enqueued != UNSET ? active : null;
-    }
-
-    private void applyQueued() {
-        var flight = consumeUiWake();
-        if (flight != null) apply(flight);
-    }
-
-    private void rejectDelivery(Flight<T> flight, RuntimeException error) {
-        target.failed(error);
-        if (flight == null) return;
-        T batch = takeBatch(flight);
-        if (batch != null) finish(flight, batch, false);
     }
 
     private synchronized T takeBatch(Flight<T> flight) {
@@ -371,24 +328,76 @@ final class PresentationScheduler<T> {
         return batch;
     }
 
-    private void apply(Flight<T> flight) {
-        T batch = takeBatch(flight);
-        if (batch == null) return;
-        try {
-            if (!ready(flight)) {
-                finishApply(flight, batch, false);
+    /** UI handoff and completion own no independent lock: queued-flight state
+     * remains protected by the outer scheduler monitor, exactly as on capture. */
+    private final class QueuedDelivery {
+        private void enqueue(Flight<T> flight) {
+            boolean post;
+            try {
+                post = markQueued(flight);
+            } catch (RuntimeException error) {
+                rejectDelivery(flight, error);
                 return;
             }
-            flight.appliedFrom = clock.getAsLong();
-            target.applyAsync(batch, worker, applied -> finishApply(flight, batch, applied));
-        } catch (RuntimeException error) {
-            target.failed(error);
-            finishApply(flight, batch, false);
+            if (!post) return;
+            try {
+                ui.execute(this::applyQueued);
+            } catch (RuntimeException error) {
+                rejectDelivery(consumeUiWake(), error);
+            }
         }
-    }
 
-    private void finishApply(Flight<T> flight, T batch, boolean applied) {
-        if (flight.finishApply(clock.getAsLong())) finish(flight, batch, applied);
+        private boolean markQueued(Flight<T> flight) {
+            synchronized (PresentationScheduler.this) {
+                if (active != flight || flight.retired) return false;
+                cancelWake = null;
+                flight.enqueued = clock.getAsLong();
+                target.queued(flight.batch);
+                if (uiWakeQueued) return false;
+                uiWakeQueued = true;
+                return true;
+            }
+        }
+
+        // A cancelled delivery leaves at most one runnable on a blocked UI queue.
+        private Flight<T> consumeUiWake() {
+            synchronized (PresentationScheduler.this) {
+                uiWakeQueued = false;
+                return active != null && active.enqueued != UNSET ? active : null;
+            }
+        }
+
+        private void applyQueued() {
+            var flight = consumeUiWake();
+            if (flight != null) apply(flight);
+        }
+
+        private void rejectDelivery(Flight<T> flight, RuntimeException error) {
+            target.failed(error);
+            if (flight == null) return;
+            T batch = takeBatch(flight);
+            if (batch != null) finish(flight, batch, false);
+        }
+
+        private void apply(Flight<T> flight) {
+            T batch = takeBatch(flight);
+            if (batch == null) return;
+            try {
+                if (!ready(flight)) {
+                    finishApply(flight, batch, false);
+                    return;
+                }
+                flight.appliedFrom = clock.getAsLong();
+                target.applyAsync(batch, worker, applied -> finishApply(flight, batch, applied));
+            } catch (RuntimeException error) {
+                target.failed(error);
+                finishApply(flight, batch, false);
+            }
+        }
+
+        private void finishApply(Flight<T> flight, T batch, boolean applied) {
+            if (flight.finishApply(clock.getAsLong())) finish(flight, batch, applied);
+        }
     }
 
     private synchronized boolean ready(Flight<T> flight) {
