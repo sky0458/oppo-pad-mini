@@ -31,6 +31,17 @@ public class ScrollMotionTest {
         assertEquals(48, motion.touch(-180, 60, false, linear.withDirection(TouchScrollDirection.TRADITIONAL)).count());
     }
 
+    @Test public void extendedGainPreservesOldSettingsAndFractionalMotion() {
+        var extended = new InputSettings(16, 16, 48, 48, false, false, TouchScrollDirection.NATURAL);
+        assertEquals(48, motion.wheel(1, 10, extended).count());
+        motion.reset();
+        assertEquals(48, motion.touch(30, 20, false, extended).count());
+        assertEquals(20f, new InputSettings(10, 10, 20, 20, false, false,
+                TouchScrollDirection.NATURAL).wheelSpeed(), 0f);
+        assertEquals(48f, new InputSettings(100, 100, 100, 100, false, false,
+                TouchScrollDirection.NATURAL).wheelSpeed(), 0f);
+    }
+
     @Test public void accelerationUsesNativeSpeedAndResetsAfterPause() {
         assertEquals(5, motion.wheel(1, 10, InputSettings.DEFAULT).count());
         assertEquals(8, motion.wheel(1, 11, InputSettings.DEFAULT).count());

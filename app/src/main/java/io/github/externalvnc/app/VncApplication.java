@@ -41,7 +41,7 @@ public final class VncApplication extends Application {
         System.setProperty("externalvnc.pixelBackend", pixelBackend());
         buildInfo = AppBuildInfo.read(this);
         diagnostics = new AppLog(new File(getFilesDir(), "diagnostics"),
-                LogLevel.fromPreference(settings.getAll().get(LOG_LEVEL)),
+                LogLevel.fromPreference(settings.contains(LOG_LEVEL) ? settings.getAll().get(LOG_LEVEL) : LogLevel.DEBUG.name()),
                 buildInfo,
                 error -> Log.e("ExternalVNC", "Could not write app diagnostics"));
         diagnostics.log(LogLevel.INFO, "APP", DiagnosticContext.APP, true,

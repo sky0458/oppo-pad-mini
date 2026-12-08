@@ -59,6 +59,16 @@ final class FrameDeliveryCoordinator {
 
     boolean apply(SessionService.Frame frame) {
         observer.onFrame(frame);
+        return acknowledged(frame);
+    }
+
+    void applyAsync(SessionService.Frame frame, Executor worker, BooleanSupplier current,
+                    java.util.function.Consumer<Boolean> done) {
+        observer.onFrameAsync(frame, worker, ui, current,
+                applied -> done.accept(applied && acknowledged(frame)));
+    }
+
+    private boolean acknowledged(SessionService.Frame frame) {
         return syncState.appliedSequence() == frame.sequence
                 && (frame.nativeDelivery == null || syncState.appliedGeneration() == frame.generation);
     }

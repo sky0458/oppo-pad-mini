@@ -830,6 +830,13 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         framePresenter.present(frame);
     }
 
+    @Override public void onFrameAsync(SessionService.Frame frame, java.util.concurrent.Executor worker,
+                                       java.util.concurrent.Executor completion,
+                                       java.util.function.BooleanSupplier current,
+                                       java.util.function.Consumer<Boolean> done) {
+        framePresenter.presentAsync(frame, worker, completion, current, done);
+    }
+
     @Override public void onRenderRecovery() {
         prepareImageRecovery();
         status(getString(R.string.session_local_recovery));

@@ -92,6 +92,12 @@ public final class SessionService {
     public interface Observer {
         void onState(State state);
         void onFrame(Frame frame);
+        default void onFrameAsync(Frame frame, Executor worker, Executor completion,
+                                  java.util.function.BooleanSupplier current,
+                                  Consumer<Boolean> done) {
+            onFrame(frame);
+            done.accept(true);
+        }
         void onCursor(int x, int y);
         void onDisplaysChanged();
         default void onDisplaySelectionChanged(DisplaySelection selection) { }

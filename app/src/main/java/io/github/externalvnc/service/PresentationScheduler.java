@@ -11,6 +11,10 @@ final class PresentationScheduler<T> {
         T capture();
         void queued(T batch);
         boolean apply(T batch);
+        default void applyAsync(T batch, Executor worker, java.util.function.Consumer<Boolean> done) {
+            done.accept(apply(batch));
+        }
+        default boolean workerRelease(T batch) { return false; }
         void release(T batch, boolean applied);
         void due(long atNs);
         void failed(RuntimeException error);
@@ -44,6 +48,7 @@ final class PresentationScheduler<T> {
         long appliedFrom = UNSET, appliedAt = UNSET;
         boolean retired;
         boolean resetPacing;
+        boolean completed;
         T batch;
 
         Flight(Slot slot) { this.slot = slot; }
@@ -266,18 +271,26 @@ final class PresentationScheduler<T> {
     private void apply(Flight<T> flight) {
         T batch = takeBatch(flight);
         if (batch == null) return;
-        boolean applied = false;
         try {
-            if (ready(flight)) {
-                flight.appliedFrom = clock.getAsLong();
-                applied = target.apply(batch);
+            if (!ready(flight)) {
+                finishApply(flight, batch, false);
+                return;
             }
+            flight.appliedFrom = clock.getAsLong();
+            target.applyAsync(batch, worker, applied -> finishApply(flight, batch, applied));
         } catch (RuntimeException error) {
             target.failed(error);
-        } finally {
-            flight.appliedAt = clock.getAsLong();
-            finish(flight, batch, applied);
+            finishApply(flight, batch, false);
         }
+    }
+
+    private void finishApply(Flight<T> flight, T batch, boolean applied) {
+        synchronized (this) {
+            if (flight.completed) return;
+            flight.completed = true;
+            flight.appliedAt = clock.getAsLong();
+        }
+        finish(flight, batch, applied);
     }
 
     private synchronized boolean ready(Flight<T> flight) {
@@ -285,6 +298,19 @@ final class PresentationScheduler<T> {
     }
 
     private void finish(Flight<T> flight, T batch, boolean applied) {
+        if (batch != null && target.workerRelease(batch)) {
+            try {
+                worker.execute(() -> releaseAndComplete(flight, batch, applied));
+                return;
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                // Shutdown must still retire the lease, even if the worker is unavailable.
+                target.failed(rejected);
+            }
+        }
+        releaseAndComplete(flight, batch, applied);
+    }
+
+    private void releaseAndComplete(Flight<T> flight, T batch, boolean applied) {
         try {
             if (batch != null) target.release(batch, applied);
         } finally {

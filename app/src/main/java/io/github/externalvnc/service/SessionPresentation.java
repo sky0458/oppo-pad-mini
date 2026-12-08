@@ -175,6 +175,23 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         return applied && batch.output.equals(output.get());
     }
 
+    @Override public void applyAsync(Batch batch, Executor worker, Consumer<Boolean> done) {
+        Frame frame = batch.frame;
+        if (frame.nativeDelivery == null) {
+            done.accept(apply(batch));
+            return;
+        }
+        if (!batch.output.equals(output.get()) || !accepts.test(frame)) {
+            done.accept(false);
+            return;
+        }
+        metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
+        batch.output.delivery().applyAsync(frame, worker, () -> batch.output.equals(output.get()),
+                applied -> done.accept(applied && batch.output.equals(output.get())));
+    }
+
+    @Override public boolean workerRelease(Batch batch) { return batch.frame.nativeDelivery != null; }
+
     @Override public void release(Batch batch, boolean applied) {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);

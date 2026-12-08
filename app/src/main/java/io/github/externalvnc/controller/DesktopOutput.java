@@ -28,12 +28,13 @@ final class DesktopOutput extends FrameLayout {
         addView(cursor, new LayoutParams(-1, -1));
     }
 
-    long postNative(io.github.externalvnc.service.SessionService.Frame delivery) {
+    NativeSurfaceTarget prepareNative(io.github.externalvnc.service.SessionService.Frame delivery) {
         image.prepareNative(delivery);
         frame.nativeMode(true);
-        if (!configureNative()) return -1;
-        return nativeOutput.postFrame(delivery);
+        return configureNative() ? nativeOutput.target() : null;
     }
+
+    boolean owns(NativeSurfaceTarget target) { return nativeOutput.target() == target; }
 
     private boolean configureNative() {
         if (!image.nativeMode || frame.showsPattern()) {
