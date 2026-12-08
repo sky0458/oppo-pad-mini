@@ -2,7 +2,10 @@ package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.DesktopViewport;
 import org.junit.Test;
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class NativeSurfaceGeometryTest {
     @Test public void fitUsesFullRemotePixelsAndLetterboxes() {
@@ -20,6 +23,15 @@ public class NativeSurfaceGeometryTest {
         assertTrue(g.y() + g.height() <= 1440);
         assertEquals(1920, g.outputWidth());
         assertEquals(1080, g.outputHeight());
+    }
+    @Test public void fractionalFitDoesNotCropRemoteEdgePixels() {
+        var v = new DesktopViewport(637, 371, 1200, 701, 0, 0, 0, 0, 0);
+        var g = NativeSurfaceGeometry.of(v, 1200, 701);
+        assertNotNull(g);
+        assertEquals(0, g.x());
+        assertEquals(0, g.y());
+        assertEquals(637, g.width());
+        assertEquals(371, g.height());
     }
     @Test public void zeroSizeNeverAdmitsOutput() {
         var v = new DesktopViewport(3840, 2160, 0, 0, 0, 0, 0, 0, 0);

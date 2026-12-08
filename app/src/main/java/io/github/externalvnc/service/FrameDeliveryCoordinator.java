@@ -59,7 +59,8 @@ final class FrameDeliveryCoordinator {
 
     boolean apply(SessionService.Frame frame) {
         observer.onFrame(frame);
-        return syncState.appliedSequence() == frame.sequence;
+        return syncState.appliedSequence() == frame.sequence
+                && (frame.nativeDelivery == null || syncState.appliedGeneration() == frame.generation);
     }
 
     synchronized void enqueue(long epoch, long expectedGeneration,

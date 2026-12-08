@@ -317,6 +317,12 @@ public final class NativeProductionLoopback {
     }
 
     public static void main(String[] args) throws Exception {
+        long budget = 160L * 1024 * 1024;
+        long system = NativeWireSession.requiredBytes(4740, 2160, 64, 64, 0);
+        long appBuffer = NativeWireSession.requiredBytes(4740, 2160, 64, 64, 4740 * 4);
+        require(system > 0 && system <= budget && appBuffer > budget, "observed combined geometry reservation");
+        System.out.println("PASS 4740x2160 bounded system-owned output reservation bytes=" + system
+                + " appOwnedOutputWouldRequire=" + appBuffer);
         System.setProperty("externalvnc.pixelBackend", "NATIVE_REQUIRED");
         rejected(); test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE); referenceBackend();
     }

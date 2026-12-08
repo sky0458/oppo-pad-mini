@@ -175,11 +175,15 @@ final class NativeFramePublication {
             boolean newerSnapshot = snapshot != null && snapshot != inFlightSnapshot;
             inFlightSnapshot = null;
             releaseIfRetired();
-            if (!closed && latest != null && (applied ? pixelSequence > appliedSequence || snapshot != null
-                    : pixelSequence > delivery.sourceSequence() || newerSnapshot))
-                wake = latest.frameGeneration();
+            if (needsWake(delivery, applied, newerSnapshot)) wake = latest.frameGeneration();
         }
         if (wake > 0) listener.onFrameAvailable(wake, false);
+    }
+
+    private boolean needsWake(NativeFrameDelivery delivery, boolean applied, boolean newerSnapshot) {
+        if (closed || latest == null) return false;
+        if (!current(delivery) || applied) return pixelSequence > appliedSequence || snapshot != null;
+        return pixelSequence > delivery.commitSequence() || newerSnapshot;
     }
 
     private boolean current(NativeFrameDelivery delivery) {
@@ -188,7 +192,7 @@ final class NativeFramePublication {
 
     private void acknowledge(NativeFrameDelivery delivery) {
         var meta = delivery.metadata();
-        appliedSequence = delivery.sourceSequence();
+        appliedSequence = delivery.commitSequence();
         appliedOutput = delivery.output();
         if (pixelSequence <= appliedSequence) pendingPixels = 0;
         if (snapshot == inFlightSnapshot) snapshot = null;

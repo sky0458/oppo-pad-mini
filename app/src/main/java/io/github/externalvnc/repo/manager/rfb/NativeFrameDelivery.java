@@ -11,14 +11,14 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final NativeWireSession.PublishedLease published;
     private final FrameMetadata metadata;
     private final int width, height;
-    private final long output, sourceSequence;
+    private final long output, commitSequence;
     private final boolean baseline;
     private final BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
-                        int width, int height, long output, long sourceSequence, boolean baseline,
+                        int width, int height, long output, long commitSequence, boolean baseline,
                         BiConsumer<NativeFrameDelivery, Boolean> completed,
                         NativePlaneMetrics metrics) {
         this.published = published;
@@ -26,7 +26,7 @@ final class NativeFrameDelivery implements FrameDelivery {
         this.width = width;
         this.height = height;
         this.output = output;
-        this.sourceSequence = sourceSequence;
+        this.commitSequence = commitSequence;
         this.baseline = baseline;
         this.completed = completed;
         this.metrics = metrics;
@@ -37,7 +37,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     @Override public int height() { return height; }
     @Override public boolean nativePixels() { return true; }
     long output() { return output; }
-    long sourceSequence() { return sourceSequence; }
+    long commitSequence() { return commitSequence; }
     @Override public boolean completeBaseline() { return baseline; }
 
     @Override public synchronized long applyNative(ByteBuffer destination, int strideBytes) {

@@ -54,8 +54,10 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     long postFrame(Frame frame) {
         if (!ready()) return -1;
         var crop = geometry;
-        return frame.nativeDelivery.applyNativeSurface(getHolder().getSurface(),
+        long result = frame.nativeDelivery.applyNativeSurface(getHolder().getSurface(),
                 crop.x(), crop.y(), crop.width(), crop.height());
+        // Distinguish a genuine native post failure from a surface still being created.
+        return result < 0 ? -2 : result;
     }
 
     void hide() {

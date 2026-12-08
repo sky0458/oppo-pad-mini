@@ -28,7 +28,10 @@ jobs:
         run: |
           set -o pipefail
           rustup toolchain install 1.85.1 --profile minimal
-          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only | tee "$RUNNER_TEMP/native-preflight.log"
+          {
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
+            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
+          } | tee "$RUNNER_TEMP/native-preflight.log"
       - name: Upload preflight report
         if: always()
         uses: actions/upload-artifact@v4

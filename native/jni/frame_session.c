@@ -48,7 +48,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCreate)(JNIEnv *env,jclass type,jlong ses
 JNIEXPORT jlong JNICALL JNI_NAME(nativeResize)(JNIEnv *env,jclass type,jlong id,jlong generation,
         jint w,jint h,jint tw,jint th,jint stride,jlong pixel) {
     UNUSED;
-    if(id<=0||generation<=0||w<=0||h<=0||tw<=0||th<=0||stride<=0||pixel<=0||pixel>160LL*1024*1024)return BAD;
+    if(id<=0||generation<=0||w<=0||h<=0||tw<=0||th<=0||stride<0||pixel<=0||pixel>160LL*1024*1024)return BAD;
     return evnc_frame_resize(id,generation,w,h,tw,th,stride,(size_t)pixel);
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeBegin)(JNIEnv *env,jclass type,jlong id) {
@@ -135,8 +135,16 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlo
     int64_t plan=evnc_frame_surface_plan(id,x,y,w,h,requested);
     if(plan<0)return BAD;
     if(plan==0)return evnc_frame_surface_apply(id,x,y,w,h,0,0,0,0,NULL,0,0);
+    jclass surface_class=(*env)->FindClass(env,"android/view/Surface");
+    if(!surface_class)return BAD;
+    jboolean valid=(*env)->IsInstanceOf(env,surface,surface_class);
+    (*env)->DeleteLocalRef(env,surface_class);
+    if(!valid)return BAD;
     ANativeWindow *window=ANativeWindow_fromSurface(env,surface);
     if(!window)return BAD;
+    if(ANativeWindow_getWidth(window)!=w||ANativeWindow_getHeight(window)!=h){
+        ANativeWindow_release(window);return BAD;
+    }
     ARect dirty={requested[0],requested[1],requested[2],requested[3]};
     ANativeWindow_Buffer buffer;
     if(ANativeWindow_lock(window,&buffer,&dirty)!=0){ANativeWindow_release(window);return BAD;}

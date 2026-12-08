@@ -341,7 +341,8 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         let expanded=Rect{x:crop.x+l,y:crop.y+t,w:r-l,h:b-t};
         if damage.is_some_and(|d|intersection(d,expanded)!=Some(d)){return INVALID;}
         held.attempted=true;
-        let dst=unsafe{std::slice::from_raw_parts_mut(p,needed/4)};
+        // A newly dequeued system buffer can be uninitialized. Write through the
+        // validated raw pointer; never construct a reference to its uninitialized pixels.
         let stride=stride/4;
         let mut bytes=0u64;
         let applied=held.lease.apply(None,c.output,|tile,src|{
@@ -349,7 +350,10 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
                 for y in 0..r.h{
                     let from=(r.y-tile.y+y)*tile.w+r.x-tile.x;
                     let to=(r.y-crop.y+y)*stride+r.x-crop.x;
-                    for (d,&s) in dst[to..to+r.w].iter_mut().zip(&src[from..from+r.w]){*d=rgba(s);}
+                    for (i,&s) in src[from..from+r.w].iter().enumerate(){
+                        // SAFETY: crop, expanded region, stride, alignment and total length validated.
+                        unsafe{p.add(to+i).write(rgba(s));}
+                    }
                 }
                 bytes+=(r.w*r.h*4) as u64;
             }
@@ -411,6 +415,24 @@ mod surface_tests {
         assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
         assert_eq!(output[0],0xff212121);
         assert_eq!(output[65],0xff0000ff);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        // New crop/output identity forces a full baseline of the crop, not the old window.
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        let mut cropped=vec![0u32;40*32];
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,32,32,cropped.as_mut_ptr(),cropped.len()*4,40*4)},4096);
+        assert_eq!(cropped[0],0xff212121);
+        assert_eq!(cropped[32],0); // stride padding untouched
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        // Update outside the output crop: logical apply without a new physical post.
+        assert_eq!(evnc_frame_begin(id),0);
+        let raw=[0xffu8,0,0,0];
+        assert_eq!(unsafe{evnc_frame_raw(id,1,1,1,1,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),3);
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},0);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,0,0,std::ptr::null_mut(),0,0)},0);
         assert_eq!(evnc_frame_finish(cap,1),0);
         assert_eq!(evnc_frame_close(id),0);
     }

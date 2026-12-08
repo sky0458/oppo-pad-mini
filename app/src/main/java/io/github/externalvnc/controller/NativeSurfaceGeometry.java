@@ -12,10 +12,11 @@ record NativeSurfaceGeometry(int x, int y, int width, int height,
         int right = Math.min(viewWidth, Math.round(v.right));
         int bottom = Math.min(viewHeight, Math.round(v.bottom));
         if (right <= left || bottom <= top) return null;
-        int x = v.remoteX(left);
-        int y = v.remoteY(top);
-        int endX = v.remoteX(right - 0.01f) + 1;
-        int endY = v.remoteY(bottom - 0.01f) + 1;
+        // Rounding the destination must not crop pixels from an uncropped FIT/STRETCH.
+        int x = v.left < 0 ? v.remoteX(0) : v.x;
+        int y = v.top < 0 ? v.remoteY(0) : v.y;
+        int endX = v.right > viewWidth ? v.remoteX(viewWidth - 0.01f) + 1 : v.x + v.width;
+        int endY = v.bottom > viewHeight ? v.remoteY(viewHeight - 0.01f) + 1 : v.y + v.height;
         return new NativeSurfaceGeometry(x, y, endX - x, endY - y,
                 left, top, right - left, bottom - top);
     }

@@ -16,6 +16,7 @@ final class NativePlaneMetrics {
     private final AtomicLong publicationWait = new AtomicLong(), publicationHeld = new AtomicLong();
     private final AtomicLong legacyCapture = new AtomicLong();
     private final AtomicLong surfacePosts = new AtomicLong(), surfaceBytes = new AtomicLong();
+    private final AtomicLong surfaceFailures = new AtomicLong(), surfaceUnchanged = new AtomicLong();
     private final AtomicLong surfacePeakBuffer = new AtomicLong(), surfaceNs = new AtomicLong();
 
     void begin() { transactions++; }
@@ -46,6 +47,8 @@ final class NativePlaneMetrics {
             surfaceBytes.addAndGet(bytes);
             surfacePeakBuffer.accumulateAndGet(bufferBytes, Math::max);
         }
+        if (bytes < 0) surfaceFailures.incrementAndGet();
+        else if (bytes == 0) surfaceUnchanged.incrementAndGet();
         surfaceNs.addAndGet(nanos);
     }
     void legacyCapture() { legacyCapture.incrementAndGet(); }
@@ -66,6 +69,7 @@ final class NativePlaneMetrics {
                 + " nativePublicationHeldNs=" + publicationHeld.get() + " nativeReservedBytes=" + reserved
                 + " nativePeakBytes=" + peakReserved + " legacyCaptureAttempts=" + legacyCapture.get()
                 + " surfacePosts=" + surfacePosts.get() + " surfaceUploadBytes=" + surfaceBytes.get()
-                + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get());
+                + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get()
+                + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get());
     }
 }

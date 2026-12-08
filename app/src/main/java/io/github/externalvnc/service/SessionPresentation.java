@@ -133,6 +133,15 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
                 + " drawAtNs=" + now + " drawDurationNs=" + drawNs + " decodedAtNs=" + decodedAtNs, generation);
     }
 
+    /** A crop-external update changed no displayed pixel. Retire logical progress
+     * without incrementing physical draw FPS or recording decode-to-draw latency. */
+    void onNativeUnchanged(Frame frame, long outputRevision) {
+        long now = clock.getAsLong();
+        if (!frameSync.onFrameDrawn(frame.sequence, now)) return;
+        pipeline.recordFrameDrawn(frame.generation, frame.sequence, now);
+        recovery.onFrameDrawn(frame.epoch, frame.generation, outputRevision, frame.sequence, now);
+    }
+
     @Override public boolean ready() { return output.get() != null; }
 
     @Override public Batch capture() {

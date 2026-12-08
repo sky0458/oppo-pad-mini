@@ -828,13 +828,29 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 || image.frameEpoch != frame.epoch || image.frameGeneration != frame.generation;
         if (resized) cancelInput();
         long started = System.nanoTime();
-        long bytes = activeOutput().postNative(frame);
+        long bytes;
+        try {
+            bytes = activeOutput().postNative(frame);
+        } catch (OutOfMemoryError error) {
+            image.clear();
+            sessions.frameMemoryLimit(frame, error);
+            return;
+        } catch (RuntimeException error) {
+            showDrawingFailure(new BusinessException(Code.RENDER_FAILED, error));
+            return;
+        }
+        if (bytes == -2) {
+            showDrawingFailure(new BusinessException(Code.RENDER_FAILED,
+                    new IllegalStateException("NativeWindow post rejected")));
+            return;
+        }
         if (bytes < 0 || !sessions.acceptsFrame(frame)) return;
         image.appliedNative(frame);
         image.frameStalled = false;
         long elapsed = System.nanoTime() - started;
         sessions.frameApplied(frame, elapsed);
         if (bytes > 0) activeOutput().frame.nativePosted(elapsed);
+        else sessions.nativeFrameUnchanged(frame);
         activeOutput().frame.invalidate();
         if (resized) updateInputFocus();
     }

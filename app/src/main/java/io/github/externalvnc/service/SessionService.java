@@ -943,6 +943,11 @@ public final class SessionService {
         notifyTransport(false);
     }
 
+    public void nativeFrameUnchanged(Frame frame) {
+        if (!acceptsFrame(frame) || current == null || frame.nativeDelivery == null) return;
+        current.presentation.onNativeUnchanged(frame, outputState.revision());
+    }
+
     public void frameDrawn(long epoch, long generation, long sequence) {
         frameDrawn(epoch, generation, sequence, -1, 0);
     }

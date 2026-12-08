@@ -20,7 +20,7 @@ final class DesktopOutput extends FrameLayout {
                   RemoteFrameView.DrawListener drawn, Runnable nativeChanged) {
         super(context);
         this.image = image;
-        nativeOutput = new NativeSurfaceOutput(context, nativeChanged);
+        nativeOutput = new NativeSurfaceOutput(context, () -> { if (isShown()) nativeChanged.run(); });
         addView(nativeOutput, new LayoutParams(-1, -1));
         frame = new RemoteFrameView(context, image, errors, drawn);
         cursor = new RemoteCursorView(context, image);
