@@ -240,40 +240,38 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     @Override public boolean workerRelease(Batch batch) { return batch.frame.nativeDelivery != null; }
 
-    @Override public void release(Batch batch, boolean applied) {
+    @Override public void release(Batch batch, boolean applied) { releaseAccepted(batch, applied); }
+
+    @Override public boolean releaseAccepted(Batch batch, boolean applied) {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);
         // The binding may change after UI acknowledgement but before worker release.
-        boolean accepted = applied && (!workerRelease(batch) || batch.output.equals(output.get()));
-        if (batch.preparedPost != null) {
-            releasePrepared(batch, accepted);
-            return;
-        }
-        if (!batch.workerOwned) {
-            batch.capture.finish(accepted);
-            return;
-        }
-        if (batch.capture.finishAcknowledged(accepted) && accepted) publishWorkerProgress(batch);
+        boolean accepted = applied && (!workerRelease(batch) || valid(batch));
+        if (batch.preparedPost != null) return releasePrepared(batch, accepted);
+        boolean acknowledged = batch.capture.finishAcknowledged(accepted);
+        if (batch.workerOwned && acknowledged) return publishWorkerProgress(batch);
+        return acknowledged;
     }
 
-    private void releasePrepared(Batch batch, boolean accepted) {
-        boolean acknowledged = batch.capture.finishAcknowledged(accepted);
+    private boolean releasePrepared(Batch batch, boolean accepted) {
         SessionService.NativePostResult result = batch.preparedPost;
-        if (result.status() == null || !valid(batch)) return;
-        if (!acknowledged && result.bytes() >= 0) return;
+        boolean acknowledged = batch.capture.finishAcknowledged(accepted && result.status() != null);
+        if (result.status() == null || !valid(batch)) return false;
+        if (!acknowledged && result.bytes() >= 0) return false;
         pendingSpecial.set(batch);
         batch.output.delivery().nativeOutput.dispatchSpecialStatus(() -> {
             if (valid(batch)) result.status().run();
         }, () -> {
             if (pendingSpecial.compareAndSet(batch, null)) scheduler.request(false);
         });
+        return acknowledged;
     }
 
-    private void publishWorkerProgress(Batch batch) {
+    private boolean publishWorkerProgress(Batch batch) {
         Frame frame = batch.frame;
         long now = clock.getAsLong();
         if (!valid(batch) || !pipeline.recordNativePost(frame.generation, batch.output.revision(), frame.sequence, now,
-                frame.decodedAtNs, batch.workerPostReturnedAt, batch.workerBytes)) return;
+                frame.decodedAtNs, batch.workerPostReturnedAt, batch.workerBytes)) return false;
         metrics.applied(batch.workerDuration);
         if (batch.workerBytes > 0) {
             metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Surface Post for Native.
@@ -284,6 +282,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         binding.delivery().nativeOutput.publishWorkerStatus(frame, binding.revision(), now,
                 status -> binding.equals(output.get()) && accepts.test(status.frame())
                         && onWorkerStatus(status.frame(), status.revision(), status.atNs(), status.pixelChangeNs()));
+        return true;
     }
 
     /** Coalesced UI-only state, not a lease acknowledgement or a pacing prerequisite. */

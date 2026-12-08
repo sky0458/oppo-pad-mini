@@ -20,15 +20,22 @@ final class PresentationScheduler<T> {
         default boolean applyWorker(T batch) { return false; }
         default boolean workerRelease(T batch) { return false; }
         void release(T batch, boolean applied);
+        /** Retire exactly once and return the final logical acknowledgement, not merely Post success. */
+        default boolean releaseAccepted(T batch, boolean applied) {
+            release(batch, applied);
+            return applied;
+        }
 
         /** Dispatch a native lease release without making the UI wait for the producer.
          * The completion owns the scheduler transition even if submission is rejected. */
-        default void dispatchRelease(T batch, Executor worker, boolean applied, Runnable complete) {
+        default void dispatchRelease(T batch, Executor worker, boolean applied,
+                                     java.util.function.Consumer<Boolean> complete) {
             Runnable retire = () -> {
+                boolean acknowledged = false;
                 try {
-                    if (batch != null) release(batch, applied);
+                    if (batch != null) acknowledged = releaseAccepted(batch, applied);
                 } finally {
-                    complete.run();
+                    complete.accept(acknowledged);
                 }
             };
             if (batch != null && workerRelease(batch)) {
@@ -284,11 +291,11 @@ final class PresentationScheduler<T> {
                 target.failed(error);
             } finally {
                 flight.finishApply(clock.getAsLong());
+                boolean acknowledged = false;
                 try {
-                    target.release(batch, applied);
+                    acknowledged = target.releaseAccepted(batch, applied);
                 } finally {
-                    long next = complete(flight, applied);
-                    target.observed(batch, flight.timing(applied, next));
+                    observeCompletion(flight, batch, acknowledged);
                 }
             }
         }
@@ -383,10 +390,12 @@ final class PresentationScheduler<T> {
     }
 
     private void finish(Flight<T> flight, T batch, boolean applied) {
-        target.dispatchRelease(batch, worker, applied, () -> {
-            long next = complete(flight, applied);
-            target.observed(batch, flight.timing(applied, next));
-        });
+        target.dispatchRelease(batch, worker, applied, acknowledged -> observeCompletion(flight, batch, acknowledged));
+    }
+
+    private void observeCompletion(Flight<T> flight, T batch, boolean acknowledged) {
+        long next = complete(flight, acknowledged);
+        target.observed(batch, flight.timing(acknowledged, next));
     }
 
     private synchronized long complete(Flight<T> flight, boolean applied) {

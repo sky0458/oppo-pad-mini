@@ -395,7 +395,7 @@ public class NativePresentationTest {
         rejected.rejectAck = true;
         var batch = h.capture(rejected);
         assertTrue(h.presentation.applyWorker(batch));
-        h.presentation.release(batch, true);
+        assertFalse(h.presentation.releaseAccepted(batch, true));
         assertFalse(rejected.acknowledged);
         assertEquals(1, rejected.releases);
         assertEquals(0, h.workerStatuses);
@@ -408,7 +408,7 @@ public class NativePresentationTest {
         var stale = h.capture(new Lease(1, 4, false, false));
         assertTrue(h.presentation.applyWorker(stale));
         h.pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 2, true, false, NOW);
-        h.presentation.release(stale, true);
+        assertFalse(h.presentation.releaseAccepted(stale, true));
         assertEquals(0, h.workerStatuses);
         assertEquals(1, h.pipeline.snapshot().drawnSequence());
     }

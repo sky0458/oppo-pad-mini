@@ -412,6 +412,26 @@ public class PresentationSchedulerTest {
         assertEquals(2, h.target.released);
     }
 
+    @Test public void rejectedLogicalAckDoesNotAdvanceDirectOrAsyncPacing() {
+        for (boolean direct : new boolean[]{true, false}) {
+            Harness h = new Harness();
+            h.target.direct = direct;
+            h.target.rejectAck = true;
+            h.offer(1, false);
+            h.drain();
+            assertEquals(1, h.target.released);
+            assertFalse(h.target.observations.get(0).applied());
+            assertEquals(-1, h.target.observations.get(0).appliedInterval());
+            h.target.rejectAck = false;
+            h.offer(2, false);
+            h.drain();
+            assertEquals(List.of(1, 2), h.target.frames);
+            assertTrue(h.target.observations.get(1).applied());
+            assertEquals(PresentationScheduler.UNSET, h.target.observations.get(1).previousApply());
+            assertEquals(2, h.target.released);
+        }
+    }
+
     private static final class Harness {
         long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
         long captureMs;
@@ -472,7 +492,7 @@ public class PresentationSchedulerTest {
         final List<Integer> frames = new ArrayList<>();
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
-        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct;
+        boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct, rejectAck;
         int latest, lastCaptured, captures, released, failures;
         long due;
         Runnable duringRelease = () -> { };
@@ -523,6 +543,10 @@ public class PresentationSchedulerTest {
             lastAccepted = applied;
             released++;
             duringRelease.run();
+        }
+        @Override public boolean releaseAccepted(Integer batch, boolean applied) {
+            release(batch, applied && !rejectAck);
+            return lastAccepted;
         }
         @Override public void due(long atNs) { due = atNs; }
         @Override public void failed(RuntimeException error) { failures++; }
