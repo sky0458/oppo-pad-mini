@@ -19,11 +19,17 @@ final class NativeSurfaceTarget {
     synchronized long post(FrameDelivery delivery, BooleanSupplier current) {
         if (retired || !current.getAsBoolean()) return -1;
         if (window == null) window = delivery.openNativeWindow(surface, crop.width(), crop.height());
-        long copied = window == null
-                ? delivery.applyNativeSurface(surface, crop.x(), crop.y(), crop.width(), crop.height())
-                : delivery.applyNativeWindow(window, crop.x(), crop.y(), crop.width(), crop.height());
-        if (copied < 0) closeWindow();
-        return copied < 0 ? -2 : copied;
+        long copied = -1;
+        try {
+            copied = window == null
+                    ? delivery.applyNativeSurface(surface, crop.x(), crop.y(), crop.width(), crop.height())
+                    : delivery.applyNativeWindow(window, crop.x(), crop.y(), crop.width(), crop.height());
+            return copied < 0 ? -2 : copied;
+        } finally {
+            // An exception is an unconfirmed post too. Do not retain a window
+            // whose buffer state is unknown after the native operation.
+            if (copied < 0) closeWindow();
+        }
     }
 
     void retire() {

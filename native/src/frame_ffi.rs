@@ -421,9 +421,20 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
         let Ok(mut h)=c.held.lock() else{return FAILED;};
         h.finished=true;
         if applied!=0{
-            let Some(token)=h.applied else{return INVALID;};
             let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
-            *previous=Some(token);
+            if let Some(token)=h.applied{
+                *previous=Some(token);
+            }else{
+                if h.plan.is_some(){*previous=None;}
+                return INVALID;
+            }
+        }else if h.plan.is_some(){
+            // After a planned Android surface operation we cannot prove the
+            // system buffer remains intact (lock validation/copy/post may fail).
+            // Force a full crop restore on the next lease, even if the caller
+            // reuses its output token. A direct-buffer discard is different.
+            let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
+            *previous=None;
         }
         0
     })
@@ -505,6 +516,23 @@ mod surface_tests {
         let cap=evnc_frame_acquire(id,2) as u64;
         assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},0);
         assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,0,0,std::ptr::null_mut(),0,0)},0);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        // A failure after planning must invalidate even a same-output history.
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(unsafe{evnc_frame_raw(id,33,33,1,1,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),4);
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,8,8]);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,1,1,cropped.as_mut_ptr(),cropped.len()*4,40*4)},INVALID);
+        assert_eq!(evnc_frame_finish(cap,0),0);
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        cropped.fill(0);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,32,32,cropped.as_mut_ptr(),cropped.len()*4,40*4)},4096);
+        assert_eq!(cropped[0],0xff212121);
+        assert_eq!(cropped[32],0);
         assert_eq!(evnc_frame_finish(cap,1),0);
         assert_eq!(evnc_frame_close(id),0);
     }

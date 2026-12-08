@@ -412,7 +412,7 @@ public class PresentationSchedulerTest {
         assertEquals(2, h.target.released);
     }
 
-    @Test public void rejectedLogicalAckDoesNotAdvanceDirectOrAsyncPacing() {
+    @Test public void rejectedLogicalAckDoesNotAdvanceDirectOrUiPacing() {
         for (boolean direct : new boolean[]{true, false}) {
             Harness h = new Harness();
             h.target.direct = direct;
@@ -430,6 +430,34 @@ public class PresentationSchedulerTest {
             assertEquals(PresentationScheduler.UNSET, h.target.observations.get(1).previousApply());
             assertEquals(2, h.target.released);
         }
+    }
+
+    @Test public void asyncWorkerRetirementReportsRejectedAckInsteadOfPostSuccess() {
+        Harness h = new Harness();
+        h.target.async = true;
+        h.target.rejectAck = true;
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        assertEquals(List.of(1), h.target.frames);
+        h.ui.removeFirst().run();
+        assertEquals(0, h.target.released);
+        h.worker.removeFirst().run();
+        assertEquals(1, h.target.released);
+        assertFalse(h.target.observations.get(0).applied());
+        h.target.rejectAck = false;
+        h.offer(2, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        h.ui.removeFirst().run();
+        h.worker.removeFirst().run();
+        assertEquals(2, h.target.released);
+        assertEquals(PresentationScheduler.UNSET, h.target.observations.get(1).previousApply());
+        assertTrue(h.target.observations.get(1).applied());
     }
 
     private static final class Harness {

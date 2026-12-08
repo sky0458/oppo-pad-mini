@@ -60,6 +60,37 @@ public class NativeSurfaceTargetTest {
         assertEquals(1, closes.get());
     }
 
+    @Test public void failedAndThrowingPostCloseCachedWindowBeforeNextAttempt() {
+        var target = new NativeSurfaceTarget(new Object(), new NativeSurfaceGeometry(0, 0, 1, 1, 0, 0, 1, 1));
+        var opens = new AtomicInteger();
+        var closes = new AtomicInteger();
+        var posts = new AtomicInteger();
+        var frame = (FrameDelivery) Proxy.newProxyInstance(FrameDelivery.class.getClassLoader(),
+                new Class<?>[]{FrameDelivery.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("openNativeWindow")) {
+                        opens.incrementAndGet();
+                        return (FrameDelivery.SurfaceWindow) closes::incrementAndGet;
+                    }
+                    if (method.getName().equals("applyNativeWindow")) {
+                        return switch (posts.incrementAndGet()) {
+                            case 1 -> -1L;
+                            case 2 -> throw new IllegalStateException("post failure");
+                            default -> 4L;
+                        };
+                    }
+                    throw new AssertionError(method);
+                });
+        assertEquals(-2L, target.post(frame, () -> true));
+        assertEquals(1, closes.get());
+        assertThrows(IllegalStateException.class, () -> target.post(frame, () -> true));
+        assertEquals(2, closes.get());
+        assertEquals(4L, target.post(frame, () -> true));
+        assertEquals(4L, target.post(frame, () -> true));
+        assertEquals(3, opens.get());
+        target.retire();
+        assertEquals(3, closes.get());
+    }
+
     @Test public void retirementDrainsBlockedProducerAndPreventsFuturePosts() throws Exception {
         var target = new NativeSurfaceTarget(new Object(), new NativeSurfaceGeometry(0, 0, 1, 1, 0, 0, 1, 1));
         var entered = new CountDownLatch(1);
