@@ -26,7 +26,7 @@ final class FrameDeliveryCoordinator {
     private final FrameSyncCoordinator syncState;
     private final ArrayDeque<SessionService.Frame> frames = new ArrayDeque<>(4);
     private boolean scheduled;
-    private final NativeStatusMailbox nativeStatus;
+    final NativeOutputDelivery nativeOutput;
 
     private long lastLog;
     private long generation = -1L;
@@ -39,7 +39,7 @@ final class FrameDeliveryCoordinator {
         this.ui = ui;
         this.clock = clock;
         this.syncState = syncState;
-        nativeStatus = new NativeStatusMailbox(ui);
+        nativeOutput = new NativeOutputDelivery(observer, ui);
     }
 
     long lastLogNs() { return lastLog; }
@@ -69,33 +69,6 @@ final class FrameDeliveryCoordinator {
                     java.util.function.Consumer<Boolean> done) {
         observer.onFrameAsync(frame, worker, ui, current,
                 applied -> done.accept(applied && acknowledged(frame)));
-    }
-
-    boolean workerReady(long revision) { return observer.nativeWorkerReady(revision); }
-
-    long postWorker(SessionService.Frame frame, long revision, BooleanSupplier current) {
-        return observer.onNativeFrameWorker(frame, revision, current);
-    }
-
-    boolean prepareNative(SessionService.Frame frame, long revision, Executor worker, BooleanSupplier current,
-                          java.util.function.Consumer<SessionService.NativePostResult> done) {
-        return observer.prepareNativeFrame(frame, revision, worker, current, done);
-    }
-
-    void dispatchSpecialStatus(Runnable status, Runnable complete) {
-        try {
-            ui.execute(() -> {
-                try { status.run(); } finally { complete.run(); }
-            });
-        } catch (java.util.concurrent.RejectedExecutionException rejected) {
-            complete.run();
-        }
-    }
-
-    void publishWorkerStatus(SessionService.Frame frame, long revision, long atNs, BooleanSupplier admit) {
-        nativeStatus.publish(() -> {
-            if (admit.getAsBoolean()) observer.onNativeFrameStatus(frame, revision, atNs);
-        });
     }
 
     private boolean acknowledged(SessionService.Frame frame) {

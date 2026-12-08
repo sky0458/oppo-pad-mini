@@ -196,7 +196,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
         batch.capture.recordPresentationRoute(false, ordinary(frame));
-        if (batch.output.delivery().prepareNative(frame, batch.output.revision(), worker, () -> valid(batch),
+        if (batch.output.delivery().nativeOutput.prepareNative(frame, batch.output.revision(), worker, () -> valid(batch),
                 result -> preparedResult(batch, result, done))) return;
         batch.output.delivery().applyAsync(frame, worker, () -> batch.output.equals(output.get()),
                 applied -> done.accept(applied && batch.output.equals(output.get())));
@@ -214,13 +214,13 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     @Override public boolean workerReady() {
         Output binding = output.get();
         return binding != null && !frameSync.needsBaseline(binding.generation())
-                && binding.delivery().workerReady(binding.revision());
+                && binding.delivery().nativeOutput.workerReady(binding.revision());
     }
 
     @Override public boolean workerEligible(Batch batch) {
         Frame frame = batch.frame;
         return frame.nativeDelivery != null && ordinary(frame) && !frameSync.needsBaseline(frame.generation)
-                && batch.output.delivery().workerReady(batch.output.revision());
+                && batch.output.delivery().nativeOutput.workerReady(batch.output.revision());
     }
 
     private static boolean ordinary(Frame frame) {
@@ -232,7 +232,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (!valid(batch)) return false;
         batch.capture.recordPresentationRoute(true, true);
         long started = clock.getAsLong();
-        batch.workerBytes = batch.output.delivery().postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
+        batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
         batch.workerDuration = clock.getAsLong() - started;
         return batch.workerBytes >= 0 && valid(batch);
     }
@@ -261,7 +261,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (result.status() == null || !valid(batch)) return;
         if (!acknowledged && result.bytes() >= 0) return;
         pendingSpecial.set(batch);
-        batch.output.delivery().dispatchSpecialStatus(() -> {
+        batch.output.delivery().nativeOutput.dispatchSpecialStatus(() -> {
             if (valid(batch)) result.status().run();
         }, () -> {
             if (pendingSpecial.compareAndSet(batch, null)) scheduler.request(false);
@@ -278,7 +278,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
             if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
         }
-        batch.output.delivery().publishWorkerStatus(frame, batch.output.revision(), now,
+        batch.output.delivery().nativeOutput.publishWorkerStatus(frame, batch.output.revision(), now,
                 () -> valid(batch) && onWorkerStatus(frame, batch.output.revision(), now));
     }
 

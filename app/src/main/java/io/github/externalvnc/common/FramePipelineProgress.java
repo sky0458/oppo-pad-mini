@@ -325,20 +325,8 @@ public final class FramePipelineProgress {
 
     public synchronized void recordFrameDrawn(long frameGeneration, long sequence, long nowNs) {
         if (frameGeneration != this.generation) return;
-        if (sequence > this.enqueuedSequence) {
-            this.enqueuedSequence = sequence;
-            this.lastEnqueuedNs = nowNs;
-            if (this.enqueuedSequence >= this.publishedSequence) {
-                this.publishLagSinceNs = 0L;
-            }
-        }
-        if (sequence > this.appliedSequence) {
-            this.appliedSequence = sequence;
-            this.lastAppliedNs = nowNs;
-            if (this.appliedSequence >= this.enqueuedSequence) {
-                this.applyLagSinceNs = 0L;
-            }
-        }
+        // Applying and drawing share the same monotonic progress transition.
+        recordFrameApplied(frameGeneration, sequence, nowNs);
         if (sequence > this.drawnSequence) {
             this.drawnSequence = sequence;
             this.lastDrawnNs = nowNs;
@@ -353,7 +341,6 @@ public final class FramePipelineProgress {
     public synchronized boolean recordNativePost(long frameGeneration, long outputRevision, long sequence, long nowNs) {
         if (frameGeneration != generation || outputRevision != outputGeneration || !outputVisible
                 || sequence <= appliedSequence) return false;
-        recordFrameApplied(frameGeneration, sequence, nowNs);
         recordFrameDrawn(frameGeneration, sequence, nowNs);
         return true;
     }

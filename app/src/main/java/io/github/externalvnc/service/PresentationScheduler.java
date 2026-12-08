@@ -98,6 +98,7 @@ final class PresentationScheduler<T> {
     private final Timer timer;
     private final Executor worker, ui;
     private final Target<T> target;
+    private final CaptureDelivery captureDelivery = new CaptureDelivery();
     private boolean pending, priority, suspended, closed, uiWakeQueued;
     private int limit = 30;
     private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
@@ -217,75 +218,78 @@ final class PresentationScheduler<T> {
             if (slot.priority()) lastPriority = clock.getAsLong();
         }
         try {
-            worker.execute(() -> capture(flight));
+            worker.execute(() -> captureDelivery.capture(flight));
         } catch (RuntimeException error) {
             target.failed(error);
             finish(flight, null, false);
         }
     }
 
-    private void capture(Flight<T> flight) {
-        T batch = null;
-        try {
-            if (ready(flight)) {
-                flight.capturedFrom = clock.getAsLong();
-                batch = target.capture();
-                flight.capturedAt = clock.getAsLong();
-            }
-        } catch (RuntimeException error) {
-            flight.capturedAt = clock.getAsLong();
-            try { target.failed(error); }
-            finally { finish(flight, batch, false); }
-            return;
-        }
-        deliverCaptured(flight, batch);
-    }
-
-    private void deliverCaptured(Flight<T> flight, T batch) {
-        boolean direct;
-        try {
-            direct = batch != null && directEligible(flight, batch);
-        } catch (RuntimeException error) {
-            try { target.failed(error); }
-            finally { finish(flight, batch, false); }
-            return;
-        }
-        if (direct) {
-            applyOnWorker(flight, batch);
-            return;
-        }
-        try {
-            if (batch != null && prepareDelivery(flight, batch)) return;
-        } catch (RuntimeException error) {
-            try { target.failed(error); }
-            finally { finish(flight, batch, false); }
-            return;
-        }
-        finish(flight, batch, false);
-    }
-
-    private boolean directEligible(Flight<T> flight, T batch) {
-        return clock.getAsLong() >= flight.slot.deadline() && target.workerEligible(batch);
-    }
-
-    private void applyOnWorker(Flight<T> flight, T batch) {
-        boolean applied = false;
-        try {
-            if (ready(flight)) {
-                flight.enqueued = clock.getAsLong();
-                target.queued(batch);
-                flight.appliedFrom = clock.getAsLong();
-                applied = target.applyWorker(batch);
-            }
-        } catch (RuntimeException error) {
-            target.failed(error);
-        } finally {
-            flight.finishApply(clock.getAsLong());
+    /** Owns the captured batch until transfer to UI delivery or synchronous retirement. */
+    private final class CaptureDelivery {
+        private void capture(Flight<T> flight) {
+            T batch = null;
             try {
-                target.release(batch, applied);
+                if (ready(flight)) {
+                    flight.capturedFrom = clock.getAsLong();
+                    batch = target.capture();
+                    flight.capturedAt = clock.getAsLong();
+                }
+            } catch (RuntimeException error) {
+                flight.capturedAt = clock.getAsLong();
+                try { target.failed(error); }
+                finally { finish(flight, batch, false); }
+                return;
+            }
+            deliverCaptured(flight, batch);
+        }
+
+        private void deliverCaptured(Flight<T> flight, T batch) {
+            boolean direct;
+            try {
+                direct = batch != null && directEligible(flight, batch);
+            } catch (RuntimeException error) {
+                try { target.failed(error); }
+                finally { finish(flight, batch, false); }
+                return;
+            }
+            if (direct) {
+                applyOnWorker(flight, batch);
+                return;
+            }
+            try {
+                if (batch != null && prepareDelivery(flight, batch)) return;
+            } catch (RuntimeException error) {
+                try { target.failed(error); }
+                finally { finish(flight, batch, false); }
+                return;
+            }
+            finish(flight, batch, false);
+        }
+
+        private boolean directEligible(Flight<T> flight, T batch) {
+            return clock.getAsLong() >= flight.slot.deadline() && target.workerEligible(batch);
+        }
+
+        private void applyOnWorker(Flight<T> flight, T batch) {
+            boolean applied = false;
+            try {
+                if (ready(flight)) {
+                    flight.enqueued = clock.getAsLong();
+                    target.queued(batch);
+                    flight.appliedFrom = clock.getAsLong();
+                    applied = target.applyWorker(batch);
+                }
+            } catch (RuntimeException error) {
+                target.failed(error);
             } finally {
-                long next = complete(flight, applied);
-                target.observed(batch, flight.timing(applied, next));
+                flight.finishApply(clock.getAsLong());
+                try {
+                    target.release(batch, applied);
+                } finally {
+                    long next = complete(flight, applied);
+                    target.observed(batch, flight.timing(applied, next));
+                }
             }
         }
     }

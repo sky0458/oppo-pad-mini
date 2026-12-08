@@ -139,6 +139,11 @@ final class ViewerFramePresenter {
             return;
         }
         if (bytes < 0) return;
+        acknowledgePixels(frame, target, resized, bytes, elapsed);
+        if (current.getAsBoolean() && output.get() == target && target.owns(prepared.surface())) binding = prepared;
+    }
+
+    private void acknowledgePixels(Frame frame, DesktopOutput target, boolean resized, long bytes, long elapsed) {
         boolean redrawOverlay = resized || image.frameStalled;
         image.appliedNative(frame);
         image.frameStalled = false;
@@ -149,7 +154,6 @@ final class ViewerFramePresenter {
             target.cursor.invalidate();
         }
         if (resized) updateFocus.run();
-        if (current.getAsBoolean() && output.get() == target && target.owns(prepared.surface())) binding = prepared;
     }
 
     private void presentJava(Frame frame, DesktopOutput target, boolean resized, long started) {

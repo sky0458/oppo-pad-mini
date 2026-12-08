@@ -92,7 +92,7 @@ public final class SessionService {
     /** Result from the worker. The optional UI action owns only status, never a live lease. */
     public record NativePostResult(long bytes, Runnable status) { }
 
-    public interface Observer {
+    public interface Observer extends NativePresentationObserver {
         void onState(State state);
         void onFrame(Frame frame);
         default void onFrameAsync(Frame frame, Executor worker, Executor completion,
@@ -101,13 +101,6 @@ public final class SessionService {
             onFrame(frame);
             done.accept(true);
         }
-        /** Opt-in prepared native route, called on UI; completion is owned by the worker. */
-        default boolean prepareNativeFrame(Frame frame, long revision, Executor worker,
-                                           java.util.function.BooleanSupplier current,
-                                           Consumer<NativePostResult> done) { return false; }
-        default boolean nativeWorkerReady(long revision) { return false; }
-        default long onNativeFrameWorker(Frame frame, long revision, java.util.function.BooleanSupplier current) { return -1; }
-        default void onNativeFrameStatus(Frame frame, long revision, long atNs) { }
         void onCursor(int x, int y);
         void onDisplaysChanged();
         default void onDisplaySelectionChanged(DisplaySelection selection) { }
