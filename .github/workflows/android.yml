@@ -4,10 +4,10 @@ on:
     branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0]
   pull_request:
   workflow_dispatch:
-# Superseded development runs need not download the same SDK/dependencies in parallel.
-# Other refs, including protected main signing, keep their existing independent runs.
+# Native memory experiments must retain their own performance artifacts even if
+# the next candidate is pushed. Scope this branch by commit, leaving other refs unchanged.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0') && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' && format('{0}-{1}', github.ref, github.sha) || (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id) }}
   cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0') }}
 jobs:
   # Keep the fast host correctness gate independent of Android SDK installation,

@@ -480,6 +480,31 @@ public class PresentationSchedulerTest {
         assertEquals(2, h.target.released);
     }
 
+    @Test public void staticDesktopRetryNeedsNoNewFrameNotification() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.target.rejectAck = true;
+        h.target.retryDelay = TimeUnit.MILLISECONDS.toNanos(50);
+        // Model invalidated publication history: a fresh lease is available
+        // even though the transport never commits another frame.
+        h.target.duringRelease = () -> h.target.latest = 1;
+        h.offer(1, false);
+        h.drain();
+        assertEquals(1, h.target.released);
+        h.target.rejectAck = false;
+        h.target.retryDelay = 0;
+        h.target.duringRelease = () -> { };
+        h.advanceTo(50);
+        assertEquals(1, h.target.captures);
+        h.advanceTo(51);
+        assertEquals(List.of(1, 1), h.target.frames);
+        assertEquals(2, h.target.captures);
+        assertEquals(2, h.target.released);
+        assertTrue(h.target.lastAccepted);
+        h.advanceTo(500);
+        assertEquals(2, h.target.released);
+    }
+
     @Test public void resetAndCloseFencePendingRetryAndWakePendingDoesNotCreateWork() {
         Harness h = new Harness();
         h.target.direct = true;

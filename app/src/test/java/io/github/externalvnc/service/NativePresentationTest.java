@@ -94,11 +94,17 @@ public class NativePresentationTest {
                 (delay, wake) -> () -> { }, Runnable::run, Runnable::run, remote, sync, metrics, pipeline,
                 new OperationIdentity.SessionIdentity(1, 2), binding::get,
                 new FrameSnapshotCoordinator(Runnable::run, (delay, task) -> () -> { }), recovery,
-                (frame, at) -> { }, this::acceptsFrame, error -> { throw new AssertionError(error); },
+                (frame, at) -> { }, this::acceptsFrame, this::presentationFailure,
                 new SessionPresentation.Trace(() -> false, (message, generation) -> { }));
         boolean ignore, rebindDuringApply, acceptFrame = true, workerEnabled, specialEnabled, blockUi;
         int received, workerPosts, workerStatuses;
-        boolean rejectSurface;
+        boolean rejectSurface, allowExpectedFailure;
+        int presentationFailures;
+
+        private void presentationFailure(RuntimeException error) {
+            if (!allowExpectedFailure) throw new AssertionError(error);
+            presentationFailures++;
+        }
         SessionService.NativePostResult overridePrepared;
 
         Harness() {
@@ -515,6 +521,31 @@ public class NativePresentationTest {
         assertTrue(h.presentation.applyWorker(ack));
         assertFalse(h.presentation.releaseAccepted(ack, true));
         assertEquals(0L, h.presentation.retryDelayNs(ack));
+    }
+
+    @Test public void ordinaryRetryExhaustionReportsOnceAndSuccessfulNativeAckResetsBudget() {
+        var h = new Harness();
+        assertTrue(h.submit(new Lease(1, 1, true, false)));
+        h.workerEnabled = true;
+        h.rejectSurface = true;
+        h.allowExpectedFailure = true;
+        for (int i = 0; i < 5; i++) {
+            var batch = h.capture(new Lease(1, i + 2, false, false));
+            assertFalse(h.presentation.applyWorker(batch));
+            assertFalse(h.presentation.releaseAccepted(batch, false));
+            assertEquals(i < 3 ? 50_000_000L << i : 0L, h.presentation.retryDelayNs(batch));
+        }
+        assertEquals(1, h.presentationFailures);
+        h.rejectSurface = false;
+        var success = h.capture(new Lease(1, 7, false, false));
+        assertTrue(h.presentation.applyWorker(success));
+        assertTrue(h.presentation.releaseAccepted(success, true));
+        h.rejectSurface = true;
+        var again = h.capture(new Lease(1, 8, false, false));
+        assertFalse(h.presentation.applyWorker(again));
+        assertFalse(h.presentation.releaseAccepted(again, false));
+        assertEquals(50_000_000L, h.presentation.retryDelayNs(again));
+        assertEquals(1, h.presentationFailures);
     }
 
     @Test public void specialExplicitPostRejectionUsesBoundedRetryWithoutRepeatedFailureUiWake() {
