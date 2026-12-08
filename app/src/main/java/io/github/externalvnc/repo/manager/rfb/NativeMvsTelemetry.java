@@ -16,11 +16,12 @@ final class NativeMvsTelemetry {
             "fullType0", "fullType1", "fullType2", "fullType3", "fullType4", "fullType5", "fullType6",
             "fullType7", "partialType0", "partialType1", "partialType2", "partialType3"};
     private final long epoch;
+    private final NativeMvsProfileTelemetry profile;
     private final long[] snapshot = new long[FIELDS.length];
     private final NativeLatencySamples read = new NativeLatencySamples(), decode = new NativeLatencySamples();
     private long nextReport, completedWireBytes;
 
-    NativeMvsTelemetry(long epoch) { this.epoch = epoch; }
+    NativeMvsTelemetry(long epoch) { this.epoch = epoch; profile = new NativeMvsProfileTelemetry(epoch); }
 
     void record(DecodeResult result) {
         if (result.encodingId() != EncodingId.ARD_MVS) return;
@@ -35,6 +36,7 @@ final class NativeMvsTelemetry {
         nextReport = now + TimeUnit.SECONDS.toNanos(2);
         boolean available = wire.mvsStats(snapshot);
         listener.onDiagnostic(LogLevel.INFO, "NATIVE_MVS", format(available, generation, now, terminal));
+        profile.report(listener, wire, generation, now, terminal);
     }
 
     String format(boolean available, long generation, long now, boolean terminal) {

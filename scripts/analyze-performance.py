@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCHEMA = 1
-CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK"}
+CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK"}
 IDENTITY = ("buildSha", "runId", "session", "epoch", "generation")
 ENVELOPE = re.compile(r"^(?:\[LEGACY\] )?(\S+) \[(?:DEBUG|INFO|WARN|ERROR)\] \[([A-Z_]+)\] (.*)$")
 KV = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
@@ -26,12 +26,17 @@ COUNTERS = (
     "packetAttempts", "nativePayloadBytes", "completedWireBytes", "decodeFailures",
     "invalidCacheRefs", "decodedTiles", "changedTiles", "dctTiles", "fullUpdates", "partialUpdates",
     "quantUpdates", "cacheRefs", "renderCacheHits", "renderCacheMisses",
-)
+    "storeWrittenBytes", "storeCowBytes", "storeChangedBlocks", "profileEligiblePackets",
+    "profileSelectedTiles", "profileSelectedPackets",
+) + tuple(stage + suffix for stage in ("fullPacket", "partialPacket", "quantPacket", "invalidPacket",
+    "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy")
+    for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
 GAUGES = (
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",
     "outstandingLeaseCount", "peakOutstandingLeaseCount", "codecStateBytes", "peakCodecStateBytes",
     "baselineSlabs", "baselineSlabBytes", "cacheSlots", "quantGeneration", "lastPostOutputRevision",
     "pendingWheel", "surfaceExpansionRatio", "surfacePostFps", "logicalAckFps",
+    "profileEnabled", "profilePacketStride", "profileTileStride",
 )
 TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",

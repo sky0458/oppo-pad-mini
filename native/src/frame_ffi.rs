@@ -178,6 +178,24 @@ pub unsafe extern "C" fn evnc_frame_mvs_stats(id:u64,out:*mut i64,len:usize)->i6
     })
 }
 #[no_mangle]
+pub extern "C" fn evnc_frame_profile_enable(id:u64,enabled:i32)->i64{
+    boundary(||writer(id,|w|{w.session.enable_profile(enabled!=0);0}))
+}
+/// SAFETY: out is writable for len i64 values. No pointer retained.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_profile_stats(id:u64,out:*mut i64,len:usize)->i64{
+    boundary(||{
+        if out.is_null()||len!=40{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        for (i,n) in w.session.profile_stats().iter().enumerate(){
+            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        }
+        0
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn evnc_frame_raw(id:u64,x:u32,y:u32,w:u32,h:u32,format:u32,p:*const u8,n:usize)->i64{
     boundary(||{
         // 5 = ARD big-endian RGB555 (two wire bytes), 2/4 = negotiated RFB.

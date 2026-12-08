@@ -16,3 +16,4 @@ pub mod render;
 pub mod packet;
 pub mod session;
 mod state;
+mod profile;

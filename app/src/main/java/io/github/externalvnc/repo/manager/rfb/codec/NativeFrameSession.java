@@ -18,7 +18,7 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static boolean available() {
         if (!NativePixelBridge.available()) return false;
-        try { return nativeFrameVersion() == 6; }
+        try { return nativeFrameVersion() == 7; }
         catch (LinkageError | SecurityException unavailable) { return false; }
     }
 
@@ -50,6 +50,14 @@ public final class NativeFrameSession implements AutoCloseable {
     /** Reader-only fixed-size snapshot; false leaves the destination untouched. */
     public boolean mvsStats(long[] destination) {
         return destination != null && destination.length == 32 && nativeMvsStats(handle.get(), destination);
+    }
+
+    /** Reader-owned opt-in sampling; telemetry failure does not abort the transport. */
+    public boolean setMvsProfiling(boolean enabled) { return nativeProfileEnable(handle.get(), enabled); }
+
+    /** Fixed schema: traffic counters and sampled stage totals, not pooled percentiles. */
+    public boolean mvsProfileStats(long[] destination) {
+        return destination != null && destination.length == 40 && nativeProfileStats(handle.get(), destination);
     }
 
     /** Returns the number of pixel positions updated by this packet, not changed color equality. */
@@ -204,6 +212,8 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeResize(long id, long generation, int w, int h, int tw, int th,
                                             int stride, long pixelBudget);
     private static native boolean nativeMvsStats(long id, long[] destination);
+    private static native boolean nativeProfileEnable(long id, boolean enabled);
+    private static native boolean nativeProfileStats(long id, long[] destination);
     private static native long nativeBegin(long id);
     private static native long nativePacket(long id, int x, int y, int w, int h, ByteBuffer input, int length);
     private static native long nativeRaw(long id, int x, int y, int w, int h, int format, ByteBuffer input, int length);

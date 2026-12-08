@@ -13,6 +13,7 @@
 use super::{bits::{Bits,Error as BitError},entropy::{self,Ac},render::{self,Quant},
     state::{Cache,Descriptor,Slab,ENTRY,FIXED_BYTES}};
 use crate::pixel_store::{Rect,Store,flat::FlatStore};
+use super::profile::{Profile,Stage,WORDS};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Bits(BitError),Invalid,Bounds,Budget,Retired,Pixels(crate::pixel_store::Error)}
@@ -47,7 +48,7 @@ pub struct Stats{
 pub struct Decoder{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
     slab_bytes:usize,cache:Cache,quant:Quant,optimized:bool,budget:usize,retired:bool,
-    stats:Stats,
+    stats:Stats,profile:Profile,
 }
 impl Decoder{
     pub fn new(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
@@ -55,7 +56,7 @@ impl Decoder{
         if budget<FIXED_BYTES{return Err(Error::Budget);}
         Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
             slab_bytes:0,cache:Cache::default(),quant:Quant::default(),optimized,budget,retired:false,
-            stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()}})
+            stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()},profile:Profile::default()})
     }
     fn geometry(w:usize,h:usize)->Result<(),Error>{
         if w==0||h==0||w>16_384||h>16_384||w.checked_mul(h).is_none_or(|n|n>16_777_216){
@@ -66,6 +67,8 @@ impl Decoder{
     pub fn retired(&self)->bool{self.retired}
     pub fn retire(&mut self){self.retired=true;}
     pub fn generation(&self)->u32{self.quant.generation()}
+    pub(crate) fn enable_profile(&mut self,enabled:bool){self.profile.enable(enabled);}
+    pub(crate) fn profile_stats(&self)->[u64;WORDS]{self.profile.snapshot()}
     pub fn stats(&self)->Stats{
         Stats{cache_slots:self.cache.populated(),cache_refs:self.cache.refs,cache_hits:self.cache.hits,
             cache_misses:self.cache.misses,state_bytes:self.state_bytes(),
@@ -108,7 +111,10 @@ impl Decoder{
         if self.retired{return Err(Error::Retired);}
         self.stats.attempts+=1;
         self.stats.payload_bytes+=data.len() as u64;
-        let result=self.decode_inner(data,rect,target);
+        let sample=self.profile.start_packet(data.first().copied());
+        let result=if sample.is_some(){self.decode_inner::<true>(data,rect,target)}
+            else{self.decode_inner::<false>(data,rect,target)};
+        self.profile.finish_packet(sample);
         self.stats.peak_state_bytes=self.stats.peak_state_bytes.max(self.state_bytes());
         match result{
             Ok(o)=>{
@@ -121,7 +127,7 @@ impl Decoder{
             Err(e)=>{self.stats.failures+=1;self.retired=true;Err(e)}
         }
     }
-    fn decode_inner(&mut self,data:&[u8],r:Rect,target:&mut impl Surface)->Result<Outcome,Error>{
+    fn decode_inner<const SAMPLED:bool>(&mut self,data:&[u8],r:Rect,target:&mut impl Surface)->Result<Outcome,Error>{
         let kind=*data.first().ok_or(Error::Invalid)?;
         if kind==2{
             let previous=self.quant.generation();
@@ -138,13 +144,13 @@ impl Decoder{
             if self.frame==0{self.clear_slabs();self.frame=1;}
             let key=self.ensure_slab(r)?;
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            full(data,r,self.width,self.height,self.layout,self.frame,
-                self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target)
+            full::<SAMPLED>(data,r,self.width,self.height,self.layout,self.frame,
+                self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else if kind==1{
             if data.len()<6{return Err(Error::Invalid);}
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            partial(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
-                &self.quant,&mut self.cache,budget,self.optimized,target)
+            partial::<SAMPLED>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
+                &self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else{Err(Error::Invalid)}
     }
 }
@@ -200,8 +206,9 @@ fn full_coeff(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;192])->Result<(u8,[i16
     Ok((threshold,coeff))
 }
 #[allow(clippy::too_many_arguments)]
-fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
-        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface)->Result<Outcome,Error>{
+fn full<const SAMPLED:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface,
+        profile:&mut Profile)->Result<Outcome,Error>{
     let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
     if offset<6||offset>data.len(){return Err(Error::Invalid);}
     let mut head=Bits::new(&data[6..offset]);let mut body=Bits::new(&data[offset..]);
@@ -218,6 +225,7 @@ fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
         if count>total-at{return Err(Error::Invalid);}
         o.full_types[kind]+=count as u64;
         for _ in 0..count{
+            let sampled=SAMPLED&&profile.tile(at);
             let d=tile(r,cols,at);let slot=slab.slot(d.x,d.y).ok_or(Error::Bounds)?;
             slab.descriptors[slot].begin_full(frame,layout);
             let pixels=match kind{
@@ -225,13 +233,13 @@ fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
                 1=>{
                     let (src,ref_slot)=previous.ok_or(Error::Invalid)?;
                     slab.descriptors[slot].record_match(Some(ref_slot),src.x,src.y);
-                    clipped_copy(target,src.x,src.y,d,w,h)?;None
+                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,src.x,src.y,d,w,h))?;None
                 }
                 2=>{
                     let sy=d.y.checked_sub(8).ok_or(Error::Invalid)?;
                     let ref_slot=slab.slot(d.x,sy);
                     slab.descriptors[slot].record_match(ref_slot,d.x,sy);
-                    clipped_copy(target,d.x,sy,d,w,h)?;None
+                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,d.x,sy,d,w,h))?;None
                 }
                 3=>Some(bitmap(&mut body,0xffffffff,0xff000000)?),
                 4=>{
@@ -245,19 +253,19 @@ fn full(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
                         let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
                         // The previous Full DCT has only luma AC and two chroma DCs.
                     }else{
-                        let (threshold,coeff)=full_coeff(&mut body,data[1],data[2],&dpcm)?;
+                        let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff(&mut body,data[1],data[2],&dpcm))?;
                         dpcm=coeff;slab.descriptors[slot].record_dct(threshold,&dpcm);
-                        last_dct_pixels=quant.render(&dpcm,optimized);
+                        last_dct_pixels=profile.measure(sampled,Stage::Render,||quant.render(&dpcm,optimized));
                     }
                     prev_dct=Some(slot);o.dct+=1;Some(last_dct_pixels)
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
-                    Some(cache.load(idx,quant,optimized,budget)?)
+                    Some(profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?)
                 }
                 _=>return Err(Error::Invalid),
             };
-            if let Some(pixels)=pixels{target.write(d,&pixels,8)?;}
+            if let Some(pixels)=pixels{profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;}
             previous=Some((d,slot));at+=1;
         }
     }
@@ -304,8 +312,9 @@ fn partial_coeff(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
     Ok((c,entry))
 }
 #[allow(clippy::too_many_arguments)]
-fn partial(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
-        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface)->Result<Outcome,Error>{
+fn partial<const SAMPLED:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
+        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface,
+        profile:&mut Profile)->Result<Outcome,Error>{
     let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut o=Outcome{decoded:total,..Outcome::default()};
     let mut at=0;
@@ -314,6 +323,7 @@ fn partial(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
         at+=skipped;o.partial_types[0]+=skipped as u64;
         if at==total{break;}
         let kind=bs.read(2)? as usize;o.partial_types[kind]+=1;
+        let sampled=SAMPLED&&profile.tile(at);
         let d=tile(r,cols,at);at+=1;
         let changed=match kind{
             0=>false,
@@ -321,23 +331,23 @@ fn partial(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
                 let s=slab.ok_or(Error::Invalid)?;
                 let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
                 let desc=&s.descriptors[slot];if !desc.dct(layout){return Err(Error::Invalid);}
-                let (coeff,entry)=partial_coeff(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64))?;
-                let pixels=quant.render(&coeff,optimized);
-                cache.insert(entry,budget)?;
-                target.write(d,&pixels,8)?;o.dct+=1;true
+                let (coeff,entry)=profile.measure(sampled,Stage::Coefficients,||partial_coeff(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
+                let pixels=profile.measure(sampled,Stage::Render,||quant.render(&coeff,optimized));
+                profile.measure(sampled,Stage::CacheInsert,||cache.insert(entry,budget))?;
+                profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;o.dct+=1;true
             }
             2=>{
                 let s=slab.ok_or(Error::Invalid)?;
                 let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
                 let desc=&s.descriptors[slot];if !desc.matched(layout){return Err(Error::Invalid);}
                 if s.descriptors.get(desc.reference as usize).is_some_and(|other|other.frame==desc.frame){
-                    clipped_copy(target,usize::from(desc.match_x),usize::from(desc.match_y),d,w,h)?;true
+                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,usize::from(desc.match_x),usize::from(desc.match_y),d,w,h))?;true
                 }else{false}
             }
             3=>{
                 let idx=if bs.bit()?!=0{cache.next()}else{bs.read(16)? as usize};
-                let pixels=cache.load(idx,quant,optimized,budget)?;
-                target.write(d,&pixels,8)?;true
+                let pixels=profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?;
+                profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;true
             }
             _=>return Err(Error::Invalid),
         };

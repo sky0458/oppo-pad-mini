@@ -190,6 +190,14 @@ public final class NativeWireSession implements AutoCloseable {
         return !closed && session.mvsStats(destination);
     }
 
+    public synchronized boolean setMvsProfiling(boolean enabled) {
+        return !closed && session.setMvsProfiling(enabled);
+    }
+
+    public synchronized boolean mvsProfileStats(long[] destination) {
+        return !closed && session.mvsProfileStats(destination);
+    }
+
     public NativeFrameSession.Lease acquire(long outputGeneration) {
         var published = acquirePublished(outputGeneration);
         return published == null ? null : published.lease();

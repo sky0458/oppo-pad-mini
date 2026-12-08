@@ -11,20 +11,36 @@
 //! Integrates MVS state and versioned pixels into one native transactional
 //! session. This is a host-testable data-plane candidate, not an Android JNI API.
 use super::packet::{Decoder,Error,Outcome,Stats};
-use crate::pixel_store::{Identity,Rect,Store,Reader,PIXEL_BUDGET};
+use crate::pixel_store::{Identity,Rect,Store,Reader,Traffic,PIXEL_BUDGET};
+use super::profile::WORDS;
 
 pub struct Session{
-    pixels:Option<Store>,codec:Decoder,open:bool,retired:bool,
+    pixels:Option<Store>,codec:Decoder,open:bool,retired:bool,retired_traffic:Traffic,
 }
 impl Session{
     pub fn new(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
                codec_budget:usize,optimized:bool)->Result<Self,Error>{
         let pixels=Store::new(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET))?;
         let codec=Decoder::new(w,h,codec_budget,optimized)?;
-        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false})
+        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default()})
     }
     pub fn reader(&self)->Reader{self.pixels.as_ref().expect("active geometry").reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
+    pub(crate) fn enable_profile(&mut self,enabled:bool){self.codec.enable_profile(enabled);}
+    fn traffic(&self)->Traffic{
+        let current=self.pixels.as_ref().map_or_else(Traffic::default,Store::traffic);
+        Traffic{
+            cow_bytes:self.retired_traffic.cow_bytes.saturating_add(current.cow_bytes),
+            written_bytes:self.retired_traffic.written_bytes.saturating_add(current.written_bytes),
+            changed_tiles:self.retired_traffic.changed_tiles.saturating_add(current.changed_tiles),
+        }
+    }
+    pub(crate) fn profile_stats(&self)->[u64;WORDS]{
+        let mut values=self.codec.profile_stats();
+        let t=self.traffic();
+        values[4..7].copy_from_slice(&[t.written_bytes,t.cow_bytes,t.changed_tiles]);
+        values
+    }
     pub fn pixel_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::reservation_bytes)}
     pub fn is_retired(&self)->bool{self.retired}
     pub fn begin(&mut self)->Result<(),Error>{
@@ -68,6 +84,7 @@ impl Session{
         if self.retired{return Err(Error::Retired);}
         if Store::required_bytes(w,h,tw,th)?>pixel_budget.min(PIXEL_BUDGET){return Err(Error::Budget);}
         self.pixels.as_ref().ok_or(Error::Retired)?.retire_for_resize()?;
+        self.retired_traffic=self.traffic();
         drop(self.pixels.take());
         let result=(||{
             self.codec.resize(w,h)?;
@@ -100,6 +117,7 @@ mod tests{
         s.packet(Rect{x:0,y:0,w:0,h:0},&quant).unwrap();
         s.raw(Rect{x:0,y:0,w:32,h:16},&[7;512],32).unwrap();
         s.commit_auto().unwrap();
+        let before=s.profile_stats();assert_eq!(before[4],2048);
         let old=reader.acquire().unwrap();
         let next=Identity{session:1,transport:2,geometry:4};
         s.begin().unwrap();
@@ -107,10 +125,12 @@ mod tests{
         drop(old);
         s.resize(next,16,16,16,16,PIXEL_BUDGET).unwrap();
         assert_eq!(s.stats().quant,1);
+        assert_eq!(s.profile_stats()[4],before[4]);
         assert!(reader.acquire().is_none());
         assert!(s.reader().acquire().is_none());
         s.raw(Rect{x:0,y:0,w:16,h:16},&[9;256],16).unwrap();
         assert_eq!(s.commit_auto().unwrap(),1);
+        assert_eq!(s.profile_stats()[4],before[4]+1024);
         let lease=s.reader().acquire().unwrap();
         lease.apply(None,1,|_,p|{assert!(p.iter().all(|&v|v==9));Ok::<_,()>(())}).unwrap();
     }

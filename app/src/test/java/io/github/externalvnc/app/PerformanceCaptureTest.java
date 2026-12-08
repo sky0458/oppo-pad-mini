@@ -1,6 +1,8 @@
 package io.github.externalvnc.app;
 
 import io.github.externalvnc.common.DiagnosticContext;
+import io.github.externalvnc.common.NativeProfilingControl;
+import io.github.externalvnc.common.OperationIdentity;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -21,10 +23,14 @@ public class PerformanceCaptureTest {
         assertEquals("state=EMPTY", capture.status(false, 0));
         assertThrows(IOException.class, () -> capture.export(false, 0));
         capture.start(30, 1, "abi=arm64-v8a", Instant.EPOCH, 2);
+        var identity = new OperationIdentity.SessionIdentity(1, 1);
+        assertTrue(NativeProfilingControl.active(identity, clock.get()));
+        assertFalse(NativeProfilingControl.active(new OperationIdentity.SessionIdentity(2, 1), clock.get()));
         capture.record("NATIVE_PLANE", SESSION, bytes("sample-one\n"));
         capture.record("NATIVE_MVS", new DiagnosticContext(2, 1, 1), bytes("other-session\n"));
         capture.record("APP", SESSION, bytes("other-category\n"));
         clock.addAndGet(30_000_000_000L);
+        assertFalse(NativeProfilingControl.active(identity, clock.get()));
         capture.record("NATIVE_MVS", SESSION, bytes("too-late\n"));
         String report = capture.export(false, 3);
         assertTrue(report.contains("state=COMPLETE elapsedMs=30000"));
@@ -52,6 +58,7 @@ public class PerformanceCaptureTest {
         capture.start(60, 1, "", Instant.EPOCH, 0);
         assertTrue(capture.status(false, 0).contains("records=0"));
         capture.clear();
+        assertFalse(NativeProfilingControl.active(new OperationIdentity.SessionIdentity(1, 1), clock.get()));
         assertEquals("state=EMPTY", capture.status(false, 0));
     }
 }

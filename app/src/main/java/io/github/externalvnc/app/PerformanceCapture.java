@@ -1,6 +1,7 @@
 package io.github.externalvnc.app;
 
 import io.github.externalvnc.common.DiagnosticContext;
+import io.github.externalvnc.common.NativeProfilingControl;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -12,7 +13,7 @@ import java.util.function.LongSupplier;
  * No timer/thread, no additional per-entry allocation, no dependency on file rotation. */
 final class PerformanceCapture {
     static final int MAX_BYTES = 512 * 1024;
-    private static final Set<String> CATEGORIES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "FRAME_PERFORMANCE",
+    private static final Set<String> CATEGORIES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "FRAME_PERFORMANCE",
             "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "QUALITY", "TRAFFIC", "TRAFFIC_PRESSURE",
             "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK");
     private final LongSupplier clock;
@@ -38,6 +39,7 @@ final class PerformanceCapture {
         this.started = started;
         this.environment = environment;
         droppedBefore = dropped;
+        NativeProfilingControl.start(session, startNs, durationNs);
     }
 
     synchronized void record(String category, DiagnosticContext context, byte[] encoded) {
@@ -56,7 +58,10 @@ final class PerformanceCapture {
     private void update(boolean stop) {
         if (!active) return;
         elapsedNs = Math.min(durationNs, Math.max(0, clock.getAsLong() - startNs));
-        if (stop || elapsedNs >= durationNs) active = false;
+        if (stop || elapsedNs >= durationNs) {
+            active = false;
+            NativeProfilingControl.stop(session);
+        }
     }
 
     synchronized String status(boolean stop, long dropped) {
@@ -79,6 +84,7 @@ final class PerformanceCapture {
     }
 
     synchronized void clear() {
+        NativeProfilingControl.stop(session);
         data = null;
         active = false;
         environment = null;
