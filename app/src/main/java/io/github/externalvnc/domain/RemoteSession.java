@@ -10,6 +10,7 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
@@ -107,6 +108,10 @@ public final class RemoteSession {
 
     public FrameCapture captureFrame(OperationIdentity.SessionIdentity identity, long generation, boolean baseline) {
         return whenReady(connection -> connection.captureFrame(identity, generation, baseline), null);
+    }
+
+    public FrameDelivery captureDelivery(OperationIdentity.SessionIdentity identity, long generation, long output, boolean baseline) {
+        return whenReady(connection -> connection.captureDelivery(identity, generation, output, baseline), null);
     }
 
     public void trimFrameBuffers() { forReady(RemoteConnection::trimFrameBuffers); }

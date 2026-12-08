@@ -104,12 +104,25 @@ public final class SessionService {
 
     /** Frame delivered to an attached viewer. */
     public static final class Frame extends SessionFrame {
+        public final io.github.externalvnc.common.FrameDelivery nativeDelivery;
         Frame(long epoch, long generation, long sequence, int width, int height,
               int[] pixels, List<FrameRegion> regions, long queuedAt, int storedPixels,
               long decodedAtNs, long publishedAtNs, boolean completeBaseline,
               boolean pixelUpdateObserved, long encodingObservationGeneration, OperationIdentity snapshotIdentity) {
             super(epoch, generation, sequence, width, height, pixels, regions, queuedAt, storedPixels, decodedAtNs,
                     publishedAtNs, completeBaseline, pixelUpdateObserved, encodingObservationGeneration, snapshotIdentity);
+            nativeDelivery = null;
+        }
+
+        Frame(io.github.externalvnc.common.FrameDelivery delivery, long queuedAt) {
+            this(delivery, delivery.metadata(), queuedAt);
+        }
+
+        private Frame(io.github.externalvnc.common.FrameDelivery delivery, FrameMetadata meta, long queuedAt) {
+            super(meta.transportEpoch(), meta.frameGeneration(), meta.frameSequence(), delivery.width(), delivery.height(),
+                    null, null, queuedAt, 0, meta.decodedAtNs(), meta.publishedAtNs(), delivery.completeBaseline(),
+                    meta.pixelUpdateObserved(), meta.encodingObservationGeneration(), meta.snapshotIdentity());
+            nativeDelivery = delivery;
         }
     }
 
@@ -157,6 +170,7 @@ public final class SessionService {
     private final FrameRecoveryController recoveryController;
     private final MainThreadHeartbeat mainThreadHeartbeat;
     private volatile Events current;
+    private volatile boolean nativeSurfaceCapable;
     private volatile FrameDeliveryCoordinator output;
     private volatile State state = State.IDLE;
     private boolean keyboardFilterEnabled, authenticated, fastColor, serverPush;
@@ -834,6 +848,16 @@ public final class SessionService {
         publish(State.DISCONNECTED);
     }
 
+    /** Android installs the NativeWindow consumer before any transport starts. */
+    public void enableNativeSurfaceDelivery() { nativeSurfaceCapable = true; }
+
+    /** Surface creation/reconfiguration changes output identity, not remote geometry. */
+    public void nativeOutputChanged(Observer observer) {
+        if (!attachedTo(observer) || current == null) return;
+        newOutputBinding(clock.getAsLong());
+        current.presentation.request(true);
+    }
+
     public void attach(Observer observer) {
         attach(observer, false);
     }
@@ -1171,6 +1195,8 @@ public final class SessionService {
             presentation.limit(presentationLimit());
         }
 
+        @Override public boolean usesNativeFrameDelivery() { return nativeSurfaceCapable; }
+        @Override public boolean usesNativeSurfaceDelivery() { return nativeSurfaceCapable; }
         @Override boolean isCurrent() { return current == this; }
         @Override FrameDeliveryCoordinator output() { return output; }
         @Override SessionPresentation presentation() { return presentation; }

@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
@@ -40,6 +41,11 @@ final class FrameDeliveryCoordinator {
 
     long lastLogNs() { return lastLog; }
     void setLastLogNs(long nowNs) { lastLog = nowNs; }
+
+    SessionService.Frame prepare(long epoch, FrameDelivery delivery) {
+        if (delivery.nativePixels()) return new SessionService.Frame(delivery, clock.getAsLong());
+        return prepare(epoch, delivery.javaCapture());
+    }
 
     SessionService.Frame prepare(long epoch, FrameCapture capture) {
         FrameMetadata meta = capture.metadata();

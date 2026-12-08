@@ -237,11 +237,12 @@ public final class NativeProductionLoopback {
                 }
                 // Final malformed rectangle must not replace last trusted version.
                 try (var trusted = acquire(client, 2, 4, true)) {
+                    long beforeFailure = trusted.metadata().frameSequence();
                     send(output, null, rect(EncodingId.RAW, 0, 0, 1, 1, random(bpp, 11)),
                             rect(EncodingId.RAW, 16, 0, 1, 1, random(bpp, 12)));
                     await(() -> events.error.get() != null, "invalid rectangle accepted");
                     running.get(5, TimeUnit.SECONDS);
-                    require(events.pipeline.snapshot().latestValidFrameSequence() == 1, "failed update published");
+                    require(events.pipeline.snapshot().latestValidFrameSequence() == beforeFailure, "failed update published");
                     apply(trusted, resized, reference.frame.pixels());
                 }
                 require(events.logs.stream().anyMatch(l -> l.contains("pixelBackend=NATIVE policy=NATIVE_REQUIRED")), "no native selection evidence");

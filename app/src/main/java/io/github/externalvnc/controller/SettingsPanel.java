@@ -62,6 +62,7 @@ final class SettingsPanel extends ScrollView {
         buttonOpacity = percentSlider(R.string.settings_button_opacity, initial.buttonOpacity,
                 ViewerSettings.MIN_BUTTON_OPACITY);
 
+        addPixelBackendSelector(context);
         section(R.string.settings_input);
         directTouch = toggle(R.string.settings_direct_touch, initial.directTouch);
         immersiveMouse = toggle(R.string.settings_capture, initial.immersiveMouse);
@@ -94,6 +95,23 @@ final class SettingsPanel extends ScrollView {
         params.topMargin = Ui.dp(context, 16);
         params.bottomMargin = Ui.dp(context, 4);
         settings.addView(text, params);
+    }
+
+    private void addPixelBackendSelector(Context context) {
+        if (!(context.getApplicationContext() instanceof io.github.externalvnc.app.VncApplication application)) return;
+        section(R.string.pixel_backend_title);
+        String[] policies = {"AUTO", "JAVA_REFERENCE", "NATIVE_REQUIRED"};
+        android.widget.Spinner selector = new android.widget.Spinner(context);
+        selector.setAdapter(new android.widget.ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"AUTO", "JAVA_REFERENCE", "NATIVE_REQUIRED"}));
+        selector.setSelection(java.util.Arrays.asList(policies).indexOf(application.pixelBackend()));
+        selector.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (!policies[position].equals(application.pixelBackend())) application.setPixelBackend(policies[position]);
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+        settings.addView(selector);
     }
 
     private MaterialSwitch toggle(int label, boolean value) {

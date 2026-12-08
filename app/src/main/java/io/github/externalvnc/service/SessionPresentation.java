@@ -1,6 +1,6 @@
 package io.github.externalvnc.service;
 
-import io.github.externalvnc.common.FrameCapture;
+import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameRegion;
@@ -23,11 +23,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     record Output(FrameDeliveryCoordinator delivery, long revision, long generation) { }
     static final class Batch {
         final Output output;
-        final FrameCapture capture;
+        final FrameDelivery capture;
         final Frame frame;
         long enqueuedAt;
 
-        Batch(Output output, FrameCapture capture, Frame frame) {
+        Batch(Output output, FrameDelivery capture, Frame frame) {
             this.output = output;
             this.capture = capture;
             this.frame = frame;
@@ -139,11 +139,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         Output binding = output.get();
         if (binding == null) return null;
         long generation = binding.generation();
-        FrameCapture capture = session.captureFrame(identity, generation, frameSync.needsBaseline(generation));
+        FrameDelivery capture = session.captureDelivery(identity, generation, binding.revision(), frameSync.needsBaseline(generation));
         if (capture == null) return null;
         try {
             return new Batch(binding, capture, binding.delivery().prepare(identity.transportEpoch(), capture));
-        } catch (RuntimeException error) {
+        } catch (RuntimeException | Error error) {
             capture.finish(false);
             throw error;
         }

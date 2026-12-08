@@ -28,6 +28,7 @@ import java.io.File;
 
 public final class VncApplication extends Application {
     private static final String LOG_LEVEL = "log_level";
+    private static final String PIXEL_BACKEND = "pixel_backend";
     private SharedPreferences settings;
     private AppBuildInfo buildInfo;
     private AppLog diagnostics;
@@ -37,6 +38,7 @@ public final class VncApplication extends Application {
     @Override public void onCreate() {
         super.onCreate();
         settings = getSharedPreferences("diagnostics", MODE_PRIVATE);
+        System.setProperty("externalvnc.pixelBackend", pixelBackend());
         buildInfo = AppBuildInfo.read(this);
         diagnostics = new AppLog(new File(getFilesDir(), "diagnostics"),
                 LogLevel.fromPreference(settings.getAll().get(LOG_LEVEL)),
@@ -76,6 +78,7 @@ public final class VncApplication extends Application {
                 },
                 (context, error) -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", context, false, AppLog.safeFailure(error)));
+        sessions.enableNativeSurfaceDelivery();
         observeDefaultNetwork(connectivity, main);
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
@@ -136,6 +139,18 @@ public final class VncApplication extends Application {
 
     public AppLog diagnostics() {
         return diagnostics;
+    }
+
+    public String pixelBackend() {
+        String policy = settings.getString(PIXEL_BACKEND, "AUTO");
+        return "JAVA_REFERENCE".equals(policy) || "NATIVE_REQUIRED".equals(policy) ? policy : "AUTO";
+    }
+
+    public void setPixelBackend(String policy) {
+        if (!java.util.List.of("AUTO", "JAVA_REFERENCE", "NATIVE_REQUIRED").contains(policy))
+            throw new IllegalArgumentException("Invalid pixel backend");
+        settings.edit().putString(PIXEL_BACKEND, policy).apply();
+        System.setProperty("externalvnc.pixelBackend", policy);
     }
 
     public void setLogLevel(LogLevel level) {
