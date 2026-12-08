@@ -45,6 +45,30 @@ pub struct Traffic {
     pub changed_tiles: u64,
 }
 
+/// Exact writer-side operation counts. Entry updates count logical metadata
+/// replacement/initialization, not machine instructions or DRAM traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VersionStats {
+    pub begins: u64,
+    pub commits: u64,
+    pub aborts: u64,
+    pub refreshes: u64,
+    pub scanned_entries: u64,
+    pub replaced_entries: u64,
+    pub seeded_entries: u64,
+}
+impl VersionStats {
+    pub fn since(self, previous: Self) -> Self {
+        Self {
+            begins: self.begins-previous.begins, commits: self.commits-previous.commits,
+            aborts: self.aborts-previous.aborts, refreshes: self.refreshes-previous.refreshes,
+            scanned_entries: self.scanned_entries-previous.scanned_entries,
+            replaced_entries: self.replaced_entries-previous.replaced_entries,
+            seeded_entries: self.seeded_entries-previous.seeded_entries,
+        }
+    }
+}
+
 // Separate COW storage granularity (up to 128x128) from damage granularity.
 // Column/row bands retain the last write version, not just the last rectangle.
 // Their Cartesian bounding rectangle can overestimate damage but cannot omit
@@ -99,16 +123,22 @@ impl Version {
     /// Retired tables are private. Refresh only entries whose committed tile
     /// version differs, dropping all stale block references before any write.
     /// An aborted table is empty and must be seeded again.
-    fn refresh_from(&mut self, source: &Self) {
+    fn refresh_from(&mut self, source: &Self, stats: &mut VersionStats) {
+        stats.refreshes += 1;
         if self.entries.is_empty() {
             self.entries.extend(source.entries.iter().cloned());
+            stats.seeded_entries += source.entries.len() as u64;
         } else {
             debug_assert_eq!(self.entries.len(), source.entries.len());
+            let mut replaced = 0;
             for (entry, latest) in self.entries.iter_mut().zip(&source.entries) {
                 if entry.version != latest.version {
                     *entry = latest.clone();
+                    replaced += 1;
                 }
             }
+            stats.scanned_entries += source.entries.len() as u64;
+            stats.replaced_entries += replaced;
         }
         self.sequence = source.sequence;
     }
@@ -297,6 +327,7 @@ pub struct Store {
     trust: Trust,
     reservation: usize,
     traffic: Traffic,
+    version_stats: VersionStats,
 }
 
 impl Store {
@@ -330,12 +361,15 @@ impl Store {
         row.resize(width, 0);
         Ok(Self { g, pool, versions, current: 0, working: None, dirty: capacity(n)?, row,
             trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
+            version_stats: VersionStats::default(),
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
                 geometry: g, identity }) })
     }
 
     pub fn reservation_bytes(&self) -> usize { self.reservation }
     pub fn traffic(&self) -> Traffic { self.traffic }
+    pub fn version_stats(&self) -> VersionStats { self.version_stats }
+    pub fn version_entry_bytes() -> usize { size_of::<Entry>() }
     pub fn reader(&self) -> Reader { Reader(self.publication.clone()) }
 
     /// Permanently fence new readers before dropping a geometry. A successful
@@ -366,7 +400,7 @@ impl Store {
                 (&b[0], &mut a[i])
             };
             if let Some(table) = Arc::get_mut(dst) {
-                table.refresh_from(src);
+                table.refresh_from(src, &mut self.version_stats);
                 free = Some(i);
             }
         }
@@ -375,6 +409,7 @@ impl Store {
         self.working = Some(i);
         self.trust.begin();
         self.dirty.clear();
+        self.version_stats.begins += 1;
         Ok(())
     }
 
@@ -600,6 +635,7 @@ impl Store {
         self.working = None;
         self.current = i;
         self.trust.commit(complete_baseline);
+        self.version_stats.commits += 1;
         let sequence = self.versions[i].sequence;
         if complete_baseline {
             // Only a pointer exchange under this lock: renderer callbacks never hold it.
@@ -613,6 +649,7 @@ impl Store {
         self.trust.abort();
         self.return_blocks(i);
         Arc::get_mut(&mut self.versions[i]).expect("exclusive aborted table").entries.clear();
+        self.version_stats.aborts += 1;
         Ok(())
     }
 }
@@ -782,6 +819,28 @@ mod tests {
             }
             Ok::<_, ()>(())
         }).unwrap()
+    }
+
+    #[test]
+    fn version_refresh_counters_distinguish_seed_scan_replace_and_abort() {
+        let mut s = Store::new(id(), 16, 16, 8, 8, PIXEL_BUDGET).unwrap();
+        s.begin().unwrap();
+        let a = s.version_stats();
+        assert_eq!((a.begins,a.refreshes,a.seeded_entries,a.scanned_entries,a.replaced_entries),(1,2,8,0,0));
+        s.write_rect(rect(0,0,16,16), &[0;256],16).unwrap();
+        s.write_mvs_tile(rect(0,0,8,8), &[1;64],8).unwrap();
+        s.commit(true).unwrap();
+        s.begin().unwrap();
+        let b = s.version_stats().since(a);
+        assert_eq!((b.begins,b.commits,b.refreshes,b.scanned_entries,b.replaced_entries,b.seeded_entries),(1,1,2,8,2,0));
+        s.abort().unwrap();
+        let c = s.version_stats();
+        s.begin().unwrap();
+        let d = s.version_stats().since(c);
+        assert_eq!((d.refreshes,d.seeded_entries,d.scanned_entries,d.replaced_entries),(2,4,4,0));
+        s.abort().unwrap();
+        let final_stats=s.version_stats();
+        assert_eq!(final_stats.begins,final_stats.commits+final_stats.aborts);
     }
 
     #[test]
