@@ -4,7 +4,6 @@ import io.github.externalvnc.repo.manager.rfb.FramebufferState;
 import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsPacketReader;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 
@@ -19,14 +18,17 @@ public final class NativeWireSession implements AutoCloseable {
     private final NativeWireGeometry geometry;
     private final NativeLosslessReader lossless;
     private final DecodeContext context;
-    private final boolean apple;
+    private final NativeWireRectangles rectangles;
     private final NativeWirePublication publication;
     private boolean closed;
     private boolean updating;
     private long affectedPixels;
     private long lastPixelDecodedAtNs;
 
-    public record RectangleOutcome(DecodeEffect effect, long affectedPixels) { }
+    public record RectangleOutcome(DecodeResult result) {
+        public DecodeEffect effect() { return result.effect(); }
+        public long affectedPixels() { return result.affectedPixels(); }
+    }
     public record UpdateOutcome(long sequence, long affectedPixels) {
         public boolean publishable() { return sequence > 0 && affectedPixels > 0; }
     }
@@ -46,7 +48,7 @@ public final class NativeWireSession implements AutoCloseable {
         this.geometry = geometry;
         this.lossless = lossless;
         this.context = context;
-        this.apple = apple;
+        this.rectangles = new NativeWireRectangles(session, geometry, lossless, context, apple);
     }
 
     private static boolean supported(PixelFormat format) {
@@ -144,7 +146,7 @@ public final class NativeWireSession implements AutoCloseable {
         try {
             if (!advertised.test(h.encodingId()))
                 throw new DecodeException(DecodeException.Reason.UNADVERTISED_ENCODING, h.encodingId(), "Unadvertised encoding");
-            RectangleOutcome result = rectangle(in, h);
+            RectangleOutcome result = new RectangleOutcome(rectangles.decode(in, h));
             affectedPixels += result.affectedPixels();
             if (result.affectedPixels() > 0) lastPixelDecodedAtNs = context.nowNanos();
             success = true;
@@ -181,63 +183,6 @@ public final class NativeWireSession implements AutoCloseable {
         if (!updating) return;
         updating = false;
         session.abort();
-    }
-
-    private RectangleOutcome rectangle(DataInputStream in, RectangleHeader h) throws IOException {
-        ByteBuffer wire = geometry.buffer();
-        if (h.encodingId() == EncodingId.ARD_MVS && apple) {
-            return mvs(in, h, wire);
-        }
-        validate(h);
-        switch (h.encodingId()) {
-            case EncodingId.RAW -> lossless.raw(in, h, wire);
-            case EncodingId.ZLIB -> lossless.compressed(in, h, false);
-            case EncodingId.ZRLE -> lossless.zrle(in, h, wire);
-            case EncodingId.COPY_RECT -> copy(in, h);
-            case EncodingId.ARD_THOUSANDS -> {
-                if (!apple) throw unsupported(h);
-                lossless.compressed(in, h, true);
-            }
-            default -> throw unsupported(h);
-        }
-        return new RectangleOutcome(DecodeEffect.PIXEL_UPDATE, (long) h.width() * h.height());
-    }
-
-    private void copy(DataInputStream in, RectangleHeader h) throws IOException {
-        var progress = context.progress();
-        progress.onRectangleStart(h.encodingId(), h.width(), h.height(), 4, context.nowNanos());
-        int sourceX = in.readUnsignedShort();
-        int sourceY = in.readUnsignedShort();
-        progress.onPayloadConsumed(4, context.nowNanos());
-        progress.onPayloadCompleted(context.nowNanos());
-        session.copyRect(sourceX, sourceY, h.x(), h.y(), h.width(), h.height());
-        progress.onDecodeProgress(0, (long) h.width() * h.height(), context.nowNanos());
-    }
-
-    private RectangleOutcome mvs(DataInputStream in, RectangleHeader h, ByteBuffer wire) throws IOException {
-        long length = Integer.toUnsignedLong(in.readInt());
-        if (length < 1 || length > MvsPacketReader.maxPayloadBytes(h.width(), h.height())
-                || length > wire.capacity())
-            throw new DecodeException(DecodeException.Reason.INVALID_LENGTH, h.encodingId(), "Invalid MVS payload");
-        var progress = context.progress();
-        progress.onRectangleStart(h.encodingId(), h.width(), h.height(), length, context.nowNanos());
-        NativeLosslessReader.readDirect(in, wire, (int) length, context);
-        progress.onPayloadCompleted(context.nowNanos());
-        boolean quant = (wire.get(0) & 255) == MvsPacketReader.UPDATE_QUANTIZATION;
-        if (!quant) validate(h);
-        long changed = session.mvs(h.x(), h.y(), h.width(), h.height(), wire, (int) length);
-        progress.onDecodeProgress(length, changed, context.nowNanos());
-        DecodeEffect effect = quant ? DecodeEffect.STATE_UPDATE
-                : changed == 0 ? DecodeEffect.NO_PIXEL_CHANGE : DecodeEffect.PIXEL_UPDATE;
-        return new RectangleOutcome(effect, changed);
-    }
-
-    private void validate(RectangleHeader h) throws DecodeException {
-        geometry.validate(h);
-    }
-
-    private static DecodeException unsupported(RectangleHeader h) {
-        return new DecodeException(DecodeException.Reason.UNKNOWN_ENCODING, h.encodingId(), "Unsupported native pixel encoding");
     }
 
     public NativeFrameSession.Lease acquire(long outputGeneration) {
