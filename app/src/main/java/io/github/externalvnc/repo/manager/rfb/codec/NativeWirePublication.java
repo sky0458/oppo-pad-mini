@@ -42,6 +42,8 @@ final class NativeWirePublication {
         return new PublishedLease(latest, lease);
     }
 
+    synchronized void invalidate() { latest = null; }
+
     synchronized void retire() {
         retired = true;
         latest = null;

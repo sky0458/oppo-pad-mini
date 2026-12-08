@@ -14,58 +14,76 @@ use super::packet::{Decoder,Error,Outcome,Stats};
 use crate::pixel_store::{Identity,Rect,Store,Reader,PIXEL_BUDGET};
 
 pub struct Session{
-    pixels:Store,codec:Decoder,open:bool,retired:bool,
+    pixels:Option<Store>,codec:Decoder,open:bool,retired:bool,
 }
 impl Session{
     pub fn new(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
                codec_budget:usize,optimized:bool)->Result<Self,Error>{
         let pixels=Store::new(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET))?;
         let codec=Decoder::new(w,h,codec_budget,optimized)?;
-        Ok(Self{pixels,codec,open:false,retired:false})
+        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false})
     }
-    pub fn reader(&self)->Reader{self.pixels.reader()}
+    pub fn reader(&self)->Reader{self.pixels.as_ref().expect("active geometry").reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
-    pub fn pixel_bytes(&self)->usize{self.pixels.reservation_bytes()}
+    pub fn pixel_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::reservation_bytes)}
     pub fn is_retired(&self)->bool{self.retired}
     pub fn begin(&mut self)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
-        self.pixels.begin()?;self.open=true;Ok(())
+        self.pixels.as_mut().ok_or(Error::Retired)?.begin()?;self.open=true;Ok(())
     }
     pub fn packet(&mut self,r:Rect,packet:&[u8])->Result<Outcome,Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
-        let result=self.codec.decode(packet,r,&mut self.pixels);
+        let result=self.codec.decode(packet,r,self.pixels.as_mut().ok_or(Error::Retired)?);
         if result.is_err(){self.fail();}
         result
     }
     pub fn raw(&mut self,r:Rect,pixels:&[u32],stride:usize)->Result<(),Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
-        let result=self.pixels.write_rect(r,pixels,stride).map_err(Error::from);
+        let result=self.pixels.as_mut().ok_or(Error::Retired)?.write_rect(r,pixels,stride).map_err(Error::from);
         if result.is_err(){self.fail();}
         result
     }
     pub fn copy_rect(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
-        let result=self.pixels.copy_rect(x,y,dst).map_err(Error::from);
+        let result=self.pixels.as_mut().ok_or(Error::Retired)?.copy_rect(x,y,dst).map_err(Error::from);
         if result.is_err(){self.fail();}
         result
     }
     pub fn commit_auto(&mut self)->Result<u64,Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
-        let result=self.pixels.commit_auto().map_err(Error::from);
+        let result=self.pixels.as_mut().ok_or(Error::Retired)?.commit_auto().map_err(Error::from);
         if result.is_ok(){self.open=false;}else{self.fail();}
         result
     }
     pub fn commit(&mut self,complete_baseline:bool)->Result<u64,Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
-        let result=self.pixels.commit(complete_baseline).map_err(Error::from);
+        let result=self.pixels.as_mut().ok_or(Error::Retired)?.commit(complete_baseline).map_err(Error::from);
         if result.is_ok(){self.open=false;}else{self.fail();}
+        result
+    }
+    /// Resize discards the old geometry's private writes without discarding transport
+    /// codec state. A busy lease leaves all state untouched; no second Store is allocated.
+    pub fn resize(&mut self,identity:Identity,w:usize,h:usize,tw:usize,th:usize,
+                  pixel_budget:usize)->Result<(),Error>{
+        if self.retired{return Err(Error::Retired);}
+        if Store::required_bytes(w,h,tw,th)?>pixel_budget.min(PIXEL_BUDGET){return Err(Error::Budget);}
+        self.pixels.as_ref().ok_or(Error::Retired)?.retire_for_resize()?;
+        drop(self.pixels.take());
+        let result=(||{
+            self.codec.resize(w,h)?;
+            let mut next=Store::new(identity,w,h,tw,th,pixel_budget)?;
+            if self.open{next.begin()?;}
+            self.pixels=Some(next);
+            Ok(())
+        })();
+        if result.is_err(){self.fail();}
         result
     }
     /// A failed enclosing update also retires mutated protocol state, even when
     /// its preceding MVS rectangles were individually valid.
     pub fn abort(&mut self){self.fail();}
     fn fail(&mut self){
-        if self.open{let _=self.pixels.abort();self.open=false;}
+        if self.open{if let Some(p)=self.pixels.as_mut(){let _=p.abort();}self.open=false;}
         self.codec.retire();self.retired=true;
     }
 }
@@ -74,6 +92,28 @@ mod tests{
     use super::*;
     fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
     fn create()->Session{Session::new(Identity{session:1,transport:2,geometry:3},32,16,16,16,PIXEL_BUDGET,32*1024*1024,true).unwrap()}
+    #[test]
+    fn resize_fences_old_readers_and_preserves_quant_state(){
+        let mut s=create();let reader=s.reader();
+        s.begin().unwrap();
+        let mut quant=[1u8;129];quant[0]=2;
+        s.packet(Rect{x:0,y:0,w:0,h:0},&quant).unwrap();
+        s.raw(Rect{x:0,y:0,w:32,h:16},&[7;512],32).unwrap();
+        s.commit_auto().unwrap();
+        let old=reader.acquire().unwrap();
+        let next=Identity{session:1,transport:2,geometry:4};
+        s.begin().unwrap();
+        assert_eq!(s.resize(next,16,16,16,16,PIXEL_BUDGET),Err(Error::Pixels(crate::pixel_store::Error::Busy)));
+        drop(old);
+        s.resize(next,16,16,16,16,PIXEL_BUDGET).unwrap();
+        assert_eq!(s.stats().quant,1);
+        assert!(reader.acquire().is_none());
+        assert!(s.reader().acquire().is_none());
+        s.raw(Rect{x:0,y:0,w:16,h:16},&[9;256],16).unwrap();
+        assert_eq!(s.commit_auto().unwrap(),1);
+        let lease=s.reader().acquire().unwrap();
+        lease.apply(None,1,|_,p|{assert!(p.iter().all(|&v|v==9));Ok::<_,()>(())}).unwrap();
+    }
     #[test]
     fn golden_full_partial_cache_and_bad_update_preserves_old_lease(){
         let r=Rect{x:0,y:0,w:32,h:16};

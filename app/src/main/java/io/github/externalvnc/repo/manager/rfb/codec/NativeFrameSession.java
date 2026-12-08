@@ -35,6 +35,13 @@ public final class NativeFrameSession implements AutoCloseable {
         return id > 0 ? new NativeFrameSession(id) : null;
     }
 
+    /** Busy leases are retryable without invalidating the transport codec history. */
+    public boolean tryResize(long generation, int width, int height, int tileWidth, int tileHeight,
+                             int stride, long pixelBudget) {
+        return checked(nativeResize(handle.get(), generation, width, height, tileWidth, tileHeight,
+                stride, pixelBudget)) == 0;
+    }
+
     public void begin() { checked(nativeBegin(handle.get())); }
 
     /** Returns the number of pixel positions updated by this packet, not changed color equality. */
@@ -124,6 +131,8 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeCreate(long session, long transport, long geometry, int w, int h,
                                             int tw, int th, int stride, long pixelBudget, long codecBudget,
                                             boolean optimized);
+    private static native long nativeResize(long id, long generation, int w, int h, int tw, int th,
+                                            int stride, long pixelBudget);
     private static native long nativeBegin(long id);
     private static native long nativePacket(long id, int x, int y, int w, int h, ByteBuffer input, int length);
     private static native long nativeRaw(long id, int x, int y, int w, int h, int format, ByteBuffer input, int length);

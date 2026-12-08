@@ -9,6 +9,7 @@
 
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t);
+extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
 extern int64_t evnc_frame_begin(uint64_t);
 extern int64_t evnc_frame_packet(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
 extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
@@ -39,6 +40,12 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCreate)(JNIEnv *env,jclass type,jlong ses
     if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<=0
             ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024)return BAD;
     return evnc_frame_create(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,optimized);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeResize)(JNIEnv *env,jclass type,jlong id,jlong generation,
+        jint w,jint h,jint tw,jint th,jint stride,jlong pixel) {
+    UNUSED;
+    if(id<=0||generation<=0||w<=0||h<=0||tw<=0||th<=0||stride<=0||pixel<=0||pixel>160LL*1024*1024)return BAD;
+    return evnc_frame_resize(id,generation,w,h,tw,th,stride,(size_t)pixel);
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeBegin)(JNIEnv *env,jclass type,jlong id) {
     UNUSED; return evnc_frame_begin(id);

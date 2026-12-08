@@ -16,12 +16,15 @@ const INVALID:i64=-1;
 const FAILED:i64=-2;
 
 struct Writer{session:Session,scratch:Vec<u32>}
+struct Geometry {
+    identity:Identity,reader:Reader,width:usize,height:usize,output_stride:usize,
+}
 struct Owner{
-    writer:Mutex<Writer>,reader:Reader,applied:Mutex<Option<Applied>>,
-    closed:AtomicBool,width:usize,height:usize,output_stride:usize,
+    writer:Mutex<Writer>,geometry:Mutex<Geometry>,applied:Mutex<Option<Applied>>,
+    closed:AtomicBool,
 }
 struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool}
-struct Capture{owner:Arc<Owner>,held:Mutex<Held>,output:u64}
+struct Capture{owner:Arc<Owner>,held:Mutex<Held>,output:u64,width:usize,height:usize,output_stride:usize}
 #[derive(Default)]
 struct Registry{
     next:u64,
@@ -96,13 +99,41 @@ pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32
         if scratch.try_reserve_exact(RAW_PIXELS).is_err(){return FAILED;}
         scratch.resize(RAW_PIXELS,0);
         let reader=s.reader();
-        let o=Arc::new(Owner{writer:Mutex::new(Writer{session:s,scratch}),reader,
-            applied:Mutex::new(None),closed:AtomicBool::new(false),width:w,height:h,output_stride:stride});
+        let o=Arc::new(Owner{writer:Mutex::new(Writer{session:s,scratch}),
+            geometry:Mutex::new(Geometry{identity:Identity{session,transport,geometry},reader,
+                width:w,height:h,output_stride:stride}),
+            applied:Mutex::new(None),closed:AtomicBool::new(false)});
         let Ok(mut r)=registry().lock() else{return FAILED;};
         let Some(id)=r.id() else{return FAILED;};
         r.reserved=Arc::downgrade(&o);
         r.owner=Some((id,o));
         id as i64
+    })
+}
+/// Returns 1 for a live lease (retryable), 0 on success, negative on fatal rejection.
+#[no_mangle]
+pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:u32,stride:u32,budget:usize)->i64{
+    boundary(||{
+        let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
+        let Some(bytes)=required(w,h,tw,th,stride) else{return INVALID;};
+        if bytes>budget.min(PIXEL_BUDGET){return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        // Lock order: geometry -> writer -> applied. Registry lookup has already ended.
+        let Ok(mut g)=o.geometry.lock() else{return FAILED;};
+        let Ok(mut writer)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire)||generation<=g.identity.geometry{return INVALID;}
+        let identity=Identity{geometry:generation,..g.identity};
+        let Ok(store_budget)=Store::required_bytes(w,h,tw,th) else{return INVALID;};
+        match writer.session.resize(identity,w,h,tw,th,store_budget){
+            Ok(())=>{
+                *g=Geometry{identity,reader:writer.session.reader(),width:w,height:h,output_stride:stride};
+                let Ok(mut applied)=o.applied.lock() else{return FAILED;};
+                *applied=None;
+                0
+            }
+            Err(crate::mvs::packet::Error::Pixels(crate::pixel_store::Error::Busy))=>1,
+            Err(_)=>FAILED,
+        }
     })
 }
 #[no_mangle]
@@ -181,12 +212,14 @@ pub extern "C" fn evnc_frame_acquire(id:u64,output:u64)->i64{
     boundary(||{
         if output==0{return INVALID;}
         let Some(o)=owner(id) else{return INVALID;};
-        let Some(lease)=o.reader.acquire() else{return 0;};
+        let Ok(g)=o.geometry.lock() else{return FAILED;};
+        let Some(lease)=g.reader.acquire() else{return 0;};
+        let (width,height,output_stride)=(g.width,g.height,g.output_stride);
         let Ok(mut r)=registry().lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire)||!r.owner.as_ref().is_some_and(|(n,_)|*n==id)
             ||r.capture.is_some(){return 0;}
         let Some(n)=r.id() else{return FAILED;};
-        r.capture=Some((n,Arc::new(Capture{owner:o,held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false}),output})));
+        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false}),output,width,height,output_stride})));
         n as i64
     })
 }
@@ -208,9 +241,9 @@ pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usi
     boundary(||{
         let Some(c)=capture(id) else{return INVALID;};
         let o=&c.owner;
-        let Some(needed)=stride.checked_mul(o.height) else{return INVALID;};
-        if p.is_null()||!p.is_aligned()||stride%4!=0||stride<o.width*4
-            ||stride>o.output_stride||needed>len||needed>PIXEL_BUDGET||!(0..=1).contains(&format){
+        let Some(needed)=stride.checked_mul(c.height) else{return INVALID;};
+        if p.is_null()||!p.is_aligned()||stride%4!=0||stride<c.width*4
+            ||stride>c.output_stride||needed>len||needed>PIXEL_BUDGET||!(0..=1).contains(&format){
             return INVALID;
         }
         let Ok(mut held)=c.held.lock() else{return FAILED;};

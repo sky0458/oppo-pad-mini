@@ -282,6 +282,15 @@ impl Store {
     pub fn traffic(&self) -> Traffic { self.traffic }
     pub fn reader(&self) -> Reader { Reader(self.publication.clone()) }
 
+    /// Permanently fence new readers before dropping a geometry. A successful
+    /// CAS proves that no outstanding Lease retains any old tile table.
+    pub(crate) fn retire_for_resize(&self) -> Result<(), Error> {
+        self.publication.leased.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Busy)?;
+        *self.publication.latest.lock().unwrap() = None;
+        Ok(())
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> {
         if self.working.is_some() { return Err(Error::Busy); }
         if self.versions[self.current].sequence == u64::MAX { return Err(Error::Sequence); }

@@ -208,8 +208,37 @@ public final class NativeWireSessionCheck {
             }
         }
     }
+    private static void resize() throws Exception {
+        int w=32,h=16;
+        Deflater stream=new Deflater();
+        try(var s=NativeWireSession.open(1,4,1,w,h,16,16,w*4,PIXEL,CODEC,PixelFormat.RGB888_LE,true)){
+            require(s!=null,"resize session");
+            s.beginUpdate();
+            s.readRectangle(input(compress(stream,bytes(w*h*4,83))),new RectangleHeader(0,0,w,h,EncodingId.ZLIB),id->true);
+            require(s.finishUpdate().sequence()==1,"initial resize seed");
+            var old=s.acquirePublished(1);
+            require(old!=null,"old lease");
+            // Release from a distinct thread while the reader waits. No allocation until release.
+            var release=new Thread(()->{try{Thread.sleep(20);}catch(InterruptedException e){Thread.currentThread().interrupt();}finally{old.close();}});
+            release.start();
+            s.beginUpdate();
+            s.readRectangle(input(bytes(4,84)),new RectangleHeader(0,0,1,1,EncodingId.RAW),id->true);
+            s.resize(2,16,16,64);
+            release.join();
+            require(s.acquirePublished(1)==null,"old geometry published");
+            byte[] next=bytes(16*16*4,85);
+            s.readRectangle(input(compress(stream,next)),new RectangleHeader(0,0,16,16,EncodingId.ZLIB),id->true);
+            require(s.finishUpdate().sequence()==1,"new geometry seed");
+            try(var lease=s.acquirePublished(2)){
+                require(lease!=null,"resized lease");
+                var out=ByteBuffer.allocateDirect(16*16*4).order(ByteOrder.nativeOrder());
+                require(lease.lease().apply(out,64)==16*16*4,"new output full apply");
+                require(lease.lease().finish(true),"new output ack");
+            }
+        }finally{stream.end();}
+    }
     public static void main(String[] args)throws Exception{
-        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);evidence();publication();
+        check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);evidence();publication();resize();
         System.out.println("PASS mixed RFB wire JNI: six encodings, separate streams, >1024 ZRLE band, private baseline, held lease, failed transaction");
     }
 }

@@ -10,16 +10,15 @@ import java.util.function.LongSupplier;
 
 /**
  * Alpha.3 wire-to-native candidate. Owns all currently advertised pixel encodings
- * for one fixed geometry; no Java canonical pixels are created. RFB control-plane
- * metadata, geometry changes, and recovery are still integration gates.
+ * with transport-scoped codec state and replaceable geometry; no Java canonical pixels.
+ * RFB production control-plane and output integration remain separate gates.
  */
 public final class NativeWireSession implements AutoCloseable {
     private static final long LIMIT = 160L * 1024 * 1024;
     private final NativeFrameSession session;
-    private final NativeWireMemory memory;
+    private final NativeWireGeometry geometry;
     private final NativeLosslessReader lossless;
     private final DecodeContext context;
-    private final int width, height;
     private final boolean apple;
     private final NativeWirePublication publication;
     private boolean closed;
@@ -40,15 +39,13 @@ public final class NativeWireSession implements AutoCloseable {
         @Override public void close() { lease.close(); }
     }
 
-    private NativeWireSession(NativeFrameSession session, NativeWireMemory memory, NativeLosslessReader lossless,
-                              DecodeContext context, int width, int height, boolean apple) {
+    private NativeWireSession(NativeFrameSession session, NativeWireGeometry geometry, NativeLosslessReader lossless,
+                              DecodeContext context, boolean apple) {
         this.session = session;
         this.publication = new NativeWirePublication(session, context::nowNanos);
-        this.memory = memory;
+        this.geometry = geometry;
         this.lossless = lossless;
         this.context = context;
-        this.width = width;
-        this.height = height;
         this.apple = apple;
     }
 
@@ -86,25 +83,26 @@ public final class NativeWireSession implements AutoCloseable {
         var session = NativeFrameSession.open(logical, transport, geometry, width, height,
                 tileWidth, tileHeight, outputStride, remaining, codecBudget);
         if (session == null) return null;
-        return allocate(session, width, height, wire, format, apple, clock, progress);
+        return allocate(session, new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride, budget),
+                format, apple, clock, progress);
     }
 
-    private static NativeWireSession allocate(NativeFrameSession session, int width, int height, int wire,
+    private static NativeWireSession allocate(NativeFrameSession session, NativeWireGeometry.Spec spec,
                                               PixelFormat format, boolean apple, LongSupplier clock,
                                               DecodeProgressObserver progress) {
-        NativeWireMemory memory = null;
+        NativeWireGeometry geometry = null;
         NativeLosslessReader lossless = null;
         try {
-            memory = new NativeWireMemory(wire);
+            geometry = new NativeWireGeometry(session, spec);
             // Metadata-only context: no resize or Java pixel allocation.
             var context = new DecodeContext(format, new FramebufferState(), clock, apple, progress);
             lossless = new NativeLosslessReader(session, context);
-            return new NativeWireSession(session, memory, lossless, context, width, height, apple);
+            return new NativeWireSession(session, geometry, lossless, context, apple);
         } catch (RuntimeException | LinkageError | OutOfMemoryError failure) {
             try {
                 if (lossless != null) lossless.close();
             } finally {
-                try { if (memory != null) memory.close(); }
+                try { if (geometry != null) geometry.close(); }
                 finally { session.close(); }
             }
             return null;
@@ -169,6 +167,15 @@ public final class NativeWireSession implements AutoCloseable {
         }
     }
 
+    /** Reader-owned geometry change; codec streams remain transport-scoped. */
+    public synchronized void resize(long generation, int width, int height, int stride) throws IOException {
+        if (closed) throw new IOException("Native session closed");
+        publication.invalidate();
+        geometry.resize(generation, width, height, stride);
+        affectedPixels = 0;
+        lastPixelDecodedAtNs = 0;
+    }
+
     /** Called also for metadata/control-plane failures during the enclosing update. */
     public synchronized void abortUpdate() {
         if (!updating) return;
@@ -177,7 +184,7 @@ public final class NativeWireSession implements AutoCloseable {
     }
 
     private RectangleOutcome rectangle(DataInputStream in, RectangleHeader h) throws IOException {
-        ByteBuffer wire = memory.buffer();
+        ByteBuffer wire = geometry.buffer();
         if (h.encodingId() == EncodingId.ARD_MVS && apple) {
             return mvs(in, h, wire);
         }
@@ -226,9 +233,7 @@ public final class NativeWireSession implements AutoCloseable {
     }
 
     private void validate(RectangleHeader h) throws DecodeException {
-        if (h.width() <= 0 || h.height() <= 0 || (long) h.x() + h.width() > width
-                || (long) h.y() + h.height() > height)
-            throw new DecodeException(DecodeException.Reason.INVALID_BOUNDS, h.encodingId(), "Native rectangle bounds");
+        geometry.validate(h);
     }
 
     private static DecodeException unsupported(RectangleHeader h) {
@@ -256,7 +261,7 @@ public final class NativeWireSession implements AutoCloseable {
     private void release() {
         try { lossless.close(); }
         finally {
-            try { memory.close(); }
+            try { geometry.close(); }
             finally { session.close(); }
         }
     }
