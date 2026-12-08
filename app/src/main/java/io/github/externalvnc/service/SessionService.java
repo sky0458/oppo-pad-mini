@@ -1,5 +1,7 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.FrameMetadata;
+
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.DisplaySelection;
 import io.github.externalvnc.common.DisplaySelection.Crop;

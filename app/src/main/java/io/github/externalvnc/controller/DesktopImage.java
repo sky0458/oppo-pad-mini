@@ -8,6 +8,8 @@ import io.github.externalvnc.service.SessionService.Frame;
 /** Main-thread image shared by the Pad and its optional Presentation. */
 final class DesktopImage {
     Bitmap bitmap;
+    boolean nativeMode, nativeFrame;
+    int nativeWidth, nativeHeight;
     String message, overlay;
     long frameEpoch, frameGeneration, frameSequence, decodedAtNs;
     boolean frameStalled;
@@ -16,12 +18,37 @@ final class DesktopImage {
     float cursorScale = 1f;
 
     DesktopViewport viewport(int width, int height) {
-        return new DesktopViewport(bitmap == null ? 0 : bitmap.getWidth(),
-                bitmap == null ? 0 : bitmap.getHeight(), width, height,
+        return new DesktopViewport(width(), height(), width, height,
                 cropX, cropY, cropWidth, cropHeight, scaleMode);
     }
 
+    boolean hasFrame() { return nativeMode ? nativeFrame : bitmap != null; }
+    int width() { return nativeMode ? nativeWidth : bitmap == null ? 0 : bitmap.getWidth(); }
+    int height() { return nativeMode ? nativeHeight : bitmap == null ? 0 : bitmap.getHeight(); }
+
+    void prepareNative(Frame frame) {
+        if (!nativeMode || nativeWidth != frame.width || nativeHeight != frame.height
+                || frameEpoch != frame.epoch || frameGeneration != frame.generation) nativeFrame = false;
+        bitmap = null; // Legacy hardware Canvas may still own its old immutable reference; never recycle it here.
+        nativeMode = true;
+        nativeWidth = frame.width;
+        nativeHeight = frame.height;
+    }
+
+    void appliedNative(Frame frame) {
+        nativeFrame = true;
+        rebuildOnNextSeed = false;
+        record(frame);
+    }
+
+    void clear() {
+        bitmap = null;
+        nativeMode = nativeFrame = false;
+        nativeWidth = nativeHeight = 0;
+    }
+
     void apply(Frame frame) {
+        if (nativeMode) clear();
         if (frame.pixels != null) {
             Bitmap target = bitmap;
             if (rebuildOnNextSeed || target == null || target.getWidth() != frame.width || target.getHeight() != frame.height)
@@ -33,6 +60,10 @@ final class DesktopImage {
             for (FrameRegion region : frame.regions)
                 bitmap.setPixels(region.argb, region.offset, region.stride, region.x, region.y, region.width, region.height);
         }
+        record(frame);
+    }
+
+    private void record(Frame frame) {
         frameEpoch = frame.epoch;
         frameGeneration = frame.generation;
         frameSequence = frame.sequence;

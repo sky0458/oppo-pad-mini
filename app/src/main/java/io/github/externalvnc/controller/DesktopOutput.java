@@ -9,16 +9,50 @@ import io.github.externalvnc.common.BusinessException;
 final class DesktopOutput extends FrameLayout {
     final RemoteFrameView frame;
     final RemoteCursorView cursor;
+    private final DesktopImage image;
+    private final NativeSurfaceOutput nativeOutput;
 
     DesktopOutput(Context context, DesktopImage image, Consumer<BusinessException> errors, RemoteFrameView.DrawListener drawn) {
+        this(context, image, errors, drawn, () -> { });
+    }
+
+    DesktopOutput(Context context, DesktopImage image, Consumer<BusinessException> errors,
+                  RemoteFrameView.DrawListener drawn, Runnable nativeChanged) {
         super(context);
+        this.image = image;
+        nativeOutput = new NativeSurfaceOutput(context, nativeChanged);
+        addView(nativeOutput, new LayoutParams(-1, -1));
         frame = new RemoteFrameView(context, image, errors, drawn);
         cursor = new RemoteCursorView(context, image);
         addView(frame, new LayoutParams(-1, -1));
         addView(cursor, new LayoutParams(-1, -1));
     }
 
+    long postNative(io.github.externalvnc.service.SessionService.Frame delivery) {
+        image.prepareNative(delivery);
+        frame.nativeMode(true);
+        if (!configureNative()) return -1;
+        return nativeOutput.postFrame(delivery);
+    }
+
+    private boolean configureNative() {
+        if (!image.nativeMode || frame.showsPattern()) {
+            nativeOutput.hide();
+            frame.nativeMode(false);
+            return false;
+        }
+        frame.nativeMode(true);
+        return nativeOutput.configure(NativeSurfaceGeometry.of(image.viewport(getWidth(), getHeight()),
+                getWidth(), getHeight()));
+    }
+
+    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (image.nativeMode) post(this::redraw);
+    }
+
     void redraw() {
+        configureNative();
         frame.invalidate();
         cursor.invalidate();
     }

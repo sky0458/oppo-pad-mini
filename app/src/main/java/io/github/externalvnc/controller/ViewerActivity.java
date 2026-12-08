@@ -204,7 +204,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         surface = new SessionSurfaceLayout(this);
         surface.setBackgroundColor(0xff1f2b38);
         setContentView(surface);
-        padOutput = new DesktopOutput(this, image, this::showDrawingFailure, this::logDrawnFrame);
+        padOutput = new DesktopOutput(this, image, this::showDrawingFailure, this::logDrawnFrame, this::nativeSurfaceChanged);
         padOutput.setId(R.id.pad_desktop);
         surface.addView(padOutput, new FrameLayout.LayoutParams(-1, -1));
         touchpad = new TouchpadView(this, image, this);
@@ -438,7 +438,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             Display display = activeOutput().frame.getDisplay();
             if (display != null) sessions.setOutputRefreshRate(display.getRefreshRate());
             sessions.setOutputState(type, outputGeneration, visible, outputSwitching);
-            sessions.input().focus(controlsFocused() && image.bitmap != null && !activeOutput().frame.showsPattern()
+            sessions.input().focus(controlsFocused() && image.hasFrame() && !activeOutput().frame.showsPattern()
                     && !activeOutput().frame.drawFailed());
         }
     }
@@ -681,7 +681,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         updateInputFocus();
         final ExternalPresentation next;
         try {
-            next = new ExternalPresentation(this, display, image, this::showDrawingFailure, this::logDrawnFrame);
+            next = new ExternalPresentation(this, display, image, this::showDrawingFailure, this::logDrawnFrame, this::nativeSurfaceChanged);
             next.show();
         } catch (RuntimeException error) {
             outputSwitching = false;
@@ -812,23 +812,49 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             return;
         }
         hideOnscreenKeyboard();
-        image.bitmap = null;
+        image.clear();
         if (state == SessionService.State.FAILED && sessions.id() == sessionId)
             setResult(RESULT_CONNECTION_LOST, new Intent().putExtra(EXTRA_SESSION_ID, sessionId));
         finish();
     }
 
+    private void nativeSurfaceChanged() {
+        if (sessions != null && sessions.attachedTo(this) && !isDestroyed())
+            sessions.nativeOutputChanged(this);
+    }
+
+    private void onNativeFrame(SessionService.Frame frame) {
+        boolean resized = !image.hasFrame() || image.width() != frame.width || image.height() != frame.height
+                || image.frameEpoch != frame.epoch || image.frameGeneration != frame.generation;
+        if (resized) cancelInput();
+        long started = System.nanoTime();
+        long bytes = activeOutput().postNative(frame);
+        if (bytes < 0 || !sessions.acceptsFrame(frame)) return;
+        image.appliedNative(frame);
+        image.frameStalled = false;
+        long elapsed = System.nanoTime() - started;
+        sessions.frameApplied(frame, elapsed);
+        if (bytes > 0) activeOutput().frame.nativePosted(elapsed);
+        activeOutput().frame.invalidate();
+        if (resized) updateInputFocus();
+    }
+
     @Override public void onFrame(SessionService.Frame frame) {
         if (!sessions.acceptsFrame(frame)) return;
-        boolean resized = image.bitmap == null || image.bitmap.getWidth() != frame.width
-                || image.bitmap.getHeight() != frame.height || image.frameEpoch != frame.epoch
+        if (frame.nativeDelivery != null) {
+            onNativeFrame(frame);
+            return;
+        }
+        boolean resized = !image.hasFrame() || image.width() != frame.width
+                || image.height() != frame.height || image.frameEpoch != frame.epoch
                 || image.frameGeneration != frame.generation;
         if (resized) cancelInput();
         long started = System.nanoTime();
         try {
             image.apply(frame);
+            activeOutput().redraw();
         } catch (OutOfMemoryError error) {
-            image.bitmap = null;
+            image.clear();
             sessions.frameMemoryLimit(frame, error);
             return;
         } catch (RuntimeException error) {
@@ -918,7 +944,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             }
             default -> null;
         };
-        if (message != null && image.bitmap != null && (sessions.state() != SessionService.State.CONNECTED
+        if (message != null && image.hasFrame() && (sessions.state() != SessionService.State.CONNECTED
                 || info.sync() != FrameSyncState.SYNCED)) {
             message = getString(R.string.session_stale_overlay, message);
         }
@@ -1050,11 +1076,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
                 : (sample == null ? -1 : sample.decodeP95Ms());
         text.append('\n').append(getString(R.string.encoding_sidebar_compression, ratioText, latency(decodeP95)));
 
-        if (image.bitmap != null || sessions.getFramebufferWidth() > 0) {
+        if (image.hasFrame() || sessions.getFramebufferWidth() > 0) {
             int width = sessions.getFramebufferWidth(), height = sessions.getFramebufferHeight();
-            if (image.bitmap != null && (width == 0 || height == 0)) {
-                width = image.bitmap.getWidth();
-                height = image.bitmap.getHeight();
+            if (image.hasFrame() && (width == 0 || height == 0)) {
+                width = image.width();
+                height = image.height();
             }
             text.append('\n').append(getString(R.string.encoding_sidebar_base_format, width, height,
                     getString(info.fastColor() ? R.string.quality_color_565 : R.string.quality_color_888)));
@@ -1583,7 +1609,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         }
         closeInputTest();
         closePresentation();
-        image.bitmap = null;
+        image.clear();
         super.onDestroy();
     }
 }

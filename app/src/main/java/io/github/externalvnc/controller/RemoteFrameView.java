@@ -25,7 +25,7 @@ final class RemoteFrameView extends View {
     private final Consumer<BusinessException> errors;
     private final RemoteFrameView.DrawListener drawn;
     private Bitmap failedImage;
-    private boolean diagnosticPattern;
+    private boolean diagnosticPattern, nativeMode;
     private long lastDrawnEpoch, lastDrawnGeneration, lastDrawnFrame;
     private long lastDrawDurationNs;
 
@@ -48,6 +48,23 @@ final class RemoteFrameView extends View {
 
     boolean showsPattern() { return diagnosticPattern; }
 
+    void nativeMode(boolean value) {
+        if (nativeMode == value) return;
+        nativeMode = value;
+        setBackgroundColor(value ? Color.TRANSPARENT : Color.BLACK);
+        invalidate();
+    }
+
+    void nativePosted(long durationNs) {
+        if (lastDrawnFrame == image.frameSequence && lastDrawnEpoch == image.frameEpoch
+                && lastDrawnGeneration == image.frameGeneration) return;
+        lastDrawnEpoch = image.frameEpoch;
+        lastDrawnGeneration = image.frameGeneration;
+        lastDrawnFrame = image.frameSequence;
+        lastDrawDurationNs = durationNs;
+        drawn.drawn(this, lastDrawnFrame);
+    }
+
     void setPattern(boolean enabled) {
         diagnosticPattern = enabled;
         invalidate();
@@ -59,6 +76,15 @@ final class RemoteFrameView extends View {
             for (int i = 0; i < PATTERN_COLORS.length; i++) {
                 paint.setColor(PATTERN_COLORS[i]);
                 canvas.drawRect(i * getWidth() / 4f, 0, (i + 1) * getWidth() / 4f, getHeight(), paint);
+            }
+            return;
+        }
+        if (nativeMode) {
+            if (image.overlay != null || image.frameStalled) drawStallMessage(canvas);
+            else if (!image.hasFrame() && image.message != null) {
+                paint.setColor(0xff80ebd0);
+                paint.setTextSize(Math.max(24, getWidth() / 42f));
+                canvas.drawText(image.message, getWidth() * .05f, getHeight() / 2f, paint);
             }
             return;
         }
