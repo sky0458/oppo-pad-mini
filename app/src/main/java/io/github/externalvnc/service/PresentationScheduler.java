@@ -83,7 +83,8 @@ final class PresentationScheduler<T> {
             return true;
         }
 
-        Timing timing(boolean applied, long nextCaptureDue) {
+        // Read the completion timestamp under the same monitor used by finishApply.
+        synchronized Timing timing(boolean applied, long nextCaptureDue) {
             return new Timing(slot.available(), slot.captureDue(), slot.deadline(), capturedFrom, capturedAt,
                     enqueued, appliedFrom, appliedAt, nextCaptureDue, slot.interval(), slot.previousApply(), slot.priority(), applied);
         }
