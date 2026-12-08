@@ -374,6 +374,28 @@ public class PresentationSchedulerTest {
         assertEquals(h.target.observations.get(1).deadline(), h.target.observations.get(1).captureDue());
     }
 
+    @Test public void blockedNativeStagesCoalesceWithoutBacklogOrUiDependency() {
+        for (int blockedMs : new int[]{10, 30, 100, 500}) {
+            Harness h = new Harness();
+            h.target.direct = true;
+            h.target.duringApply = () -> {
+                h.timeNs += TimeUnit.MILLISECONDS.toNanos(blockedMs);
+                for (int value = 2; value <= 30; value++) h.offer(value, false);
+                h.target.duringApply = () -> { };
+            };
+            h.offer(1, false);
+            h.runTimer();
+            h.worker.removeFirst().run();
+            assertEquals(1, h.target.captures);
+            assertEquals(1, h.target.released);
+            assertTrue(h.ui.isEmpty());
+            h.advanceTo(1_000);
+            assertEquals(List.of(1, 30), h.target.frames);
+            assertEquals(2, h.target.released);
+            assertTrue(h.ui.isEmpty());
+        }
+    }
+
     @Test public void directWorkerFailureStillRetiresExactlyOnce() {
         Harness h = new Harness();
         h.target.direct = true;
@@ -454,6 +476,7 @@ public class PresentationSchedulerTest {
         int latest, lastCaptured, captures, released, failures;
         long due;
         Runnable duringRelease = () -> { };
+        Runnable duringApply = () -> { };
 
         Target(Harness h) { this.h = h; }
         @Override public boolean ready() { return ready; }
@@ -474,6 +497,7 @@ public class PresentationSchedulerTest {
             if (throwOnApply) throw new IllegalStateException();
             frames.add(batch);
             starts.add(TimeUnit.NANOSECONDS.toMillis(h.timeNs));
+            duringApply.run();
             return true;
         }
         @Override public void applyAsync(Integer batch, java.util.concurrent.Executor worker,

@@ -26,6 +26,12 @@ final class NativePlaneMetrics {
     private final AtomicLong stageSamples = new AtomicLong();
     private final NativeLatencySamples[] recent = new NativeLatencySamples[9];
     private final NativeLatencySamples windowOpen = new NativeLatencySamples();
+    private final NativeLatencySamples windowClose = new NativeLatencySamples();
+    private final NativeLatencySamples targetRetire = new NativeLatencySamples();
+    private final NativeLatencySamples workerQueue = new NativeLatencySamples();
+    private final AtomicLong workerRoutes = new AtomicLong(), uiRoutes = new AtomicLong(), ordinaryUiRoutes = new AtomicLong();
+    private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
+    private long lastRateReport, lastReportedPosts, lastReportedApplied;
     private final AtomicLong windowOpenFailed = new AtomicLong();
     private long lastPostNs, lastPostOutput;
     private volatile String presentationThread = "unavailable";
@@ -47,10 +53,14 @@ final class NativePlaneMetrics {
     }
     void acquired(boolean success, long nanos) {
         (success ? acquired : rejected).incrementAndGet();
-        if (success) recent[5].record(nanos);
+        if (success) {
+            recent[5].record(nanos);
+            peakOutstanding.accumulateAndGet(outstanding.incrementAndGet(), Math::max);
+        }
     }
     void applied(boolean success) {
         (success ? applied : failedApply).incrementAndGet();
+        outstanding.decrementAndGet();
     }
     void delivery(long bytes) { if (bytes >= 0) deliveryBytes.addAndGet(bytes); }
     void publication(long waitNs, long heldNs) {
@@ -102,10 +112,42 @@ final class NativePlaneMetrics {
         else windowOpenFailed.incrementAndGet();
     }
 
+    void presentationRoute(boolean worker, boolean ordinary) {
+        if (worker) workerRoutes.incrementAndGet();
+        else {
+            uiRoutes.incrementAndGet();
+            if (ordinary) ordinaryUiRoutes.incrementAndGet();
+        }
+    }
+
+    void workerQueue(long nanos) { workerQueue.record(nanos); }
+    void windowClosed(long nanos) { windowClose.record(nanos); }
+    void targetRetireWait(long nanos) { targetRetire.record(nanos); }
+
+    private String lifecycleReport() {
+        return " nativeWorkerRoutes=" + workerRoutes.get() + " uiNativePreparationCalls=" + uiRoutes.get()
+                + " ordinaryUiNativePreparationCalls=" + ordinaryUiRoutes.get()
+                + " outstandingLeaseCount=" + outstanding.get() + " peakOutstandingLeaseCount=" + peakOutstanding.get()
+                + " targetRetireWait=" + targetRetire.summary() + " windowRelease=" + windowClose.summary();
+    }
+
+    private String rateReport(long now) {
+        long posts = surfacePosts.get(), acknowledgements = applied.get();
+        long elapsed = now - lastRateReport;
+        double postFps = lastRateReport == 0 || elapsed <= 0 ? -1 : (posts - lastReportedPosts) * 1e9 / elapsed;
+        double ackFps = lastRateReport == 0 || elapsed <= 0 ? -1 : (acknowledgements - lastReportedApplied) * 1e9 / elapsed;
+        lastRateReport = now;
+        lastReportedPosts = posts;
+        lastReportedApplied = acknowledgements;
+        return " rateWindowNs=" + elapsed + " surfacePostFps=" + postFps + " logicalAckFps=" + ackFps
+                + " visibleChangeFps=unavailable systemBufferTotalBytes=unavailable";
+    }
+
     private String latencyReport() {
         return " presentationWorker=" + presentationThread
                 + " nativeLatencyScope=last256SamplesPerMetric nativeLatencyTuple=count/p50us/p95us/p99us"
                 + " windowOpen=" + windowOpen.summary() + " windowOpenFailed=" + windowOpenFailed.get()
+                + " presentationWorkerQueue=" + workerQueue.summary()
                 + " damagePlan=" + recent[0].summary()
                 + " windowAcquire=" + recent[1].summary()
                 + " windowLock=" + recent[2].summary()
@@ -119,14 +161,16 @@ final class NativePlaneMetrics {
     }
 
     private String stageReport() {
-        return " surfaceStageSamples=" + stageSamples.get()
+        long requested = stages.get(5), expanded = stages.get(6);
+        double ratio = requested == 0 ? -1 : (double) expanded / requested;
+        return " surfaceExpansionRatio=" + ratio + " surfaceStageSamples=" + stageSamples.get()
                 + " surfaceDamagePlanNs=" + stages.get(0)
                 + " surfaceWindowAcquireNs=" + stages.get(1)
                 + " surfaceWindowLockNs=" + stages.get(2)
                 + " surfaceConvertCopyNs=" + stages.get(3)
                 + " surfaceWindowPostNs=" + stages.get(4)
-                + " surfaceRequestedDamagePixels=" + stages.get(5)
-                + " surfaceExpandedDamagePixels=" + stages.get(6);
+                + " surfaceRequestedDamagePixels=" + requested
+                + " surfaceExpandedDamagePixels=" + expanded;
     }
 
     void legacyCapture() { legacyCapture.incrementAndGet(); }
@@ -150,6 +194,7 @@ final class NativePlaneMetrics {
                 + " surfacePeakLockedBufferBytes=" + surfacePeakBuffer.get() + " surfaceLockCopyPostNs=" + surfaceNs.get()
                 + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
-                + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport());
+                + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport()
+                + lifecycleReport() + rateReport(now));
     }
 }

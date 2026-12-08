@@ -599,7 +599,49 @@ impl Lease {
         Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
     }
 
-    /// Native output damage only. Keep the original whole-tile visitor for
+    /// Crop-limited bounding damage for Android's single Dirty Rect contract.
+    /// A missing output baseline needs exactly the crop; a union equal to the
+    /// crop cannot grow further. Neither path scans irrelevant tile metadata.
+    pub(crate) fn damage_bounds(&self, previous: Option<Applied>, output: u64, crop: Rect)
+        -> Result<(Option<Rect>, Applied), Error> {
+        let g = self.owner.geometry;
+        g.check(crop)?;
+        let v = self.version.as_ref().unwrap();
+        let token = Applied { identity: self.owner.identity, output, sequence: v.sequence };
+        let since = previous.filter(|p| p.identity == token.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        let Some(since) = since else { return Ok((Some(crop), token)); };
+        if since == v.sequence { return Ok((None, token)); }
+        let mut damage: Option<Rect> = None;
+        for ty in crop.y/g.th..=(crop.y+crop.h-1)/g.th {
+            for tx in crop.x/g.tw..=(crop.x+crop.w-1)/g.tw {
+                let tile = ty*g.cols+tx;
+                let entry = &v.entries[tile];
+                if entry.version <= since { continue; }
+                let rect = g.rect(tile);
+                let r = entry.block.damage(rect, since).unwrap_or(rect);
+                let x = r.x.max(crop.x);
+                let y = r.y.max(crop.y);
+                let right = (r.x+r.w).min(crop.x+crop.w);
+                let bottom = (r.y+r.h).min(crop.y+crop.h);
+                if right <= x || bottom <= y { continue; }
+                let n = Rect { x, y, w: right-x, h: bottom-y };
+                damage = Some(match damage {
+                    None => n,
+                    Some(d) => {
+                        let x = d.x.min(n.x);
+                        let y = d.y.min(n.y);
+                        Rect { x, y, w: (d.x+d.w).max(n.x+n.w)-x, h: (d.y+d.h).max(n.y+n.h)-y }
+                    }
+                });
+                if damage == Some(crop) { return Ok((damage, token)); }
+            }
+        }
+        Ok((damage, token))
+    }
+
+    #[cfg(test)]
+    /// Reference for differential tests: native output damage only. Keep the original whole-tile visitor for
     /// direct-buffer and reference outputs, whose copy contracts are unchanged.
     pub(crate) fn visit_damage(&self, previous: Option<Applied>, output: u64,
                                mut visit: impl FnMut(Rect)) -> Applied {
@@ -845,6 +887,47 @@ mod tests {
         damage.clear();
         latest.visit_damage(Some(next),1,|r|damage.push(r));
         assert_eq!(damage,vec![rect(8,8,8,8)]);
+    }
+
+    #[test]
+    fn cropped_damage_bounds_match_reference_across_versions_and_outputs() {
+        let mut s=Store::new(id(),67,39,32,16,PIXEL_BUDGET).unwrap();
+        let reader=s.reader();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39),&[1;67*39],67).unwrap();
+        s.commit(true).unwrap();
+        let first=reader.acquire().unwrap();
+        let token=first.visit_damage(None,1,|_|{});
+        drop(first);
+        for (r,v) in [(rect(1,1,1,1),2),(rect(31,15,4,4),3),(rect(64,38,3,1),4)] {
+            s.begin().unwrap();
+            s.write_rect(r,&[v;16],r.w).unwrap();
+            s.commit(true).unwrap();
+        }
+        s.begin().unwrap();
+        s.write_rect(rect(48,8,8,8),&[9;64],8).unwrap();
+        s.abort().unwrap();
+        let latest=reader.acquire().unwrap();
+        for crop in [rect(0,0,67,39),rect(7,7,30,20),rect(45,0,12,8),rect(63,31,4,8)] {
+            for (prior,output) in [(None,1),(Some(token),1),(Some(token),2)] {
+                let mut reference: Option<Rect>=None;
+                let expected_token=latest.visit_damage(prior,output,|r|{
+                    let x=r.x.max(crop.x);let y=r.y.max(crop.y);
+                    let right=(r.x+r.w).min(crop.x+crop.w);
+                    let bottom=(r.y+r.h).min(crop.y+crop.h);
+                    if right<=x||bottom<=y{return;}
+                    let n=rect(x,y,right-x,bottom-y);
+                    reference=Some(match reference {
+                        None=>n,
+                        Some(d)=>{let x=d.x.min(n.x);let y=d.y.min(n.y);
+                            rect(x,y,(d.x+d.w).max(n.x+n.w)-x,(d.y+d.h).max(n.y+n.h)-y)}
+                    });
+                });
+                assert_eq!(latest.damage_bounds(prior,output,crop),Ok((reference,expected_token)));
+                assert_eq!(latest.damage_bounds(Some(expected_token),output,crop),Ok((None,expected_token)));
+            }
+        }
+        assert_eq!(latest.damage_bounds(Some(token),1,rect(66,38,2,1)),Err(Error::Bounds));
     }
 
     #[test]

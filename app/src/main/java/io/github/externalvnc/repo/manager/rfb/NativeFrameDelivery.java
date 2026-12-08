@@ -50,16 +50,31 @@ final class NativeFrameDelivery implements FrameDelivery {
         return copied;
     }
 
-    private record OutputWindow(NativeFrameSession.Window nativeWindow) implements SurfaceWindow {
-        @Override public void close() { nativeWindow.close(); }
+    private record OutputWindow(NativeFrameSession.Window nativeWindow, NativePlaneMetrics metrics) implements SurfaceWindow {
+        @Override public void close() {
+            long started = System.nanoTime();
+            nativeWindow.close();
+            metrics.windowClosed(System.nanoTime() - started);
+        }
+
+        @Override public void retire(long waitNs) {
+            metrics.targetRetireWait(waitNs);
+            close();
+        }
     }
+
+    @Override public void recordPresentationRoute(boolean worker, boolean ordinary) {
+        metrics.presentationRoute(worker, ordinary);
+    }
+
+    @Override public void recordWorkerQueue(long nanos) { metrics.workerQueue(nanos); }
 
     @Override public synchronized SurfaceWindow openNativeWindow(Object surface, int width, int height) {
         if (finished) return null;
         long started = System.nanoTime();
         var window = NativeFrameSession.Window.open(surface, width, height);
         metrics.windowOpened(window != null, System.nanoTime() - started);
-        return window == null ? null : new OutputWindow(window);
+        return window == null ? null : new OutputWindow(window, metrics);
     }
 
     @Override public synchronized long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) {

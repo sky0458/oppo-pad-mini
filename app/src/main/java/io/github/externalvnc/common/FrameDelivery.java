@@ -16,7 +16,11 @@ public interface FrameDelivery extends AutoCloseable {
     /** Opaque, output-owned reference; never a canonical pixel allocation. */
     interface SurfaceWindow extends AutoCloseable {
         @Override void close();
+        default void retire(long waitNs) { close(); }
     }
+    /** Route telemetry is advisory and must not own a lease. */
+    default void recordPresentationRoute(boolean worker, boolean ordinary) { }
+    default void recordWorkerQueue(long nanos) { }
     default SurfaceWindow openNativeWindow(Object surface, int width, int height) { return null; }
     default long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) { return -1; }
 

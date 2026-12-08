@@ -188,6 +188,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             return;
         }
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
+        batch.capture.recordPresentationRoute(false, ordinary(frame));
         batch.output.delivery().applyAsync(frame, worker, () -> batch.output.equals(output.get()),
                 applied -> done.accept(applied && batch.output.equals(output.get())));
     }
@@ -204,14 +205,18 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     @Override public boolean workerEligible(Batch batch) {
         Frame frame = batch.frame;
-        return frame.nativeDelivery != null && !frame.completeBaseline && frame.snapshotIdentity == null
-                && frame.encodingObservationGeneration == 0 && !frameSync.needsBaseline(frame.generation)
+        return frame.nativeDelivery != null && ordinary(frame) && !frameSync.needsBaseline(frame.generation)
                 && batch.output.delivery().workerReady(batch.output.revision());
+    }
+
+    private static boolean ordinary(Frame frame) {
+        return !frame.completeBaseline && frame.snapshotIdentity == null && frame.encodingObservationGeneration == 0;
     }
 
     @Override public boolean applyWorker(Batch batch) {
         batch.workerOwned = true;
         if (!valid(batch)) return false;
+        batch.capture.recordPresentationRoute(true, true);
         long started = clock.getAsLong();
         batch.workerBytes = batch.output.delivery().postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
         batch.workerDuration = clock.getAsLong() - started;
@@ -256,6 +261,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     }
 
     @Override public void observed(Batch batch, PresentationScheduler.Timing timing) {
+        if (batch != null && batch.workerOwned) batch.capture.recordWorkerQueue(timing.startDelay());
         metrics.timings().presentationAttempt(batch != null, timing.startDelay(), timing.captureTime(),
                 timing.appliedInterval(), timing.overrun(), timing.skippedSlots());
         if (!takeTrace()) return;

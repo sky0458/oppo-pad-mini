@@ -318,16 +318,7 @@ fn surface_crop(c:&Capture,x:u32,y:u32,w:u32,h:u32)->Option<Rect>{
 fn surface_damage(c:&Capture,h:&mut Held,crop:Rect)->Result<SurfacePlan,i64>{
     if let Some(plan)=h.plan.filter(|plan|plan.crop==crop){return Ok(plan);}
     let previous=*c.owner.applied.lock().map_err(|_|FAILED)?;
-    let mut damage:Option<Rect>=None;
-    let token=h.lease.visit_damage(previous,c.output,|r|{
-        if let Some(n)=intersection(r,crop){
-            damage=Some(match damage{
-                None=>n,
-                Some(d)=>{let x=d.x.min(n.x);let y=d.y.min(n.y);
-                    Rect{x,y,w:(d.x+d.w).max(n.x+n.w)-x,h:(d.y+d.h).max(n.y+n.h)-y}}
-            });
-        }
-    });
+    let (damage,token)=h.lease.damage_bounds(previous,c.output,crop).map_err(|_|FAILED)?;
     let plan=SurfacePlan{crop,damage,token};
     h.plan=Some(plan);
     Ok(plan)

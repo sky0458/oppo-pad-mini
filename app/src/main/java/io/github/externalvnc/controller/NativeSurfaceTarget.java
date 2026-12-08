@@ -26,9 +26,14 @@ final class NativeSurfaceTarget {
         return copied < 0 ? -2 : copied;
     }
 
-    synchronized void retire() {
-        retired = true;
-        closeWindow();
+    void retire() {
+        long started = System.nanoTime();
+        synchronized (this) {
+            retired = true;
+            var previous = window;
+            window = null;
+            if (previous != null) previous.retire(System.nanoTime() - started);
+        }
     }
 
     private void closeWindow() {
