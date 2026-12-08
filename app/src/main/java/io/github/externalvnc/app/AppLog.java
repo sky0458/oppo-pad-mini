@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
 
 /** File storage for app-private, size-capped diagnostics. */
 public final class AppLog {
-    public enum Scope { CURRENT_RUN, CURRENT_SESSION, ALL_HISTORY }
+    public enum Scope { CURRENT_RUN, CURRENT_SESSION, ALL_HISTORY, PERFORMANCE_CAPTURE }
 
     public record Selection(Scope scope, DiagnosticContext context) { }
 
@@ -60,6 +60,7 @@ public final class AppLog {
             "(?<![\\d.])(?:\\d{1,3}\\.){3}\\d{1,3}(?![\\d.])");
 
     private final DiagnosticRetention performance, sessions, inputs;
+    private final PerformanceCapture capture = new PerformanceCapture(System::nanoTime);
     private final Consumer<IOException> writeFailure;
     private final AppBuildInfo build;
     private final Instant runStarted = Instant.now();
@@ -154,7 +155,9 @@ public final class AppLog {
         String line = TIME.format(time) + " [" + level + "] [" + category + "] @v1 " + buildFields
                 + " runId=" + runId + " session=" + context.sessionId() + " epoch=" + context.epoch()
                 + " generation=" + context.frameGeneration() + " | " + redact(message) + "\n";
-        channel.append(line.getBytes(StandardCharsets.UTF_8));
+        byte[] encoded = line.getBytes(StandardCharsets.UTF_8);
+        capture.record(category, context, encoded);
+        channel.append(encoded);
     }
 
     private record SessionTimes(Instant started, Instant connected, long epoch) { }
@@ -189,10 +192,29 @@ public final class AppLog {
                 + FILE_TIME.format(Instant.now().atZone(ZoneId.systemDefault())) + ".txt";
     }
 
+    /** Start a session-scoped, bounded diagnostic capture on the existing ordered writer. */
+    public void startPerformanceCapture(int seconds, DiagnosticContext context, String environment) throws IOException {
+        awaitOrdered(() -> {
+            capture.start(seconds, context.sessionId(), redact(environment), Instant.now(), droppedDiagnostics());
+            return null;
+        });
+    }
+
+    public String performanceCaptureStatus(boolean stop) throws IOException {
+        return awaitOrdered(() -> capture.status(stop, droppedDiagnostics()));
+    }
+
+    private long droppedDiagnostics() {
+        return (long) performance.dropped() + sessions.dropped() + inputs.dropped();
+    }
+
     /** Call from I/O work. The ordered writer creates the snapshot without doing any document I/O. */
     public String snapshot(Selection selection, boolean exporting) throws IOException {
         return awaitOrdered(() -> {
             Instant time = Instant.now();
+            if (selection.scope() == Scope.PERFORMANCE_CAPTURE)
+                return build.diagnosticSummary() + "\nRun ID: " + runId + "\n"
+                        + capture.export(exporting, droppedDiagnostics());
             if (exporting) {
                 append(sessions, time, LogLevel.INFO, "LOG", selection.context(),
                         "event=EXPORT scope=" + selection.scope());
@@ -209,6 +231,7 @@ public final class AppLog {
     }
 
     private synchronized void clearRetained() throws IOException {
+        capture.clear();
         performance.clear();
         sessions.clear();
         inputs.clear();
@@ -299,6 +322,7 @@ public final class AppLog {
                 case CURRENT_SESSION -> runId.equals(entry.group(4)) && selection.context().sessionId() > 0
                         && Long.toString(selection.context().sessionId()).equals(entry.group(5));
                 case ALL_HISTORY -> true;
+                case PERFORMANCE_CAPTURE -> false;
             };
         }
 

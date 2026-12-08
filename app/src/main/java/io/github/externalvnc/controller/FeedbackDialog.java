@@ -4,6 +4,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
+import android.os.PowerManager;
 import android.widget.Button;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -43,6 +45,7 @@ final class FeedbackDialog {
             });
     private static final String EXPORT_STATE = "logExport";
     private static final Selection CURRENT_RUN = new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP);
+    private static final Selection CAPTURE = new Selection(Scope.PERFORMANCE_CAPTURE, DiagnosticContext.APP);
 
     private final AppCompatActivity activity;
     private final VncApplication application;
@@ -77,7 +80,8 @@ final class FeedbackDialog {
     void show() {
         String[] actions = {activity.getString(R.string.feedback_level, logs.level().name()),
                 activity.getString(R.string.feedback_view), activity.getString(R.string.feedback_copy),
-                activity.getString(R.string.feedback_export), activity.getString(R.string.feedback_clear)};
+                activity.getString(R.string.feedback_export), activity.getString(R.string.feedback_clear),
+                activity.getString(R.string.feedback_performance)};
         new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_title)
                 .setItems(actions, (dialog, index) -> {
                     switch (index) {
@@ -86,9 +90,65 @@ final class FeedbackDialog {
                         case 2 -> copy();
                         case 3 -> selectScope();
                         case 4 -> confirmClear();
+                        case 5 -> showPerformanceCapture();
                         default -> { }
                     }
                 }).setNegativeButton(R.string.feedback_close, null).show();
+    }
+
+    private void showPerformanceCapture() {
+        int[] labels = {R.string.feedback_capture_30, R.string.feedback_capture_60, R.string.feedback_capture_120,
+                R.string.feedback_capture_status, R.string.feedback_capture_stop, R.string.feedback_capture_export};
+        String[] actions = new String[labels.length];
+        for (int i = 0; i < labels.length; i++) actions[i] = activity.getString(labels[i]);
+        new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_performance)
+                .setItems(actions, (dialog, index) -> {
+                    switch (index) {
+                        case 0 -> startCapture(30);
+                        case 1 -> startCapture(60);
+                        case 2 -> startCapture(120);
+                        case 3 -> captureStatus(false);
+                        case 4 -> captureStatus(true);
+                        case 5 -> launch(CAPTURE);
+                        default -> { }
+                    }
+                }).setNegativeButton(R.string.feedback_close, null).show();
+    }
+
+    private void startCapture(int seconds) {
+        DiagnosticContext context = application.sessions().exportSession();
+        if (context.sessionId() <= 0) {
+            Toast.makeText(activity, R.string.feedback_capture_no_session, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (logs.level() != LogLevel.DEBUG) {
+            Toast.makeText(activity, R.string.feedback_capture_debug, Toast.LENGTH_LONG).show();
+            return;
+        }
+        String environment = captureEnvironment();
+        background(BusinessException.Code.LOG_READ, () -> {
+            logs.startPerformanceCapture(seconds, context, environment);
+            deliver(() -> Toast.makeText(activity, activity.getString(R.string.feedback_capture_started, seconds),
+                    Toast.LENGTH_LONG).show());
+        });
+    }
+
+    private String captureEnvironment() {
+        int thermal = -1;
+        if (Build.VERSION.SDK_INT >= 29) {
+            PowerManager power = activity.getSystemService(PowerManager.class);
+            if (power != null) thermal = power.getCurrentThermalStatus();
+        }
+        return "model=" + Build.MODEL + " abi=" + String.join(",", Build.SUPPORTED_ABIS)
+                + " initialThermalStatus=" + thermal + " network=operator_unlabelled";
+    }
+
+    private void captureStatus(boolean stop) {
+        background(BusinessException.Code.LOG_READ, () -> {
+            String status = logs.performanceCaptureStatus(stop);
+            deliver(() -> new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_performance)
+                    .setMessage(status).setPositiveButton(R.string.feedback_close, null).show());
+        });
     }
 
     private void selectScope() {

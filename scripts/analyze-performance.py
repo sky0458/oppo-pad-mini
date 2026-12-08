@@ -253,6 +253,9 @@ def read_file(path):
         for line in source:
             if re.match(r"(?:Evicted Segments|Rotations) This Run:\s*[1-9]\d*", line):
                 rotated = True
+            if line.startswith("Capture Status: ") and re.search(
+                    r"(?:omittedRecords|appWideDroppedSinceStart)=[1-9]\d*", line):
+                rotated = True
             record = parse_line(line)
             if record:
                 records.append(record)

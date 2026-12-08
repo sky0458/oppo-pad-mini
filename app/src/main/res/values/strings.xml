@@ -409,6 +409,16 @@
     <string name="feedback_clear">清除日志</string>
     <string name="feedback_clear_confirm">清除应用保留的全部日志？已导出的文件会继续保留。</string>
     <string name="feedback_cleared">日志已清除</string>
+    <string name="feedback_performance">性能诊断（限时采样）</string>
+    <string name="feedback_capture_30">开始 30 秒采样（替换上次采样）</string>
+    <string name="feedback_capture_60">开始 60 秒采样（替换上次采样）</string>
+    <string name="feedback_capture_120">开始 120 秒采样（替换上次采样）</string>
+    <string name="feedback_capture_status">查看采样状态</string>
+    <string name="feedback_capture_stop">停止采样</string>
+    <string name="feedback_capture_export">结束并导出采样</string>
+    <string name="feedback_capture_no_session">没有可采样的远程会话。</string>
+    <string name="feedback_capture_debug">请先将日志级别设置为 DEBUG。</string>
+    <string name="feedback_capture_started">已开始 %1$d 秒采样，可以返回远程桌面操作。</string>
     <string name="error_log_clear">无法清除日志</string>
     <string name="about_app">关于 App</string>
     <string name="about_identity">%1$s\n%2$s\n版本 %3$s（%4$d）\n提交 %5$s\n构建时间 %6$s\n构建类型 %7$s · 工作区 %8$s\nAndroid %9$s（API %10$d）\nhttps://github.com/sky0458/oppo-pad-mini</string>
