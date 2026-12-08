@@ -33,7 +33,8 @@ final class NativePlaneMetrics {
     private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
     private long lastRateReport, lastReportedPosts, lastReportedApplied;
     private final AtomicLong windowOpenFailed = new AtomicLong();
-    private long lastPostNs, lastPostOutput;
+    private long lastPostNs;
+    private volatile long lastPostOutput;
     private volatile String presentationThread = "unavailable";
 
     NativePlaneMetrics() {
@@ -157,7 +158,7 @@ final class NativePlaneMetrics {
                 + " nativePresentation=" + recent[6].summary()
                 + " leaseAgeAtPostReturn=" + recent[7].summary()
                 + " postReturnInterval=" + recent[8].summary()
-                + " actualPresentedFps=unavailable";
+                + " lastPostOutputRevision=" + lastPostOutput + " actualPresentedFps=unavailable";
     }
 
     private String stageReport() {

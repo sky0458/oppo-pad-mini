@@ -114,6 +114,9 @@ jobs:
       - name: Test the report verifier
         if: always()
         run: python3 -m unittest discover -s scripts -p 'test_verify_quality_reports.py'
+      - name: Test performance telemetry parser and comparison
+        if: always()
+        run: python3 -m unittest discover -s scripts -p 'test_analyze_performance.py'
       - name: Verify required reports and APK provenance
         if: steps.quality.outcome == 'success'
         run: python3 scripts/verify-quality-reports.py verify-build app/build "$GITHUB_SHA" --run "$GITHUB_RUN_ID"
