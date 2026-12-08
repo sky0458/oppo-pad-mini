@@ -81,12 +81,12 @@ struct Run {
 }
 #[derive(Clone, Copy)]
 struct Config {
-    width:usize,height:usize,frames:u64,writer_rate:u32,presenter_rate:u32,verify:bool,
+    width:usize,height:usize,frames:u64,writer_rate:u32,presenter_rate:u32,verify:bool,incremental:bool,
 }
 
 fn run(scene: &str, tw:usize, th:usize, c:Config) -> Run {
     let (w,h)=(c.width,c.height);
-    let mut s=Store::new(Identity{session:1,transport:1,geometry:1},w,h,tw,th,PIXEL_BUDGET).unwrap();
+    let mut s=Store::new_with_refresh(Identity{session:1,transport:1,geometry:1},w,h,tw,th,PIXEL_BUDGET,c.incremental).unwrap();
     let initial:Vec<u32>=(0..w*h).map(|i|0xff000000|i as u32).collect();
     s.begin().unwrap();s.write_rect(Rect{x:0,y:0,w,h},&initial,w).unwrap();
     assert_eq!(s.commit(true),Ok(1));
@@ -194,20 +194,24 @@ fn print(scene:&str,trial:usize,tw:usize,th:usize,c:Config,r:&Run){
         r.traffic.written_bytes,r.traffic.cow_bytes,r.traffic.changed_tiles,r.reserved,p.checksum);
 }
 fn budget(){
-    println!("tile_width,tile_height,blocks,reserved_bytes,budget_bytes,eligible");
+    println!("tile_width,tile_height,incremental,blocks,reserved_bytes,budget_bytes,eligible");
     for (tw,th) in LAYOUTS{
-        let bytes=Store::required_bytes(3840,2160,tw,th).unwrap();
-        println!("{tw},{th},{},{bytes},{PIXEL_BUDGET},{}",3840usize.div_ceil(tw)*2160usize.div_ceil(th),bytes<=PIXEL_BUDGET);
+        for incremental in [false,true]{
+            let bytes=Store::required_bytes_with_refresh(3840,2160,tw,th,incremental).unwrap();
+            println!("{tw},{th},{incremental},{},{bytes},{PIXEL_BUDGET},{}",3840usize.div_ceil(tw)*2160usize.div_ceil(th),bytes<=PIXEL_BUDGET);
+        }
     }
 }
 fn verify(){
     for (tw,th) in LAYOUTS{
         for scene in SCENES {
-            let c=Config{width:127,height:79,frames:80,writer_rate:0,presenter_rate:0,verify:true};
-            run(scene,tw,th,c);
+            for incremental in [false,true]{
+                let c=Config{width:127,height:79,frames:80,writer_rate:0,presenter_rate:0,verify:true,incremental};
+                run(scene,tw,th,c);
+            }
         }
     }
-    println!("PASS concurrent per-acquired-version flat oracle (8 layouts, 3 scenes)");
+    println!("PASS concurrent per-acquired-version flat oracle (8 layouts, 3 scenes, 2 refresh modes)");
 }
 fn main(){
     let args:Vec<_>=std::env::args().collect();
@@ -218,7 +222,7 @@ fn main(){
             assert_eq!(args.len(),6,"--compare trials frames writer_rate presenter_rate (0=saturated)");
             let trials:usize=args[2].parse().unwrap();
             let c=Config{width:3840,height:2160,frames:args[3].parse().unwrap(),
-                writer_rate:args[4].parse().unwrap(),presenter_rate:args[5].parse().unwrap(),verify:false};
+                writer_rate:args[4].parse().unwrap(),presenter_rate:args[5].parse().unwrap(),verify:false,incremental:false};
             assert!(trials>=5&&c.frames>=24);
             println!("scene,trial,tile_width,tile_height,writer_rate,presenter_rate,writer_samples,presenter_samples,commits_per_s,writer_p50_ms,writer_p95_ms,writer_p99_ms,begin_p95_ms,commit_p95_ms,presenter_p95_ms,presenter_p99_ms,acquire_p95_ms,presenter_intervals_with_commit,presenter_copied_bytes,refreshes,scanned_entries,replaced_entries,seeded_entries,estimated_entry_update_bytes,store_written_bytes,cow_bytes,changed_blocks,reserved_bytes,checksum,correct");
             for scene in SCENES {
@@ -235,6 +239,33 @@ fn main(){
                 }
             }
         }
-        _=>panic!("--budget | --verify | --compare trials frames writer_rate presenter_rate"),
+        Some("--refresh-compare")=>{
+            assert_eq!(args.len(),6,"--refresh-compare trials frames writer_rate presenter_rate");
+            let trials:usize=args[2].parse().unwrap();
+            let c=Config{width:3840,height:2160,frames:args[3].parse().unwrap(),
+                writer_rate:args[4].parse().unwrap(),presenter_rate:args[5].parse().unwrap(),verify:false,incremental:false};
+            assert!(trials>=5&&c.frames>=24);
+            println!("scene,trial,tile_width,tile_height,incremental,writer_samples,presenter_samples,writer_p95_ms,writer_p99_ms,begin_p95_ms,commit_p95_ms,presenter_p95_ms,presenter_p99_ms,scanned_entries,replaced_entries,seeded_entries,full_refreshes,incremental_refreshes,dense_fallbacks,store_written_bytes,cow_bytes,reserved_bytes,checksum,correct");
+            for scene in SCENES {
+                for (tw,th) in [(64,64),(32,32)] {
+                    let reference=run(scene,tw,th,c);
+                    let warm=run(scene,tw,th,Config{incremental:true,..c});
+                    assert_eq!(reference.presenter.checksum,warm.presenter.checksum);
+                    for trial in 1..=trials{
+                        for incremental in [trial%2==0,trial%2!=0]{
+                            let r=run(scene,tw,th,Config{incremental,..c});
+                            assert_eq!(reference.presenter.checksum,r.presenter.checksum);
+                            assert_eq!(reference.traffic,r.traffic);
+                            let s=r.stats;let p=&r.presenter;
+                            println!("{scene},{trial},{tw},{th},{incremental},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{:016x},PASS",
+                                r.writer.len(),p.samples.len(),q(&r.writer,95),q(&r.writer,99),q(&r.begin,95),q(&r.commit,95),q(&p.samples,95),q(&p.samples,99),
+                                s.scanned_entries,s.replaced_entries,s.seeded_entries,s.full_refreshes,s.incremental_refreshes,s.dense_fallbacks,
+                                r.traffic.written_bytes,r.traffic.cow_bytes,r.reserved,p.checksum);
+                        }
+                    }
+                }
+            }
+        }
+        _=>panic!("--budget | --verify | --compare trials frames writer_rate presenter_rate | --refresh-compare trials frames writer_rate presenter_rate"),
     }
 }

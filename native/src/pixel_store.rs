@@ -56,6 +56,9 @@ pub struct VersionStats {
     pub scanned_entries: u64,
     pub replaced_entries: u64,
     pub seeded_entries: u64,
+    pub full_refreshes: u64,
+    pub incremental_refreshes: u64,
+    pub dense_fallbacks: u64,
 }
 impl VersionStats {
     pub fn since(self, previous: Self) -> Self {
@@ -65,6 +68,9 @@ impl VersionStats {
             scanned_entries: self.scanned_entries-previous.scanned_entries,
             replaced_entries: self.replaced_entries-previous.replaced_entries,
             seeded_entries: self.seeded_entries-previous.seeded_entries,
+            full_refreshes: self.full_refreshes-previous.full_refreshes,
+            incremental_refreshes: self.incremental_refreshes-previous.incremental_refreshes,
+            dense_fallbacks: self.dense_fallbacks-previous.dense_fallbacks,
         }
     }
 }
@@ -114,6 +120,48 @@ struct Entry {
     block: Arc<Block>,
 }
 
+/// Writer-private change index for a table, including a table held by the reader.
+/// Deduplicated entries are bounded by a quarter of the geometry (minimum one).
+/// Saturation discards the index, never the information that full refresh is needed.
+struct PendingRefresh {
+    bits: Vec<u64>,
+    indices: Vec<usize>,
+    limit: usize,
+    full: bool,
+}
+impl PendingRefresh {
+    fn limit(n: usize) -> usize { (n/4).max(1) }
+    fn reserved(n: usize) -> usize {
+        n.div_ceil(64)*size_of::<u64>() + Self::limit(n)*size_of::<usize>() + 256
+    }
+    fn new(n: usize) -> Result<Self, Error> {
+        let mut bits=capacity(n.div_ceil(64))?;
+        bits.resize(n.div_ceil(64),0);
+        let limit=Self::limit(n);
+        Ok(Self{bits,indices:capacity(limit)?,limit,full:false})
+    }
+    fn clear(&mut self) {
+        for i in self.indices.drain(..) {
+            self.bits[i/64] &= !(1u64<<(i%64));
+        }
+        self.full=false;
+    }
+    fn record(&mut self, dirty: &[usize]) {
+        if self.full { return; }
+        // Dense shortcut: each transaction's dirty list contains unique indices.
+        if dirty.len()>self.limit { self.clear(); self.full=true; return; }
+        for &i in dirty {
+            let mask=1u64<<(i%64);
+            if self.bits[i/64]&mask!=0 { continue; }
+            if self.indices.len()==self.limit {
+                self.clear();self.full=true;return;
+            }
+            self.bits[i/64]|=mask;
+            self.indices.push(i);
+        }
+    }
+}
+
 struct Version {
     sequence: u64,
     entries: Vec<Entry>,
@@ -125,6 +173,7 @@ impl Version {
     /// An aborted table is empty and must be seeded again.
     fn refresh_from(&mut self, source: &Self, stats: &mut VersionStats) {
         stats.refreshes += 1;
+        stats.full_refreshes += 1;
         if self.entries.is_empty() {
             self.entries.extend(source.entries.iter().cloned());
             stats.seeded_entries += source.entries.len() as u64;
@@ -141,6 +190,26 @@ impl Version {
             stats.replaced_entries += replaced;
         }
         self.sequence = source.sequence;
+    }
+
+    fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats) {
+        if self.entries.is_empty() || pending.full {
+            if pending.full {stats.dense_fallbacks+=1;}
+            self.refresh_from(source,stats);
+        } else {
+            stats.refreshes+=1;
+            stats.incremental_refreshes+=1;
+            stats.scanned_entries+=pending.indices.len() as u64;
+            for &i in &pending.indices {
+                let latest=&source.entries[i];
+                if self.entries[i].version!=latest.version {
+                    self.entries[i]=latest.clone();
+                    stats.replaced_entries+=1;
+                }
+            }
+            self.sequence=source.sequence;
+        }
+        pending.clear();
     }
 }
 
@@ -328,6 +397,7 @@ pub struct Store {
     reservation: usize,
     traffic: Traffic,
     version_stats: VersionStats,
+    pending_refresh: Option<[PendingRefresh; SLOTS]>,
 }
 
 impl Store {
@@ -337,10 +407,24 @@ impl Store {
 
     pub fn new(identity: Identity, width: usize, height: usize, tw: usize, th: usize,
                budget: usize) -> Result<Self, Error> {
+        Self::new_with_refresh(identity,width,height,tw,th,budget,false)
+    }
+
+    /// Candidate selection happens at construction, never per MVS tile.
+    pub fn required_bytes_with_refresh(width:usize,height:usize,tw:usize,th:usize,incremental:bool)->Result<usize,Error>{
+        let g=Geometry::new(width,height,tw,th)?;
+        g.reservation()?.checked_add(if incremental {SLOTS*PendingRefresh::reserved(g.count())}else{0}).ok_or(Error::Budget)
+    }
+
+    pub fn new_with_refresh(identity: Identity, width: usize, height: usize, tw: usize, th: usize,
+                            budget:usize,incremental:bool)->Result<Self,Error>{
         let g = Geometry::new(width, height, tw, th)?;
-        let reservation = g.reservation()?;
+        let reservation = Self::required_bytes_with_refresh(width,height,tw,th,incremental)?;
         if reservation > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
         let n = g.count();
+        let pending_refresh=if incremental {
+            Some([PendingRefresh::new(n)?,PendingRefresh::new(n)?,PendingRefresh::new(n)?])
+        }else{None};
         let mut pool = capacity(n)?;
         let mut initial = capacity(n)?;
         for tile in 0..n {
@@ -361,7 +445,7 @@ impl Store {
         row.resize(width, 0);
         Ok(Self { g, pool, versions, current: 0, working: None, dirty: capacity(n)?, row,
             trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
-            version_stats: VersionStats::default(),
+            version_stats: VersionStats::default(), pending_refresh,
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
                 geometry: g, identity }) })
     }
@@ -400,7 +484,11 @@ impl Store {
                 (&b[0], &mut a[i])
             };
             if let Some(table) = Arc::get_mut(dst) {
-                table.refresh_from(src, &mut self.version_stats);
+                if let Some(pending)=self.pending_refresh.as_mut(){
+                    table.refresh_pending(src,&mut pending[i],&mut self.version_stats);
+                }else{
+                    table.refresh_from(src, &mut self.version_stats);
+                }
                 free = Some(i);
             }
         }
@@ -631,6 +719,15 @@ impl Store {
     pub fn commit(&mut self, complete_baseline: bool) -> Result<u64, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
         self.trust.validate_commit(complete_baseline)?;
+        // The selected table was refreshed before writing. All other tables
+        // now lag precisely these committed dirty indices. A held table itself
+        // is never touched; only its writer-private index changes.
+        if let Some(pending)=self.pending_refresh.as_mut(){
+            debug_assert!(!pending[i].full && pending[i].indices.is_empty());
+            for (j,changes) in pending.iter_mut().enumerate(){
+                if j!=i{changes.record(&self.dirty);}
+            }
+        }
         self.return_blocks(i);
         self.working = None;
         self.current = i;
@@ -819,6 +916,76 @@ mod tests {
             }
             Ok::<_, ()>(())
         }).unwrap()
+    }
+
+    #[test]
+    fn incremental_refresh_matches_reference_across_abort_dense_and_long_lease() {
+        for (tw,th) in [(8,8),(16,16),(16,32),(32,32),(64,64)] {
+            let mut reference=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
+            let mut candidate=Store::new_with_refresh(id(),67,39,tw,th,PIXEL_BUDGET,true).unwrap();
+            let mut seed=123456789u64;
+            let mut old_ref=None;
+            let mut old_candidate=None;
+            let mut a=vec![0;67*39];
+            let mut b=a.clone();
+            let mut ta=None;
+            let mut tb=None;
+            let mut saved=Vec::new();
+            for s in [&mut reference,&mut candidate] {
+                s.begin().unwrap();s.write_rect(rect(0,0,67,39),&[0;67*39],67).unwrap();
+                s.commit(false).unwrap();
+                s.begin().unwrap();s.commit(true).unwrap();
+            }
+            for n in 1..=1100u32 {
+                reference.begin().unwrap();candidate.begin().unwrap();
+                seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x=((seed>>32) as usize)%60;let y=((seed>>16) as usize)%32;
+                for s in [&mut reference,&mut candidate] {
+                    if n%29==0 {s.write_rect(rect(0,0,67,39),&[n;67*39],67).unwrap();}
+                    else{
+                        s.write_mvs_tile(rect(x,y,8,8),&[n;64],8).unwrap();
+                        s.copy_mvs_tile(x,y,rect((x+3)%60,(y+5)%32,8,8)).unwrap();
+                    }
+                }
+                if n%11==0{reference.abort().unwrap();candidate.abort().unwrap();}
+                else{assert_eq!(reference.commit(true),candidate.commit(true));}
+                assert_eq!(reference.traffic(),candidate.traffic());
+                if n==10{
+                    let ra=reference.reader().acquire().unwrap();
+                    let rb=candidate.reader().acquire().unwrap();
+                    ta=Some(snapshot(&ra,&mut a,None,1));tb=Some(snapshot(&rb,&mut b,None,1));
+                    assert_eq!(a,b);saved=a.clone();old_ref=Some(ra);old_candidate=Some(rb);
+                }else if n==1050{
+                    let ra=old_ref.take().unwrap();let rb=old_candidate.take().unwrap();
+                    snapshot(&ra,&mut a,None,1);snapshot(&rb,&mut b,None,1);
+                    assert_eq!(a,saved);assert_eq!(b,saved);
+                }else if old_ref.is_none(){
+                    let ra=reference.reader().acquire().unwrap();let rb=candidate.reader().acquire().unwrap();
+                    assert_eq!(ra.sequence(),rb.sequence());
+                    let mut da=Vec::new();let mut db=Vec::new();
+                    assert_eq!(ra.visit_damage(ta,1,|r|da.push(r)),rb.visit_damage(tb,1,|r|db.push(r)));
+                    assert_eq!(da,db);
+                    ta=Some(snapshot(&ra,&mut a,ta,1));tb=Some(snapshot(&rb,&mut b,tb,1));assert_eq!(a,b);
+                    let mut full=vec![0;67*39];snapshot(&rb,&mut full,None,1);assert_eq!(full,b);
+                }
+            }
+            let stats=candidate.version_stats();
+            assert!(stats.incremental_refreshes>0&&stats.dense_fallbacks>0);
+            assert_eq!(stats.begins,stats.commits+stats.aborts);
+            assert_eq!(stats.refreshes,stats.full_refreshes+stats.incremental_refreshes);
+            assert_eq!(candidate.reservation_bytes(),Store::required_bytes_with_refresh(67,39,tw,th,true).unwrap());
+        }
+    }
+
+    #[test]
+    fn incremental_refresh_pending_index_is_bounded_and_deduplicated() {
+        let mut p=PendingRefresh::new(64).unwrap();
+        for _ in 0..1000{p.record(&[0,1,2]);}
+        assert_eq!(p.indices.len(),3);
+        p.record(&(3..17).collect::<Vec<_>>());
+        assert!(p.full&&p.indices.is_empty());
+        p.record(&[42]);assert!(p.indices.is_empty());
+        p.clear();p.record(&[42,42]);assert_eq!(p.indices,&[42]);
     }
 
     #[test]
