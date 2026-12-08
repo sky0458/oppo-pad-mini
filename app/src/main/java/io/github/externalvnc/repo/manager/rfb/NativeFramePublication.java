@@ -7,6 +7,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
+import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import java.io.IOException;
 import java.util.function.Consumer;
 
@@ -27,7 +28,7 @@ final class NativeFramePublication {
     private long pixelSequence, pixelAt, encodingSequence, encodingObservation;
     private long appliedSequence, appliedOutput, outputToken;
     private int pendingPixels;
-    private boolean closed, readerStopped;
+    private boolean closed, readerStopped, geometryChanging;
 
     NativeFramePublication(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
                            FramePipelineProgress pipeline, SessionMetrics metrics, PixelResourceHandoff handoff,
@@ -61,6 +62,7 @@ final class NativeFramePublication {
                                                Consumer<FrameMetadata> beforePublish) throws IOException {
         var outcome = wire.finishUpdate();
         nativeMetrics.committed(outcome.sequence());
+        if (outcome.affectedPixels() != evidence.pixels()) throw new IOException("Native transaction evidence mismatch");
         if (closed || outcome.sequence() == 0) return PixelDataPlane.Commit.none();
         long sequence = outcome.sequence();
         boolean first = latest == null;
@@ -161,7 +163,7 @@ final class NativeFramePublication {
         long current;
         synchronized (this) {
             current = geometry.generation();
-            if (closed || (generation > 0 && current != generation)) return false;
+            if (closed || geometryChanging || (generation > 0 && current != generation)) return false;
             snapshot = FramebufferPresentation.SnapshotRequest.newest(snapshot,
                     new FramebufferPresentation.SnapshotRequest(current, identity));
         }
@@ -169,7 +171,18 @@ final class NativeFramePublication {
         return true;
     }
 
-    synchronized void invalidate() {
+    synchronized void beginGeometryChange() {
+        geometryChanging = true;
+        invalidate();
+    }
+
+    synchronized long installGeometry(int width, int height) throws DecodeException {
+        long generation = geometry.installMetadata(width, height);
+        geometryChanging = false;
+        return generation;
+    }
+
+    private void invalidate() {
         latest = null;
         snapshot = null;
         pixelSequence = pixelAt = encodingSequence = encodingObservation = appliedSequence = appliedOutput = 0;

@@ -52,6 +52,7 @@ final class PixelBackendSelector {
                     width, height, TILE, TILE, width * Integer.BYTES, PIXELS, CODEC,
                     context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress());
             if (wire == null) return unavailable(policy, reference, "ABI-format-budget-or-owner-rejected");
+            if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
                     reservation, id.transportEpoch());
             listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy

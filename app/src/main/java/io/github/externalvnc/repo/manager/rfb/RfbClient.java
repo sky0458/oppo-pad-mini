@@ -889,7 +889,14 @@ public final class RfbClient implements RemoteConnection {
     @Override public FrameDelivery captureDelivery(OperationIdentity.SessionIdentity expected, long generation,
                                                    long outputGeneration, boolean baseline) {
         if (!ready.get() || closing || !expected.equals(sessionIdentity)) return null;
-        return pixelPlane.delivery(generation, outputGeneration, baseline);
+        try {
+            return pixelPlane.delivery(generation, outputGeneration, baseline);
+        } catch (BusinessException error) {
+            finish(error);
+        } catch (OutOfMemoryError exhausted) {
+            finish(new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted));
+        }
+        return null;
     }
 
     @Override public void trimFrameBuffers() { pixelPlane.trimBuffers(); }

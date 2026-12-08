@@ -70,12 +70,7 @@ public final class NativeProductionLoopback {
     }
     private static byte[] packet(String hex) throws IOException { return framed(HexFormat.of().parseHex(hex)); }
     private static void handshake(DataInputStream in, DataOutputStream out, PixelFormat format) throws Exception {
-        out.writeBytes("RFB 003.889\n"); out.flush(); in.skipNBytes(12);
-        out.writeByte(1); out.writeByte(1); out.flush();
-        require(in.readUnsignedByte() == 1, "None authentication");
-        out.writeInt(0); out.flush(); require(in.readUnsignedByte() == 1, "shared session");
-        out.writeShort(W); out.writeShort(H); out.write(new byte[16]);
-        out.writeInt(6); out.writeBytes("native"); out.flush();
+        serverInit(in, out);
         require(in.readUnsignedByte() == 0, "SetPixelFormat"); in.skipNBytes(3);
         require(in.readUnsignedByte() == format.bitsPerPixel(), "negotiated format"); in.skipNBytes(15);
         require(in.readUnsignedByte() == 2, "SetEncodings"); in.readUnsignedByte();
@@ -86,12 +81,23 @@ public final class NativeProductionLoopback {
         require(in.readUnsignedByte() == 3 && in.readUnsignedByte() == 0, "initial full request"); in.skipNBytes(8);
         require(in.readUnsignedByte() == 9, "Apple AutoFB"); in.skipNBytes(15);
     }
+    private static void serverInit(DataInputStream in, DataOutputStream out) throws Exception {
+        out.writeBytes("RFB 003.889\n"); out.flush(); in.skipNBytes(12);
+        out.writeByte(1); out.writeByte(1); out.flush();
+        require(in.readUnsignedByte() == 1, "None authentication");
+        out.writeInt(0); out.flush(); require(in.readUnsignedByte() == 1, "shared session");
+        out.writeShort(W); out.writeShort(H); out.write(new byte[16]);
+        out.writeInt(6); out.writeBytes("native"); out.flush();
+    }
     private static final class Events implements DesktopEvents {
+        final boolean nativeCapable;
+        Events() { this(true); }
+        Events(boolean nativeCapable) { this.nativeCapable = nativeCapable; }
         final FramePipelineProgress pipeline = new FramePipelineProgress(ID.transportEpoch(), System::nanoTime);
         final SessionMetrics metrics = new SessionMetrics(System::nanoTime);
         final AtomicReference<BusinessException> error = new AtomicReference<>();
         final CopyOnWriteArrayList<String> logs = new CopyOnWriteArrayList<>();
-        @Override public boolean usesNativeFrameDelivery() { return true; }
+        @Override public boolean usesNativeFrameDelivery() { return nativeCapable; }
         @Override public boolean usesFrameCapture() { return true; }
         @Override public OperationIdentity.SessionIdentity sessionIdentity() { return ID; }
         @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
@@ -237,8 +243,66 @@ public final class NativeProductionLoopback {
         System.out.println("PASS production RfbClient NATIVE_REQUIRED " + format.label()
                 + ": six encodings, private coverage, held lease, state-only evidence, persistent resize, stale generation, failed update");
     }
+    private static void rejected() throws Exception {
+        Events events = new Events(false);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events)) {
+            var running = reader.submit(client::runBlocking);
+            try (var peer = server.accept()) {
+                peer.setSoTimeout(8000);
+                var input = new DataInputStream(peer.getInputStream());
+                serverInit(input, new DataOutputStream(peer.getOutputStream()));
+                require(input.read() == -1, "NATIVE_REQUIRED silently negotiated Java");
+                running.get(5, TimeUnit.SECONDS);
+                require(events.error.get() != null && events.logs.stream().anyMatch(l -> l.contains("output-not-native-capable")),
+                        "missing explicit admission rejection");
+            }
+        } finally {
+            reader.shutdownNow();
+            require(reader.awaitTermination(5, TimeUnit.SECONDS), "rejected reader leak");
+        }
+        System.out.println("PASS NATIVE_REQUIRED fails before pixel negotiation for unsupported output");
+    }
+
+    private static void referenceBackend() throws Exception {
+        System.setProperty("externalvnc.pixelBackend", "JAVA_REFERENCE");
+        Events events = new Events();
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events);
+             var reference = new Reference(PixelFormat.RGB565_LE)) {
+            client.setFastColor(true); client.setEncodingMode(EncodingMode.ARD_MVS_PREFERRED);
+            var running = reader.submit(client::runBlocking);
+            try (var peer = server.accept()) {
+                peer.setSoTimeout(8000);
+                var output = new DataOutputStream(peer.getOutputStream());
+                handshake(new DataInputStream(peer.getInputStream()), output, PixelFormat.RGB565_LE);
+                send(output, reference, rect(EncodingId.RAW, 0, 0, W, H, random(W*H*2, 20)));
+                events.committed(1, 1);
+                // The Java reference releases its reader lock before deferred capture.
+                AtomicReference<FrameDelivery> captured = new AtomicReference<>();
+                await(() -> {
+                    if (captured.get() == null) captured.set(client.captureDelivery(ID, 1, 1, true));
+                    return captured.get() != null;
+                }, "Java capture timeout");
+                try (var delivery = captured.get()) {
+                    require(!delivery.nativePixels() && delivery.javaCapture() != null, "JAVA_REFERENCE selected Native");
+                    require(Arrays.equals(delivery.javaCapture().pixels(), reference.frame.pixels()), "Java reference pixels");
+                    delivery.finish(true);
+                }
+                client.close(); running.get(5, TimeUnit.SECONDS);
+                require(events.error.get() == null, "Java reference transport failed");
+            }
+        } finally {
+            reader.shutdownNow();
+            require(reader.awaitTermination(5, TimeUnit.SECONDS), "reference reader leak");
+        }
+        System.out.println("PASS explicit JAVA_REFERENCE real socket and Java capture");
+    }
+
     public static void main(String[] args) throws Exception {
         System.setProperty("externalvnc.pixelBackend", "NATIVE_REQUIRED");
-        test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
+        rejected(); test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE); referenceBackend();
     }
 }

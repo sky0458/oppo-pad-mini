@@ -75,10 +75,10 @@ final class NativePixelDataPlane implements PixelDataPlane {
 
     @Override public long resize(int width, int height) throws IOException {
         FramebufferState.checkedPixels(width, height);
-        publication.invalidate();
+        publication.beginGeometryChange();
         if (installed) wire.resize(geometry.generation() + 1, width, height, width * Integer.BYTES);
         installed = true;
-        long generation = geometry.installMetadata(width, height);
+        long generation = publication.installGeometry(width, height);
         nativeMetrics.reserved(NativeWireSession.requiredBytes(width, height, 64, 64, width * Integer.BYTES));
         return generation;
     }
