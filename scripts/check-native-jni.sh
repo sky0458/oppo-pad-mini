@@ -64,6 +64,10 @@ if [[ -n ${NATIVE_MVS_JNI_CSV:-} ]]; then
         "$rfb/codec/NativeFrameSession.java" scripts/benchmark/MvsBenchmark.java scripts/benchmark/NativeMvsJniBenchmark.java
     java -Xmx512m -XX:MaxDirectMemorySize=384m -XX:ActiveProcessorCount=2 -Djava.library.path="$scratch" \
         -cp "$scratch/mvs-classes" NativeMvsJniBenchmark 3 > "$NATIVE_MVS_JNI_CSV"
+    if [[ -n ${NATIVE_MVS_PROFILE_CSV:-} ]]; then
+        java -Xmx512m -XX:MaxDirectMemorySize=384m -XX:ActiveProcessorCount=2 -Djava.library.path="$scratch" \
+            -cp "$scratch/mvs-classes" NativeMvsJniBenchmark --profile-compare 5 > "$NATIVE_MVS_PROFILE_CSV"
+    fi
 fi
 revision=$(git rev-parse HEAD)
 echo 'backend,revision,trial,format,scene,decode_p50_ms,decode_p95_ms,wire_bytes,reported_damage_pixels,crc32,correct'

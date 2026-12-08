@@ -31,6 +31,8 @@ jobs:
           {
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
           } | tee "$RUNNER_TEMP/native-preflight.log"
       - name: Upload preflight report
@@ -168,6 +170,8 @@ jobs:
           NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml surface_tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
       - name: Verify actual JNI path and compare complete Zlib decode
         if: steps.quality.outcome == 'success' && hashFiles('scripts/check-native-jni.sh') != ''
         shell: bash
@@ -175,6 +179,7 @@ jobs:
           set -o pipefail
           if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' ]]; then
             export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
+            export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
           fi
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare frozen baseline and candidate under paired 4K workloads
@@ -232,6 +237,7 @@ jobs:
             ${{ runner.temp }}/native-neon-qemu.log
             ${{ runner.temp }}/native-jni-zlib.csv
             ${{ runner.temp }}/native-mvs-jni.csv
+            ${{ runner.temp }}/native-mvs-profile.csv
             ${{ runner.temp }}/native-store-compare.csv
             ${{ runner.temp }}/mvs-compare-*.csv
             ${{ runner.temp }}/input-compare.csv

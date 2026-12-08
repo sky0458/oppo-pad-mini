@@ -7,6 +7,8 @@ import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
 import io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.ArdMvsDecoder;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -72,11 +74,41 @@ public final class NativeMvsJniBenchmark {
             return new Result(checksum(fb.pixels()),full,q(writer,50),q(writer,95),0,0,0);
         }
     }
-    private static void decode(NativeFrameSession s,byte[] framed,ByteBuffer input){
+    /** Host-only CPU clock; used in both sides of the profile overhead pair. */
+    private static final class ProfileMeasurement {
+        final boolean enabled;
+        final ThreadMXBean cpu=ManagementFactory.getThreadMXBean();
+        final long[] stats=new long[40];
+        long cpuNs,wallNs,packets;
+        ProfileMeasurement(boolean enabled){
+            this.enabled=enabled;
+            if(!cpu.isCurrentThreadCpuTimeSupported())throw new AssertionError("host thread CPU clock unavailable");
+            if(!cpu.isThreadCpuTimeEnabled())cpu.setThreadCpuTimeEnabled(true);
+        }
+        void packet(NativeFrameSession s,ByteBuffer input,int length){
+            long cpuStart=cpu.getCurrentThreadCpuTime(),wallStart=System.nanoTime();
+            s.mvs(0,0,W,H,input,length);
+            long wallEnd=System.nanoTime(),cpuEnd=cpu.getCurrentThreadCpuTime();
+            if(cpuStart<0||cpuEnd<cpuStart)throw new AssertionError("invalid CPU clock");
+            cpuNs+=cpuEnd-cpuStart;wallNs+=wallEnd-wallStart;packets++;
+        }
+        void snapshot(NativeFrameSession s){
+            if(!s.mvsProfileStats(stats)||stats[1]!=(enabled?1:0)
+                    ||stats[7]!=(enabled?packets:0)||((stats[9]>0)!=enabled))
+                throw new AssertionError("profile mode or samples mismatch");
+        }
+    }
+    private static void decode(NativeFrameSession s,byte[] framed,ByteBuffer input,ProfileMeasurement measured){
         input.clear();input.put(framed,4,framed.length-4);
-        s.begin();s.mvs(0,0,W,H,input,framed.length-4);s.commit(true);
+        s.begin();
+        if(measured==null)s.mvs(0,0,W,H,input,framed.length-4);
+        else measured.packet(s,input,framed.length-4);
+        s.commit(true);
     }
     private static Result nativeRun(Trace trace,int tw,int th)throws Exception{
+        return nativeRun(trace,tw,th,null);
+    }
+    private static Result nativeRun(Trace trace,int tw,int th,ProfileMeasurement measured)throws Exception{
         int max=trace.full.length;
         for(byte[] p:trace.updates)max=Math.max(max,p.length);
         ByteBuffer input=ByteBuffer.allocateDirect(max);
@@ -86,7 +118,8 @@ public final class NativeMvsJniBenchmark {
         long reserved=NativeFrameSession.requiredBytes(W,H,tw,th,STRIDE);
         try(var s=NativeFrameSession.open(1,1,1,W,H,tw,th,STRIDE,PIXEL,CODEC)){
             if(s==null)throw new AssertionError("Native admission failed: "+reserved);
-            long start=System.nanoTime();decode(s,trace.full,input);
+            if(measured!=null&&!s.setMvsProfiling(measured.enabled))throw new AssertionError("profile toggle");
+            long start=System.nanoTime();decode(s,trace.full,input,measured);
             double full=(System.nanoTime()-start)/1e6;
             // Establish output. Retain one lease across subsequent commits; then
             // apply that immutable version before acquiring the next latest one.
@@ -97,7 +130,7 @@ public final class NativeMvsJniBenchmark {
             NativeFrameSession.Lease held=s.acquire(1);
             try{
                 for(int i=0;i<WARM+UPDATES;i++){
-                    start=System.nanoTime();decode(s,trace.packet(i),input);
+                    start=System.nanoTime();decode(s,trace.packet(i),input,measured);
                     if(i>=WARM)writer[i-WARM]=System.nanoTime()-start;
                     if((i+1)%3==0){
                         start=System.nanoTime();
@@ -110,11 +143,15 @@ public final class NativeMvsJniBenchmark {
                 }
                 long copied=held.apply(output,STRIDE);
                 if(copied<0||!held.finish(true))throw new AssertionError("latest apply");
+                if(measured!=null)measured.snapshot(s);
                 return new Result(checksum(output),full,q(writer,50),q(writer,95),q(apply,95),bytes,reserved);
             }finally{held.close();}
         }
     }
     public static void main(String[] args)throws Exception{
+        if(args[0].equals("--profile-compare")){
+            profileCompare(Integer.parseInt(args[1]));return;
+        }
         int trials=Integer.parseInt(args[0]);
         System.out.println("backend,tile,scene,trial,full_ms,writer_p50_ms,writer_p95_ms,apply_p95_ms,delivery_bytes,reserved_bytes,crc32,correct");
         for(String scene:new String[]{"sparse","fragmented","dense"}){
@@ -133,6 +170,29 @@ public final class NativeMvsJniBenchmark {
                     Result n=nativeRun(trace,tile[0],tile[1]);
                     if(n.crc!=oracle.crc)throw new AssertionError("native CRC "+scene+" "+n.crc+" != "+oracle.crc);
                     print("NATIVE_JNI",tile[0]+"x"+tile[1],scene,trial,n);
+                }
+            }
+        }
+    }
+    private static void profileCompare(int trials)throws Exception{
+        if(trials<5)throw new IllegalArgumentException("at least five paired trials");
+        System.out.println("scene,trial,profile_enabled,packets,decode_cpu_ns,decode_wall_ns,selected_packets,selected_tiles,store_written_bytes,store_cow_bytes,crc32,correct");
+        for(String scene:new String[]{"sparse","fragmented","dense"}){
+            Trace trace=trace(scene);
+            long oracle=javaRun(trace).crc;
+            for(boolean enabled:new boolean[]{false,true}){
+                Result warm=nativeRun(trace,64,64,new ProfileMeasurement(enabled));
+                if(warm.crc!=oracle)throw new AssertionError("profile warmup CRC");
+            }
+            for(int trial=1;trial<=trials;trial++){
+                boolean first=(trial%2==0);
+                for(boolean enabled:new boolean[]{first,!first}){
+                    var measurement=new ProfileMeasurement(enabled);
+                    Result result=nativeRun(trace,64,64,measurement);
+                    if(result.crc!=oracle)throw new AssertionError("profile pair CRC");
+                    System.out.printf(Locale.ROOT,"%s,%d,%b,%d,%d,%d,%d,%d,%d,%d,%d,PASS%n",scene,trial,enabled,
+                            measurement.packets,measurement.cpuNs,measurement.wallNs,measurement.stats[9],
+                            measurement.stats[8],measurement.stats[4],measurement.stats[5],result.crc);
                 }
             }
         }
