@@ -427,12 +427,34 @@ public class NativePresentationTest {
         h.uiQueue.remove().run();
         assertEquals(0, h.workerStatuses);
         h.acceptFrame = true;
-        assertTrue(h.presentation.onWorkerStatus(batch.frame, 1, NOW));
-        assertFalse(h.presentation.onWorkerStatus(batch.frame, 1, NOW));
+        assertTrue(h.presentation.onWorkerStatus(batch.frame, 1, NOW, 0));
+        assertFalse(h.presentation.onWorkerStatus(batch.frame, 1, NOW, 0));
         h.sync.setRecoverySuppression(true, false, true);
-        assertFalse(h.presentation.onWorkerStatus(batch.frame, 1, NOW));
+        assertFalse(h.presentation.onWorkerStatus(batch.frame, 1, NOW, 0));
         h.presentation.observed(batch, new PresentationScheduler.Timing(NOW, NOW, NOW, NOW, NOW,
                 NOW, NOW, NOW, NOW, 1, NOW, false, true));
+    }
+
+    @Test public void workerMailboxKeepsLatestFrameAndPixelEvidenceWithoutRetainingLease() {
+        var h = new Harness();
+        var first = h.capture(new Lease(1, 1, false, false));
+        var laterLease = new Lease(1, 2, false, true);
+        laterLease.meta = FrameMetadata.trusted(2, 1, 2, 0, NOW - 5, true, false, false, 0);
+        var later = h.capture(laterLease);
+        var one = NativeOutputDelivery.Progress.from(first.frame, 1, NOW, status -> true);
+        var two = NativeOutputDelivery.Progress.from(later.frame, 1, NOW + 5, status -> true);
+        var merged = one.merge(two);
+        assertEquals(2, merged.frame().sequence);
+        assertEquals(NOW - 10, merged.pixelChangeNs());
+        assertNull(merged.frame().nativeDelivery);
+        assertNull(merged.frame().pixels);
+        assertNull(merged.frame().regions);
+        var rebound = NativeOutputDelivery.Progress.from(later.frame, 2, NOW + 5, status -> true);
+        assertSame(rebound, one.merge(rebound));
+        assertEquals(0, rebound.pixelChangeNs());
+        assertSame(merged, merged.merge(one));
+        h.presentation.release(first, false);
+        h.presentation.release(later, false);
     }
 
     @Test public void specialResultFailureMissingStatusAndRejectedAckNeverConfirmBaseline() {

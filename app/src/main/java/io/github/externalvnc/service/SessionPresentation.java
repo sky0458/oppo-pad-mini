@@ -278,17 +278,18 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
             if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
         }
-        batch.output.delivery().nativeOutput.publishWorkerStatus(frame, batch.output.revision(), now,
-                () -> valid(batch) && onWorkerStatus(frame, batch.output.revision(), now));
+        Output binding = batch.output;
+        binding.delivery().nativeOutput.publishWorkerStatus(frame, binding.revision(), now,
+                status -> binding.equals(output.get()) && accepts.test(status.frame())
+                        && onWorkerStatus(status.frame(), status.revision(), status.atNs(), status.pixelChangeNs()));
     }
 
     /** Coalesced UI-only state, not a lease acknowledgement or a pacing prerequisite. */
-    boolean onWorkerStatus(Frame frame, long revision, long now) {
+    boolean onWorkerStatus(Frame frame, long revision, long now, long pixelChangeNs) {
         if (frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return false;
         frameSync.onFrameApplied(frame.generation, frame.sequence, false, now);
         frameSync.onFrameDrawn(frame.sequence, now);
-        recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, false,
-                frame.pixelUpdateObserved ? frame.decodedAtNs : 0, now);
+        recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, false, pixelChangeNs, now);
         recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
         return true;
     }

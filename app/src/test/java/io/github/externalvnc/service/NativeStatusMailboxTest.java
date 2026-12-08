@@ -10,7 +10,7 @@ import static org.junit.Assert.assertTrue;
 public class NativeStatusMailboxTest {
     @Test public void blockedUiHasOneWakeAndOnlyLatestStatus() {
         var queue = new ArrayDeque<Runnable>();
-        var mailbox = new NativeStatusMailbox(queue::addLast);
+        var mailbox = new NativeStatusMailbox<Runnable>(queue::addLast, (previous, next) -> next, Runnable::run);
         var seen = new AtomicInteger();
         for (int i = 1; i <= 100; i++) {
             int value = i;
@@ -33,10 +33,10 @@ public class NativeStatusMailboxTest {
     @Test public void rejectedUiDoesNotPreventLaterNotification() {
         var rejected = new AtomicInteger(1);
         var queue = new ArrayDeque<Runnable>();
-        var mailbox = new NativeStatusMailbox(work -> {
+        var mailbox = new NativeStatusMailbox<Runnable>(work -> {
             if (rejected.getAndDecrement() > 0) throw new RejectedExecutionException();
             queue.add(work);
-        });
+        }, (previous, next) -> next, Runnable::run);
         var seen = new AtomicInteger();
         mailbox.publish(() -> seen.set(1));
         assertTrue(queue.isEmpty());

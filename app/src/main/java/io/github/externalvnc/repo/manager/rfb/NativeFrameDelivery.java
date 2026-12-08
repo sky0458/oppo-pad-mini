@@ -9,13 +9,13 @@ import java.util.function.BiConsumer;
 
 /** Exact-once lease owner; the controller never receives canonical Native pointers. */
 final class NativeFrameDelivery implements FrameDelivery {
-    private final NativeWireSession.PublishedLease published;
+    private NativeWireSession.PublishedLease published;
     private final FrameMetadata metadata;
     private final int width, height;
     private final long output, commitSequence;
     private final long acquiredAtNs = System.nanoTime();
     private final boolean baseline;
-    private final BiConsumer<NativeFrameDelivery, Boolean> completed;
+    private BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
 
@@ -106,12 +106,17 @@ final class NativeFrameDelivery implements FrameDelivery {
     @Override public synchronized boolean finishAcknowledged(boolean applied) {
         if (finished) return false;
         finished = true;
+        var held = published;
+        var callback = completed;
+        // Retired frame/status objects must not retain a publication owner or native lease.
+        published = null;
+        completed = null;
         boolean acknowledged = false;
         try {
-            acknowledged = published.lease().finish(applied) && applied;
+            acknowledged = held.lease().finish(applied) && applied;
         } finally {
             metrics.applied(acknowledged);
-            completed.accept(this, acknowledged);
+            callback.accept(this, acknowledged);
         }
         return acknowledged;
     }
