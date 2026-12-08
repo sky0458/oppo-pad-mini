@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
+import io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSession;
 import java.nio.ByteBuffer;
 import java.util.function.BiConsumer;
 
@@ -49,10 +50,31 @@ final class NativeFrameDelivery implements FrameDelivery {
         return copied;
     }
 
+    private record OutputWindow(NativeFrameSession.Window nativeWindow) implements SurfaceWindow {
+        @Override public void close() { nativeWindow.close(); }
+    }
+
+    @Override public synchronized SurfaceWindow openNativeWindow(Object surface, int width, int height) {
+        if (finished) return null;
+        long started = System.nanoTime();
+        var window = NativeFrameSession.Window.open(surface, width, height);
+        metrics.windowOpened(window != null, System.nanoTime() - started);
+        return window == null ? null : new OutputWindow(window);
+    }
+
+    @Override public synchronized long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) {
+        if (finished || !(window instanceof OutputWindow outputWindow)) return -1;
+        long started = System.nanoTime();
+        return recordSurface(published.lease().applyWindow(outputWindow.nativeWindow(), x, y, width, height), started);
+    }
+
     @Override public synchronized long applyNativeSurface(Object surface, int x, int y, int width, int height) {
         if (finished) return -1;
         long started = System.nanoTime();
-        long copied = published.lease().applySurface(surface, x, y, width, height);
+        return recordSurface(published.lease().applySurface(surface, x, y, width, height), started);
+    }
+
+    private long recordSurface(long copied, long started) {
         noVisibleChange = copied == 0;
         long returned = System.nanoTime();
         metrics.surface(copied, published.lease().surfaceBufferBytes(), returned - started);

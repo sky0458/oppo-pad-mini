@@ -13,6 +13,13 @@ public interface FrameDelivery extends AutoCloseable {
     /** True only after a successful application that changed no displayed pixels. */
     default boolean noVisibleChange() { return false; }
     default boolean completeBaseline() { return javaCapture() != null && javaCapture().pixels() != null; }
+    /** Opaque, output-owned reference; never a canonical pixel allocation. */
+    interface SurfaceWindow extends AutoCloseable {
+        @Override void close();
+    }
+    default SurfaceWindow openNativeWindow(Object surface, int width, int height) { return null; }
+    default long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) { return -1; }
+
     /** Source crop in remote pixels; only the system-owned output is writable. */
     default long applyNativeSurface(Object surface, int x, int y, int width, int height) { return -1; }
 

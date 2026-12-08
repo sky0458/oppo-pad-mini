@@ -12,6 +12,7 @@ public class NativeSurfaceTargetTest {
     private static FrameDelivery delivery(AtomicInteger calls, CountDownLatch entered, CountDownLatch resume) {
         return (FrameDelivery) Proxy.newProxyInstance(FrameDelivery.class.getClassLoader(),
                 new Class<?>[]{FrameDelivery.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("openNativeWindow")) return null;
                     if (!method.getName().equals("applyNativeSurface")) throw new AssertionError(method);
                     calls.incrementAndGet();
                     entered.countDown();
@@ -28,6 +29,35 @@ public class NativeSurfaceTargetTest {
         target.retire();
         assertEquals(-1L, target.post(frame, () -> true));
         assertEquals(0, calls.get());
+    }
+
+    @Test public void cachedWindowIsOpenedOnceAndClosedExactlyOnce() {
+        var target = new NativeSurfaceTarget(new Object(), new NativeSurfaceGeometry(0, 0, 1, 1, 0, 0, 1, 1));
+        var opens = new AtomicInteger();
+        var posts = new AtomicInteger();
+        var closes = new AtomicInteger();
+        FrameDelivery.SurfaceWindow window = closes::incrementAndGet;
+        var frame = (FrameDelivery) Proxy.newProxyInstance(FrameDelivery.class.getClassLoader(),
+                new Class<?>[]{FrameDelivery.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("openNativeWindow")) {
+                        opens.incrementAndGet();
+                        return window;
+                    }
+                    if (method.getName().equals("applyNativeWindow")) {
+                        assertSame(window, args[0]);
+                        posts.incrementAndGet();
+                        return 4L;
+                    }
+                    throw new AssertionError(method);
+                });
+        assertEquals(4L, target.post(frame, () -> true));
+        assertEquals(4L, target.post(frame, () -> true));
+        target.retire();
+        target.retire();
+        assertEquals(-1L, target.post(frame, () -> true));
+        assertEquals(1, opens.get());
+        assertEquals(2, posts.get());
+        assertEquals(1, closes.get());
     }
 
     @Test public void retirementDrainsBlockedProducerAndPreventsFuturePosts() throws Exception {

@@ -33,7 +33,7 @@ extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint
 #define UNUSED (void)env; (void)type
 #define BAD (-1)
 JNIEXPORT jint JNICALL JNI_NAME(nativeFrameVersion)(JNIEnv *env,jclass type) {
-    UNUSED;return 4;
+    UNUSED;return 5;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeRequired)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
     UNUSED;
@@ -128,7 +128,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyBitmap)(JNIEnv *env,jclass type,jlon
     return BAD;
 #endif
 }
-/* ABI 4: one reused Java array per native owner. No per-frame Java allocation.
+/* ABI 5: one reused Java array per native owner. No per-frame Java allocation.
  * Stage order: plan, window acquire/validation, lock, copy, post, requested
  * bounding area, expanded bounding area. Negative means not measured. */
 #define SURFACE_STAGE_COUNT 7
@@ -142,32 +142,35 @@ static jlong elapsed_ns(int64_t start) {
     int64_t end=monotonic_ns();
     return start<0||end<start?-1:end-start;
 }
-static jlong apply_surface(JNIEnv *env,jlong id,jobject surface,
-        jint x,jint y,jint w,jint h,jlong *stages) {
-    if(!surface||id<=0||x<0||y<0||w<=0||h<=0)return BAD;
-    int64_t start=monotonic_ns();
-    int32_t requested[4];
-    int64_t plan=evnc_frame_surface_plan(id,x,y,w,h,requested);
-    stages[0]=elapsed_ns(start);
-    if(plan<0)return BAD;
-    stages[5]=(jlong)(requested[2]-requested[0])*(requested[3]-requested[1]);
-    if(plan==0)return evnc_frame_surface_apply(id,x,y,w,h,0,0,0,0,NULL,0,0);
-    start=monotonic_ns();
+static ANativeWindow *open_window(JNIEnv *env,jobject surface,jint w,jint h) {
+    if(!surface||w<=0||h<=0)return NULL;
     jclass surface_class=(*env)->FindClass(env,"android/view/Surface");
-    if(!surface_class)return BAD;
+    if(!surface_class)return NULL;
     jboolean valid=(*env)->IsInstanceOf(env,surface,surface_class);
     (*env)->DeleteLocalRef(env,surface_class);
-    if(!valid)return BAD;
+    if(!valid)return NULL;
     ANativeWindow *window=ANativeWindow_fromSurface(env,surface);
-    if(!window)return BAD;
+    if(!window)return NULL;
     if(ANativeWindow_getWidth(window)!=w||ANativeWindow_getHeight(window)!=h){
-        ANativeWindow_release(window);return BAD;
+        ANativeWindow_release(window);return NULL;
     }
-    stages[1]=elapsed_ns(start);
+    return window;
+}
+static int64_t plan_surface(jlong id,jint x,jint y,jint w,jint h,int32_t *requested,jlong *stages) {
+    if(id<=0||x<0||y<0||w<=0||h<=0)return BAD;
+    int64_t start=monotonic_ns();
+    int64_t plan=evnc_frame_surface_plan(id,x,y,w,h,requested);
+    stages[0]=elapsed_ns(start);
+    if(plan>=0)stages[5]=(jlong)(requested[2]-requested[0])*(requested[3]-requested[1]);
+    return plan;
+}
+static jlong post_window(ANativeWindow *window,jlong id,jint x,jint y,jint w,jint h,
+        const int32_t *requested,jlong *stages) {
+    int64_t start;
     ARect dirty={requested[0],requested[1],requested[2],requested[3]};
     ANativeWindow_Buffer buffer;
     start=monotonic_ns();
-    if(ANativeWindow_lock(window,&buffer,&dirty)!=0){ANativeWindow_release(window);return BAD;}
+    if(ANativeWindow_lock(window,&buffer,&dirty)!=0)return BAD;
     stages[2]=elapsed_ns(start);
     int64_t result=BAD;
     uint64_t bytes=0;
@@ -187,9 +190,32 @@ static jlong apply_surface(JNIEnv *env,jlong id,jobject surface,
     start=monotonic_ns();
     int posted=ANativeWindow_unlockAndPost(window);
     stages[4]=elapsed_ns(start);
-    ANativeWindow_release(window);
     if(result<0||posted!=0)return BAD;
     return (jlong)((bytes<<32)|(uint64_t)result);
+}
+static jlong apply_surface(JNIEnv *env,jlong id,jobject surface,
+        jint x,jint y,jint w,jint h,jlong *stages) {
+    if(!surface)return BAD;
+    int32_t requested[4];
+    int64_t plan=plan_surface(id,x,y,w,h,requested,stages);
+    if(plan<0)return BAD;
+    if(plan==0)return evnc_frame_surface_apply(id,x,y,w,h,0,0,0,0,NULL,0,0);
+    int64_t start=monotonic_ns();
+    ANativeWindow *window=open_window(env,surface,w,h);
+    if(!window)return BAD;
+    stages[1]=elapsed_ns(start);
+    jlong result=post_window(window,id,x,y,w,h,requested,stages);
+    ANativeWindow_release(window);
+    return result;
+}
+static jlong apply_window(ANativeWindow *window,jlong id,jint x,jint y,jint w,jint h,jlong *stages) {
+    if(!window)return BAD;
+    int32_t requested[4];
+    int64_t plan=plan_surface(id,x,y,w,h,requested,stages);
+    if(plan<0)return BAD;
+    if(plan==0)return evnc_frame_surface_apply(id,x,y,w,h,0,0,0,0,NULL,0,0);
+    stages[1]=0; /* No acquisition/geometry JNI on a live cached reference. */
+    return post_window(window,id,x,y,w,h,requested,stages);
 }
 #endif
 JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlong id,jobject surface,
@@ -201,6 +227,37 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeApplySurface)(JNIEnv *env,jclass type,jlo
     jlong result=apply_surface(env,id,surface,x,y,w,h,stages);
 #else
     (void)id;(void)surface;(void)x;(void)y;(void)w;(void)h;
+    jlong result=BAD;
+#endif
+    if((*env)->ExceptionCheck(env))return BAD;
+    (*env)->SetLongArrayRegion(env,stage_array,0,SURFACE_STAGE_COUNT,stages);
+    return result;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeOpenWindow)(JNIEnv *env,jclass type,jobject surface,jint w,jint h) {
+    (void)type;
+#ifdef __ANDROID__
+    return (jlong)(intptr_t)open_window(env,surface,w,h);
+#else
+    (void)env;(void)surface;(void)w;(void)h;return 0;
+#endif
+}
+JNIEXPORT void JNICALL JNI_NAME(nativeCloseWindow)(JNIEnv *env,jclass type,jlong window) {
+    UNUSED;
+#ifdef __ANDROID__
+    if(window)ANativeWindow_release((ANativeWindow *)(intptr_t)window);
+#else
+    (void)window;
+#endif
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeApplyWindow)(JNIEnv *env,jclass type,jlong id,jlong window,
+        jint x,jint y,jint w,jint h,jlongArray stage_array) {
+    (void)type;
+    if(!stage_array||(*env)->GetArrayLength(env,stage_array)!=SURFACE_STAGE_COUNT)return BAD;
+    jlong stages[SURFACE_STAGE_COUNT]={-1,-1,-1,-1,-1,-1,-1};
+#ifdef __ANDROID__
+    jlong result=apply_window((ANativeWindow *)(intptr_t)window,id,x,y,w,h,stages);
+#else
+    (void)id;(void)window;(void)x;(void)y;(void)w;(void)h;
     jlong result=BAD;
 #endif
     if((*env)->ExceptionCheck(env))return BAD;

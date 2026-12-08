@@ -18,7 +18,7 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static boolean available() {
         if (!NativePixelBridge.available()) return false;
-        try { return nativeFrameVersion() == 4; }
+        try { return nativeFrameVersion() == 5; }
         catch (LinkageError | SecurityException unavailable) { return false; }
     }
 
@@ -83,6 +83,31 @@ public final class NativeFrameSession implements AutoCloseable {
         if (id != 0) nativeClose(id);
     }
 
+    /** One reference per Surface lifecycle; handle never escapes this class.
+     * The output target serializes posting and retirement. This monitor also
+     * prevents native pointer use after close even if a caller violates that contract. */
+    public static final class Window implements AutoCloseable {
+        private long handle;
+
+        private Window(long handle) { this.handle = handle; }
+
+        public static Window open(Object surface, int width, int height) {
+            if (!AVAILABLE) return null;
+            long id = nativeOpenWindow(surface, width, height);
+            return id == 0 ? null : new Window(id);
+        }
+
+        private synchronized long apply(long lease, int x, int y, int w, int h, long[] stages) {
+            return handle == 0 ? -1 : nativeApplyWindow(lease, handle, x, y, w, h, stages);
+        }
+
+        @Override public synchronized void close() {
+            long id = handle;
+            handle = 0;
+            if (id != 0) nativeCloseWindow(id);
+        }
+    }
+
     /** Output identity must change when the target allocation, stride or format changes. */
     public static final class Lease implements AutoCloseable {
         private long handle;
@@ -124,12 +149,26 @@ public final class NativeFrameSession implements AutoCloseable {
         public synchronized long applySurface(Object surface, int x, int y, int width, int height) {
             try {
                 long packed = handle == 0 ? -1 : nativeApplySurface(handle, surface, x, y, width, height, surfaceStages);
-                surfaceBufferBytes = packed < 0 ? 0 : packed >>> 32;
-                return recordApply(packed < 0 ? packed : packed & 0xffffffffL);
+                return recordPackedSurface(packed);
             } catch (RuntimeException | Error failure) {
                 successful = false;
                 throw failure;
             }
+        }
+
+        public synchronized long applyWindow(Window window, int x, int y, int width, int height) {
+            try {
+                return recordPackedSurface(handle == 0 || window == null ? -1
+                        : window.apply(handle, x, y, width, height, surfaceStages));
+            } catch (RuntimeException | Error failure) {
+                successful = false;
+                throw failure;
+            }
+        }
+
+        private long recordPackedSurface(long packed) {
+            surfaceBufferBytes = packed < 0 ? 0 : packed >>> 32;
+            return recordApply(packed < 0 ? packed : packed & 0xffffffffL);
         }
 
         public synchronized long surfaceBufferBytes() { return surfaceBufferBytes; }
@@ -173,5 +212,9 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeApplyBitmap(long id, Object bitmap, int width, int height);
     private static native long nativeApplySurface(long id, Object surface, int x, int y, int width, int height,
                                                   long[] stages);
+    private static native long nativeOpenWindow(Object surface, int width, int height);
+    private static native void nativeCloseWindow(long window);
+    private static native long nativeApplyWindow(long lease, long window, int x, int y, int width, int height,
+                                                 long[] stages);
     private static native long nativeFinish(long id, boolean applied);
 }

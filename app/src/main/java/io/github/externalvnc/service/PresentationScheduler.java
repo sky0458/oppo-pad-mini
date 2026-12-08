@@ -242,7 +242,15 @@ final class PresentationScheduler<T> {
     }
 
     private void deliverCaptured(Flight<T> flight, T batch) {
-        if (batch != null && directEligible(flight, batch)) {
+        boolean direct;
+        try {
+            direct = batch != null && directEligible(flight, batch);
+        } catch (RuntimeException error) {
+            try { target.failed(error); }
+            finally { finish(flight, batch, false); }
+            return;
+        }
+        if (direct) {
             applyOnWorker(flight, batch);
             return;
         }

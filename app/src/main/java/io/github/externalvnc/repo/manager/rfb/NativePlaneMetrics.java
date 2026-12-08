@@ -25,6 +25,8 @@ final class NativePlaneMetrics {
     private final AtomicLongArray stages = new AtomicLongArray(7);
     private final AtomicLong stageSamples = new AtomicLong();
     private final NativeLatencySamples[] recent = new NativeLatencySamples[9];
+    private final NativeLatencySamples windowOpen = new NativeLatencySamples();
+    private final AtomicLong windowOpenFailed = new AtomicLong();
     private long lastPostNs, lastPostOutput;
     private volatile String presentationThread = "unavailable";
 
@@ -95,9 +97,15 @@ final class NativePlaneMetrics {
         lastPostOutput = output;
     }
 
+    void windowOpened(boolean success, long nanos) {
+        if (success) windowOpen.record(nanos);
+        else windowOpenFailed.incrementAndGet();
+    }
+
     private String latencyReport() {
         return " presentationWorker=" + presentationThread
                 + " nativeLatencyScope=last256SamplesPerMetric nativeLatencyTuple=count/p50us/p95us/p99us"
+                + " windowOpen=" + windowOpen.summary() + " windowOpenFailed=" + windowOpenFailed.get()
                 + " damagePlan=" + recent[0].summary()
                 + " windowAcquire=" + recent[1].summary()
                 + " windowLock=" + recent[2].summary()

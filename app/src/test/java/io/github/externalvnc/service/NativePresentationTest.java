@@ -87,8 +87,8 @@ public class NativePresentationTest {
                 new FrameSnapshotCoordinator(Runnable::run, (delay, task) -> () -> { }), recovery,
                 (frame, at) -> { }, this::acceptsFrame, error -> { throw new AssertionError(error); },
                 new SessionPresentation.Trace(() -> false, (message, generation) -> { }));
-        boolean ignore, rebindDuringApply, acceptFrame = true;
-        int received;
+        boolean ignore, rebindDuringApply, acceptFrame = true, workerEnabled;
+        int received, workerPosts, workerStatuses;
 
         Harness() {
             remote.start(null, "", "", AuthMode.AUTO, 30, false, null);
@@ -128,6 +128,22 @@ public class NativePresentationTest {
                 presentation.onDrawn(frame.generation, 1, frame.sequence, 1, frame.decodedAtNs);
             if (rebindDuringApply) binding.set(new SessionPresentation.Output(delivery, 2, 1));
         }
+        @Override public boolean nativeWorkerReady(long revision) { return workerEnabled; }
+
+        @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision,
+                                                  java.util.function.BooleanSupplier current) {
+            if (!current.getAsBoolean() || ignore) return -1;
+            workerPosts++;
+            long bytes = frame.nativeDelivery.applyNativeSurface(this, 0, 0, frame.width, frame.height);
+            if (rebindDuringApply) binding.set(new SessionPresentation.Output(delivery, revision + 1, 1));
+            return bytes;
+        }
+
+        @Override public void onNativeFrameStatus(SessionService.Frame frame, long revision, long atNs) {
+            workerStatuses++;
+            presentation.onWorkerStatus(frame, revision, atNs);
+        }
+
         @Override public void onState(SessionService.State state) { }
         @Override public void onCursor(int x, int y) { }
         @Override public void onDisplaysChanged() { }
@@ -219,6 +235,58 @@ public class NativePresentationTest {
         assertFalse(retired.posted);
         h.presentation.release(retiredBatch, false);
         assertEquals(1, retired.releases);
+    }
+
+    @Test public void workerOwnsPostAndNativeRetirementWithRevisionFencedProgress() {
+        var h = new Harness();
+        assertFalse(h.presentation.workerReady());
+        assertTrue(h.submit(new Lease(1, 1, true, false)));
+        h.workerEnabled = true;
+        assertTrue(h.presentation.workerReady());
+        var visible = new Lease(1, 2, false, false);
+        var batch = h.capture(visible);
+        assertTrue(h.presentation.workerEligible(batch));
+        assertTrue(h.presentation.applyWorker(batch));
+        h.presentation.release(batch, true);
+        assertEquals(1, visible.releases);
+        assertTrue(visible.acknowledged);
+        assertEquals(2, h.pipeline.snapshot().drawnSequence());
+        assertEquals(2, h.metrics.snapshot(false).drawn());
+        assertEquals(1, h.workerStatuses);
+
+        var unchanged = new Lease(1, 3, false, true);
+        var next = h.capture(unchanged);
+        assertTrue(h.presentation.applyWorker(next));
+        h.presentation.release(next, true);
+        assertEquals(3, h.pipeline.snapshot().drawnSequence());
+        assertEquals(2, h.metrics.snapshot(false).drawn());
+        assertEquals(2, h.workerStatuses);
+
+        h.rebindDuringApply = true;
+        var stale = new Lease(1, 4, false, false);
+        var staleBatch = h.capture(stale);
+        assertFalse(h.presentation.applyWorker(staleBatch));
+        h.presentation.release(staleBatch, false);
+        assertFalse(stale.acknowledged);
+        assertEquals(1, stale.releases);
+        assertEquals(3, h.pipeline.snapshot().drawnSequence());
+    }
+
+    @Test public void workerRejectsUnreadyAndFailedPostWithoutStatus() {
+        var h = new Harness();
+        h.workerEnabled = true;
+        var seed = h.capture(new Lease(1, 1, true, false));
+        assertFalse(h.presentation.workerReady());
+        assertFalse(h.presentation.workerEligible(seed));
+        h.presentation.release(seed, false);
+        assertTrue(h.submit(new Lease(1, 2, true, false)));
+        h.ignore = true;
+        var failed = new Lease(1, 3, false, false);
+        var batch = h.capture(failed);
+        assertFalse(h.presentation.applyWorker(batch));
+        h.presentation.release(batch, false);
+        assertFalse(failed.acknowledged);
+        assertEquals(0, h.workerStatuses);
     }
 
     @Test public void retiredBindingAndPreparationFailureReleaseWithoutAcknowledging() {
