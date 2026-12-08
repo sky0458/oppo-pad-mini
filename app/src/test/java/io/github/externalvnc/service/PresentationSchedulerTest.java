@@ -307,6 +307,7 @@ public class PresentationSchedulerTest {
         assertEquals(1, h.target.released);
         assertTrue(h.target.lastAccepted);
         assertEquals(1, h.target.observations.size());
+        h.timeNs = Math.max(h.timeNs, h.timers.peek().at());
         h.runTimer();
         h.worker.removeFirst().run();
         h.ui.removeFirst().run();

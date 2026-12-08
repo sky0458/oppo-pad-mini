@@ -19,17 +19,25 @@ final class PresentationScheduler<T> {
 
         /** Dispatch a native lease release without making the UI wait for the producer.
          * The completion owns the scheduler transition even if submission is rejected. */
-        default void dispatchRelease(T batch, Executor worker, Runnable complete) {
+        default void dispatchRelease(T batch, Executor worker, boolean applied, Runnable complete) {
+            Runnable retire = () -> {
+                try {
+                    if (batch != null) release(batch, applied);
+                } finally {
+                    complete.run();
+                }
+            };
             if (batch != null && workerRelease(batch)) {
                 try {
-                    worker.execute(complete);
+                    worker.execute(retire);
                     return;
                 } catch (java.util.concurrent.RejectedExecutionException rejected) {
                     // Shutdown cannot abandon a lease.
-                    failed(rejected);
+                    try { failed(rejected); } finally { retire.run(); }
+                    return;
                 }
             }
-            complete.run();
+            retire.run();
         }
         void due(long atNs);
         void failed(RuntimeException error);
@@ -315,16 +323,10 @@ final class PresentationScheduler<T> {
     }
 
     private void finish(Flight<T> flight, T batch, boolean applied) {
-        target.dispatchRelease(batch, worker, () -> releaseAndComplete(flight, batch, applied));
-    }
-
-    private void releaseAndComplete(Flight<T> flight, T batch, boolean applied) {
-        try {
-            if (batch != null) target.release(batch, applied);
-        } finally {
+        target.dispatchRelease(batch, worker, applied, () -> {
             long next = complete(flight, applied);
             target.observed(batch, flight.timing(applied, next));
-        }
+        });
     }
 
     private synchronized long complete(Flight<T> flight, boolean applied) {
