@@ -14,11 +14,13 @@ enum Op { Write(Rect, u32), Copy(usize, usize, Rect) }
 
 fn ops(scene: &str, seq: u64, w: usize, h: usize) -> Vec<Op> {
     let cols=w/8; let rows=h/8;
-    let count=match scene {"clustered_text"=>32,"fragmented"=>256,
-        "mixed_spatial" if seq%8==0=>4096,"mixed_spatial"=>512,_=>panic!("unknown scene")};
+    let count=match scene {"clustered_text"|"static"=>32,"fragmented"=>256,
+        "dense"=>cols*rows,"mixed_spatial" if seq%8==0=>4096,"mixed_spatial"=>512,_=>panic!("unknown scene")};
     (0..count).map(|i| {
         let s=seq as usize;
-        let (x,y)=if scene=="clustered_text" {
+        let (x,y)=if scene=="dense" {(i%cols,i/cols)}
+        else if scene=="static" {(i%cols,i/cols)}
+        else if scene=="clustered_text" {
             ((s*5+i%16)%cols,(s*3+i/16)%rows)
         } else if scene=="mixed_spatial" && seq%8==0 {
             ((s*3+i%cols)%cols,(s*5+i/cols)%rows)
@@ -29,7 +31,7 @@ fn ops(scene: &str, seq: u64, w: usize, h: usize) -> Vec<Op> {
         if scene=="mixed_spatial" && seq%8!=0 && i%4!=0 {
             Op::Copy((r.x+w-3)%(w-7),(r.y+h-5)%(h-7),r)
         } else {
-            let color=0xff000000|((seq as u32).wrapping_mul(0x135791).wrapping_add(i as u32)&0xffffff);
+            let color=if scene=="static"{0xff445566}else{0xff000000|((seq as u32).wrapping_mul(0x135791).wrapping_add(i as u32)&0xffffff)};
             Op::Write(r,color)
         }
     }).collect()
@@ -267,13 +269,17 @@ fn main(){
             }
         }
         Some("--layout-compare")=>{
-            assert_eq!(args.len(),6,"--layout-compare trials frames writer_rate presenter_rate");
+            assert!((6..=7).contains(&args.len()),"--layout-compare trials frames writer_rate presenter_rate [scene]");
+            let scenes:Vec<&str>=if let Some(scene)=args.get(6) {
+                assert!(["clustered_text","fragmented","mixed_spatial","dense","static"].contains(&scene.as_str()));
+                vec![scene.as_str()]
+            }else{SCENES.to_vec()};
             let trials:usize=args[2].parse().unwrap();
             let c=Config{width:3840,height:2160,frames:args[3].parse().unwrap(),
                 writer_rate:args[4].parse().unwrap(),presenter_rate:args[5].parse().unwrap(),verify:false,incremental:false};
             assert!(trials>=5&&c.frames>=24);
             println!("candidate_width,candidate_height,incremental,scene,trial,tile_width,tile_height,writer_rate,presenter_rate,writer_samples,presenter_samples,commits_per_s,writer_p50_ms,writer_p95_ms,writer_p99_ms,begin_p95_ms,commit_p95_ms,presenter_p95_ms,presenter_p99_ms,acquire_p95_ms,presenter_intervals_with_commit,presenter_copied_bytes,refreshes,scanned_entries,replaced_entries,seeded_entries,estimated_entry_update_bytes,store_written_bytes,cow_bytes,changed_blocks,reserved_bytes,checksum,correct");
-            for scene in SCENES{
+            for scene in scenes{
                 let reference=run(scene,64,64,c);
                 for (tw,th) in LAYOUTS {
                     if Store::required_bytes_with_refresh(3840,2160,tw,th,true).unwrap()>PIXEL_BUDGET{continue;}
