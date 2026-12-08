@@ -11,6 +11,7 @@ import io.github.externalvnc.service.SessionService.Frame;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.ObjLongConsumer;
@@ -27,6 +28,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         final Frame frame;
         long enqueuedAt;
         boolean workerOwned;
+        SessionService.NativePostResult preparedPost;
         long workerBytes = -1, workerDuration;
 
         Batch(Output output, FrameDelivery capture, Frame frame) {
@@ -53,6 +55,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     private final ObjLongConsumer<Frame> onSync;
     private final Trace trace;
     private final AtomicInteger traceRemaining = new AtomicInteger(256);
+    private final AtomicReference<Batch> pendingSpecial = new AtomicReference<>();
 
     SessionPresentation(LongSupplier clock, PresentationScheduler.Timer timer, Executor worker, Executor ui,
                         RemoteSession session, FrameSyncCoordinator frameSync, SessionMetrics metrics,
@@ -146,7 +149,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         recovery.onFrameDrawn(frame.epoch, frame.generation, outputRevision, frame.sequence, now);
     }
 
-    @Override public boolean ready() { return output.get() != null; }
+    @Override public boolean ready() {
+        Output binding = output.get();
+        Batch pending = pendingSpecial.get();
+        return binding != null && (pending == null || !pending.output.equals(binding));
+    }
 
     @Override public Batch capture() {
         Output binding = output.get();
@@ -189,8 +196,15 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
         batch.capture.recordPresentationRoute(false, ordinary(frame));
+        if (batch.output.delivery().prepareNative(frame, batch.output.revision(), worker, () -> valid(batch),
+                result -> preparedResult(batch, result, done))) return;
         batch.output.delivery().applyAsync(frame, worker, () -> batch.output.equals(output.get()),
                 applied -> done.accept(applied && batch.output.equals(output.get())));
+    }
+
+    private void preparedResult(Batch batch, SessionService.NativePostResult result, Consumer<Boolean> done) {
+        batch.preparedPost = result;
+        done.accept(result.bytes() >= 0 && valid(batch));
     }
 
     private boolean valid(Batch batch) {
@@ -230,11 +244,28 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         pipeline.recordRenderQueueState(0, 0);
         // The binding may change after UI acknowledgement but before worker release.
         boolean accepted = applied && (!workerRelease(batch) || batch.output.equals(output.get()));
+        if (batch.preparedPost != null) {
+            releasePrepared(batch, accepted);
+            return;
+        }
         if (!batch.workerOwned) {
             batch.capture.finish(accepted);
             return;
         }
         if (batch.capture.finishAcknowledged(accepted) && accepted) publishWorkerProgress(batch);
+    }
+
+    private void releasePrepared(Batch batch, boolean accepted) {
+        boolean acknowledged = batch.capture.finishAcknowledged(accepted);
+        SessionService.NativePostResult result = batch.preparedPost;
+        if (result.status() == null || !valid(batch)) return;
+        if (!acknowledged && result.bytes() >= 0) return;
+        pendingSpecial.set(batch);
+        batch.output.delivery().dispatchSpecialStatus(() -> {
+            if (valid(batch)) result.status().run();
+        }, () -> {
+            if (pendingSpecial.compareAndSet(batch, null)) scheduler.request(false);
+        });
     }
 
     private void publishWorkerProgress(Batch batch) {
@@ -247,17 +278,19 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
             if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
         }
-        batch.output.delivery().publishWorkerStatus(frame, batch.output.revision(), now);
+        batch.output.delivery().publishWorkerStatus(frame, batch.output.revision(), now,
+                () -> valid(batch) && onWorkerStatus(frame, batch.output.revision(), now));
     }
 
     /** Coalesced UI-only state, not a lease acknowledgement or a pacing prerequisite. */
-    void onWorkerStatus(Frame frame, long revision, long now) {
-        if (frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return;
+    boolean onWorkerStatus(Frame frame, long revision, long now) {
+        if (frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return false;
         frameSync.onFrameApplied(frame.generation, frame.sequence, false, now);
         frameSync.onFrameDrawn(frame.sequence, now);
         recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, false,
                 frame.pixelUpdateObserved ? frame.decodedAtNs : 0, now);
         recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
+        return true;
     }
 
     @Override public void observed(Batch batch, PresentationScheduler.Timing timing) {

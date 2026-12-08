@@ -28,7 +28,6 @@ final class FrameDeliveryCoordinator {
     private boolean scheduled;
     private final NativeStatusMailbox nativeStatus;
 
-    private record NativeStatus(SessionService.Frame frame, long revision, long atNs) { }
     private long lastLog;
     private long generation = -1L;
     private long lastEnqueuedSequence;
@@ -78,12 +77,25 @@ final class FrameDeliveryCoordinator {
         return observer.onNativeFrameWorker(frame, revision, current);
     }
 
-    void publishWorkerStatus(SessionService.Frame frame, long revision, long atNs) {
-        nativeStatus.publish(() -> deliverNativeStatus(new NativeStatus(frame, revision, atNs)));
+    boolean prepareNative(SessionService.Frame frame, long revision, Executor worker, BooleanSupplier current,
+                          java.util.function.Consumer<SessionService.NativePostResult> done) {
+        return observer.prepareNativeFrame(frame, revision, worker, current, done);
     }
 
-    private void deliverNativeStatus(NativeStatus status) {
-        observer.onNativeFrameStatus(status.frame(), status.revision(), status.atNs());
+    void dispatchSpecialStatus(Runnable status, Runnable complete) {
+        try {
+            ui.execute(() -> {
+                try { status.run(); } finally { complete.run(); }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            complete.run();
+        }
+    }
+
+    void publishWorkerStatus(SessionService.Frame frame, long revision, long atNs, BooleanSupplier admit) {
+        nativeStatus.publish(() -> {
+            if (admit.getAsBoolean()) observer.onNativeFrameStatus(frame, revision, atNs);
+        });
     }
 
     private boolean acknowledged(SessionService.Frame frame) {

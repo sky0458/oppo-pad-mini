@@ -89,6 +89,9 @@ public final class SessionService {
                                   TrafficEstimate traffic,
                                   TrafficControlStatus trafficControl) { }
 
+    /** Result from the worker. The optional UI action owns only status, never a live lease. */
+    public record NativePostResult(long bytes, Runnable status) { }
+
     public interface Observer {
         void onState(State state);
         void onFrame(Frame frame);
@@ -98,6 +101,10 @@ public final class SessionService {
             onFrame(frame);
             done.accept(true);
         }
+        /** Opt-in prepared native route, called on UI; completion is owned by the worker. */
+        default boolean prepareNativeFrame(Frame frame, long revision, Executor worker,
+                                           java.util.function.BooleanSupplier current,
+                                           Consumer<NativePostResult> done) { return false; }
         default boolean nativeWorkerReady(long revision) { return false; }
         default long onNativeFrameWorker(Frame frame, long revision, java.util.function.BooleanSupplier current) { return -1; }
         default void onNativeFrameStatus(Frame frame, long revision, long atNs) { }
@@ -901,18 +908,6 @@ public final class SessionService {
         Events events = current;
         return events != null && frame.epoch == events.epoch && frame.generation == events.generation
                 && (frame.snapshotIdentity == null || liveRecovery(frame.snapshotIdentity));
-    }
-
-    public long nativeOutputRevision() { return outputState.revision(); }
-
-    /** UI consumes a coalesced status only; Native ack and progress already completed. */
-    public boolean nativeFrameStatus(Observer observer, Frame frame, long revision, long atNs) {
-        Events events = current;
-        if (!attachedTo(observer) || events == null || state != State.CONNECTED
-                || revision != outputState.revision() || !acceptsFrame(frame)
-                || frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return false;
-        events.presentation.onWorkerStatus(frame, revision, atNs);
-        return true;
     }
 
     public void frameApplied(Frame frame, long durationNs) {

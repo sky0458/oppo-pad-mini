@@ -4,6 +4,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
+import io.github.externalvnc.service.SessionService.NativePostResult;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -54,27 +55,30 @@ final class ViewerFramePresenter {
         }
     }
 
-    void presentAsync(Frame frame, Executor worker, Executor completion, BooleanSupplier current,
-                      Consumer<Boolean> done) {
-        if (frame.nativeDelivery == null) {
-            present(frame);
-            done.accept(true);
-            return;
-        }
+    boolean prepareNative(Frame frame, long revision, Executor worker, BooleanSupplier current,
+                          Consumer<NativePostResult> done) {
+        if (frame.nativeDelivery == null) return false;
         if (!current.getAsBoolean() || !sessions.acceptsFrame(frame)) {
-            done.accept(false);
-            return;
+            done.accept(new NativePostResult(-1, null));
+            return true;
         }
         binding = null;
-        boolean resized = !image.matches(frame);
-        if (resized) cancelInput.run();
-        DesktopOutput target = output.get();
-        NativeSurfaceTarget surface = target.prepareNative(frame);
-        if (surface == null || !current.getAsBoolean()) {
-            done.accept(false);
-            return;
+        try {
+            boolean resized = !image.matches(frame);
+            if (resized) cancelInput.run();
+            DesktopOutput target = output.get();
+            NativeSurfaceTarget surface = target.prepareNative(frame);
+            if (surface == null || !current.getAsBoolean()) {
+                done.accept(new NativePostResult(-1, null));
+                return true;
+            }
+            NativeBinding prepared = new NativeBinding(target, surface, revision, frame.epoch,
+                    frame.generation, frame.width, frame.height);
+            worker.execute(() -> postPrepared(frame, prepared, resized, current, done));
+        } catch (RuntimeException | OutOfMemoryError error) {
+            done.accept(failedPost(error));
         }
-        worker.execute(() -> postNative(frame, target, surface, resized, completion, current, done));
+        return true;
     }
 
     boolean nativeWorkerReady(long revision) {
@@ -105,63 +109,47 @@ final class ViewerFramePresenter {
         }
     }
 
-    private void postNative(Frame frame, DesktopOutput target, NativeSurfaceTarget surface, boolean resized,
-                            Executor completion, BooleanSupplier current, Consumer<Boolean> done) {
+    private void postPrepared(Frame frame, NativeBinding prepared, boolean resized, BooleanSupplier current,
+                              Consumer<NativePostResult> done) {
         long started = System.nanoTime();
         long bytes;
         try {
-            bytes = surface.post(frame.nativeDelivery, current);
+            bytes = prepared.surface().post(frame.nativeDelivery, current);
         } catch (RuntimeException | OutOfMemoryError error) {
-            complete(completion, done, () -> failure.accept(new BusinessException(Code.RENDER_FAILED, error)));
+            done.accept(failedPost(error));
             return;
         }
         long elapsed = System.nanoTime() - started;
-        try {
-            completion.execute(() -> acknowledge(frame, target, surface, resized, current, done, bytes, elapsed));
-        } catch (java.util.concurrent.RejectedExecutionException rejected) {
-            done.accept(false);
-        }
+        // Return ownership to the service before posting the UI status.
+        done.accept(new NativePostResult(bytes, () -> acknowledge(frame, prepared, resized, current, bytes, elapsed)));
     }
 
-    private void complete(Executor completion, Consumer<Boolean> done, Runnable report) {
-        try {
-            completion.execute(() -> {
-                try { report.run(); } finally { done.accept(false); }
-            });
-        } catch (java.util.concurrent.RejectedExecutionException rejected) {
-            done.accept(false);
-        }
+    private NativePostResult failedPost(Throwable error) {
+        return new NativePostResult(-2, () -> failure.accept(new BusinessException(Code.RENDER_FAILED, error)));
     }
 
-    private void acknowledge(Frame frame, DesktopOutput target, NativeSurfaceTarget surface, boolean resized,
-                             BooleanSupplier current, Consumer<Boolean> done, long bytes, long elapsed) {
-        boolean applied = false;
-        try {
-            if (!current.getAsBoolean() || output.get() != target || !target.owns(surface)
-                    || !sessions.acceptsFrame(frame)) return;
-            if (bytes == -2) {
-                failure.accept(new BusinessException(Code.RENDER_FAILED,
-                        new IllegalStateException("NativeWindow post rejected")));
-                return;
-            }
-            if (bytes < 0) return;
-            boolean redrawOverlay = resized || image.frameStalled;
-            image.appliedNative(frame);
-            image.frameStalled = false;
-            sessions.frameApplied(frame, elapsed);
-            if (bytes > 0) target.frame.recordPosted(elapsed);
-            if (redrawOverlay) {
-                target.frame.invalidate();
-                target.cursor.invalidate();
-            }
-            if (resized) updateFocus.run();
-            if (!current.getAsBoolean() || output.get() != target || !target.owns(surface)) return;
-            binding = new NativeBinding(target, surface, sessions.nativeOutputRevision(), frame.epoch,
-                    frame.generation, frame.width, frame.height);
-            applied = true;
-        } finally {
-            done.accept(applied);
+    private void acknowledge(Frame frame, NativeBinding prepared, boolean resized,
+                             BooleanSupplier current, long bytes, long elapsed) {
+        DesktopOutput target = prepared.output();
+        if (!current.getAsBoolean() || output.get() != target || !target.owns(prepared.surface())
+                || !sessions.acceptsFrame(frame)) return;
+        if (bytes == -2) {
+            failure.accept(new BusinessException(Code.RENDER_FAILED,
+                    new IllegalStateException("NativeWindow post rejected")));
+            return;
         }
+        if (bytes < 0) return;
+        boolean redrawOverlay = resized || image.frameStalled;
+        image.appliedNative(frame);
+        image.frameStalled = false;
+        sessions.frameApplied(frame, elapsed);
+        if (bytes > 0) target.frame.recordPosted(elapsed);
+        if (redrawOverlay) {
+            target.frame.invalidate();
+            target.cursor.invalidate();
+        }
+        if (resized) updateFocus.run();
+        if (current.getAsBoolean() && output.get() == target && target.owns(prepared.surface())) binding = prepared;
     }
 
     private void presentJava(Frame frame, DesktopOutput target, boolean resized, long started) {

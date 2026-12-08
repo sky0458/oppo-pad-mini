@@ -14,6 +14,10 @@ import io.github.externalvnc.domain.FrameRecoveryPolicy;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.repo.RemoteConnection;
 import java.lang.reflect.Proxy;
+import java.util.ArrayDeque;
+import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 
@@ -66,7 +70,8 @@ public class NativePresentationTest {
         final FramePipelineProgress pipeline = new FramePipelineProgress(2, () -> NOW);
         final SessionMetrics metrics = new SessionMetrics(() -> NOW);
         final AtomicReference<FrameDelivery> next = new AtomicReference<>();
-        final FrameDeliveryCoordinator delivery = new FrameDeliveryCoordinator(this, Runnable::run, () -> NOW, sync);
+        final ArrayDeque<Runnable> uiQueue = new ArrayDeque<>();
+        final FrameDeliveryCoordinator delivery = new FrameDeliveryCoordinator(this, this::dispatchUi, () -> NOW, sync);
         final AtomicReference<SessionPresentation.Output> binding =
                 new AtomicReference<>(new SessionPresentation.Output(delivery, 1, 1));
         final RemoteSession remote = new RemoteSession((profile, user, password, auth, events) ->
@@ -87,7 +92,7 @@ public class NativePresentationTest {
                 new FrameSnapshotCoordinator(Runnable::run, (delay, task) -> () -> { }), recovery,
                 (frame, at) -> { }, this::acceptsFrame, error -> { throw new AssertionError(error); },
                 new SessionPresentation.Trace(() -> false, (message, generation) -> { }));
-        boolean ignore, rebindDuringApply, acceptFrame = true, workerEnabled;
+        boolean ignore, rebindDuringApply, acceptFrame = true, workerEnabled, specialEnabled, blockUi;
         int received, workerPosts, workerStatuses;
 
         Harness() {
@@ -98,6 +103,11 @@ public class NativePresentationTest {
             recovery.onOutputGenerationChanged(1, NOW);
             pipeline.recordGenerationChanged(1, NOW);
             pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false, NOW);
+        }
+
+        private void dispatchUi(Runnable status) {
+            if (blockUi) uiQueue.add(status);
+            else status.run();
         }
 
         private boolean acceptsFrame(SessionService.Frame frame) { return acceptFrame; }
@@ -128,6 +138,20 @@ public class NativePresentationTest {
                 presentation.onDrawn(frame.generation, 1, frame.sequence, 1, frame.decodedAtNs);
             if (rebindDuringApply) binding.set(new SessionPresentation.Output(delivery, 2, 1));
         }
+        @Override public boolean prepareNativeFrame(SessionService.Frame frame, long revision, Executor worker,
+                                                    BooleanSupplier current, Consumer<SessionService.NativePostResult> done) {
+            if (!specialEnabled) return false;
+            worker.execute(() -> {
+                long bytes = current.getAsBoolean()
+                        ? frame.nativeDelivery.applyNativeSurface(this, 0, 0, frame.width, frame.height) : -1;
+                done.accept(new SessionService.NativePostResult(bytes, () -> {
+                    presentation.onApplied(frame, 1);
+                    if (bytes > 0) presentation.onDrawn(frame.generation, revision, frame.sequence, 1, frame.decodedAtNs);
+                }));
+            });
+            return true;
+        }
+
         @Override public boolean nativeWorkerReady(long revision) { return workerEnabled; }
 
         @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision,
@@ -287,6 +311,44 @@ public class NativePresentationTest {
         h.presentation.release(batch, false);
         assertFalse(failed.acknowledged);
         assertEquals(0, h.workerStatuses);
+    }
+
+    @Test public void specialPostRetiresBeforeBlockedUiAndOnlyThenConfirmsBaseline() {
+        var h = new Harness();
+        h.specialEnabled = true;
+        h.blockUi = true;
+        var lease = new Lease(1, 1, true, false);
+        var batch = h.capture(lease);
+        var result = new AtomicReference<Boolean>();
+        h.presentation.applyAsync(batch, Runnable::run, result::set);
+        assertEquals(Boolean.TRUE, result.get());
+        assertTrue(lease.posted);
+        assertFalse(lease.finished);
+        h.presentation.release(batch, true);
+        assertTrue(lease.acknowledged);
+        assertEquals(1, lease.releases);
+        assertFalse(h.presentation.ready());
+        assertEquals(0, h.sync.appliedSequence());
+        assertEquals(1, h.uiQueue.size());
+        h.uiQueue.remove().run();
+        assertTrue(h.presentation.ready());
+        assertEquals(1, h.sync.appliedSequence());
+        assertEquals(1, h.pipeline.snapshot().drawnSequence());
+    }
+
+    @Test public void retiredSpecialStatusCannotAcknowledgeReplacementOutput() {
+        var h = new Harness();
+        h.specialEnabled = true;
+        h.blockUi = true;
+        var lease = new Lease(1, 1, true, false);
+        var batch = h.capture(lease);
+        h.presentation.applyAsync(batch, Runnable::run, applied -> h.presentation.release(batch, applied));
+        assertEquals(1, lease.releases);
+        h.binding.set(new SessionPresentation.Output(h.delivery, 2, 1));
+        assertTrue(h.presentation.ready());
+        h.uiQueue.remove().run();
+        assertEquals(0, h.sync.appliedSequence());
+        assertEquals(1, lease.releases);
     }
 
     @Test public void retiredBindingAndPreparationFailureReleaseWithoutAcknowledging() {

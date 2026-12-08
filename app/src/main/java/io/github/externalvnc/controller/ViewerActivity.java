@@ -822,19 +822,18 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void nativeSurfaceChanged() {
-        if (sessions != null && sessions.attachedTo(this) && !isDestroyed())
-            sessions.nativeOutputChanged(this);
+        if (sessions != null && !isDestroyed()) sessions.nativeOutputChanged(this);
     }
 
     @Override public void onFrame(SessionService.Frame frame) {
         framePresenter.present(frame);
     }
 
-    @Override public void onFrameAsync(SessionService.Frame frame, java.util.concurrent.Executor worker,
-                                       java.util.concurrent.Executor completion,
-                                       java.util.function.BooleanSupplier current,
-                                       java.util.function.Consumer<Boolean> done) {
-        framePresenter.presentAsync(frame, worker, completion, current, done);
+    @Override public boolean prepareNativeFrame(SessionService.Frame frame, long revision,
+                                                java.util.concurrent.Executor worker,
+                                                java.util.function.BooleanSupplier current,
+                                                java.util.function.Consumer<SessionService.NativePostResult> done) {
+        return framePresenter.prepareNative(frame, revision, worker, current, done);
     }
 
     @Override public boolean nativeWorkerReady(long revision) {
@@ -847,7 +846,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onNativeFrameStatus(SessionService.Frame frame, long revision, long atNs) {
-        if (sessions.nativeFrameStatus(this, frame, revision, atNs)) framePresenter.workerStatus(frame, revision);
+        framePresenter.workerStatus(frame, revision);
     }
 
     @Override public void onRenderRecovery() {
