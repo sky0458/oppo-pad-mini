@@ -648,6 +648,7 @@ public final class RfbClient implements RemoteConnection {
         boolean full = reason != RefreshReason.INCREMENTAL;
         long priorProgress = Math.max(progress.lastRead, lastProtocol);
         if (full && reason != RefreshReason.INITIAL_SYNC) setRefreshState(FrameRefreshState.REFRESHING);
+        RecoveryRequestObservation.logClaim(listener, request, System.nanoTime());
         publishRefreshEvents(request.intents(), Phase.SENDING, pipeline.nowNs(), false);
         FrameSize size = frameSize;
         boolean rearmed = requestUpdate(size, full, reason != RefreshReason.DISPLAY_SELECTION);
@@ -702,6 +703,7 @@ public final class RfbClient implements RemoteConnection {
                 progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
         TransportProgress ages = snapshot.ages(now, lastPixel, progress.lastWrite);
         listener.onTransportProgress(ages);
+        RecoveryRequestObservation.logWait(listener, requests.recoveryObservation(now));
         boolean activeLargeMessage = messageSince > 0L
                 && (progress.readingSince == 0L || now - Math.max(progress.lastRead, progress.readingSince) < 15_000_000_000L);
         var expired = requests.expire(pipeline.nowNs(), activeLargeMessage);

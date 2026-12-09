@@ -241,6 +241,61 @@ public class FramebufferRequestCoordinatorTest {
         }
     }
 
+    @Test public void recoveryObservationSeparatesReaderBoundaryReservationClaimAndResponse() throws Exception {
+        try (var f = new OwnedRequests()) {
+            var owner = f.owner(1);
+            long offered = f.time.get();
+            f.requests.beginMessage(false, offered);
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, owner));
+            var pending = f.requests.recoveryObservation(offered);
+            assertEquals(owner, pending.intent().owner());
+            assertEquals("PENDING", pending.stage());
+            assertTrue(pending.readerBoundary());
+            assertEquals(offered, pending.intent().offeredAtNs());
+            assertEquals(0L, pending.reservedAtNs());
+            f.time.addAndGet(2_000_000_000L);
+            f.requests.endMessage(false, false);
+            var queued = f.queued();
+            var reserved = f.requests.recoveryObservation(f.time.get());
+            assertEquals("RESERVED", reserved.stage());
+            assertEquals(f.time.get(), reserved.reservedAtNs());
+            f.time.addAndGet(1_000_000_000L);
+            var actual = f.requests.begin(queued, 1);
+            var sending = f.requests.recoveryObservation(f.time.get());
+            assertEquals("SENT", sending.stage());
+            assertEquals(f.time.get(), sending.claimAtNs());
+            assertEquals(reserved.reservedAtNs(), sending.reservedAtNs());
+            assertEquals(0L, sending.flushedAtNs());
+            f.time.addAndGet(1_000_000_000L);
+            f.requests.sent(actual, f.time.get());
+            var waiting = f.requests.recoveryObservation(f.time.get());
+            assertEquals("WAITING_RESPONSE", waiting.stage());
+            assertEquals(f.time.get(), waiting.flushedAtNs());
+            f.requests.cancel(owner);
+            assertNull(f.requests.recoveryObservation(f.time.get()));
+        }
+    }
+
+    @Test public void recoveryObservationShowsFullFenceAndNeverResurrectsCancelledOwner() throws Exception {
+        try (var f = new OwnedRequests()) {
+            var first = f.owner(1);
+            var second = f.owner(2);
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, first));
+            var claimed = f.requests.begin(f.queued(), 1);
+            f.requests.sent(claimed, f.time.get());
+            assertTrue(f.requests.offer(USER_REFRESH, 1, second));
+            var pending = f.requests.recoveryObservation(f.time.get());
+            assertEquals(second, pending.intent().owner());
+            assertEquals("PENDING", pending.stage());
+            assertTrue(pending.fullFence());
+            assertEquals(Long.MAX_VALUE, pending.eligibilityDelayNs());
+            f.requests.cancel(second);
+            assertEquals(first, f.requests.recoveryObservation(f.time.get()).intent().owner());
+            f.requests.cancel(first);
+            assertNull(f.requests.recoveryObservation(f.time.get()));
+        }
+    }
+
     private static final class OwnedRequests implements AutoCloseable {
         final AtomicLong time = new AtomicLong(TimeUnit.SECONDS.toNanos(1));
         final BlockingQueue<FramebufferRequestCoordinator.Request> writer = new LinkedBlockingQueue<>();

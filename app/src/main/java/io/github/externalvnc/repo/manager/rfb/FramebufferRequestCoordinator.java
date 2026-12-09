@@ -30,7 +30,15 @@ final class FramebufferRequestCoordinator {
     enum IntentState { IDLE, QUEUED, SENT, WAITING_RESPONSE, RESPONSE_OBSERVED, TIMED_OUT, CANCELLED }
     enum AppleFallback { NONE, REQUEST_FULL, EXPIRED }
 
-    record Intent(RefreshReason reason, long generation, OperationIdentity owner) {
+    record Intent(RefreshReason reason, long generation, OperationIdentity owner, long offeredAtNs) {
+        Intent(RefreshReason reason, long generation, OperationIdentity owner) {
+            this(reason, generation, owner, 0L);
+        }
+
+        static Intent admitted(RefreshReason reason, long generation, OperationIdentity owner, LongSupplier clock) {
+            return new Intent(reason, generation, owner, owner == null ? 0L : clock.getAsLong());
+        }
+
         // Owned L3 already consumes the bounded recovery budget; an ownerless
         // health probe instead uses the ordinary 30-second anti-storm interval.
         long probeInterval() {
@@ -43,12 +51,16 @@ final class FramebufferRequestCoordinator {
         }
     }
 
-    record Request(long batch, RefreshReason reason, List<Intent> intents, long generation) {
+    record Request(long batch, RefreshReason reason, List<Intent> intents, long generation, long reservedAtNs) {
+        Request(long batch, RefreshReason reason, List<Intent> intents, long generation) {
+            this(batch, reason, intents, generation, 0L);
+        }
+
         boolean manual() { return includes(RefreshReason.USER_REFRESH); }
         boolean healthProbe() { return includes(RefreshReason.HEALTH_PROBE); }
         private boolean includes(RefreshReason kind) { return intents.stream().anyMatch(i -> i.reason() == kind); }
         Request withIntents(List<Intent> remaining) {
-            return new Request(batch, reason, Collections.unmodifiableList(remaining), generation);
+            return new Request(batch, reason, Collections.unmodifiableList(remaining), generation, reservedAtNs);
         }
     }
 
@@ -166,7 +178,7 @@ final class FramebufferRequestCoordinator {
                 full = withoutIntents(full, intent -> intent.reason() == reason, replaced);
             }
             if (previous != null) replaced.add(previous);
-            pending.put(reason, new Intent(reason, generation, owner));
+            pending.put(reason, Intent.admitted(reason, generation, owner, clock));
             arm();
         }
         publish(replaced, Phase.SUPERSEDED, 0, false);
@@ -278,6 +290,14 @@ final class FramebufferRequestCoordinator {
                 full == null ? 0 : full.generation(), fullQueuedAt, fullFlushedAt, waitFull);
     }
 
+    /** One watchdog observation; capture under the existing monitor, log outside it. */
+    synchronized RecoveryRequestObservation recoveryObservation(long now) {
+        var selected = RecoveryRequestObservation.select(pending.values(), reserved, full, fullState);
+        if (selected == null) return null;
+        return selected.observe(now, readingMessage, reserved, waitsForFullResponse(), appleFallback.blocksFull(),
+                delay(selected.intent().reason(), selected.intent(), now), fullQueuedAt, fullFlushedAt);
+    }
+
     Request take() {
         Request next;
         long generation;
@@ -319,7 +339,7 @@ final class FramebufferRequestCoordinator {
             return null;
         }
         Request request = new Request(candidate.batch(), reason, Collections.unmodifiableList(intents),
-                candidate.generation());
+                candidate.generation(), candidate.reservedAtNs());
         if (reason == RefreshReason.INCREMENTAL) {
             ordinary = true;
             sentOrdinary = false;
@@ -405,7 +425,7 @@ final class FramebufferRequestCoordinator {
         }
         // Send the selected priority first. Other reasons retain their owners for result delivery.
         intents.sort((left, right) -> Boolean.compare(right.reason() == reason, left.reason() == reason));
-        return new Request(++nextBatch, reason, Collections.unmodifiableList(intents), latestGeneration);
+        return new Request(++nextBatch, reason, Collections.unmodifiableList(intents), latestGeneration, now);
     }
 
     /** Reads coordinator state only while the caller holds this monitor. */
