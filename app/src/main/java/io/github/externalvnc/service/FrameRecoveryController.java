@@ -115,10 +115,7 @@ final class FrameRecoveryController {
         lastRecoveredSequence = 0L;
         priorPixelChangeNs = 0L;
         actionStartedNs = 0L;
-        l3FlushedAtNs = 0L;
-        l3VerifyingSinceNs = 0L;
-        l3Flushed = false;
-        l3ObservedPixels = false;
+        resetRemoteEvidence();
         l3RequiresFullSeed = false;
         activeL3Reason = null;
         manualLocalRebuildPending = false;
@@ -231,7 +228,9 @@ final class FrameRecoveryController {
                 if (activeLevel == FrameRecoveryLevel.L1_LOCAL_REDRAW) {
                     postLockAction = evaluateRedraw(nowNs, progress, autoReconnect, reconnectBudgetAvailable);
                 } else if (activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
-                    boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, progress, actionStartedNs);
+                    boolean largeMessageActive = policy.allowsLargeMessageExtension(nowNs, progress,
+                            actionStartedNs, monitor.config().networkStallTimeoutNs(),
+                            MAX_LARGE_MESSAGE_EXTENSION_NS, MIN_ACTIVE_BYTES_PER_SEC);
                     observeRemotePixels(nowNs, progress);
                     boolean timedOut = false;
                     String timeoutReason = "L3_TIMED_OUT";
@@ -243,11 +242,9 @@ final class FrameRecoveryController {
                             timeoutReason = "L3_VERIFY_TIMED_OUT";
                         }
                     } else if (!largeMessageActive) {
-                        if (l3Flushed && nowNs - l3FlushedAtNs >= TimeUnit.MILLISECONDS.toNanos(L3_TIMEOUT_MS)) {
-                            timedOut = true;
-                        } else if (!l3Flushed && nowNs - actionStartedNs >= TimeUnit.MILLISECONDS.toNanos(L3_UNFLUSHED_SAFETY_MS)) {
-                            timedOut = true;
-                        }
+                        timedOut = l3Flushed
+                                ? nowNs - l3FlushedAtNs >= TimeUnit.MILLISECONDS.toNanos(L3_TIMEOUT_MS)
+                                : nowNs - actionStartedNs >= TimeUnit.MILLISECONDS.toNanos(L3_UNFLUSHED_SAFETY_MS);
                     }
                     if (timedOut) {
                         postLockAction = handleLevelFailureLocked(nowNs, progress, autoReconnect,
@@ -916,22 +913,6 @@ final class FrameRecoveryController {
             actions.setDeltaSuppression(false, exhausted);
             publishStatusLocked();
         }
-    }
-
-    /**
-     * FIX-05/06: Distinguishes genuine slow large-rectangle reception from pathological stalled
-     * micro-progress using RectangleProgress and a hard 60-second extension ceiling.
-     */
-    private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p, long recoveryStart) {
-        long waitStarted = Math.min(recoveryStart, p.currentMsgStartNs());
-        if (p.currentMsgStartNs() <= 0L || nowNs - waitStarted >= MAX_LARGE_MESSAGE_EXTENSION_NS) return false;
-        io.github.externalvnc.common.RectangleProgress.Snapshot rect = p.rectangle();
-        if (rect != null && rect.active()) {
-            return !rect.isBoundedStalled(monitor.config().networkStallTimeoutNs(),
-                    MAX_LARGE_MESSAGE_EXTENSION_NS, MIN_ACTIVE_BYTES_PER_SEC);
-        }
-        if (p.readBlockedSinceNs() <= 0L) return true;
-        return nowNs - Math.max(p.lastNetReadNs(), p.readBlockedSinceNs()) < monitor.config().networkStallTimeoutNs();
     }
 
     private boolean isRecoveryActive() {
