@@ -34,6 +34,24 @@ impl Quant{
         self.generation=self.generation.wrapping_add(1).max(1);
         true
     }
+    /// Cache entries contain 64 luma, 15 Cr and 20 Cb coefficients. All omitted
+    /// coefficients are zero, so scan and dequantize only the stored prefix.
+    pub fn render_packed(&self,entry:&[i8;99],optimized:bool)->[u32;64]{
+        let y=plane_packed(&entry[..64],&self.luma,optimized);
+        let cb=plane_packed(&entry[79..],&self.chroma,optimized);
+        let cr=plane_packed(&entry[64..79],&self.chroma,optimized);
+        finish_packed(&y,&cb,&cr,optimized)
+    }
+
+    /// Only Full DCT uses chroma DC exclusively. The packet caller establishes
+    /// that invariant via full_coeff; the public generic render remains reference.
+    pub(crate) fn render_full(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
+        debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
+        let y=plane(&coeff[..64],&self.luma,optimized);
+        let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
+        let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
+        finish_packed(&y,&cb,&cr,optimized)
+    }
     pub fn render(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         let y=plane(&coeff[..64],&self.luma,optimized);
         let cb=plane(&coeff[64..128],&self.chroma,optimized);
@@ -69,6 +87,35 @@ fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{
     }
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
+#[inline]
+fn flat(dc:i32)->Plane{
+    Plane{flat:Some(range_limit(dc.wrapping_add(4)>>3)),values:[0;64]}
+}
+
+fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
+    let dc=i32::from(coeff[0])*i32::from(quant[0]);
+    if coeff[1..].iter().all(|&v|v==0){return flat(dc);}
+    let mut dq=[0;64];
+    for (&v,&n) in coeff.iter().zip(&ZIGZAG){
+        dq[n]=i32::from(v)*i32::from(quant[n]);
+    }
+    Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
+}
+
+fn finish_packed(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)->[u32;64]{
+    if let (Some(y),Some(cb),Some(cr))=(y.flat,cb.flat,cr.flat){
+        return [argb(y,cb,cr);64];
+    }
+    #[cfg(target_arch="aarch64")]
+    if optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+        // SAFETY: same fixed arrays and checked feature as reference.
+        return unsafe{color_neon(y,cb,cr)};
+    }
+    #[cfg(not(target_arch="aarch64"))]
+    let _=optimized;
+    std::array::from_fn(|i|argb(y.at(i),cb.at(i),cr.at(i)))
+}
+
 #[inline]
 pub fn argb(y:i32,cb:i32,cr:i32)->u32{
     let cb=cb-128;
@@ -113,6 +160,36 @@ unsafe fn color_neon(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn compute_candidate_packed_and_full_exact(){
+        let mut q=Quant::default();let mut seed=0x9e3779b9u32;
+        for i in 0..8192{
+            let mut entry=[0i8;99];
+            for (j,v) in entry.iter_mut().enumerate(){
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let dc=j==0||j==64||j==79;
+                if i%4==0&&!dc||i%4==1&&!dc&&j%7!=0{continue;}
+                *v=(seed>>24) as i8;
+            }
+            if i%32==0{
+                let mut p=[0u8;129];p[0]=2;
+                for (j,v) in p[1..].iter_mut().enumerate(){*v=match i%128{0=>0,32=>255,_=>(seed as usize+j*73)as u8};}
+                assert!(q.update(&p));
+            }
+            let mut coeff=[0i16;192];
+            for j in 0..64{coeff[j]=i16::from(entry[j]);}
+            for j in 0..15{coeff[128+j]=i16::from(entry[64+j]);}
+            for j in 0..20{coeff[64+j]=i16::from(entry[79+j]);}
+            let expected=q.render(&coeff,false);
+            assert_eq!(q.render_packed(&entry,false),expected);
+            assert_eq!(q.render_packed(&entry,true),expected);
+            // Full DCT chroma DC can occupy the full signed i16 range.
+            coeff[65..128].fill(0);coeff[129..].fill(0);
+            coeff[64]=seed as i16;coeff[128]=(seed>>16)as i16;
+            coeff[0]=(seed.rotate_left(11))as i16;
+            assert_eq!(q.render_full(&coeff,true),q.render(&coeff,false));
+        }
+    }
     #[test]
     fn scalar_and_optimized_render_match(){
         let mut q=Quant::default();

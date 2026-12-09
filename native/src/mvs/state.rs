@@ -106,14 +106,14 @@ pub struct CacheAttribution{
     pub overwrite_invalidations:u64,pub wrap_invalidations:u64,
 }
 #[derive(Default)]
-pub struct Cache<const MODE:u8=0,const ATTR:bool=false>{
+pub struct Cache<const MODE:u8=0,const ATTR:bool=false,const COMPUTE:bool=false>{
     coeff:Vec<[i8;ENTRY]>,
     render:Vec<RenderLine>,
     write:usize,last:usize,inserts:u64,
     pub refs:u64,pub hits:u64,pub misses:u64,pub invalid_refs:u64,
     causes:CacheAttribution,replacement:u32,
 }
-impl<const MODE:u8,const ATTR:bool> Cache<MODE,ATTR>{
+impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool> Cache<MODE,ATTR,COMPUTE>{
     #[inline]
     fn ways()->usize{match MODE{TWO_WAY=>2,FOUR_WAY=>4,_=>1}}
     #[inline]
@@ -227,11 +227,13 @@ impl<const MODE:u8,const ATTR:bool> Cache<MODE,ATTR>{
         };
         self.misses+=1;
         let entry=&self.coeff[idx];
-        let mut coeff=[0i16;192];
-        for i in 0..64{coeff[i]=i16::from(entry[i]);}
-        for i in 0..15{coeff[128+i]=i16::from(entry[64+i]);}
-        for i in 0..20{coeff[64+i]=i16::from(entry[79+i]);}
-        let pixels=quant.render(&coeff,optimized);
+        let pixels=if COMPUTE{quant.render_packed(entry,optimized)}else{
+            let mut coeff=[0i16;192];
+            for i in 0..64{coeff[i]=i16::from(entry[i]);}
+            for i in 0..15{coeff[128+i]=i16::from(entry[64+i]);}
+            for i in 0..20{coeff[64+i]=i16::from(entry[79+i]);}
+            quant.render(&coeff,optimized)
+        };
         if let Some(target)=self.render.get_mut(line){
             *target=RenderLine{slot:idx as u32,generation:quant.generation(),pixels};
         }
@@ -305,11 +307,13 @@ impl<const MODE:u8,const ATTR:bool> Cache<MODE,ATTR>{
         };
         self.misses+=1;
         let entry=&self.coeff[idx];
-        let mut coeff=[0i16;192];
-        for i in 0..64{coeff[i]=i16::from(entry[i]);}
-        for i in 0..15{coeff[128+i]=i16::from(entry[64+i]);}
-        for i in 0..20{coeff[64+i]=i16::from(entry[79+i]);}
-        let pixels=quant.render(&coeff,optimized);
+        let pixels=if COMPUTE{quant.render_packed(entry,optimized)}else{
+            let mut coeff=[0i16;192];
+            for i in 0..64{coeff[i]=i16::from(entry[i]);}
+            for i in 0..15{coeff[128+i]=i16::from(entry[64+i]);}
+            for i in 0..20{coeff[64+i]=i16::from(entry[79+i]);}
+            quant.render(&coeff,optimized)
+        };
         if let Some(target)=self.render.get_mut(line){
             *target=RenderLine{slot:idx as u32,generation:quant.generation(),pixels};
             Ok(Some(line))
