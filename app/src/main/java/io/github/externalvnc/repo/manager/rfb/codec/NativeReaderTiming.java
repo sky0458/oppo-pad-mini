@@ -1,0 +1,96 @@
+package io.github.externalvnc.repo.manager.rfb.codec;
+
+import java.util.function.LongSupplier;
+
+/** Reader-private sampled phase accounting. No per-packet allocation, no tile clocks.
+ * Counter scope is transport; geometry changes do not reset counts. Sampled wall minus
+ * CPU is time not executing on this thread, not proof of network or thermal cause. */
+final class NativeReaderTiming {
+    private static final int STRIDE = 32;
+    private final Phase read, decode, begin, commit;
+    private final PacketMix mix = new PacketMix();
+
+    NativeReaderTiming(LongSupplier wall, LongSupplier cpu) {
+        read = new Phase(wall, cpu);
+        decode = new Phase(wall, cpu);
+        begin = new Phase(wall, cpu);
+        commit = new Phase(wall, cpu);
+    }
+
+    void startRead() { read.start(); }
+    void endRead() { read.end(); }
+    void startDecode() { decode.start(); }
+    void endDecode(int type, long bytes, int tiles) {
+        if (decode.end()) mix.record(type, bytes, tiles);
+    }
+    void startBegin() { begin.start(); }
+    void endBegin() { begin.end(); }
+    void startCommit() { commit.start(); }
+    void endCommit() { commit.end(); }
+
+    String summary() {
+        return " readerTimingV=1 timingScope=transport sampleStride=32"
+                + " sampleTuple=eligible/valid/invalid/wallNs/cpuNs/offCpuNs/maxWallNs"
+                + " readTiming=" + read.summary() + " decodeTiming=" + decode.summary()
+                + " beginTiming=" + begin.summary() + " commitTiming=" + commit.summary()
+                + mix.summary();
+    }
+
+    private static final class Phase {
+        private final LongSupplier wall, cpu;
+        private long eligible, valid, invalid, wallTotal, cpuTotal, offCpuTotal, maxWall;
+        private long startedWall, startedCpu;
+        private boolean selected;
+
+        Phase(LongSupplier wall, LongSupplier cpu) { this.wall = wall; this.cpu = cpu; }
+
+        void start() {
+            long n = eligible++;
+            // Shift phase once per 32 candidates to reduce fixed-period aliasing.
+            // The selection still is deterministic, not an unbiased random sample.
+            selected = n % STRIDE == (n / STRIDE) % STRIDE;
+            if (selected) {
+                startedWall = wall.getAsLong();
+                startedCpu = cpu.getAsLong();
+            }
+        }
+
+        boolean end() {
+            if (!selected) return false;
+            selected = false;
+            long endedCpu = cpu.getAsLong();
+            long elapsed = wall.getAsLong() - startedWall;
+            long consumed = endedCpu - startedCpu;
+            if (startedCpu < 0 || endedCpu < 0 || elapsed < 0 || consumed < 0 || consumed > elapsed) {
+                invalid++;
+                return false;
+            }
+            valid++;
+            wallTotal += elapsed;
+            cpuTotal += consumed;
+            offCpuTotal += elapsed - consumed;
+            maxWall = Math.max(maxWall, elapsed);
+            return true;
+        }
+
+        String summary() {
+            return eligible + "/" + valid + "/" + invalid + "/" + wallTotal + "/" + cpuTotal
+                    + "/" + offCpuTotal + "/" + maxWall;
+        }
+    }
+
+    private static final class PacketMix {
+        private final long[] counts = new long[3], bytes = new long[3], tiles = new long[3];
+        void record(int type, long size, int areaTiles) {
+            if (type < 0 || type >= counts.length) return;
+            counts[type]++;
+            bytes[type] += size;
+            tiles[type] += areaTiles;
+        }
+        String summary() {
+            return " sampleMixTuple=count/payloadBytes/rectangleTiles"
+                    + " fullMix=" + bucket(0) + " partialMix=" + bucket(1) + " quantMix=" + bucket(2);
+        }
+        private String bucket(int i) { return counts[i] + "/" + bytes[i] + "/" + tiles[i]; }
+    }
+}

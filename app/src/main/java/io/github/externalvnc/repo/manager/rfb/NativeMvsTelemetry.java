@@ -35,7 +35,8 @@ final class NativeMvsTelemetry {
         if (!terminal && now < nextReport) return;
         nextReport = now + TimeUnit.SECONDS.toNanos(2);
         boolean available = wire.mvsStats(snapshot);
-        listener.onDiagnostic(LogLevel.INFO, "NATIVE_MVS", format(available, generation, now, terminal));
+        listener.onDiagnostic(LogLevel.INFO, "NATIVE_MVS", format(available, generation, now, terminal)
+                + wire.readerTimingSummary());
         profile.report(listener, wire, generation, now, terminal);
     }
 

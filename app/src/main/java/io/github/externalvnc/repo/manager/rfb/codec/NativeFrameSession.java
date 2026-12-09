@@ -12,6 +12,16 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class NativeFrameSession implements AutoCloseable {
     private static final boolean AVAILABLE = available();
     private static final boolean STORE_V1 = storeAvailable();
+    private static final boolean TIMING_V1 = timingAvailable();
+
+    private static boolean timingAvailable() {
+        if (!AVAILABLE) return false;
+        try { return nativeTimingVersion() == 1; }
+        catch (LinkageError | SecurityException unavailable) { return false; }
+    }
+
+    /** Current calling thread only; not elapsed time, frequency or total process CPU. */
+    public static long threadCpuNanos() { return TIMING_V1 ? nativeThreadCpuNanos() : -1; }
 
     private static boolean storeAvailable() {
         if (!AVAILABLE) return false;
@@ -235,6 +245,8 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static native int nativeFrameVersion();
     private static native int nativeStoreVersion();
+    private static native int nativeTimingVersion();
+    private static native long nativeThreadCpuNanos();
     private static native long nativeRequiredMode(int w, int h, int tw, int th, int stride);
     private static native long nativeCreateMode(long session, long transport, long geometry, int w, int h,
                                                 int tw, int th, int stride, long pixelBudget, long codecBudget);

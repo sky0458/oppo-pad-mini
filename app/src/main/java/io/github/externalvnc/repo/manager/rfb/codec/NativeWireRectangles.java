@@ -13,14 +13,16 @@ final class NativeWireRectangles {
     private final NativeLosslessReader lossless;
     private final DecodeContext context;
     private final boolean apple;
+    private final NativeReaderTiming timing;
 
     NativeWireRectangles(NativeFrameSession session, NativeWireGeometry geometry, NativeLosslessReader lossless,
-                         DecodeContext context, boolean apple) {
+                         DecodeContext context, boolean apple, NativeReaderTiming timing) {
         this.session = session;
         this.geometry = geometry;
         this.lossless = lossless;
         this.context = context;
         this.apple = apple;
+        this.timing = timing;
     }
 
     DecodeResult decode(DataInputStream in, RectangleHeader h) throws IOException {
@@ -57,6 +59,7 @@ final class NativeWireRectangles {
     }
 
     private DecodeResult mvs(DataInputStream in, RectangleHeader h, ByteBuffer wire) throws IOException {
+        timing.startRead();
         long started = context.nowNanos();
         long length = Integer.toUnsignedLong(in.readInt());
         if (length < 1 || length > MvsPacketReader.maxPayloadBytes(h.width(), h.height())
@@ -65,13 +68,17 @@ final class NativeWireRectangles {
         var progress = context.progress();
         progress.onRectangleStart(h.encodingId(), h.width(), h.height(), length, context.nowNanos());
         NativeLosslessReader.readDirect(in, wire, (int) length, context);
+        timing.endRead();
         long readDone = context.nowNanos();
         progress.onPayloadCompleted(readDone);
-        boolean quant = (wire.get(0) & 255) == MvsPacketReader.UPDATE_QUANTIZATION;
+        int type = wire.get(0) & 255;
+        boolean quant = type == MvsPacketReader.UPDATE_QUANTIZATION;
         if (!quant) geometry.validate(h);
-        long changed = session.mvs(h.x(), h.y(), h.width(), h.height(), wire, (int) length);
-        long done = context.nowNanos();
         int tiles = quant ? 0 : ((h.width() + 7) / 8) * ((h.height() + 7) / 8);
+        timing.startDecode();
+        long changed = session.mvs(h.x(), h.y(), h.width(), h.height(), wire, (int) length);
+        timing.endDecode(type, length, tiles);
+        long done = context.nowNanos();
         progress.onDecodeProgress(length, tiles, done);
         DecodeEffect effect = quant ? DecodeEffect.STATE_UPDATE
                 : changed == 0 ? DecodeEffect.NO_PIXEL_CHANGE : DecodeEffect.PIXEL_UPDATE;

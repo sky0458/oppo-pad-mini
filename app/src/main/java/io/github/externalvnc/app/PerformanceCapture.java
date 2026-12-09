@@ -3,7 +3,6 @@ package io.github.externalvnc.app;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.NativeProfilingControl;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -17,9 +16,8 @@ final class PerformanceCapture {
             "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "QUALITY", "TRAFFIC", "TRAFFIC_PRESSURE",
             "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK");
     private final LongSupplier clock;
-    private byte[] data;
-    private long session, startNs, durationNs, elapsedNs, droppedBefore, omitted;
-    private int used, entries;
+    private CaptureBuffer data;
+    private long session, startNs, durationNs, elapsedNs, droppedBefore;
     private boolean active;
     private Instant started;
     private String environment;
@@ -29,12 +27,11 @@ final class PerformanceCapture {
     synchronized void start(int seconds, long sessionId, String environment, Instant started, long dropped) throws IOException {
         if (sessionId <= 0) throw new IOException("No remote session");
         if (seconds != 30 && seconds != 60 && seconds != 120) throw new IOException("Unsupported capture duration");
-        data = new byte[MAX_BYTES];
+        data = new CaptureBuffer(MAX_BYTES);
         session = sessionId;
         startNs = clock.getAsLong();
         durationNs = TimeUnit.SECONDS.toNanos(seconds);
-        elapsedNs = omitted = 0;
-        used = entries = 0;
+        elapsedNs = 0;
         active = true;
         this.started = started;
         this.environment = environment;
@@ -46,13 +43,7 @@ final class PerformanceCapture {
         if (!active || context.sessionId() != session || !CATEGORIES.contains(category)) return;
         update(false);
         if (!active) return;
-        if (encoded.length > data.length - used) {
-            omitted++;
-            return;
-        }
-        System.arraycopy(encoded, 0, data, used, encoded.length);
-        used += encoded.length;
-        entries++;
+        data.append(encoded, elapsedNs);
     }
 
     private void update(boolean stop) {
@@ -68,19 +59,24 @@ final class PerformanceCapture {
         if (data == null) return "state=EMPTY";
         update(stop);
         return "state=" + (active ? "RUNNING" : "COMPLETE") + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(elapsedNs)
-                + " requestedMs=" + TimeUnit.NANOSECONDS.toMillis(durationNs) + " records=" + entries
-                + " retainedBytes=" + used + " omittedRecords=" + omitted
+                + " requestedMs=" + TimeUnit.NANOSECONDS.toMillis(durationNs) + " records=" + data.records()
+                + " retainedBytes=" + data.bytes() + " occupiedBytes=" + data.occupied()
+                + " omittedRecords=" + data.omitted()
+                + " firstRecordMs=" + millis(data.firstNs()) + " prefixEndMs=" + millis(data.prefixEndNs())
+                + " tailStartMs=" + millis(data.tailStartNs()) + " lastRecordMs=" + millis(data.lastNs())
                 + " appWideDroppedSinceStart=" + Math.max(0, dropped - droppedBefore);
     }
+
+    private static long millis(long ns) { return ns < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(ns); }
 
     synchronized String export(boolean stop, long dropped) throws IOException {
         if (data == null) throw new IOException("No performance capture");
         String state = status(stop, dropped);
-        return "Performance Capture Schema: 1\nCapture Scope: SESSION\nCapture Session: " + session
+        return "Performance Capture Schema: 2\nCapture Scope: SESSION\nCapture Session: " + session
                 + "\nCapture Start: " + started + "\nCapture End (monotonic estimate): " + started.plusNanos(elapsedNs)
                 + "\nCapture Environment: " + environment + "\nCapture Status: " + state
-                + "\nCapture clock: ordered diagnostic writer observation time\n"
-                + new String(data, 0, used, StandardCharsets.UTF_8);
+                + "\nCapture clock: ordered diagnostic writer observation time; immutable prefix and rolling tail; gaps possible\n"
+                + data.text();
     }
 
     synchronized void clear() {
@@ -89,6 +85,5 @@ final class PerformanceCapture {
         active = false;
         environment = null;
         started = null;
-        used = entries = 0;
     }
 }

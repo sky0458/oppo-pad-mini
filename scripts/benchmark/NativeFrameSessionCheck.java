@@ -57,6 +57,8 @@ public final class NativeFrameSessionCheck {
     }
 
     public static void main(String[] args)throws Exception{
+        long cpu = NativeFrameSession.threadCpuNanos();
+        require(cpu >= 0 && NativeFrameSession.threadCpuNanos() >= cpu, "thread CPU clock capability");
         incrementalBudgetAndResize();
         long required=NativeFrameSession.requiredBytes(W,H,16,16,STRIDE);
         require(required>0,"reservation");

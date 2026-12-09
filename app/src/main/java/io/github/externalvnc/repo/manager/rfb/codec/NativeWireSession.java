@@ -19,6 +19,7 @@ public final class NativeWireSession implements AutoCloseable {
     private final NativeLosslessReader lossless;
     private final DecodeContext context;
     private final NativeWireRectangles rectangles;
+    private final NativeReaderTiming timing = new NativeReaderTiming(System::nanoTime, NativeFrameSession::threadCpuNanos);
     private final NativeWirePublication publication;
     private boolean closed;
     private boolean updating;
@@ -48,7 +49,7 @@ public final class NativeWireSession implements AutoCloseable {
         this.geometry = geometry;
         this.lossless = lossless;
         this.context = context;
-        this.rectangles = new NativeWireRectangles(session, geometry, lossless, context, apple);
+        this.rectangles = new NativeWireRectangles(session, geometry, lossless, context, apple, timing);
     }
 
     private static boolean supported(PixelFormat format) {
@@ -146,7 +147,9 @@ public final class NativeWireSession implements AutoCloseable {
     /** The RFB reader may interleave validated control-plane metadata between pixel rectangles. */
     public synchronized void beginUpdate() throws IOException {
         if (closed || updating) throw new IOException("Invalid native transaction start");
+        timing.startBegin();
         session.begin();
+        timing.endBegin();
         affectedPixels = 0;
         lastPixelDecodedAtNs = 0;
         updating = true;
@@ -176,7 +179,10 @@ public final class NativeWireSession implements AutoCloseable {
     public synchronized UpdateOutcome finishUpdate() throws IOException {
         if (!updating) throw new IOException("No native transaction");
         try {
-            return publication.commit(affectedPixels, lastPixelDecodedAtNs);
+            timing.startCommit();
+            var result = publication.commit(affectedPixels, lastPixelDecodedAtNs);
+            timing.endCommit();
+            return result;
         } finally {
             updating = false;
         }
@@ -216,6 +222,8 @@ public final class NativeWireSession implements AutoCloseable {
     }
 
     public synchronized long reservedBytes() { return geometry.reservedBytes(); }
+
+    public synchronized String readerTimingSummary() { return timing.summary(); }
 
     public NativeFrameSession.Lease acquire(long outputGeneration) {
         var published = acquirePublished(outputGeneration);

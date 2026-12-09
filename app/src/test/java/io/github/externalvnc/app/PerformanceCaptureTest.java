@@ -41,6 +41,27 @@ public class PerformanceCaptureTest {
         assertFalse(report.contains("too-late"));
     }
 
+    @Test public void overflowingCaptureRetainsPrefixAndLatestWholeRecords() throws Exception {
+        var clock = new AtomicLong(1);
+        var capture = new PerformanceCapture(clock::get);
+        capture.start(120, 1, "", Instant.EPOCH, 0);
+        for (int i = 0; i < 110; i++) {
+            clock.addAndGet(1_000_000_000L);
+            capture.record("NATIVE_MVS", SESSION, bytes("record-" + i + ":" + "x".repeat(8192) + "\n"));
+        }
+        String report = capture.export(true, 0);
+        assertTrue(report.contains("Performance Capture Schema: 2"));
+        assertTrue(report.contains("record-0:"));
+        assertTrue(report.contains("record-109:"));
+        assertFalse(report.contains("record-40:"));
+        assertTrue(report.contains("lastRecordMs=110000"));
+        assertTrue(report.contains("omittedRecords="));
+        assertTrue(report.indexOf("record-0:") < report.indexOf("record-109:"));
+        var lines = report.lines().filter(s -> s.startsWith("record-")).toList();
+        assertTrue(lines.stream().allMatch(s -> s.endsWith("x".repeat(8192))));
+        assertTrue(report.contains("appWideDroppedSinceStart=0"));
+    }
+
     @Test public void fixedBudgetOmissionsStopReplaceAndClearAreExplicit() throws Exception {
         var clock = new AtomicLong(1);
         var capture = new PerformanceCapture(clock::get);
@@ -53,6 +74,8 @@ public class PerformanceCaptureTest {
         String report = capture.export(true, 0);
         assertTrue(report.contains("state=COMPLETE elapsedMs=1000"));
         assertTrue(report.contains("omittedRecords=1"));
+        assertTrue(report.contains("omitted"));
+        assertTrue(report.endsWith("omitted"));
         capture.record("NATIVE_MVS", SESSION, bytes("after-stop"));
         assertFalse(capture.export(false, 0).contains("after-stop"));
         capture.start(60, 1, "", Instant.EPOCH, 0);

@@ -71,7 +71,8 @@ public final class VncApplication extends Application {
                         if ("FRAME_PERFORMANCE".equals(category) && diagnostics.level().includes(level)) {
                             message += " nativeHeapBytes=" + android.os.Debug.getNativeHeapAllocatedSize()
                                     + " artGcCount=" + artStat("art.gc.gc-count")
-                                    + " artGcTimeMs=" + artStat("art.gc.gc-time");
+                                    + " artGcTimeMs=" + artStat("art.gc.gc-time")
+                                    + SustainedDeviceSample.fields(VncApplication.this);
                         }
                         diagnostics.log(level, category, context, essential, message);
                     }

@@ -4,10 +4,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <time.h>
 #ifdef __ANDROID__
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
-#include <time.h>
 #endif
 
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
@@ -82,6 +82,16 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeProfileStats)(JNIEnv *env,jclass type,
     for(size_t i=0;i<40;i++)copy[i]=(jlong)values[i];
     (*env)->SetLongArrayRegion(env,target,0,40,copy);
     return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;
+}
+/* Independent timing capability, leaving frame ABI 7 and Store v1 intact. */
+JNIEXPORT jint JNICALL JNI_NAME(nativeTimingVersion)(JNIEnv *env,jclass type) {
+    UNUSED;return 1;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeThreadCpuNanos)(JNIEnv *env,jclass type) {
+    UNUSED;
+    struct timespec t;
+    if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)!=0)return BAD;
+    return (jlong)t.tv_sec*1000000000LL+t.tv_nsec;
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeStoreVersion)(JNIEnv *env,jclass type) {
     UNUSED;return 1;
