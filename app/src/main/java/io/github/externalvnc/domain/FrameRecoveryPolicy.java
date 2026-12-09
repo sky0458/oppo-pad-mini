@@ -120,6 +120,18 @@ public final class FrameRecoveryPolicy {
         };
     }
 
+    /** Never diagnose a remote response timeout for a request that was not flushed. */
+    public String timeoutEvidence(FrameRecoveryLevel failed, boolean flushed, String reason) {
+        return failed == FrameRecoveryLevel.L3_REMOTE_REFRESH && !flushed && "L3_TIMED_OUT".equals(reason)
+                ? "L3_UNFLUSHED_TIMEOUT" : reason;
+    }
+
+    /** A delivery fault requires a transmitted request and no observed pixel response. */
+    public FrameHealthState afterRemoteRefreshFailure(FrameHealthState origin, boolean flushed, boolean observedPixels) {
+        return origin == FrameHealthState.SUSPECTED && flushed && !observedPixels
+                ? FrameHealthState.RECEIVE_STALLED : origin;
+    }
+
     /**
      * Encoding fallback (L5) is strictly restricted to explicit codec errors reported on
      * {@link BusinessException#encodingFailure()} (FR-08 §5.27, UT-23, UT-24).

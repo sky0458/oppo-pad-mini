@@ -252,7 +252,6 @@ final class FrameRecoveryController {
                             timedOut = true;
                         } else if (!l3Flushed && nowNs - actionStartedNs >= TimeUnit.MILLISECONDS.toNanos(L3_UNFLUSHED_SAFETY_MS)) {
                             timedOut = true;
-                            timeoutReason = "L3_UNFLUSHED_TIMEOUT";
                         }
                     }
                     if (timedOut) {
@@ -777,6 +776,7 @@ final class FrameRecoveryController {
                                               boolean autoReconnect, boolean reconnectBudgetAvailable,
                                               String reason) {
         FrameRecoveryLevel failed = activeLevel;
+        reason = policy.timeoutEvidence(failed, l3Flushed, reason);
         boolean wasManual = manualActive;
         lastLevel = failed;
         lastResult = Result.TIMED_OUT;
@@ -789,10 +789,7 @@ final class FrameRecoveryController {
         if (failed == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
             retireRemoteRefresh();
             activeL3Reason = null;
-            if (originState == FrameHealthState.SUSPECTED && l3Flushed) {
-                // Only a flushed probe with no observed pixels supports a delivery fault.
-                originState = FrameHealthState.RECEIVE_STALLED;
-            }
+            originState = policy.afterRemoteRefreshFailure(originState, l3Flushed, l3ObservedPixels);
         }
         manualActive = false;
         manualLocalRebuildPending = false;

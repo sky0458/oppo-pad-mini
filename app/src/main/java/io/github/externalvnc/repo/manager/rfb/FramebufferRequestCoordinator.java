@@ -33,7 +33,10 @@ final class FramebufferRequestCoordinator {
     record Intent(RefreshReason reason, long generation, OperationIdentity owner) {
         // Owned L3 already consumes the bounded recovery budget; an ownerless
         // health probe instead uses the ordinary 30-second anti-storm interval.
-        long probeInterval() { return owner == null ? PROBE_INTERVAL_NS : 0L; }
+        long probeInterval() {
+            return owner != null && owner.operationType() == OperationIdentity.OperationType.FRAME_RECOVERY_L3
+                    ? 0L : PROBE_INTERVAL_NS;
+        }
 
         RecoveryRefreshEvent event(Phase phase, long flushedAt, boolean apple) {
             return new RecoveryRefreshEvent(owner, reason, phase, flushedAt, apple);
