@@ -1,5 +1,7 @@
 package io.github.externalvnc.repo.manager.rfb;
 
+import io.github.externalvnc.common.BoundedMessageProgress;
+import io.github.externalvnc.common.RectangleProgress;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
 import io.github.externalvnc.common.RecoveryRefreshEvent;
@@ -534,6 +536,30 @@ public class FramebufferRequestCoordinatorTest {
             assertEquals(next, request.intents().get(0).owner());
             assertTrue(queue.offer(HEALTH_PROBE, 1, next));
             assertNull("same owner cannot send twice", queue.take());
+        }
+    }
+
+    @Test public void realWatchdogPredicateExtendsHealthyRectangleButExpiresMicroProgress() throws Exception {
+        try (var f = new OwnedRequests()) {
+            var owner = f.owner(1);
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, owner));
+            var sent = f.requests.begin(f.queued(), 1);
+            long flush = f.time.get();
+            f.requests.sent(sent, flush);
+            var rect = new RectangleProgress();
+            rect.start(6, 3840, 2160, 8_388_608L, flush);
+            long ten = flush + TimeUnit.SECONDS.toNanos(10);
+            rect.payloadConsumed(65_536, ten);
+            assertNull(f.requests.expire(ten,
+                    BoundedMessageProgress.allowsTransportExtension(ten, flush, ten, ten, rect)));
+            long stopped = ten + TimeUnit.SECONDS.toNanos(15);
+            // Socket bytes can arrive without advancing the current rectangle.
+            var expired = f.requests.expire(stopped,
+                    BoundedMessageProgress.allowsTransportExtension(stopped, flush, stopped, stopped, rect));
+            assertNotNull(expired);
+            assertEquals(owner, expired.request().intents().get(0).owner());
+            assertEquals(FramebufferRequestCoordinator.IntentState.TIMED_OUT, f.requests.intentSnapshot().state());
+            assertNull(f.requests.expire(stopped, false));
         }
     }
 

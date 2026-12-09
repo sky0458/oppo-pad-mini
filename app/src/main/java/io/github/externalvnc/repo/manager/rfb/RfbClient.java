@@ -1,6 +1,7 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.BoundedMessageProgress;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.ConnectionHealth;
@@ -704,8 +705,8 @@ public final class RfbClient implements RemoteConnection {
         TransportProgress ages = snapshot.ages(now, lastPixel, progress.lastWrite);
         listener.onTransportProgress(ages);
         RecoveryRequestObservation.logWait(listener, requests.recoveryObservation(now));
-        boolean activeLargeMessage = messageSince > 0L
-                && (progress.readingSince == 0L || now - Math.max(progress.lastRead, progress.readingSince) < 15_000_000_000L);
+        boolean activeLargeMessage = BoundedMessageProgress.allowsTransportExtension(now, messageSince,
+                progress.lastRead, progress.readingSince, pipeline.rectangleProgress());
         var expired = requests.expire(pipeline.nowNs(), activeLargeMessage);
         if (expired != null) {
             var request = expired.request();

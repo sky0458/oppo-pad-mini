@@ -4,7 +4,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.FrameHealthState;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRecoveryLevel;
-import io.github.externalvnc.common.RectangleProgress;
+import io.github.externalvnc.common.BoundedMessageProgress;
 
 /**
  * Pure-Java policy selecting the lowest-cost valid recovery level for a detected frame fault
@@ -139,14 +139,9 @@ public final class FrameRecoveryPolicy {
     public boolean allowsLargeMessageExtension(long nowNs, FramePipelineProgress.Snapshot progress,
                                                long recoveryStartNs, long stallTimeoutNs,
                                                long maxExtensionNs, long minBytesPerSec) {
-        long waitStarted = Math.min(recoveryStartNs, progress.currentMsgStartNs());
-        if (progress.currentMsgStartNs() <= 0L || nowNs - waitStarted >= maxExtensionNs) return false;
-        RectangleProgress.Snapshot rect = progress.rectangle();
-        if (rect != null && rect.active()) {
-            return !rect.isBoundedStalled(stallTimeoutNs, maxExtensionNs, minBytesPerSec);
-        }
-        if (progress.readBlockedSinceNs() <= 0L) return true;
-        return nowNs - Math.max(progress.lastNetReadNs(), progress.readBlockedSinceNs()) < stallTimeoutNs;
+        return BoundedMessageProgress.allowsExtension(nowNs, progress.currentMsgStartNs(), recoveryStartNs,
+                progress.lastNetReadNs(), progress.readBlockedSinceNs(), progress.rectangle(),
+                stallTimeoutNs, maxExtensionNs, minBytesPerSec);
     }
 
     /** Never diagnose a remote response timeout for a request that was not flushed. */
