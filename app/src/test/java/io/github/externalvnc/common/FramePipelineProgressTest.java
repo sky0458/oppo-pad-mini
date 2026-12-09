@@ -8,6 +8,59 @@ import static org.junit.Assert.*;
 public class FramePipelineProgressTest {
     private static final long MS = 1_000_000L;
 
+    @Test public void nativeCommitIsSeparateFromDecodePublicationAndOutputRebuild() {
+        var p = new FramePipelineProgress(7, () -> 200 * MS);
+        p.recordGenerationChanged(1, 10 * MS);
+        p.recordValidPixelDecoded(20 * MS, true, true);
+        assertEquals(0L, p.snapshot().nativePixelCommitNs());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 5, 20 * MS, 30 * MS,
+                true, false, true, 0), 3);
+        var committed = p.snapshot();
+        assertEquals(3L, committed.nativePixelCommitSourceSequence());
+        assertEquals(5L, committed.nativePixelCommitFrameSequence());
+        assertEquals(20 * MS, committed.nativePixelCommitDecodedNs());
+        assertEquals(30 * MS, committed.nativePixelCommitNs());
+        assertEquals(0L, committed.publishedSequence());
+        assertEquals(30 * MS, committed.lastCompleteSeedNs());
+        p.recordValidatedFramePublished(1, 8, true, 40 * MS);
+        p.recordFrameDrawn(1, 8, 50 * MS);
+        p.resetOutputSequences(60 * MS);
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 9, 0, 70 * MS,
+                true, false, false, 0), 4);
+        assertEquals(9L, p.snapshot().latestValidFrameSequence());
+        assertEquals(3L, p.snapshot().nativePixelCommitSourceSequence());
+        assertEquals(30 * MS, p.snapshot().nativePixelCommitNs());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 5, 19 * MS, 80 * MS,
+                true, false, true, 0), 3);
+        assertEquals(30 * MS, p.snapshot().nativePixelCommitNs());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 10, 85 * MS, 90 * MS,
+                true, false, true, 0), 5);
+        assertEquals(5L, p.snapshot().nativePixelCommitSourceSequence());
+        assertEquals(90 * MS, p.snapshot().nativePixelCommitNs());
+    }
+
+    @Test public void nativeCommitEvidenceIsFencedByTransportAndGeometry() {
+        var p = new FramePipelineProgress(7, () -> 200 * MS);
+        p.recordGenerationChanged(1, 10 * MS);
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 1, 20 * MS, 30 * MS,
+                true, false, true, 0), 1);
+        p.recordGenerationChanged(2, 40 * MS);
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 100, 50 * MS, 60 * MS,
+                true, false, true, 0), 100);
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(6, 2, 100, 50 * MS, 60 * MS,
+                true, false, true, 0), 100);
+        assertEquals(0L, p.snapshot().nativePixelCommitSourceSequence());
+        assertEquals(0L, p.snapshot().nativePixelCommitFrameSequence());
+        assertEquals(0L, p.snapshot().nativePixelCommitDecodedNs());
+        assertEquals(0L, p.snapshot().nativePixelCommitNs());
+        assertFalse(p.snapshot().framebufferComplete());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 2, 1, 70 * MS, 80 * MS,
+                true, false, true, 0), 1);
+        p.recordFramebufferTainted();
+        assertFalse(p.snapshot().framebufferComplete());
+        assertEquals(80 * MS, p.snapshot().nativePixelCommitNs()); // history, not present trust
+    }
+
     @Test public void tracksAllPipelineStagesAndIsolatesSequencesByGeneration() {
         AtomicLong clock = new AtomicLong(1000L * MS);
         FramePipelineProgress progress = new FramePipelineProgress(7L, clock::get);

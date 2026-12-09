@@ -588,15 +588,15 @@ final class FrameRecoveryController {
         if (l3ObservedPixels || (logicalSessionId != 0 && !l3Flushed)) return;
         if (policy.hasRemotePixelEvidence(progress, activeEpoch, activeGeneration,
                 priorPixelChangeNs, remoteSendStartedAt)) {
-            markRemotePixelsObserved(now, progress.lastActualPixelChangeNs());
+            markRemotePixelsObserved(now, progress.lastActualPixelChangeNs(), progress);
         }
     }
 
-    private void markRemotePixelsObserved(long now, long pixelAt) {
+    private void markRemotePixelsObserved(long now, long pixelAt, FramePipelineProgress.Snapshot progress) {
         l3ObservedPixels = true;
         l3VerifyingSinceNs = now;
         phase = Phase.VERIFYING;
-        traceRemoteTiming("PIXEL_OBSERVED", pixelAt, now, null);
+        traceRemoteTiming("PIXEL_OBSERVED", pixelAt, now, progress);
     }
 
     private void traceRemoteTiming(String event, long pixelAt, long eventAt, FramePipelineProgress.Snapshot progress) {
@@ -606,7 +606,7 @@ final class FrameRecoveryController {
 
     private void considerRemoteFrame(long sequence, boolean fullFrame, long actualPixelChangeNs, long now) {
         if (actualPixelChangeNs <= Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) return;
-        if (!l3ObservedPixels) markRemotePixelsObserved(now, actualPixelChangeNs);
+        if (!l3ObservedPixels) markRemotePixelsObserved(now, actualPixelChangeNs, null);
         if (l3RequiresFullSeed && !fullFrame) return;
         traceRemoteTiming("APPLIED", actualPixelChangeNs, now, null);
         lastRecoveredSequence = sequence;

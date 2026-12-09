@@ -73,7 +73,11 @@ public final class FramePipelineProgress {
             long capturedAtNs,
             long presentationDueNs,
             long pendingPixelsSinceNs,
-            int pendingDirtyPixels) {
+            int pendingDirtyPixels,
+            long nativePixelCommitSourceSequence,
+            long nativePixelCommitFrameSequence,
+            long nativePixelCommitDecodedNs,
+            long nativePixelCommitNs) {
 
         public long ageMs(long timestampNs) {
             return timestampNs <= 0 || capturedAtNs < timestampNs
@@ -115,6 +119,9 @@ public final class FramePipelineProgress {
     private long presentationDueNs, pendingPixelsSinceNs;
     private int pendingDirtyPixels;
     private long lastCompleteSeedNs;
+    // Historical pixel-bearing Native commit evidence, not a publication or output sequence.
+    private long nativePixelCommitSourceSequence, nativePixelCommitFrameSequence;
+    private long nativePixelCommitDecodedNs, nativePixelCommitNs;
     private boolean framebufferComplete;
     private long lastMvsStateUpdateNs;
     private long lastMvsPixelUpdateNs;
@@ -202,6 +209,8 @@ public final class FramePipelineProgress {
         this.framebufferComplete = false;
         this.lastCompleteSeedNs = 0L;
         this.latestValidFrameSequence = 0L;
+        nativePixelCommitSourceSequence = nativePixelCommitFrameSequence = 0L;
+        nativePixelCommitDecodedNs = nativePixelCommitNs = 0L;
         this.publishedSequence = 0L;
         this.lastPublishedNs = 0L;
         this.publishLagSinceNs = 0L;
@@ -226,37 +235,49 @@ public final class FramePipelineProgress {
     }
 
     public synchronized void recordMvsStateUpdate(long nowNs) {
-        if (nowNs > this.lastMvsStateUpdateNs) this.lastMvsStateUpdateNs = nowNs;
+        this.lastMvsStateUpdateNs = Math.max(this.lastMvsStateUpdateNs, nowNs);
     }
 
     public synchronized void recordValidPixelDecoded(long nowNs, boolean actualChange, boolean isMvs) {
-        if (nowNs > this.lastValidPixelDecodeNs) this.lastValidPixelDecodeNs = nowNs;
-        if (actualChange && nowNs > this.lastActualPixelChangeNs) {
-            this.lastActualPixelChangeNs = nowNs;
+        this.lastValidPixelDecodeNs = Math.max(this.lastValidPixelDecodeNs, nowNs);
+        if (actualChange) {
+            this.lastActualPixelChangeNs = Math.max(this.lastActualPixelChangeNs, nowNs);
         }
-        if (isMvs && actualChange && nowNs > this.lastMvsPixelUpdateNs) {
-            this.lastMvsPixelUpdateNs = nowNs;
+        if (isMvs && actualChange) {
+            this.lastMvsPixelUpdateNs = Math.max(this.lastMvsPixelUpdateNs, nowNs);
         }
     }
 
     public synchronized void recordTrustedFrameDecoded(long frameGeneration, long sequence,
                                                        boolean complete, long nowNs) {
         if (frameGeneration != this.generation) return;
-        if (complete) {
-            if (!this.framebufferComplete) {
-                this.framebufferComplete = true;
-                this.lastCompleteSeedNs = nowNs;
-            }
+        recordTrustedFrameLocked(sequence, complete, nowNs);
+    }
+
+    /** Called only after a validated Native transaction finishes, before any presentation delivery. */
+    public synchronized void recordNativeFrameCommitted(FrameMetadata metadata, long sourceSequence) {
+        if (metadata.transportEpoch() != epoch || metadata.frameGeneration() != generation) return;
+        recordTrustedFrameLocked(metadata.frameSequence(), metadata.framebufferCompleteTrusted(), metadata.publishedAtNs());
+        if (metadata.pixelUpdateObserved() && sourceSequence > nativePixelCommitSourceSequence) {
+            nativePixelCommitSourceSequence = sourceSequence;
+            nativePixelCommitFrameSequence = metadata.frameSequence();
+            nativePixelCommitDecodedNs = metadata.decodedAtNs();
+            nativePixelCommitNs = metadata.publishedAtNs();
         }
-        if (sequence > this.latestValidFrameSequence) {
-            this.latestValidFrameSequence = sequence;
+    }
+
+    private void recordTrustedFrameLocked(long sequence, boolean complete, long nowNs) {
+        if (complete && !this.framebufferComplete) {
+            this.framebufferComplete = true;
+            this.lastCompleteSeedNs = nowNs;
         }
+        this.latestValidFrameSequence = Math.max(this.latestValidFrameSequence, sequence);
     }
 
     public synchronized void recordValidatedFramePublished(long frameGeneration, long sequence,
                                                            boolean complete, long nowNs) {
         if (frameGeneration != this.generation) return;
-        recordTrustedFrameDecoded(frameGeneration, sequence, complete, nowNs);
+        recordTrustedFrameLocked(sequence, complete, nowNs);
         if (sequence > this.publishedSequence) {
             if (this.publishedSequence <= this.enqueuedSequence && sequence > this.enqueuedSequence) {
                 this.publishLagSinceNs = nowNs;
@@ -396,9 +417,7 @@ public final class FramePipelineProgress {
     public synchronized void recordMeaningfulInputAccepted(InputKind kind, long nowNs) {
         if (kind == null || kind == InputKind.NONE) return;
         this.lastMeaningfulInputKind = kind;
-        if (nowNs > this.lastMeaningfulInputAcceptedNs) {
-            this.lastMeaningfulInputAcceptedNs = nowNs;
-        }
+        this.lastMeaningfulInputAcceptedNs = Math.max(this.lastMeaningfulInputAcceptedNs, nowNs);
     }
 
     public synchronized void recordMeaningfulInputSent(InputKind kind, long nowNs) {
@@ -471,7 +490,11 @@ public final class FramePipelineProgress {
                 nowNs,
                 presentationDueNs,
                 pendingPixelsSinceNs,
-                pendingDirtyPixels);
+                pendingDirtyPixels,
+                nativePixelCommitSourceSequence,
+                nativePixelCommitFrameSequence,
+                nativePixelCommitDecodedNs,
+                nativePixelCommitNs);
     }
 
     public RectangleProgress rectangleProgress() {

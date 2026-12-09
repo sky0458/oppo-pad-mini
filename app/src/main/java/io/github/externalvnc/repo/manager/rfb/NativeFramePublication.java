@@ -83,7 +83,7 @@ final class NativeFramePublication {
             encodingSequence = sequence;
             encodingObservation = evidence.encodingObservation();
         }
-        pipeline.recordTrustedFrameDecoded(meta.frameGeneration(), sequence, true, now);
+        pipeline.recordNativeFrameCommitted(meta, outcome.sequence());
         pipeline.recordPendingPixels(meta.frameGeneration(), pendingPixels, pixelAt);
         metrics.timings().frameCommitted();
         boolean notify = first || evidence.hasPixels();
