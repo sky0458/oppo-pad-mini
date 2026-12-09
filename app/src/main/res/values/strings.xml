@@ -413,6 +413,7 @@
     <string name="feedback_capture_30">开始 30 秒采样（替换上次采样）</string>
     <string name="feedback_capture_60">开始 60 秒采样（替换上次采样）</string>
     <string name="feedback_capture_120">开始 120 秒采样（替换上次采样）</string>
+    <string name="feedback_capture_soak">开始 120 分钟持续采样（低频摘要及事件，替换上次采样）</string>
     <string name="feedback_capture_status">查看采样状态</string>
     <string name="feedback_capture_stop">停止采样</string>
     <string name="feedback_capture_export">结束并导出采样</string>

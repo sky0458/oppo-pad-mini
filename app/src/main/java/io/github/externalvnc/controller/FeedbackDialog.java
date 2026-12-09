@@ -98,7 +98,8 @@ final class FeedbackDialog {
 
     private void showPerformanceCapture() {
         int[] labels = {R.string.feedback_capture_30, R.string.feedback_capture_60, R.string.feedback_capture_120,
-                R.string.feedback_capture_status, R.string.feedback_capture_stop, R.string.feedback_capture_export};
+                R.string.feedback_capture_status, R.string.feedback_capture_stop, R.string.feedback_capture_export,
+                R.string.feedback_capture_soak};
         String[] actions = new String[labels.length];
         for (int i = 0; i < labels.length; i++) actions[i] = activity.getString(labels[i]);
         new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_performance)
@@ -110,6 +111,7 @@ final class FeedbackDialog {
                         case 3 -> captureStatus(false);
                         case 4 -> captureStatus(true);
                         case 5 -> launch(CAPTURE);
+                        case 6 -> startCapture(7200);
                         default -> { }
                     }
                 }).setNegativeButton(R.string.feedback_close, null).show();

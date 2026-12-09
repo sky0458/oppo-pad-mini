@@ -62,6 +62,42 @@ public class PerformanceCaptureTest {
         assertTrue(report.contains("appWideDroppedSinceStart=0"));
     }
 
+    @Test public void soakRetainsSparseSamplesAndSeparateEventsWithoutDetailedProfiling() throws Exception {
+        var clock = new AtomicLong(1);
+        var capture = new PerformanceCapture(clock::get);
+        capture.start(30, 1, "", Instant.EPOCH, 0);
+        capture.start(7200, 2, "", Instant.EPOCH, 0);
+        var session = new DiagnosticContext(2, 1, 1);
+        assertFalse(NativeProfilingControl.active(new OperationIdentity.SessionIdentity(1, 1), clock.get()));
+        assertFalse(NativeProfilingControl.active(new OperationIdentity.SessionIdentity(2, 1), clock.get()));
+        capture.record("NATIVE_PLANE", session, bytes("first-summary\n"));
+        capture.record("NATIVE_PLANE", session, bytes("filtered-summary\n"));
+        capture.record("FRAME_RECOVERY_TIMING", session, bytes("first-anomaly\n"));
+        capture.record("FRAME_RECOVERY_TIMING", SESSION, bytes("other-session\n"));
+        clock.addAndGet(120_000_000_000L);
+        capture.record("NATIVE_PLANE", session, bytes("second-summary\n"));
+        for (int i = 0; i < 80; i++) {
+            capture.record("TRANSPORT_LIVENESS", session, bytes("event-" + i + ":" + "x".repeat(8192) + "\n"));
+        }
+        clock.set(7_200_000_000_001L);
+        String report = capture.export(false, 0);
+        assertTrue(report.contains("state=COMPLETE elapsedMs=7200000"));
+        assertTrue(report.contains("mode=SOAK sampleIntervalMs=120000 filteredRecords=1"));
+        assertTrue(report.contains("first-summary"));
+        assertTrue(report.contains("second-summary"));
+        assertFalse(report.contains("filtered-summary"));
+        assertFalse(report.contains("other-session"));
+        assertTrue(report.contains("first-anomaly"));
+        assertTrue(report.contains("event-79:"));
+        assertFalse(report.contains("event-40:"));
+        assertTrue(report.contains("eventOmittedRecords="));
+        var match = java.util.regex.Pattern.compile("totalOccupiedBytes=(\\d+)").matcher(report);
+        assertTrue(match.find());
+        assertTrue(Integer.parseInt(match.group(1)) <= PerformanceCapture.MAX_BYTES);
+        capture.clear();
+        assertEquals("state=EMPTY", capture.status(false, 0));
+    }
+
     @Test public void fixedBudgetOmissionsStopReplaceAndClearAreExplicit() throws Exception {
         var clock = new AtomicLong(1);
         var capture = new PerformanceCapture(clock::get);
