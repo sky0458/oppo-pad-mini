@@ -28,7 +28,7 @@ public final class NativeReaderTimingBenchmark {
             var full=new DataInputStream(new ByteArrayInputStream(FULL));
             var partial=new DataInputStream(new ByteArrayInputStream(PARTIAL))){
             require(s!=null,"candidate budget");
-            require(s.codecPolicy().equals(System.getProperty("externalvnc.nativeCodec","TUNED_DIRECT")),"actual native codec policy");
+            require(s.codecPolicy().equals(System.getProperty("externalvnc.nativeCodec","TUNED_HASHED")),"actual native codec policy");
             s.beginUpdate();
             s.readRectangle(raw,new RectangleHeader(0,0,W,H,EncodingId.RAW),id->id==EncodingId.RAW);
             require(s.finishUpdate().sequence()==1,"baseline");
@@ -49,12 +49,12 @@ public final class NativeReaderTimingBenchmark {
             require(consumed>0&&elapsed>0,"invalid clocks");
             String sample=s.readerTimingSummary();
             require(sample.contains("readerTimingEnabled="+enabled),"timing mode");
-            require(sample.contains("sampleStride=128"),"actual sample stride");
+            require(sample.contains("sampleStride=256"),"actual sample stride");
             require(sample.contains("decodeTiming="+(enabled?WARM+UPDATES:0)+"/"),"sample eligibility");
             if(enabled){
                 String[] counts=sample.split("decodeTiming=",2)[1].split(" ",2)[0].split("/");
                 long valid=Long.parseLong(counts[1]),invalid=Long.parseLong(counts[2]);
-                require(valid>0&&valid+invalid==(WARM+UPDATES)/128,"completed sample count");
+                require(valid>0&&valid+invalid==(WARM+UPDATES)/256,"completed sample count");
             }
             try(var lease=s.acquire(1)){
                 require(lease!=null&&lease.apply(output,STRIDE)==W*H*4L,"final apply");
@@ -68,21 +68,24 @@ public final class NativeReaderTimingBenchmark {
         in.reset();s.beginUpdate();s.readRectangle(in,h,id->id==EncodingId.ARD_MVS);
         require(s.finishUpdate().sequence()==sequence,"transaction sequence");
     }
-    private static Result codecRun(String scene,boolean tuned,byte[] baseline,ByteBuffer output)throws Exception{
-        System.setProperty("externalvnc.nativeCodec",tuned?"TUNED_DIRECT":"REFERENCE");
+    private static Result codecRun(String scene,String codec,byte[] baseline,ByteBuffer output)throws Exception{
+        System.setProperty("externalvnc.nativeCodec",codec);
         return run(scene,false,baseline,output);
     }
     private static void codecCompare(byte[] baseline,ByteBuffer output)throws Exception{
-        System.out.println("scene,trial,tuned,updates,thread_cpu_ns,wall_ns,crc32,correct,warmup_updates");
+        System.out.println("scene,trial,candidate,codec,updates,thread_cpu_ns,wall_ns,crc32,correct,warmup_updates");
         for(String scene:new String[]{"clustered","fragmented"}){
-            Result ref=codecRun(scene,false,baseline,output);
-            require(codecRun(scene,true,baseline,output).crc==ref.crc,"warmup codec parity");
-            for(int trial=1;trial<=5;trial++){
-                for(boolean tuned:new boolean[]{trial%2==0,trial%2!=0}){
-                    Result x=codecRun(scene,tuned,baseline,output);
-                    require(x.crc==ref.crc,"codec CRC mismatch");
-                    System.out.printf(java.util.Locale.ROOT,"%s,%d,%b,%d,%d,%d,%08x,PASS,%d%n",
-                            scene,trial,tuned,UPDATES,x.cpu,x.wall,x.crc,WARM);
+            Result ref=codecRun(scene,"REFERENCE",baseline,output);
+            for(String candidate:new String[]{"TUNED_DIRECT","TUNED_HASHED"}){
+                require(codecRun(scene,candidate,baseline,output).crc==ref.crc,"warmup codec parity");
+                for(int trial=1;trial<=5;trial++){
+                    String[] order=trial%2==0?new String[]{candidate,"REFERENCE"}:new String[]{"REFERENCE",candidate};
+                    for(String codec:order){
+                        Result x=codecRun(scene,codec,baseline,output);
+                        require(x.crc==ref.crc,"codec CRC mismatch");
+                        System.out.printf(java.util.Locale.ROOT,"%s,%d,%s,%s,%d,%d,%d,%08x,PASS,%d%n",
+                                scene,trial,candidate,codec,UPDATES,x.cpu,x.wall,x.crc,WARM);
+                    }
                 }
             }
         }
@@ -93,7 +96,7 @@ public final class NativeReaderTimingBenchmark {
         if(args.length>0&&args[0].equals("--codec")){
             codecCompare(baseline,output);return;
         }
-        System.setProperty("externalvnc.nativeCodec","TUNED_DIRECT");
+        System.setProperty("externalvnc.nativeCodec","TUNED_HASHED");
         System.out.println("scene,trial,timing_enabled,updates,thread_cpu_ns,wall_ns,crc32,correct,sample_stride,warmup_updates");
         for(String scene:new String[]{"clustered","fragmented"}){
             Result warmOff=run(scene,false,baseline,output),warmOn=run(scene,true,baseline,output);
@@ -105,7 +108,7 @@ public final class NativeReaderTimingBenchmark {
                     Result result=run(scene,on,baseline,output);
                     require(result.crc==warmOff.crc,"paired CRC mismatch");
                     pair[on?1:0]=result;
-                    System.out.printf(java.util.Locale.ROOT,"%s,%d,%b,%d,%d,%d,%08x,PASS,128,%d%n",
+                    System.out.printf(java.util.Locale.ROOT,"%s,%d,%b,%d,%d,%d,%08x,PASS,256,%d%n",
                             scene,trial,on,UPDATES,result.cpu,result.wall,result.crc,WARM);
                 }
                 overhead[trial-1]=100.0*(pair[1].cpu/(double)pair[0].cpu-1.0);

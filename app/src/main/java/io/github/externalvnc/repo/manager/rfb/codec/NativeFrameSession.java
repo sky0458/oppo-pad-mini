@@ -74,36 +74,42 @@ public final class NativeFrameSession implements AutoCloseable {
 
     /** Production wire selection is frozen before negotiation. Legacy APIs remain reference. */
     static final class CodecSelection {
-        private static final boolean V1 = available();
+        private static final int VERSION = version();
         private CodecSelection() { }
 
-        private static boolean available() {
-            if (!AVAILABLE) return false;
-            try { return nativeCodecVersion() == 1; }
-            catch (LinkageError | SecurityException unavailable) { return false; }
+        private static int version() {
+            if (!AVAILABLE) return 0;
+            try {
+                int v = nativeCodecVersion();
+                return v == 1 || v == 2 ? v : 0;
+            } catch (LinkageError | SecurityException unavailable) { return 0; }
         }
 
         static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
                                        int tw, int th, int stride, long pixel, long codec, boolean incremental) {
-            String requested = System.getProperty("externalvnc.nativeCodec", "TUNED_DIRECT");
+            String requested = System.getProperty("externalvnc.nativeCodec", "TUNED_HASHED");
             int policy = switch (requested) {
                 case "REFERENCE" -> 0;
                 case "TUNED_DIRECT" -> 1;
+                case "TUNED_HASHED" -> 2;
                 default -> -1;
             };
             if (policy < 0) return null;
-            if (!V1) return NativeFrameSession.open(session, transport, geometry, width, height, tw, th, stride,
+            if (VERSION == 0) return NativeFrameSession.open(session, transport, geometry, width, height, tw, th, stride,
                     pixel, codec, incremental);
+            // Older extension supports tuned direct but not hashed. Choose once,
+            // before native admission; actual native policy is logged separately.
             long id = nativeCreateCodec(session, transport, geometry, width, height, tw, th, stride,
-                    pixel, codec, incremental, policy);
+                    pixel, codec, incremental, VERSION == 1 ? Math.min(policy, 1) : policy);
             return id > 0 ? new NativeFrameSession(id) : null;
         }
 
         static String label(long id) {
-            if (!V1) return "REFERENCE_LEGACY";
+            if (VERSION == 0) return "REFERENCE_LEGACY";
             return switch ((int) nativeCodecPolicy(id)) {
                 case 0 -> "REFERENCE";
                 case 1 -> "TUNED_DIRECT";
+                case 2 -> "TUNED_HASHED";
                 default -> "UNAVAILABLE";
             };
         }

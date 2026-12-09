@@ -96,7 +96,7 @@ pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,
     tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32)->i64{
     evnc_frame_create_codec(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,optimized,incremental,0)
 }
-/// Codec extension v1, independent of ABI7 and Store v1. Reject unknown IDs.
+/// Codec extension v2 adds hashed mode 2; previous IDs and entry points unchanged.
 #[no_mangle]
 pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
     tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32,policy:i32)->i64{
@@ -105,7 +105,7 @@ pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64
         let incremental=incremental!=0;
         let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
         if session==0||transport==0||geometry==0||bytes>pixel_budget.min(PIXEL_BUDGET)
-            ||codec_budget>MAX_CODEC||!matches!(policy,0|1){return INVALID;}
+            ||codec_budget>MAX_CODEC||!matches!(policy,0|1|2){return INVALID;}
         {
             let Ok(mut r)=registry().lock() else{return FAILED;};
             if r.creating||r.reserved.strong_count()!=0||r.owner.is_some()||r.capture.is_some(){return FAILED;}

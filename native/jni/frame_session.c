@@ -96,13 +96,13 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeThreadCpuNanos)(JNIEnv *env,jclass type) 
     return (jlong)t.tv_sec*1000000000LL+t.tv_nsec;
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeCodecVersion)(JNIEnv *env,jclass type) {
-    UNUSED;return 1;
+    UNUSED;return 2;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCreateCodec)(JNIEnv *env,jclass type,jlong session,jlong transport,jlong geometry,
         jint w,jint h,jint tw,jint th,jint stride,jlong pixel,jlong codec,jboolean incremental,jint policy) {
     UNUSED;
     if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<0
-            ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024||policy<0||policy>1)return BAD;
+            ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024||policy<0||policy>2)return BAD;
     return evnc_frame_create_codec(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,1,incremental,policy);
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCodecPolicy)(JNIEnv *env,jclass type,jlong id) {

@@ -6,7 +6,9 @@ import java.util.function.LongSupplier;
  * Counter scope is transport; geometry changes do not reset counts. Sampled wall minus
  * CPU is time not executing on this thread, not proof of network or thermal cause. */
 final class NativeReaderTiming {
-    private static final int STRIDE = 128;
+    private static final int STRIDE = 256;
+    private static final int STRIDE_SHIFT = 8;
+    private static final int STRIDE_MASK = STRIDE - 1;
     private final Phase read, decode, begin, commit;
     private final boolean enabled;
     private final PacketMix mix = new PacketMix();
@@ -58,7 +60,7 @@ final class NativeReaderTiming {
             long n = eligible++;
             // Shift phase once per STRIDE candidates to reduce fixed-period aliasing.
             // The selection still is deterministic, not an unbiased random sample.
-            selected = n % STRIDE == (n / STRIDE) % STRIDE;
+            selected = (n & STRIDE_MASK) == ((n >>> STRIDE_SHIFT) & STRIDE_MASK);
             if (selected) {
                 startedWall = wall.getAsLong();
                 startedCpu = cpu.getAsLong();

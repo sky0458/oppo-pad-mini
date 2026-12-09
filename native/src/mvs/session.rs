@@ -13,17 +13,19 @@
 use super::packet::{Decoder,Error,Outcome,Stats};
 use crate::pixel_store::{Identity,Rect,Store,Reader,Traffic,PIXEL_BUDGET};
 use super::profile::WORDS;
-use super::state::{DIRECT,FIXED_BYTES};
+use super::state::{DIRECT,HASHED,FIXED_BYTES};
 
 /// One active codec, selected once at transport creation. Dispatch only at
 /// packet/control boundaries; all tile-level flags remain compile-time.
 type Tuned=Decoder<DIRECT,false,true,true,true,true>;
-enum TransportCodec{Reference(Decoder),Tuned(Tuned)}
+type TunedHashed=Decoder<HASHED,false,true,true,true,true>;
+enum TransportCodec{Reference(Decoder),Tuned(Tuned),Hashed(TunedHashed)}
 macro_rules! dispatch_codec{
     ($self:expr,$method:ident($($arg:expr),*))=>{
         match $self{
             TransportCodec::Reference(c)=>c.$method($($arg),*),
             TransportCodec::Tuned(c)=>c.$method($($arg),*),
+            TransportCodec::Hashed(c)=>c.$method($($arg),*),
         }
     }
 }
@@ -32,10 +34,11 @@ impl TransportCodec{
         match policy{
             0=>Ok(Self::Reference(Decoder::new(w,h,budget,optimized)?)),
             1=>Ok(Self::Tuned(Tuned::new_candidate(w,h,budget,optimized)?)),
+            2=>Ok(Self::Hashed(TunedHashed::new_candidate(w,h,budget,optimized)?)),
             _=>Err(Error::Invalid),
         }
     }
-    fn policy(&self)->i32{match self{Self::Reference(_)=>0,Self::Tuned(_)=>1}}
+    fn policy(&self)->i32{match self{Self::Reference(_)=>0,Self::Tuned(_)=>1,Self::Hashed(_)=>2}}
     fn stats(&self)->Stats{dispatch_codec!(self,stats())}
     fn enable_profile(&mut self,v:bool){dispatch_codec!(self,enable_profile(v))}
     fn profile_stats(&self)->[u64;WORDS]{dispatch_codec!(self,profile_stats())}
@@ -43,7 +46,7 @@ impl TransportCodec{
     fn resize(&mut self,w:usize,h:usize)->Result<(),Error>{dispatch_codec!(self,resize(w,h))}
     fn retire(&mut self){dispatch_codec!(self,retire())}
 }
-// Both variants share one inline allocation, and all dynamic state is charged
+// All variants share one inline allocation, and all dynamic state is charged
 // by Decoder. Leave room in the fixed codec allowance for the static LUT too.
 const _:()=assert!(std::mem::size_of::<TransportCodec>()+2560<=FIXED_BYTES);
 
@@ -155,7 +158,7 @@ mod tests{
     fn create()->Session{Session::new(Identity{session:1,transport:2,geometry:3},32,16,16,16,PIXEL_BUDGET,32*1024*1024,true).unwrap()}
     #[test]
     fn codec_policy_transport_frozen_and_budget(){
-        for policy in [0,1]{
+        for policy in [0,1,2]{
             let mut s=Session::new_with_policy(Identity{session:1,transport:2,geometry:3},32,16,64,32,
                 PIXEL_BUDGET,32*1024*1024,true,true,policy).unwrap();
             assert_eq!(s.codec_policy(),policy);
@@ -174,7 +177,7 @@ mod tests{
             assert!(s.is_retired());
         }
         assert!(Session::new_with_policy(Identity{session:1,transport:2,geometry:3},32,16,64,32,
-            PIXEL_BUDGET,32*1024*1024,true,true,2).is_err());
+            PIXEL_BUDGET,32*1024*1024,true,true,3).is_err());
     }
     #[test]
     fn resize_fences_old_readers_and_preserves_quant_state(){

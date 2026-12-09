@@ -331,7 +331,7 @@ public final class NativeProductionLoopback {
                 + " appOwnedOutputWouldRequire=" + appBuffer);
         System.setProperty("externalvnc.pixelBackend", "NATIVE_REQUIRED");
         rejected();
-        for(String codec:new String[]{"REFERENCE","TUNED_DIRECT"}){
+        for(String codec:new String[]{"REFERENCE","TUNED_DIRECT","TUNED_HASHED"}){
             System.setProperty("externalvnc.nativeCodec", codec);
             System.setProperty("externalvnc.nativeStore", "INCREMENTAL_64X32");
             test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
