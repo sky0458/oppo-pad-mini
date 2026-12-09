@@ -62,9 +62,10 @@ record RecoveryRequestObservation(Intent intent, String stage, long observedAtNs
                         + " eligibilityDelayMs=" + eligibilityMs(o.eligibilityDelayNs()));
     }
 
-    static void logClaim(DesktopEvents listener, Request request, long now) {
+    static void logClaim(DesktopEvents listener, Request request) {
         for (Intent intent : request.intents()) {
             if (intent.owner() == null) continue;
+            long now = System.nanoTime();
             listener.onDiagnostic(LogLevel.DEBUG, "FRAME_RECOVERY_QUEUE",
                     "schema=1 event=CLAIM_OBSERVED" + identity(intent) + " batch=" + request.batch()
                             + " offeredNs=" + intent.offeredAtNs() + " reservedNs=" + request.reservedAtNs()

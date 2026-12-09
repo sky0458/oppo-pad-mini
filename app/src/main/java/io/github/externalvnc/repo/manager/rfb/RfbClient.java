@@ -648,7 +648,7 @@ public final class RfbClient implements RemoteConnection {
         boolean full = reason != RefreshReason.INCREMENTAL;
         long priorProgress = Math.max(progress.lastRead, lastProtocol);
         if (full && reason != RefreshReason.INITIAL_SYNC) setRefreshState(FrameRefreshState.REFRESHING);
-        RecoveryRequestObservation.logClaim(listener, request, System.nanoTime());
+        RecoveryRequestObservation.logClaim(listener, request);
         publishRefreshEvents(request.intents(), Phase.SENDING, pipeline.nowNs(), false);
         FrameSize size = frameSize;
         boolean rearmed = requestUpdate(size, full, reason != RefreshReason.DISPLAY_SELECTION);
