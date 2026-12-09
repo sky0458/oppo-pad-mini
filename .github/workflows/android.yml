@@ -34,6 +34,7 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs_fast_path_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml version_refresh_counters_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml incremental_refresh_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml cache_policy_
             RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
@@ -153,6 +154,7 @@ jobs:
           set -o pipefail
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/benchmark-native-store.sh 5 60 | tee "$RUNNER_TEMP/native-store-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-tile-compare -- 5 24 | tee "$RUNNER_TEMP/mvs-tile-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-compare -- 5 | tee "$RUNNER_TEMP/native-cache-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --budget | tee "$RUNNER_TEMP/native-memory-budget.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --compare 5 120 350 60 | tee "$RUNNER_TEMP/native-concurrent-presenter.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --refresh-compare 5 120 350 60 | tee "$RUNNER_TEMP/native-version-compare.csv"
@@ -181,6 +183,7 @@ jobs:
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs_fast_path_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml version_refresh_counters_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml incremental_refresh_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml cache_policy_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
       - name: Verify actual JNI path and compare complete Zlib decode
@@ -251,6 +254,7 @@ jobs:
             ${{ runner.temp }}/native-mvs-jni.csv
             ${{ runner.temp }}/native-mvs-profile.csv
             ${{ runner.temp }}/native-reader-timing.csv
+            ${{ runner.temp }}/native-cache-compare.csv
             ${{ runner.temp }}/native-store-compare.csv
             ${{ runner.temp }}/mvs-tile-compare.csv
             ${{ runner.temp }}/native-memory-budget.csv

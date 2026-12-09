@@ -45,13 +45,19 @@ pub struct Stats{
     pub slab_count:usize,pub slab_bytes:usize,pub quant_generation:u32,pub peak_state_bytes:usize,
     pub attempts:u64,pub payload_bytes:u64,pub failures:u64,pub invalid_cache_refs:u64,
 }
-pub struct Decoder{
+pub struct Decoder<const MODE:u8=0,const ATTR:bool=false>{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
-    slab_bytes:usize,cache:Cache,quant:Quant,optimized:bool,budget:usize,retired:bool,
+    slab_bytes:usize,cache:Cache<MODE,ATTR>,quant:Quant,optimized:bool,budget:usize,retired:bool,
     stats:Stats,profile:Profile,
 }
-impl Decoder{
+impl Decoder<0,false>{
     pub fn new(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
+        Self::new_candidate(width,height,budget,optimized)
+    }
+}
+impl<const MODE:u8,const ATTR:bool> Decoder<MODE,ATTR>{
+    pub fn new_candidate(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
+        if !matches!(MODE,0|1|2|4|255){return Err(Error::Invalid);}
         Self::geometry(width,height)?;
         if budget<FIXED_BYTES{return Err(Error::Budget);}
         Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
@@ -144,12 +150,12 @@ impl Decoder{
             if self.frame==0{self.clear_slabs();self.frame=1;}
             let key=self.ensure_slab(r)?;
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            full::<SAMPLED>(data,r,self.width,self.height,self.layout,self.frame,
+            full::<SAMPLED,MODE,ATTR>(data,r,self.width,self.height,self.layout,self.frame,
                 self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else if kind==1{
             if data.len()<6{return Err(Error::Invalid);}
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            partial::<SAMPLED>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
+            partial::<SAMPLED,MODE,ATTR>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
                 &self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else{Err(Error::Invalid)}
     }
@@ -206,8 +212,8 @@ fn full_coeff(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;192])->Result<(u8,[i16
     Ok((threshold,coeff))
 }
 #[allow(clippy::too_many_arguments)]
-fn full<const SAMPLED:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
-        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface,
+fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+        quant:&Quant,cache:&mut Cache<MODE,ATTR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile)->Result<Outcome,Error>{
     let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
     if offset<6||offset>data.len(){return Err(Error::Invalid);}
@@ -312,8 +318,8 @@ fn partial_coeff(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
     Ok((c,entry))
 }
 #[allow(clippy::too_many_arguments)]
-fn partial<const SAMPLED:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
-        quant:&Quant,cache:&mut Cache,budget:usize,optimized:bool,target:&mut impl Surface,
+fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
+        quant:&Quant,cache:&mut Cache<MODE,ATTR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile)->Result<Outcome,Error>{
     let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut o=Outcome{decoded:total,..Outcome::default()};
@@ -355,4 +361,56 @@ fn partial<const SAMPLED:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab
     }
     bs.marker(b"mvs")?;
     Ok(o)
+}
+
+#[cfg(test)]
+mod cache_policy_tests{
+    use super::*;
+    use super::super::state::{DIRECT,HASHED,TWO_WAY,FOUR_WAY,UNCACHED};
+    struct Target{pixels:[u32;512]}
+    impl Surface for Target{
+        fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{
+            for y in 0..r.h{
+                let at=(r.y+y)*32+r.x;
+                self.pixels[at..at+r.w].copy_from_slice(&p[y*stride..y*stride+r.w]);
+            }Ok(())
+        }
+        fn copy(&mut self,x:usize,y:usize,r:Rect)->Result<(),Error>{
+            let mut tile=[0;64];for j in 0..r.h{tile[j*8..j*8+r.w].copy_from_slice(&self.pixels[(y+j)*32+x..(y+j)*32+x+r.w]);}
+            self.write(r,&tile,8)
+        }
+    }
+    fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
+    fn compare<const MODE:u8>(){
+        let mut reference=Decoder::new(32,16,32*1024*1024,false).unwrap();
+        let mut candidate=Decoder::<MODE,true>::new_candidate(32,16,32*1024*1024,true).unwrap();
+        let mut a=Target{pixels:[0;512]};let mut b=Target{pixels:[0;512]};
+        let rect=Rect{x:0,y:0,w:32,h:16};
+        let packets=[
+            hex("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4"),
+            hex("01141400050d6008b38aff97a474c4f092d4d36bb398"),
+            hex("010e13c00025c9014a1b5d9cc0")];
+        for i in 0..60{
+            if i%5==0{
+                let mut q=[(i+1) as u8;129];q[0]=2;
+                assert_eq!(reference.decode(&q,rect,&mut a),candidate.decode(&q,rect,&mut b));
+            }
+            for packet in &packets{
+                let expected=reference.decode(packet,rect,&mut a).unwrap();
+                assert_eq!(candidate.decode(packet,rect,&mut b),Ok(expected));
+                assert_eq!(a.pixels,b.pixels);
+            }
+        }
+        let sa=reference.stats();let sb=candidate.stats();
+        assert_eq!(sa.cache_refs,sb.cache_refs);assert!(sb.cache_refs>0);
+        assert_eq!(sa.cache_slots,sb.cache_slots);assert_eq!(sa.invalid_cache_refs,sb.invalid_cache_refs);
+        assert_eq!(sb.cache_refs,sb.cache_hits+sb.cache_misses);
+        assert_eq!(reference.decode(&[1,0,0,255,255,255],rect,&mut a),
+                   candidate.decode(&[1,0,0,255,255,255],rect,&mut b));
+        assert!(candidate.retired());assert!(reference.retired());
+    }
+    #[test]
+    fn cache_policy_packet_reference_pixels_and_retirement(){
+        compare::<DIRECT>();compare::<HASHED>();compare::<TWO_WAY>();compare::<FOUR_WAY>();compare::<UNCACHED>();
+    }
 }

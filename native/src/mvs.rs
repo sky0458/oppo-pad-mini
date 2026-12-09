@@ -16,4 +16,7 @@ pub mod render;
 pub mod packet;
 pub mod session;
 mod state;
+/// Experimental compile-time cache policies for isolated host competition.
+#[doc(hidden)]
+pub use state::{Cache,CacheAttribution,DIRECT,HASHED,TWO_WAY,FOUR_WAY,UNCACHED,ENTRY};
 mod profile;
