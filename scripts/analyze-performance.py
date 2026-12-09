@@ -49,7 +49,7 @@ INPUT_FIELDS = tuple(stage + suffix for stage in INPUT_STAGES
 PROXY_FIELDS = ("inputProxyFlushSerial", "inputProxyMatched", "inputProxyReplaced", "inputProxyExpired",
                 "inputProxyInvalidated", "inputProxyPending") + tuple(
     "inputProxy" + kind + stage + suffix
-    for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG")
+    for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG", "TOUCHPAD_WHEEL")
     for stage in ("Decode", "Post") for suffix in ("Samples", "P95Ms", "P99Ms"))
 NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + (
     "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs",

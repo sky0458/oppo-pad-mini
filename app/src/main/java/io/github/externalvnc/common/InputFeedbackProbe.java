@@ -66,7 +66,12 @@ final class InputFeedbackProbe {
     private record Sample(long serial, long replaced, long expired, long invalidated, long matched,
                           boolean pending, long[][] decode, long[][] post) { }
 
-    private synchronized Sample snapshot() {
+    private synchronized Sample snapshot(long now) {
+        // No later input or post is required to retire a marker on a static desktop.
+        if (kind != InputKind.NONE && now - flushedAt > MAX_AGE_NS) {
+            expired++;
+            kind = InputKind.NONE;
+        }
         return new Sample(serial, replaced, expired, invalidated, matched, kind != InputKind.NONE,
                 copy(decode), copy(post));
     }
@@ -77,8 +82,8 @@ final class InputFeedbackProbe {
         return target;
     }
 
-    String summary() {
-        Sample s = snapshot();
+    String summary(long now) {
+        Sample s = snapshot(now);
         var line = new StringBuilder("inputFeedbackScope=transport inputFeedbackCausality=unproven"
                 + " inputFeedbackStage=meaningfulFlushToAcceptedOrdinaryPostReturn inputFeedbackQuantile=histogramUpperBoundMs")
                 .append(" inputProxyFlushSerial=").append(s.serial()).append(" inputProxyMatched=").append(s.matched())

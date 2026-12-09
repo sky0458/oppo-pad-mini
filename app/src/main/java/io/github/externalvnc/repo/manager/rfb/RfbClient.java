@@ -1289,7 +1289,8 @@ public final class RfbClient implements RemoteConnection {
     private InputResult scrollSteps(Kind kind, boolean up, int count) {
         if (count <= 0) return InputResult.IGNORED;
         int atX = cursorX, atY = cursorY, previous = buttonMask, wheel = up ? 8 : 16;
-        return submit(new Work(kind, atX, atY, previous, wheel, count, true, InputKind.WHEEL,
+        return submit(new Work(kind, atX, atY, previous, wheel, count, true,
+                kind == Kind.TOUCHPAD_WHEEL ? InputKind.TOUCHPAD_WHEEL : InputKind.WHEEL,
                 merged -> inputWire.pulses(atX, atY, previous, wheel, merged)), false);
     }
 

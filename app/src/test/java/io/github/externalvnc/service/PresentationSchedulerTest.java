@@ -371,7 +371,70 @@ public class PresentationSchedulerTest {
         assertEquals(List.of(1, 3), h.target.frames);
         assertEquals(2, h.target.released);
         assertTrue(h.ui.isEmpty());
-        assertEquals(h.target.observations.get(1).deadline(), h.target.observations.get(1).captureDue());
+        var second = h.target.observations.get(1);
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(2), second.deadline() - second.captureDue());
+        assertTrue(second.appliedFrom() >= second.deadline());
+    }
+
+    @Test public void nativeCaptureLeadImprovesCadenceWithoutBreakingCapOrUsingUi() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.scheduler.limit(60);
+        h.captureMs = 3;
+        h.duringCapture = () -> {
+            if (h.target.lastCaptured < 130) h.offer(h.target.lastCaptured + 1, false);
+        };
+        h.offer(1, false);
+        h.advanceTo(2000);
+        assertTrue("bounded lead should exceed 110 applies in 2 seconds", h.target.frames.size() >= 110);
+        assertTrue(h.target.frames.size() <= 120);
+        assertTrue(h.ui.isEmpty());
+        assertEquals(h.target.captures, h.target.released);
+        for (var timing : h.target.observations) {
+            assertTrue(timing.appliedFrom() >= timing.deadline());
+            if (timing.previousApply() != PresentationScheduler.UNSET)
+                assertTrue(timing.appliedInterval() >= timing.interval());
+        }
+    }
+
+    @Test public void earlyNativeCaptureWaitsOnWorkerAndResetRetiresExactlyOnce() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.captureMs = 3;
+        h.offer(1, false);
+        h.drain();
+        h.captureMs = 0;
+        h.offer(2, false);
+        h.timeNs = h.timers.peek().at();
+        h.runTimer();
+        h.worker.removeFirst().run();
+        assertEquals(2, h.target.captures);
+        assertEquals(1, h.target.released);
+        assertTrue(h.ui.isEmpty());
+        h.scheduler.reset();
+        assertEquals(2, h.target.released);
+        h.offer(3, false);
+        h.drain();
+        h.advanceTo(100);
+        assertEquals(List.of(1, 3), h.target.frames);
+        assertEquals(3, h.target.released);
+        assertTrue(h.ui.isEmpty());
+    }
+
+    @Test public void earlyNativeCaptureResumesAtDeadlineWithoutUi() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.captureMs = 3;
+        h.offer(1, false);
+        h.drain();
+        h.captureMs = 0;
+        h.offer(2, false);
+        h.advanceTo(100);
+        assertEquals(List.of(1, 2), h.target.frames);
+        assertEquals(2, h.target.released);
+        assertTrue(h.ui.isEmpty());
+        var timing = h.target.observations.get(1);
+        assertEquals(timing.deadline(), timing.appliedFrom());
     }
 
     @Test public void blockedNativeStagesCoalesceWithoutBacklogOrUiDependency() {

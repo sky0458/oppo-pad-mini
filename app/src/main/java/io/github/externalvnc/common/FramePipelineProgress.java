@@ -17,7 +17,7 @@ public final class FramePipelineProgress {
     public enum OutputType { PAD, HDMI }
 
     /** Controlled meaningful input categories; never records keysym, character, or payload text. */
-    public enum InputKind { NONE, KEY, CLICK, BUTTON, WHEEL, DRAG }
+    public enum InputKind { NONE, KEY, CLICK, BUTTON, WHEEL, DRAG, TOUCHPAD_WHEEL }
 
     public record Snapshot(
             long epoch,
@@ -435,7 +435,7 @@ public final class FramePipelineProgress {
 
     public synchronized long outputGeneration() { return outputGeneration; }
 
-    public String inputFeedbackSummary() { return inputFeedback.summary(); }
+    public String inputFeedbackSummary() { return inputFeedback.summary(clock.getAsLong()); }
 
     public Snapshot snapshot() {
         return snapshot(clock.getAsLong());

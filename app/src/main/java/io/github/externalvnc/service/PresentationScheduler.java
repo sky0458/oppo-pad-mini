@@ -63,6 +63,7 @@ final class PresentationScheduler<T> {
     static final long UNSET = Long.MIN_VALUE;
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
+    private static final long MAX_WORKER_LEAD_NS = TimeUnit.MILLISECONDS.toNanos(2);
 
     record Timing(long available, long captureDue, long deadline, long capturedFrom, long capturedAt,
                   long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval, long previousApply,
@@ -86,6 +87,7 @@ final class PresentationScheduler<T> {
         private final AtomicLong appliedAt = new AtomicLong(UNSET);
         boolean retired;
         boolean resetPacing;
+        boolean directWorker;
         T batch;
 
         Flight(Slot slot) { this.slot = slot; }
@@ -112,6 +114,7 @@ final class PresentationScheduler<T> {
     private int limit = 30;
     private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
     private long lastApplied = UNSET, lastPriority = UNSET, retryNotBefore = UNSET;
+    private long workerLeadNs;
     private Runnable cancelWake;
     private Flight<T> active;
 
@@ -172,7 +175,7 @@ final class PresentationScheduler<T> {
         cancelTimer();
         if (resetPacing) {
             lastApplied = UNSET;
-            preparationNs = 0;
+            preparationNs = workerLeadNs = 0;
             retryNotBefore = UNSET;
         }
         var flight = active;
@@ -196,7 +199,7 @@ final class PresentationScheduler<T> {
         long interval = interval();
         boolean urgent = priority && (lastPriority == UNSET || now - lastPriority >= MIN_PRIORITY_INTERVAL_NS);
         long deadline = urgent || lastApplied == UNSET ? now : Math.max(now, lastApplied + interval);
-        long preparation = target.workerReady() ? 0
+        long preparation = target.workerReady() ? Math.min(workerLeadNs, interval / 4)
                 : Math.min(preparationNs, Math.min(interval, MAX_PREPARATION_NS));
         deadline = Math.max(deadline, retryNotBefore);
         long started = Math.max(Math.max(now, deadline - preparation), retryNotBefore);
@@ -261,7 +264,8 @@ final class PresentationScheduler<T> {
         private void deliverCaptured(Flight<T> flight, T batch) {
             boolean direct;
             try {
-                direct = batch != null && directEligible(flight, batch);
+                direct = batch != null && target.workerEligible(batch);
+                if (direct && deferWorkerUntilDeadline(flight, batch)) return;
             } catch (RuntimeException error) {
                 try { target.failed(error); }
                 finally { finish(flight, batch, false); }
@@ -281,11 +285,8 @@ final class PresentationScheduler<T> {
             finish(flight, batch, false);
         }
 
-        private boolean directEligible(Flight<T> flight, T batch) {
-            return clock.getAsLong() >= flight.slot.deadline() && target.workerEligible(batch);
-        }
-
         private void applyOnWorker(Flight<T> flight, T batch) {
+            flight.directWorker = true;
             boolean applied = false;
             try {
                 if (ready(flight)) {
@@ -305,6 +306,42 @@ final class PresentationScheduler<T> {
                     observeCompletion(flight, batch, acknowledged);
                 }
             }
+        }
+    }
+
+    /** Hold at most the one existing flight until its pacing deadline; never route an
+     * early ordinary Native capture through UI merely because it finished early. */
+    private boolean deferWorkerUntilDeadline(Flight<T> flight, T batch) {
+        long delay = flight.slot.deadline() - clock.getAsLong();
+        if (delay <= 0) return false;
+        synchronized (this) {
+            if (!ready(flight)) return false;
+            delay = flight.slot.deadline() - clock.getAsLong();
+            if (delay <= 0) return false;
+            flight.batch = batch;
+            try {
+                cancelWake = timer.schedule(delay, () -> wakePreparedWorker(flight));
+            } catch (RuntimeException error) {
+                flight.batch = null;
+                throw error;
+            }
+            return true;
+        }
+    }
+
+    private void wakePreparedWorker(Flight<T> flight) {
+        T batch;
+        synchronized (this) {
+            if (active != flight || flight.retired) return;
+            cancelWake = null;
+            batch = takeBatch(flight);
+        }
+        if (batch == null) return;
+        try {
+            worker.execute(() -> captureDelivery.deliverCaptured(flight, batch));
+        } catch (RuntimeException error) {
+            try { target.failed(error); }
+            finally { finish(flight, batch, false); }
         }
     }
 
@@ -415,7 +452,15 @@ final class PresentationScheduler<T> {
 
     private synchronized long complete(Flight<T> flight, boolean applied, long retryDelay) {
         if (active != flight) return UNSET;
-        if (applied && !flight.resetPacing) lastApplied = flight.appliedFrom;
+        if (applied && !flight.resetPacing) {
+            lastApplied = flight.appliedFrom;
+            if (flight.directWorker) {
+                // Conservative last-capture lead: avoid systematic capture cost in the FPS
+                // period, never start the actual post before the previous apply + interval.
+                workerLeadNs = Math.max(0L, Math.min(MAX_WORKER_LEAD_NS,
+                        flight.capturedAt - flight.capturedFrom - 250_000L));
+            }
+        }
         if (!applied && retryDelay > 0 && !flight.retired && !closed && !suspended) {
             long now = clock.getAsLong();
             if (!pending) availableAt = now;

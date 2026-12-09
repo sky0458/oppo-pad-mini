@@ -38,8 +38,13 @@ public class ScrollMotionTest {
         assertEquals(48, motion.touch(30, 20, false, extended).count());
         assertEquals(20f, new InputSettings(10, 10, 20, 20, false, false,
                 TouchScrollDirection.NATURAL).wheelSpeed(), 0f);
-        assertEquals(48f, new InputSettings(100, 100, 100, 100, false, false,
+        assertEquals(96f, new InputSettings(100, 100, 100, 100, false, false,
                 TouchScrollDirection.NATURAL).wheelSpeed(), 0f);
+        motion.reset();
+        var faster = new InputSettings(16, 16, 96, 96, false, false, TouchScrollDirection.NATURAL);
+        assertEquals(96, motion.wheel(1, 30, faster).count());
+        motion.reset();
+        assertEquals(96, motion.touch(30, 40, false, faster).count());
     }
 
     @Test public void accelerationUsesNativeSpeedAndResetsAfterPause() {

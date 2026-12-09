@@ -3,7 +3,7 @@ package io.github.externalvnc.common;
 /** Independent gains for relative movement and discrete RFB wheel input. */
 public record InputSettings(float mouseSpeed, float touchpadSpeed, float wheelSpeed, float touchScrollSpeed,
                             boolean pointerAcceleration, boolean scrollAcceleration, TouchScrollDirection direction) {
-    public static final float MIN_GAIN = .25f, MAX_POINTER_GAIN = 16f, MAX_SCROLL_GAIN = 48f;
+    public static final float MIN_GAIN = .25f, MAX_POINTER_GAIN = 16f, MAX_SCROLL_GAIN = 96f;
     public static final InputSettings DEFAULT = new InputSettings(3f, 3f, 5f, 8f, true, true, TouchScrollDirection.NATURAL);
 
     public InputSettings {
