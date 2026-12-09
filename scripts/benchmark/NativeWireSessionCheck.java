@@ -237,7 +237,33 @@ public final class NativeWireSessionCheck {
             }
         }finally{stream.end();}
     }
+    private static void codecSelection() throws Exception {
+        String key="externalvnc.nativeCodec",saved=System.getProperty(key);
+        try{
+            System.clearProperty(key);
+            try(var s=NativeWireSession.open(1,5,1,32,16,64,32,128,PIXEL,CODEC,PixelFormat.RGB888_LE,true,
+                    System::nanoTime,DecodeProgressObserver.NONE,true)){
+                require(s!=null&&s.codecPolicy().equals("TUNED_HASHED"),"actual default policy");
+                System.setProperty(key,"REFERENCE");
+                require(s.codecPolicy().equals("TUNED_HASHED"),"active codec changed with property");
+                s.beginUpdate();
+                s.readRectangle(input(bytes(32*16*4,91)),new RectangleHeader(0,0,32,16,EncodingId.RAW),id->true);
+                require(s.finishUpdate().sequence()==1,"hashed seed");
+                s.beginUpdate();s.resize(2,16,16,64);
+                require(s.codecPolicy().equals("TUNED_HASHED"),"codec changed on resize");
+                s.readRectangle(input(bytes(16*16*4,92)),new RectangleHeader(0,0,16,16,EncodingId.RAW),id->true);
+                require(s.finishUpdate().sequence()==1,"hashed resized seed");
+            }
+            try(var s=NativeWireSession.open(1,6,1,32,16,64,32,128,PIXEL,CODEC,PixelFormat.RGB888_LE,true)){
+                require(s!=null&&s.codecPolicy().equals("REFERENCE"),"new transport rollback");
+            }
+            System.setProperty(key,"INVALID_CODEC");
+            require(NativeWireSession.open(1,7,1,32,16,64,32,128,PIXEL,CODEC,PixelFormat.RGB888_LE,true)==null,
+                    "unknown codec accepted");
+        }finally{if(saved==null)System.clearProperty(key);else System.setProperty(key,saved);}
+    }
     public static void main(String[] args)throws Exception{
+        codecSelection();
         check(PixelFormat.RGB565_LE);check(PixelFormat.RGB888_LE);evidence();publication();resize();
         System.out.println("PASS mixed RFB wire JNI: six encodings, separate streams, >1024 ZRLE band, private baseline, held lease, failed transaction");
     }
