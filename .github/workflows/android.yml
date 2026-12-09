@@ -37,6 +37,7 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml cache_policy_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml compute_candidate_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml entropy_candidate_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml color_candidate_
             RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
@@ -193,6 +194,7 @@ jobs:
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml cache_policy_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml compute_candidate_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml entropy_candidate_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
       - name: Verify actual JNI path and compare complete Zlib decode

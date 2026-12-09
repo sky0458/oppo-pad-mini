@@ -45,9 +45,9 @@ pub struct Stats{
     pub slab_count:usize,pub slab_bytes:usize,pub quant_generation:u32,pub peak_state_bytes:usize,
     pub attempts:u64,pub payload_bytes:u64,pub failures:u64,pub invalid_cache_refs:u64,
 }
-pub struct Decoder<const MODE:u8=0,const ATTR:bool=false,const BORROW:bool=false,const COMPUTE:bool=false,const ENTROPY:bool=false>{
+pub struct Decoder<const MODE:u8=0,const ATTR:bool=false,const BORROW:bool=false,const COMPUTE:bool=false,const ENTROPY:bool=false,const COLOR:bool=false>{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
-    slab_bytes:usize,cache:Cache<MODE,ATTR,COMPUTE>,quant:Quant,optimized:bool,budget:usize,retired:bool,
+    slab_bytes:usize,cache:Cache<MODE,ATTR,COMPUTE,COLOR>,quant:Quant,optimized:bool,budget:usize,retired:bool,
     stats:Stats,profile:Profile,
 }
 impl Decoder<0,false>{
@@ -55,7 +55,7 @@ impl Decoder<0,false>{
         Self::new_candidate(width,height,budget,optimized)
     }
 }
-impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool> Decoder<MODE,ATTR,BORROW,COMPUTE,ENTROPY>{
+impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool> Decoder<MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>{
     pub fn new_candidate(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
         if !matches!(MODE,0|1|2|4|255){return Err(Error::Invalid);}
         Self::geometry(width,height)?;
@@ -150,12 +150,12 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
             if self.frame==0{self.clear_slabs();self.frame=1;}
             let key=self.ensure_slab(r)?;
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            full::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY>(data,r,self.width,self.height,self.layout,self.frame,
+            full::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>(data,r,self.width,self.height,self.layout,self.frame,
                 self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else if kind==1{
             if data.len()<6{return Err(Error::Invalid);}
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            partial::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
+            partial::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
                 &self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else{Err(Error::Invalid)}
     }
@@ -212,8 +212,8 @@ fn full_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;19
     Ok((threshold,coeff))
 }
 #[allow(clippy::too_many_arguments)]
-fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
-        quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE>,budget:usize,optimized:bool,target:&mut impl Surface,
+fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+        quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile)->Result<Outcome,Error>{
     let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
     if offset<6||offset>data.len(){return Err(Error::Invalid);}
@@ -263,7 +263,7 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                         let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(&mut body,data[1],data[2],&dpcm))?;
                         dpcm=coeff;slab.descriptors[slot].record_dct(threshold,&dpcm);
                         last_dct_pixels=profile.measure(sampled,Stage::Render,||{
-                            if COMPUTE{quant.render_full(&dpcm,optimized)}else{quant.render(&dpcm,optimized)}
+                            if COMPUTE{quant.render_full_with::<COLOR>(&dpcm,optimized)}else{quant.render_with::<COLOR>(&dpcm,optimized)}
                         });
                     }
                     prev_dct=Some(slot);o.dct+=1;Some(last_dct_pixels)
@@ -329,8 +329,8 @@ fn partial_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usi
     Ok((c,entry))
 }
 #[allow(clippy::too_many_arguments)]
-fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
-        quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE>,budget:usize,optimized:bool,target:&mut impl Surface,
+fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
+        quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile)->Result<Outcome,Error>{
     let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut o=Outcome{decoded:total,..Outcome::default()};
@@ -350,7 +350,7 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
                 let desc=&s.descriptors[slot];if !desc.dct(layout){return Err(Error::Invalid);}
                 let (coeff,entry)=profile.measure(sampled,Stage::Coefficients,||partial_coeff::<ENTROPY>(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
-                let pixels=profile.measure(sampled,Stage::Render,||quant.render(&coeff,optimized));
+                let pixels=profile.measure(sampled,Stage::Render,||quant.render_with::<COLOR>(&coeff,optimized));
                 profile.measure(sampled,Stage::CacheInsert,||cache.insert(entry,budget))?;
                 profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;o.dct+=1;true
             }
@@ -402,9 +402,9 @@ mod cache_policy_tests{
         }
     }
     fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
-    fn compare<const MODE:u8,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool>(){
+    fn compare<const MODE:u8,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(){
         let mut reference=Decoder::new(32,16,32*1024*1024,false).unwrap();
-        let mut candidate=Decoder::<MODE,true,BORROW,COMPUTE,ENTROPY>::new_candidate(32,16,32*1024*1024,true).unwrap();
+        let mut candidate=Decoder::<MODE,true,BORROW,COMPUTE,ENTROPY,COLOR>::new_candidate(32,16,32*1024*1024,true).unwrap();
         let mut a=Target{pixels:[0;512]};let mut b=Target{pixels:[0;512]};
         let rect=Rect{x:0,y:0,w:32,h:16};
         let packets=[
@@ -432,18 +432,24 @@ mod cache_policy_tests{
     }
     #[test]
     fn cache_policy_packet_reference_pixels_and_retirement(){
-        compare::<DIRECT,false,false,false>();compare::<HASHED,false,false,false>();compare::<TWO_WAY,false,false,false>();compare::<FOUR_WAY,false,false,false>();compare::<UNCACHED,false,false,false>();
-        compare::<DIRECT,true,false,false>();compare::<HASHED,true,false,false>();compare::<TWO_WAY,true,false,false>();compare::<FOUR_WAY,true,false,false>();compare::<UNCACHED,true,false,false>();
+        compare::<DIRECT,false,false,false,false>();compare::<HASHED,false,false,false,false>();compare::<TWO_WAY,false,false,false,false>();compare::<FOUR_WAY,false,false,false,false>();compare::<UNCACHED,false,false,false,false>();
+        compare::<DIRECT,true,false,false,false>();compare::<HASHED,true,false,false,false>();compare::<TWO_WAY,true,false,false,false>();compare::<FOUR_WAY,true,false,false,false>();compare::<UNCACHED,true,false,false,false>();
+    }
+    #[test]
+    fn color_candidate_packet_reference_pixels_and_retirement(){
+        compare::<DIRECT,false,false,false,true>();compare::<DIRECT,true,true,true,true>();
+        compare::<HASHED,true,true,true,true>();compare::<FOUR_WAY,true,true,true,true>();
+        compare::<UNCACHED,true,true,true,true>();
     }
     #[test]
     fn entropy_candidate_packet_reference_pixels_and_retirement(){
-        compare::<DIRECT,false,false,true>();compare::<DIRECT,true,true,true>();
-        compare::<HASHED,true,true,true>();compare::<FOUR_WAY,true,true,true>();
-        compare::<UNCACHED,true,true,true>();
+        compare::<DIRECT,false,false,true,false>();compare::<DIRECT,true,true,true,false>();
+        compare::<HASHED,true,true,true,false>();compare::<FOUR_WAY,true,true,true,false>();
+        compare::<UNCACHED,true,true,true,false>();
     }
     #[test]
     fn compute_candidate_packet_reference_pixels_and_retirement(){
-        compare::<DIRECT,false,true,false>();compare::<DIRECT,true,true,false>();compare::<HASHED,true,true,false>();
-        compare::<TWO_WAY,true,true,false>();compare::<FOUR_WAY,true,true,false>();compare::<UNCACHED,true,true,false>();
+        compare::<DIRECT,false,true,false,false>();compare::<DIRECT,true,true,false,false>();compare::<HASHED,true,true,false,false>();
+        compare::<TWO_WAY,true,true,false,false>();compare::<FOUR_WAY,true,true,false,false>();compare::<UNCACHED,true,true,false,false>();
     }
 }

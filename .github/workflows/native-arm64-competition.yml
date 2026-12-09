@@ -1,0 +1,62 @@
+name: Native ARM64 Competition
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/native-low-latency-v0.19.0
+    paths:
+      - 'native/src/**'
+      - 'native/Cargo.toml'
+      - 'native/Cargo.lock'
+      - '.github/workflows/native-arm64-competition.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-arm64-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  color-competition:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native architecture and install pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          rustup toolchain install 1.85.1 --profile minimal
+          {
+            uname -a
+            lscpu
+            rustc +1.85.1 -Vv
+            git rev-parse HEAD
+          } > "$RUNNER_TEMP/native-arm64-environment.txt"
+      - name: Exact color, entropy and compute correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          for filter in color_candidate_ entropy_candidate_ compute_candidate_ cache_policy_; do
+            cargo +1.85.1 test --locked --release --lib --manifest-path native/Cargo.toml "$filter"
+          done
+      - name: Native ARM64 color competition
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --color | tee "$RUNNER_TEMP/native-arm64-color-compare.csv"
+      - name: Native ARM64 compute and entropy reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --compute | tee "$RUNNER_TEMP/native-arm64-compute-compare.csv"
+          cargo +1.85.1 run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --entropy | tee "$RUNNER_TEMP/native-arm64-entropy-compare.csv"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-arm64-competition
+          path: |
+            ${{ runner.temp }}/native-arm64-environment.txt
+            ${{ runner.temp }}/native-arm64-color-compare.csv
+            ${{ runner.temp }}/native-arm64-compute-compare.csv
+            ${{ runner.temp }}/native-arm64-entropy-compare.csv
+          if-no-files-found: error

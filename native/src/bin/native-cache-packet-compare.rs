@@ -100,8 +100,8 @@ fn trace(scene:&str)->Vec<Frame>{
         Frame{r:Rect{x,y,w,h},p:packet(n%2==0,&refs)}
     }).collect()
 }
-fn init<const M:u8,const B:bool,const C:bool,const E:bool>(optimized:bool)->(Decoder<M,false,B,C,E>,Store){
-    let mut d=Decoder::<M,false,B,C,E>::new_candidate(W,H,CODEC,optimized).unwrap();
+fn init<const M:u8,const B:bool,const C:bool,const E:bool,const K:bool>(optimized:bool)->(Decoder<M,false,B,C,E,K>,Store){
+    let mut d=Decoder::<M,false,B,C,E,K>::new_candidate(W,H,CODEC,optimized).unwrap();
     let mut s=Store::new_with_refresh(Identity{session:1,transport:1,geometry:1},W,H,64,32,PIXEL_BUDGET,true).unwrap();
     s.begin().unwrap();s.write_rect(Rect{x:0,y:0,w:W,h:H},&vec![0;W*H],W).unwrap();
     let r=Rect{x:0,y:0,w:32,h:16};
@@ -122,12 +122,12 @@ fn apply(s:&Store,prior:Option<Applied>,out:&mut[u32])->Applied{
         Ok::<_,()>(())
     }).unwrap()
 }
-fn update<const M:u8,const B:bool,const C:bool,const E:bool>(d:&mut Decoder<M,false,B,C,E>,s:&mut Store,f:&Frame){
+fn update<const M:u8,const B:bool,const C:bool,const E:bool,const K:bool>(d:&mut Decoder<M,false,B,C,E,K>,s:&mut Store,f:&Frame){
     s.begin().unwrap();d.decode(&f.p,f.r,s).unwrap();s.commit(true).unwrap();
 }
-fn verify<const M:u8,const B:bool,const C:bool,const E:bool>(frames:&[Frame]){
-    let (mut a,mut sa)=init::<DIRECT,false,false,false>(false);
-    let (mut b,mut sb)=init::<M,B,C,E>(true);
+fn verify<const M:u8,const B:bool,const C:bool,const E:bool,const K:bool>(frames:&[Frame]){
+    let (mut a,mut sa)=init::<DIRECT,false,false,false,false>(false);
+    let (mut b,mut sb)=init::<M,B,C,E,K>(true);
     let mut pa=vec![0;W*H];let mut pb=vec![0;W*H];let mut old_pixels=vec![0;W*H];
     let mut aa=Some(apply(&sa,None,&mut pa));let mut ab=Some(apply(&sb,None,&mut pb));assert_eq!(pa,pb);
     for f in frames.iter().take(32){
@@ -141,8 +141,8 @@ fn verify<const M:u8,const B:bool,const C:bool,const E:bool>(frames:&[Frame]){
     }
 }
 struct Row{cpu:u128,wall:u128,tails:Vec<u128>,hits:u64,misses:u64,traffic:Traffic,bytes:usize,crc:u64,dct:u64,decoded:u64}
-fn run<const M:u8,const B:bool,const C:bool,const E:bool>(frames:&[Frame])->Row{
-    let (mut d,mut s)=init::<M,B,C,E>(true);
+fn run<const M:u8,const B:bool,const C:bool,const E:bool,const K:bool>(frames:&[Frame])->Row{
+    let (mut d,mut s)=init::<M,B,C,E,K>(true);
     for f in &frames[..WARM]{update(&mut d,&mut s,f);}
     let stats=d.stats();let traffic=s.traffic();let mut tails=Vec::with_capacity(PACKETS);
     let cpu=cpu_ns();let wall=Instant::now();
@@ -156,9 +156,9 @@ fn run<const M:u8,const B:bool,const C:bool,const E:bool>(frames:&[Frame])->Row{
 }
 fn dispatch(mode:u8,borrow:bool,frames:&[Frame])->Row{
     match (mode,borrow){
-        (DIRECT,false)=>run::<DIRECT,false,false,false>(frames),(DIRECT,true)=>run::<DIRECT,true,false,false>(frames),
-        (HASHED,false)=>run::<HASHED,false,false,false>(frames),(HASHED,true)=>run::<HASHED,true,false,false>(frames),
-        (TWO_WAY,true)=>run::<TWO_WAY,true,false,false>(frames),(FOUR_WAY,true)=>run::<FOUR_WAY,true,false,false>(frames),
+        (DIRECT,false)=>run::<DIRECT,false,false,false,false>(frames),(DIRECT,true)=>run::<DIRECT,true,false,false,false>(frames),
+        (HASHED,false)=>run::<HASHED,false,false,false,false>(frames),(HASHED,true)=>run::<HASHED,true,false,false,false>(frames),
+        (TWO_WAY,true)=>run::<TWO_WAY,true,false,false,false>(frames),(FOUR_WAY,true)=>run::<FOUR_WAY,true,false,false,false>(frames),
         _=>unreachable!(),
     }
 }
@@ -167,10 +167,11 @@ fn main(){
     let args:Vec<_>=std::env::args().collect();
     if args.get(1).is_some_and(|s|s=="--verify"){
         let frames=trace("mixed");
-        verify::<DIRECT,true,false,false>(&frames);verify::<HASHED,false,false,false>(&frames);verify::<HASHED,true,false,false>(&frames);
-        verify::<TWO_WAY,true,false,false>(&frames);verify::<FOUR_WAY,true,false,false>(&frames);verify::<UNCACHED,true,false,false>(&frames);
+        verify::<DIRECT,true,false,false,false>(&frames);verify::<HASHED,false,false,false,false>(&frames);verify::<HASHED,true,false,false,false>(&frames);
+        verify::<TWO_WAY,true,false,false,false>(&frames);verify::<FOUR_WAY,true,false,false,false>(&frames);verify::<UNCACHED,true,false,false,false>(&frames);
         println!("PASS 4K cache packet per-version pixel and held lease differential");return;
     }
+    if args.get(1).is_some_and(|s|s=="--color"){color_compare();return;}
     if args.get(1).is_some_and(|s|s=="--entropy"){entropy_compare();return;}
     if args.get(1).is_some_and(|s|s=="--compute"){
         compute_compare();return;
@@ -200,13 +201,13 @@ fn compute_compare(){
     println!("scene,trial,compute,packets,cpu_ns,wall_ns,writer_p50_ns,writer_p95_ns,writer_p99_ns,hits,misses,write_bytes,cow_bytes,changed_blocks,codec_bytes,crc,correct");
     for scene in ["mixed","dense","dct"]{
         let frames=trace(scene);
-        verify::<DIRECT,true,true,false>(&frames);
-        let reference=run::<DIRECT,true,false,false>(&frames);
-        let warm=run::<DIRECT,true,true,false>(&frames);
+        verify::<DIRECT,true,true,false,false>(&frames);
+        let reference=run::<DIRECT,true,false,false,false>(&frames);
+        let warm=run::<DIRECT,true,true,false,false>(&frames);
         assert_eq!(reference.crc,warm.crc);
         for trial in 1..=5{
             for compute in [trial%2==0,trial%2!=0]{
-                let x=if compute{run::<DIRECT,true,true,false>(&frames)}else{run::<DIRECT,true,false,false>(&frames)};
+                let x=if compute{run::<DIRECT,true,true,false,false>(&frames)}else{run::<DIRECT,true,false,false,false>(&frames)};
                 assert_eq!(x.crc,reference.crc);assert_eq!(x.traffic,reference.traffic);
                 assert_eq!((x.hits,x.misses,x.bytes),(reference.hits,reference.misses,reference.bytes));
                 println!("{scene},{trial},{compute},{PACKETS},{},{},{},{},{},{},{},{},{},{},{},{:016x},PASS",
@@ -221,19 +222,46 @@ fn entropy_compare(){
     println!("scene,trial,entropy,packets,dct_tiles,decoded_tiles,cpu_ns,wall_ns,writer_p50_ns,writer_p95_ns,writer_p99_ns,write_bytes,cow_bytes,codec_bytes,crc,correct");
     for scene in ["dct-short","dct-long"]{
         let frames=trace(scene);
-        verify::<DIRECT,true,true,true>(&frames);
-        let reference=run::<DIRECT,true,true,false>(&frames);
-        let warm=run::<DIRECT,true,true,true>(&frames);
+        verify::<DIRECT,true,true,true,false>(&frames);
+        let reference=run::<DIRECT,true,true,false,false>(&frames);
+        let warm=run::<DIRECT,true,true,true,false>(&frames);
         assert_eq!(reference.crc,warm.crc);
         for trial in 1..=5{
             for entropy in [trial%2==0,trial%2!=0]{
-                let x=if entropy{run::<DIRECT,true,true,true>(&frames)}else{run::<DIRECT,true,true,false>(&frames)};
+                let x=if entropy{run::<DIRECT,true,true,true,false>(&frames)}else{run::<DIRECT,true,true,false,false>(&frames)};
                 assert_eq!(x.crc,reference.crc);assert_eq!(x.traffic,reference.traffic);
                 assert_eq!((x.hits,x.misses,x.bytes,x.dct,x.decoded),(reference.hits,reference.misses,reference.bytes,reference.dct,reference.decoded));
                 assert_eq!(x.dct,x.decoded);assert_eq!(x.dct,(PACKETS*512) as u64);
                 println!("{scene},{trial},{entropy},{PACKETS},{},{},{},{},{},{},{},{},{},{},{:016x},PASS",
                     x.dct,x.decoded,x.cpu,x.wall,q(&x.tails,50),q(&x.tails,95),q(&x.tails,99),
                     x.traffic.written_bytes,x.traffic.cow_bytes,x.bytes,x.crc);
+            }
+        }
+    }
+}
+
+fn color_compare(){
+    #[cfg(not(target_arch="aarch64"))]
+    panic!("color comparison requires AArch64");
+    #[cfg(target_arch="aarch64")]
+    {
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        println!("scene,trial,color,packets,dct_tiles,decoded_tiles,cpu_ns,wall_ns,writer_p50_ns,writer_p95_ns,writer_p99_ns,write_bytes,cow_bytes,codec_bytes,crc,correct");
+        for scene in ["dct-short","dct-long","mixed","dense","hot"]{
+            let frames=trace(scene);
+            verify::<DIRECT,true,true,true,true>(&frames);
+            let reference=run::<DIRECT,true,true,true,false>(&frames);
+            let warm=run::<DIRECT,true,true,true,true>(&frames);
+            assert_eq!(reference.crc,warm.crc);
+            for trial in 1..=5{
+                for color in [trial%2==0,trial%2!=0]{
+                    let x=if color{run::<DIRECT,true,true,true,true>(&frames)}else{run::<DIRECT,true,true,true,false>(&frames)};
+                    assert_eq!(x.crc,reference.crc);assert_eq!(x.traffic,reference.traffic);
+                    assert_eq!((x.hits,x.misses,x.bytes,x.dct,x.decoded),(reference.hits,reference.misses,reference.bytes,reference.dct,reference.decoded));
+                    println!("{scene},{trial},{color},{PACKETS},{},{},{},{},{},{},{},{},{},{},{:016x},PASS",
+                        x.dct,x.decoded,x.cpu,x.wall,q(&x.tails,50),q(&x.tails,95),q(&x.tails,99),
+                        x.traffic.written_bytes,x.traffic.cow_bytes,x.bytes,x.crc);
+                }
             }
         }
     }

@@ -37,20 +37,32 @@ impl Quant{
     /// Cache entries contain 64 luma, 15 Cr and 20 Cb coefficients. All omitted
     /// coefficients are zero, so scan and dequantize only the stored prefix.
     pub fn render_packed(&self,entry:&[i8;99],optimized:bool)->[u32;64]{
+        self.render_packed_with::<false>(entry,optimized)
+    }
+
+    pub(crate) fn render_packed_with<const COLOR:bool>(&self,entry:&[i8;99],optimized:bool)->[u32;64]{
         let y=plane_packed(&entry[..64],&self.luma,optimized);
         let cb=plane_packed(&entry[79..],&self.chroma,optimized);
         let cr=plane_packed(&entry[64..79],&self.chroma,optimized);
-        finish_packed(&y,&cb,&cr,optimized)
+        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
     }
 
     /// Only Full DCT uses chroma DC exclusively. The packet caller establishes
     /// that invariant via full_coeff; the public generic render remains reference.
-    pub(crate) fn render_full(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
+    pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
         let y=plane(&coeff[..64],&self.luma,optimized);
         let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
         let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
-        finish_packed(&y,&cb,&cr,optimized)
+        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
+    }
+
+    pub(crate) fn render_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
+        if !COLOR{return self.render(coeff,optimized);}
+        let y=plane(&coeff[..64],&self.luma,optimized);
+        let cb=plane(&coeff[64..128],&self.chroma,optimized);
+        let cr=plane(&coeff[128..],&self.chroma,optimized);
+        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
     }
     pub fn render(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         let y=plane(&coeff[..64],&self.luma,optimized);
@@ -102,12 +114,19 @@ fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
 
-fn finish_packed(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)->[u32;64]{
+fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)->[u32;64]{
     if let (Some(y),Some(cb),Some(cr))=(y.flat,cb.flat,cr.flat){
         return [argb(y,cb,cr);64];
     }
     #[cfg(target_arch="aarch64")]
     if optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+        // All-flat is handled above; both-flat chroma leaves non-flat luma.
+        if COLOR{
+            if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
+                // SAFETY: checked NEON feature and complete fixed-size luma.
+                return unsafe{color_neon_flat_chroma(&y.values,cb,cr)};
+            }
+        }
         // SAFETY: same fixed arrays and checked feature as reference.
         return unsafe{color_neon(y,cb,cr)};
     }
@@ -157,9 +176,83 @@ unsafe fn color_neon(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
     }
 }
 
+/// Full DCT and some partial/cache renders have one Cb and Cr sample per
+/// tile. Hoist exact signed contributions once instead of materializing
+/// chroma planes and repeating chroma multiplies per four pixels.
+#[cfg(target_arch="aarch64")]
+#[target_feature(enable="neon")]
+unsafe fn color_neon_flat_chroma(y:&[i32;64],cb:i32,cr:i32)->[u32;64]{
+    use std::arch::aarch64::*;
+    // Plane values are range-limited 0..255. Products fit i32; preserve
+    // exact signed rounding and final channel clamp from argb.
+    let cb=cb-128;let cr=cr-128;
+    unsafe{
+        let r_offset=vdupq_n_s32((91881*cr+32768)>>16);
+        let g_offset=vdupq_n_s32((-22554*cb+32768-46802*cr)>>16);
+        let b_offset=vdupq_n_s32((116130*cb+32768)>>16);
+        let zero=vdupq_n_s32(0);let max=vdupq_n_s32(255);
+        let alpha=vdupq_n_u32(0xff000000);
+        let mut out=[0u32;64];
+        for i in (0..64).step_by(4){
+            // SAFETY: complete four-lane groups in fixed arrays.
+            let v=vld1q_s32(y.as_ptr().add(i));
+            let clamp=|offset|vreinterpretq_u32_s32(vminq_s32(max,vmaxq_s32(zero,vaddq_s32(v,offset))));
+            let packed=vorrq_u32(alpha,vorrq_u32(vshlq_n_u32::<16>(clamp(r_offset)),
+                vorrq_u32(vshlq_n_u32::<8>(clamp(g_offset)),clamp(b_offset))));
+            vst1q_u32(out.as_mut_ptr().add(i),packed);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(target_arch="aarch64")]
+    #[test]
+    fn color_candidate_all_chroma_values_and_luma_clamp(){
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        // Exhaust all 256^3 valid YCbCr triples in four 64-lane batches.
+        for cb in 0..=255{
+            for cr in 0..=255{
+                for base in [0,64,128,192]{
+                    let y=std::array::from_fn(|i|base+i as i32);
+                    let expected:[u32;64]=std::array::from_fn(|i|argb(y[i],cb,cr));
+                    // SAFETY: NEON checked above, y is complete and in range.
+                    let actual=unsafe{color_neon_flat_chroma(&y,cb,cr)};
+                    assert_eq!(actual,expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn color_candidate_render_modes_exact(){
+        let mut q=Quant::default();let mut seed=0x7e58ac93u32;
+        for i in 0..4096{
+            let mut coeff=[0i16;192];
+            for (j,v) in coeff.iter_mut().enumerate(){
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let plane=j/64;
+                let flat=i&(1<<plane)!=0;
+                if !flat||j%64==0{*v=seed as i16;}
+            }
+            if i%32==0{
+                let mut p=[0u8;129];p[0]=2;
+                for (j,v) in p[1..].iter_mut().enumerate(){*v=(seed as usize+j*37)as u8;}
+                assert!(q.update(&p));
+            }
+            assert_eq!(q.render_with::<true>(&coeff,true),q.render(&coeff,false));
+            coeff[65..128].fill(0);coeff[129..].fill(0);
+            assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false));
+            let mut entry=[0i8;99];
+            for j in 0..64{entry[j]=coeff[j] as i8;}
+            for j in 0..15{entry[64+j]=coeff[128+j] as i8;}
+            for j in 0..20{entry[79+j]=coeff[64+j] as i8;}
+            assert_eq!(q.render_packed_with::<true>(&entry,true),q.render_packed(&entry,false));
+        }
+    }
+
     #[test]
     fn compute_candidate_packed_and_full_exact(){
         let mut q=Quant::default();let mut seed=0x9e3779b9u32;
@@ -187,7 +280,7 @@ mod tests{
             coeff[65..128].fill(0);coeff[129..].fill(0);
             coeff[64]=seed as i16;coeff[128]=(seed>>16)as i16;
             coeff[0]=(seed.rotate_left(11))as i16;
-            assert_eq!(q.render_full(&coeff,true),q.render(&coeff,false));
+            assert_eq!(q.render_full_with::<false>(&coeff,true),q.render(&coeff,false));
         }
     }
     #[test]
