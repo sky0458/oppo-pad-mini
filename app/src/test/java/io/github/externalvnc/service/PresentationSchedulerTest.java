@@ -443,6 +443,81 @@ public class PresentationSchedulerTest {
         assertTrue(h.ui.isEmpty());
     }
 
+    @Test public void earlyNativeCaptureInvalidatedDuringCaptureIsNeverPosted() {
+        Harness h = earlyNativeHarness();
+        h.duringCapture = () -> h.target.ready = false;
+        captureEarly(h);
+        assertEquals(List.of(1), h.target.frames);
+        assertEquals(2, h.target.released);
+        assertFalse(h.target.lastAccepted);
+        assertTrue(h.ui.isEmpty());
+    }
+
+    @Test public void rejectedEarlyDeadlineTimerRetiresCapturedLeaseExactlyOnce() {
+        Harness h = earlyNativeHarness();
+        h.duringCapture = () -> h.rejectTimer = true;
+        captureEarly(h);
+        assertEquals(1, h.target.failures);
+        assertEquals(2, h.target.released);
+        assertFalse(h.target.lastAccepted);
+        assertEquals(List.of(1), h.target.frames);
+        h.rejectTimer = false;
+        h.duringCapture = () -> { };
+        h.offer(3, false);
+        h.advanceTo(100);
+        assertEquals(List.of(1, 3), h.target.frames);
+        assertEquals(3, h.target.released);
+        assertTrue(h.ui.isEmpty());
+    }
+
+    @Test public void rejectedWorkerAtPreparedDeadlineRetiresExactlyOnce() {
+        Harness h = earlyNativeHarness();
+        captureEarly(h);
+        assertEquals(1, h.target.released);
+        h.rejectWorker = true;
+        h.advanceTo(100);
+        assertEquals(1, h.target.failures);
+        assertEquals(2, h.target.released);
+        assertEquals(List.of(1), h.target.frames);
+        assertTrue(h.ui.isEmpty());
+        h.rejectWorker = false;
+        h.offer(3, false);
+        h.advanceTo(200);
+        assertEquals(List.of(1, 3), h.target.frames);
+        assertEquals(3, h.target.released);
+    }
+
+    @Test public void duplicatePreparedWakeCannotDispatchOrRetireSameLeaseTwice() {
+        Harness h = earlyNativeHarness();
+        captureEarly(h);
+        var wake = h.timers.remove();
+        h.timeNs = wake.at();
+        wake.task().run();
+        wake.task().run();
+        assertEquals(1, h.worker.size());
+        h.worker.removeFirst().run();
+        assertEquals(List.of(1, 2), h.target.frames);
+        assertEquals(2, h.target.released);
+        assertTrue(h.ui.isEmpty());
+    }
+
+    private static Harness earlyNativeHarness() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.captureMs = 3;
+        h.offer(1, false);
+        h.drain();
+        h.captureMs = 0;
+        h.offer(2, false);
+        return h;
+    }
+
+    private static void captureEarly(Harness h) {
+        h.timeNs = h.timers.peek().at();
+        h.runTimer();
+        h.worker.removeFirst().run();
+    }
+
     @Test public void earlyNativeCaptureResumesAtDeadlineWithoutUi() {
         Harness h = new Harness();
         h.target.direct = true;
@@ -613,7 +688,7 @@ public class PresentationSchedulerTest {
         long captureMs;
         Runnable duringCapture = () -> { };
         Runnable beforeUiSubmission = () -> { };
-        boolean rejectWorker, rejectUi;
+        boolean rejectWorker, rejectUi, rejectTimer;
         final ArrayDeque<Runnable> worker = new ArrayDeque<>();
         final ArrayDeque<Runnable> ui = new ArrayDeque<>();
         final PriorityQueue<Wake> timers = new PriorityQueue<>(Comparator.comparingLong(Wake::at));
@@ -628,6 +703,7 @@ public class PresentationSchedulerTest {
         private record Wake(long at, Runnable task) { }
 
         Runnable schedule(long delayNs, Runnable task) {
+            if (rejectTimer) throw new RejectedExecutionException("timer rejected");
             var wake = new Wake(timeNs + delayNs, task);
             timers.add(wake);
             return () -> { }; // Model a cancelled callback that was already handed off.
