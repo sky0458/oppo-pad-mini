@@ -465,6 +465,43 @@ public class NativePresentationTest {
         h.presentation.release(later, false);
     }
 
+    @Test public void delayedOldStatusCannotEvictPendingCurrentOutputOrTransport() {
+        var old = status(2, 1, 40, 1, NOW - 10);
+        var resized = status(2, 2, 1, 1, 0);
+        var rebound = status(2, 2, 2, 2, 0);
+        var reconnected = status(3, 1, 1, 2, 0);
+        assertSame(resized, old.merge(resized));
+        assertSame(resized, resized.merge(old));
+        assertSame(rebound, resized.merge(rebound));
+        assertSame(rebound, rebound.merge(resized));
+        assertSame(rebound, rebound.merge(status(2, 1, 99, 3, NOW)));
+        assertSame(reconnected, rebound.merge(reconnected));
+        assertSame(reconnected, reconnected.merge(rebound));
+        assertEquals(0L, reconnected.pixelChangeNs());
+
+        var ui = new ArrayDeque<Runnable>();
+        var seen = new AtomicReference<NativeOutputDelivery.Progress>();
+        var mailbox = new NativeStatusMailbox<NativeOutputDelivery.Progress>(
+                ui::addLast, NativeOutputDelivery.Progress::merge, seen::set);
+        mailbox.publish(old);
+        mailbox.publish(resized);
+        mailbox.publish(rebound);
+        mailbox.publish(reconnected);
+        mailbox.publish(old);
+        mailbox.publish(rebound);
+        assertEquals(1, ui.size());
+        ui.removeFirst().run();
+        assertSame(reconnected, seen.get());
+        assertTrue(ui.isEmpty());
+    }
+
+    private static NativeOutputDelivery.Progress status(long epoch, long generation, long sequence,
+                                                         long revision, long decodedAt) {
+        var frame = new SessionService.Frame(epoch, generation, sequence, 8, 4,
+                null, null, NOW, 0, decodedAt, NOW, false, decodedAt > 0, 0, null);
+        return NativeOutputDelivery.Progress.from(frame, revision, NOW, ignored -> true);
+    }
+
     @Test public void specialResultFailureMissingStatusAndRejectedAckNeverConfirmBaseline() {
         var h = new Harness();
         h.specialEnabled = true;

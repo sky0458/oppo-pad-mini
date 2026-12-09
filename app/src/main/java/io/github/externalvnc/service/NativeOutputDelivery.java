@@ -22,11 +22,20 @@ final class NativeOutputDelivery {
 
         Progress merge(Progress next) {
             if (revision != next.revision || frame.epoch != next.frame.epoch
-                    || frame.generation != next.frame.generation) return next;
+                    || frame.generation != next.frame.generation) return replacement(next);
             if (next.frame.sequence < frame.sequence) return this;
             long evidence = Math.max(pixelChangeNs, next.pixelChangeNs);
             return evidence == next.pixelChangeNs ? next
                     : new Progress(next.frame, next.revision, next.atNs, evidence, next.admit);
+        }
+
+        /** A delayed old identity cannot evict pending current UI evidence. Never
+         * merge pixel evidence across transport, geometry or output boundaries. */
+        private Progress replacement(Progress next) {
+            if (next.frame.epoch != frame.epoch) {
+                return next.frame.epoch > frame.epoch ? next : this;
+            }
+            return next.revision >= revision && next.frame.generation >= frame.generation ? next : this;
         }
     }
 
