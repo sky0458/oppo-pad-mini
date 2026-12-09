@@ -224,6 +224,7 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool>(data
     let mut at=0;let mut previous:Option<(Rect,usize)>=None;
     let mut prev_dct:Option<usize>=None;let mut dpcm=[0i16;192];
     let mut last_dct_pixels=[0u32;64];
+    let mut cache_scratch=[0u32;64];
     let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
     while at<total{
         let kind=head.read(3)? as usize;
@@ -268,9 +269,8 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool>(data
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
                     if BORROW{
-                        let mut scratch=[0;64];
-                        let pixels=profile.measure(sampled,Stage::CacheLoad,{
-                            let scratch=&mut scratch;let cache=&mut *cache;
+                                                let pixels=profile.measure(sampled,Stage::CacheLoad,{
+                            let scratch=&mut cache_scratch;let cache=&mut *cache;
                             move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
                         })?;
                         profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;None
@@ -332,6 +332,7 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool>(d
         profile:&mut Profile)->Result<Outcome,Error>{
     let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut o=Outcome{decoded:total,..Outcome::default()};
+    let mut cache_scratch=[0u32;64];
     let mut at=0;
     while at<total{
         let skipped=bs.zero_tiles(total-at);
@@ -362,9 +363,8 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool>(d
             3=>{
                 let idx=if bs.bit()?!=0{cache.next()}else{bs.read(16)? as usize};
                 if BORROW{
-                    let mut scratch=[0;64];
-                    let pixels=profile.measure(sampled,Stage::CacheLoad,{
-                        let scratch=&mut scratch;let cache=&mut *cache;
+                                        let pixels=profile.measure(sampled,Stage::CacheLoad,{
+                        let scratch=&mut cache_scratch;let cache=&mut *cache;
                         move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
                     })?;
                     profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;

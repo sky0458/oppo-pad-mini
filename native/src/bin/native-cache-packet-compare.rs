@@ -65,10 +65,13 @@ fn init<const M:u8,const B:bool>(optimized:bool)->(Decoder<M,false,B>,Store){
     let r=Rect{x:0,y:0,w:32,h:16};
     let full=hex("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4");
     let partial=hex("01141400050d6008b38aff97a474c4f092d4d36bb398");
-    d.decode(&full,r,&mut s).unwrap();
-    // Populate legal coefficient indices via valid protocol packets; no fabricated ring.
+    // Populate legal coefficient indices via the existing verified Full/Partial
+    // fixture pair; no fabricated ring or reliance on repeated partial history.
     let mut n=0;
-    while d.stats().cache_slots<SEED{d.decode(&partial,r,&mut s).unwrap();n+=1;assert!(n<SEED*2);}
+    while d.stats().cache_slots<SEED{
+        d.decode(&full,r,&mut s).unwrap();d.decode(&partial,r,&mut s).unwrap();
+        n+=1;assert!(n<SEED*2);
+    }
     s.commit(true).unwrap();(d,s)
 }
 fn apply(s:&Store,prior:Option<Applied>,out:&mut[u32])->Applied{
