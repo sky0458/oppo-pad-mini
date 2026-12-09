@@ -1,0 +1,148 @@
+//! Real decoder + 4K incremental Store, synthetic legal cache-heavy MVS packets.
+//! No JNI, Surface or network claim. Separate per-version verification.
+use mvs_idct_prototype::{mvs::{DIRECT,HASHED,TWO_WAY,FOUR_WAY,UNCACHED,packet::Decoder},
+    pixel_store::{Applied,Identity,Rect,Store,Traffic,PIXEL_BUDGET}};
+use std::time::Instant;
+const W:usize=3840;const H:usize=2160;
+const CODEC:usize=32*1024*1024;
+const PACKETS:usize=1024;const WARM:usize=128;const SEED:usize=49153;
+#[cfg(target_os="linux")]
+fn cpu_ns()->u128{
+    #[repr(C)] struct Timespec{sec:std::os::raw::c_long,nsec:std::os::raw::c_long}
+    extern "C"{fn clock_gettime(id:std::os::raw::c_int,ts:*mut Timespec)->std::os::raw::c_int;}
+    let mut t=Timespec{sec:0,nsec:0};
+    // SAFETY: Linux thread clock and writable timespec; benchmark only.
+    assert_eq!(unsafe{clock_gettime(3,&mut t)},0);
+    t.sec as u128*1_000_000_000+t.nsec as u128
+}
+#[cfg(not(target_os="linux"))]
+fn cpu_ns()->u128{0}
+fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
+struct Bits{data:Vec<u8>,n:usize}
+impl Bits{
+    fn new()->Self{Self{data:Vec::new(),n:0}}
+    fn put(&mut self,v:usize,bits:usize){for i in (0..bits).rev(){
+        if self.n%8==0{self.data.push(0);}
+        let k=self.n/8;self.data[k]|=(((v>>i)&1)as u8)<<(7-self.n%8);self.n+=1;
+    }}
+    fn marker(mut self,m:&[u8])->Vec<u8>{for &b in m{self.put(b as usize,8);}self.data}
+}
+fn packet(full:bool,refs:&[usize])->Vec<u8>{
+    if full{
+        let mut head=Bits::new();let mut body=Bits::new();head.put(0,1);
+        for &idx in refs{head.put(6,3);head.put(0,1);body.put(idx,16);}
+        let head=head.marker(b"m");let body=body.marker(b"m");
+        let off=6+head.len();let mut p=vec![0,15,6,(off>>16)as u8,(off>>8)as u8,off as u8];
+        p.extend(head);p.extend(body);p
+    }else{
+        let mut b=Bits::new();for &idx in refs{b.put(3,2);b.put(0,1);b.put(idx,16);}
+        let mut p=vec![1,20,20];p.extend(b.marker(b"mvs"));p
+    }
+}
+struct Frame{r:Rect,p:Vec<u8>}
+fn trace(scene:&str)->Vec<Frame>{
+    let mut seed=0x93d76521u32;
+    (0..WARM+PACKETS).map(|n|{
+        let (w,h)=if scene=="dense"{(256,128)}else{(64,32)};
+        let refs:Vec<usize>=(0..w*h/64).map(|i|{
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            match scene{
+                "hot"=>1+(seed as usize%512),
+                "conflict"=>1+((i+n)%4)*16384,
+                "mixed"=>if i%5==0{1+(seed as usize%SEED)}else{1+seed as usize%512+((i+n)%3)*16384},
+                "dense"=>1+(seed as usize%SEED),_=>unreachable!(),
+            }
+        }).collect();
+        let x=if scene=="hot"{(n%8)*w}else{((n*137)%(W/w))*w};
+        let y=if scene=="hot"{(n/8%8)*h}else{((n*73)%(H/h))*h};
+        Frame{r:Rect{x,y,w,h},p:packet(n%2==0,&refs)}
+    }).collect()
+}
+fn init<const M:u8,const B:bool>(optimized:bool)->(Decoder<M,false,B>,Store){
+    let mut d=Decoder::<M,false,B>::new_candidate(W,H,CODEC,optimized).unwrap();
+    let mut s=Store::new_with_refresh(Identity{session:1,transport:1,geometry:1},W,H,64,32,PIXEL_BUDGET,true).unwrap();
+    s.begin().unwrap();s.write_rect(Rect{x:0,y:0,w:W,h:H},&vec![0;W*H],W).unwrap();
+    let r=Rect{x:0,y:0,w:32,h:16};
+    let full=hex("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4");
+    let partial=hex("01141400050d6008b38aff97a474c4f092d4d36bb398");
+    d.decode(&full,r,&mut s).unwrap();
+    // Populate legal coefficient indices via valid protocol packets; no fabricated ring.
+    let mut n=0;
+    while d.stats().cache_slots<SEED{d.decode(&partial,r,&mut s).unwrap();n+=1;assert!(n<SEED*2);}
+    s.commit(true).unwrap();(d,s)
+}
+fn apply(s:&Store,prior:Option<Applied>,out:&mut[u32])->Applied{
+    s.reader().acquire().unwrap().apply(prior,1,|r,p|{
+        for y in 0..r.h{let at=(r.y+y)*W+r.x;out[at..at+r.w].copy_from_slice(&p[y*r.w..(y+1)*r.w]);}
+        Ok::<_,()>(())
+    }).unwrap()
+}
+fn update<const M:u8,const B:bool>(d:&mut Decoder<M,false,B>,s:&mut Store,f:&Frame){
+    s.begin().unwrap();d.decode(&f.p,f.r,s).unwrap();s.commit(true).unwrap();
+}
+fn verify<const M:u8,const B:bool>(frames:&[Frame]){
+    let (mut a,mut sa)=init::<DIRECT,false>(false);
+    let (mut b,mut sb)=init::<M,B>(true);
+    let mut pa=vec![0;W*H];let mut pb=vec![0;W*H];let mut old_pixels=vec![0;W*H];
+    let mut aa=Some(apply(&sa,None,&mut pa));let mut ab=Some(apply(&sb,None,&mut pb));assert_eq!(pa,pb);
+    for f in frames.iter().take(32){
+        let old=sb.reader().acquire().unwrap();let seq=old.sequence();
+        update(&mut a,&mut sa,f);update(&mut b,&mut sb,f);
+        assert_eq!(old.sequence(),seq);
+        old.apply(None,1,|r,p|{for y in 0..r.h{let at=(r.y+y)*W+r.x;old_pixels[at..at+r.w].copy_from_slice(&p[y*r.w..(y+1)*r.w]);}Ok::<_,()>(())}).unwrap();
+        assert_eq!(old_pixels,pb);drop(old);
+        aa=Some(apply(&sa,aa,&mut pa));ab=Some(apply(&sb,ab,&mut pb));assert_eq!(pa,pb);
+        assert_eq!(sa.traffic(),sb.traffic());assert_eq!(a.stats().cache_refs,b.stats().cache_refs);
+    }
+}
+struct Row{cpu:u128,wall:u128,tails:Vec<u128>,hits:u64,misses:u64,traffic:Traffic,bytes:usize,crc:u64}
+fn run<const M:u8,const B:bool>(frames:&[Frame])->Row{
+    let (mut d,mut s)=init::<M,B>(true);
+    for f in &frames[..WARM]{update(&mut d,&mut s,f);}
+    let stats=d.stats();let traffic=s.traffic();let mut tails=Vec::with_capacity(PACKETS);
+    let cpu=cpu_ns();let wall=Instant::now();
+    for f in &frames[WARM..]{let start=Instant::now();update(&mut d,&mut s,f);tails.push(start.elapsed().as_nanos());}
+    let elapsed=wall.elapsed().as_nanos();let cpu=cpu_ns()-cpu;
+    let after=d.stats();let t=s.traffic();let mut pixels=vec![0;W*H];apply(&s,None,&mut pixels);
+    let crc=pixels.iter().fold(0xcbf29ce484222325u64,|v,&p|(v^u64::from(p)).wrapping_mul(0x100000001b3));
+    Row{cpu,wall:elapsed,tails,hits:after.cache_hits-stats.cache_hits,misses:after.cache_misses-stats.cache_misses,
+        traffic:Traffic{cow_bytes:t.cow_bytes-traffic.cow_bytes,written_bytes:t.written_bytes-traffic.written_bytes,changed_tiles:t.changed_tiles-traffic.changed_tiles},
+        bytes:after.state_bytes,crc}
+}
+fn dispatch(mode:u8,borrow:bool,frames:&[Frame])->Row{
+    match (mode,borrow){
+        (DIRECT,false)=>run::<DIRECT,false>(frames),(DIRECT,true)=>run::<DIRECT,true>(frames),
+        (HASHED,false)=>run::<HASHED,false>(frames),(HASHED,true)=>run::<HASHED,true>(frames),
+        (TWO_WAY,true)=>run::<TWO_WAY,true>(frames),(FOUR_WAY,true)=>run::<FOUR_WAY,true>(frames),
+        _=>unreachable!(),
+    }
+}
+fn q(v:&[u128],p:usize)->u128{let mut s=v.to_vec();s.sort_unstable();s[(s.len()*p).div_ceil(100)-1]}
+fn main(){
+    let args:Vec<_>=std::env::args().collect();
+    if args.get(1).is_some_and(|s|s=="--verify"){
+        let frames=trace("mixed");
+        verify::<DIRECT,true>(&frames);verify::<HASHED,false>(&frames);verify::<HASHED,true>(&frames);
+        verify::<TWO_WAY,true>(&frames);verify::<FOUR_WAY,true>(&frames);verify::<UNCACHED,true>(&frames);
+        println!("PASS 4K cache packet per-version pixel and held lease differential");return;
+    }
+    let trials:usize=args.get(1).map_or("5",String::as_str).parse().unwrap();assert!(trials>=5);
+    println!("scene,trial,candidate_mode,candidate_borrow,mode,borrow,packets,cpu_ns,wall_ns,writer_p50_ns,writer_p95_ns,writer_p99_ns,hits,misses,write_bytes,cow_bytes,changed_blocks,codec_bytes,crc,correct");
+    for scene in ["hot","conflict","mixed","dense"]{
+        let frames=trace(scene);let reference=dispatch(DIRECT,false,&frames);
+        for (candidate,borrow) in [(DIRECT,true),(HASHED,false),(HASHED,true),(TWO_WAY,true),(FOUR_WAY,true)]{
+            let warm=dispatch(candidate,borrow,&frames);assert_eq!(warm.crc,reference.crc);
+            for trial in 1..=trials{
+                let modes=if trial%2==0{[(candidate,borrow),(DIRECT,false)]}else{[(DIRECT,false),(candidate,borrow)]};
+                for (mode,b) in modes{
+                    let x=dispatch(mode,b,&frames);
+                    assert_eq!(x.crc,reference.crc);assert_eq!(x.traffic,reference.traffic);
+                    assert_eq!(x.hits+x.misses,reference.hits+reference.misses);assert!(x.bytes<=CODEC);
+                    println!("{scene},{trial},{candidate},{borrow},{mode},{b},{PACKETS},{},{},{},{},{},{},{},{},{},{},{},{:016x},PASS",
+                        x.cpu,x.wall,q(&x.tails,50),q(&x.tails,95),q(&x.tails,99),x.hits,x.misses,
+                        x.traffic.written_bytes,x.traffic.cow_bytes,x.traffic.changed_tiles,x.bytes,x.crc);
+                }
+            }
+        }
+    }
+}

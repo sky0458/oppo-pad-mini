@@ -45,7 +45,7 @@ pub struct Stats{
     pub slab_count:usize,pub slab_bytes:usize,pub quant_generation:u32,pub peak_state_bytes:usize,
     pub attempts:u64,pub payload_bytes:u64,pub failures:u64,pub invalid_cache_refs:u64,
 }
-pub struct Decoder<const MODE:u8=0,const ATTR:bool=false>{
+pub struct Decoder<const MODE:u8=0,const ATTR:bool=false,const BORROW:bool=false>{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
     slab_bytes:usize,cache:Cache<MODE,ATTR>,quant:Quant,optimized:bool,budget:usize,retired:bool,
     stats:Stats,profile:Profile,
@@ -55,7 +55,7 @@ impl Decoder<0,false>{
         Self::new_candidate(width,height,budget,optimized)
     }
 }
-impl<const MODE:u8,const ATTR:bool> Decoder<MODE,ATTR>{
+impl<const MODE:u8,const ATTR:bool,const BORROW:bool> Decoder<MODE,ATTR,BORROW>{
     pub fn new_candidate(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
         if !matches!(MODE,0|1|2|4|255){return Err(Error::Invalid);}
         Self::geometry(width,height)?;
@@ -150,12 +150,12 @@ impl<const MODE:u8,const ATTR:bool> Decoder<MODE,ATTR>{
             if self.frame==0{self.clear_slabs();self.frame=1;}
             let key=self.ensure_slab(r)?;
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            full::<SAMPLED,MODE,ATTR>(data,r,self.width,self.height,self.layout,self.frame,
+            full::<SAMPLED,MODE,ATTR,BORROW>(data,r,self.width,self.height,self.layout,self.frame,
                 self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else if kind==1{
             if data.len()<6{return Err(Error::Invalid);}
             let budget=self.budget-FIXED_BYTES-self.slab_bytes;
-            partial::<SAMPLED,MODE,ATTR>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
+            partial::<SAMPLED,MODE,ATTR,BORROW>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
                 &self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else{Err(Error::Invalid)}
     }
@@ -212,7 +212,7 @@ fn full_coeff(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;192])->Result<(u8,[i16
     Ok((threshold,coeff))
 }
 #[allow(clippy::too_many_arguments)]
-fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
         quant:&Quant,cache:&mut Cache<MODE,ATTR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile)->Result<Outcome,Error>{
     let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
@@ -267,7 +267,16 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool>(data:&[u8],r:Rect,w:us
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
-                    Some(profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?)
+                    if BORROW{
+                        let mut scratch=[0;64];
+                        let pixels=profile.measure(sampled,Stage::CacheLoad,{
+                            let scratch=&mut scratch;let cache=&mut *cache;
+                            move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
+                        })?;
+                        profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;None
+                    }else{
+                        Some(profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?)
+                    }
                 }
                 _=>return Err(Error::Invalid),
             };
@@ -318,7 +327,7 @@ fn partial_coeff(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
     Ok((c,entry))
 }
 #[allow(clippy::too_many_arguments)]
-fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
+fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
         quant:&Quant,cache:&mut Cache<MODE,ATTR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile)->Result<Outcome,Error>{
     let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
@@ -352,8 +361,18 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool>(data:&[u8],r:Rect,w
             }
             3=>{
                 let idx=if bs.bit()?!=0{cache.next()}else{bs.read(16)? as usize};
-                let pixels=profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?;
-                profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;true
+                if BORROW{
+                    let mut scratch=[0;64];
+                    let pixels=profile.measure(sampled,Stage::CacheLoad,{
+                        let scratch=&mut scratch;let cache=&mut *cache;
+                        move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
+                    })?;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;
+                }else{
+                    let pixels=profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
+                }
+                true
             }
             _=>return Err(Error::Invalid),
         };
@@ -381,9 +400,9 @@ mod cache_policy_tests{
         }
     }
     fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
-    fn compare<const MODE:u8>(){
+    fn compare<const MODE:u8,const BORROW:bool>(){
         let mut reference=Decoder::new(32,16,32*1024*1024,false).unwrap();
-        let mut candidate=Decoder::<MODE,true>::new_candidate(32,16,32*1024*1024,true).unwrap();
+        let mut candidate=Decoder::<MODE,true,BORROW>::new_candidate(32,16,32*1024*1024,true).unwrap();
         let mut a=Target{pixels:[0;512]};let mut b=Target{pixels:[0;512]};
         let rect=Rect{x:0,y:0,w:32,h:16};
         let packets=[
@@ -411,6 +430,7 @@ mod cache_policy_tests{
     }
     #[test]
     fn cache_policy_packet_reference_pixels_and_retirement(){
-        compare::<DIRECT>();compare::<HASHED>();compare::<TWO_WAY>();compare::<FOUR_WAY>();compare::<UNCACHED>();
+        compare::<DIRECT,false>();compare::<HASHED,false>();compare::<TWO_WAY,false>();compare::<FOUR_WAY,false>();compare::<UNCACHED,false>();
+        compare::<DIRECT,true>();compare::<HASHED,true>();compare::<TWO_WAY,true>();compare::<FOUR_WAY,true>();compare::<UNCACHED,true>();
     }
 }

@@ -237,6 +237,88 @@ impl<const MODE:u8,const ATTR:bool> Cache<MODE,ATTR>{
         }
         Ok(pixels)
     }
+
+    /// A cache hit or cached miss lends the stored pixels for one write.
+    /// No mutation of Cache or scratch is possible until the borrow ends.
+    pub fn load_borrowed<'a>(&'a mut self,idx:usize,quant:&Quant,optimized:bool,budget:usize,
+                            scratch:&'a mut [u32;64])->Result<&'a [u32;64],Error>{
+        match self.resolve(idx,quant,optimized,budget,scratch)?{
+            Some(line)=>Ok(&self.render[line].pixels),
+            None=>Ok(scratch),
+        }
+    }
+    // Candidate preserves the frozen value-returning reference for paired tests.
+    // Consolidate the two implementations only after the winner is selected.
+    #[inline]
+    fn resolve(&mut self,idx:usize,quant:&Quant,optimized:bool,budget:usize,scratch:&mut [u32;64])->Result<Option<usize>,Error>{
+        if idx==0||idx>=SLOTS||idx>self.populated()||self.coeff.is_empty(){
+            self.invalid_refs+=1;return Err(Error::Invalid);
+        }
+        self.refs+=1;
+        // Render cache is optional. Never consume the mandatory coefficient budget.
+        if MODE!=UNCACHED&&self.render.is_empty()&&Self::render_budget()<=budget.saturating_sub(self.bytes()){
+            if let Ok(v)=allocate(RENDER_SLOTS,RenderLine::default()){
+                // Charge actual capacity even on allocators that over-reserve.
+                if v.capacity()*size_of::<RenderLine>()<=Self::render_budget(){self.render=v;}
+            }
+        }
+        self.last=idx;
+        let generation=quant.generation();
+        let line=if MODE==DIRECT {
+            let line=idx&(RENDER_SLOTS-1);
+            if let Some(hit)=self.render.get(line){
+                if hit.slot==idx as u32&&hit.generation==generation{
+                    self.hits+=1;return Ok(Some(line));
+                }
+                if ATTR{
+                    if hit.slot==0{self.causes.empty+=1;}
+                    else if hit.slot==idx as u32{self.causes.stale_quant+=1;}
+                    else{self.causes.other_tag+=1;}
+                }
+            }else if ATTR{self.causes.unavailable+=1;}
+            line
+        }else{
+            let start=Self::set(idx);
+            if let Some(lines)=self.render.get(start..start+Self::ways()){
+                let mut same=None;let mut vacant=None;
+                for (i,hit) in lines.iter().enumerate(){
+                    if hit.slot==idx as u32{
+                        if hit.generation==generation{
+                            self.hits+=1;return Ok(Some(start+i));
+                        }
+                        same=Some(i);
+                    }
+                    if vacant.is_none()&&(hit.slot==0||hit.generation!=generation){vacant=Some(i);}
+                }
+                if ATTR{
+                    if same.is_some(){self.causes.stale_quant+=1;}
+                    else if lines.iter().any(|v|v.slot==0){self.causes.empty+=1;}
+                    else{self.causes.other_tag+=1;}
+                }
+                // Replace an existing stale matching tag before reusing another
+                // slot, so each logical slot has at most one rendered copy.
+                start+match same.or(vacant){Some(i)=>i,None=>self.victim()}
+            }else{
+                if ATTR{self.causes.unavailable+=1;}
+                start
+            }
+        };
+        self.misses+=1;
+        let entry=&self.coeff[idx];
+        let mut coeff=[0i16;192];
+        for i in 0..64{coeff[i]=i16::from(entry[i]);}
+        for i in 0..15{coeff[128+i]=i16::from(entry[64+i]);}
+        for i in 0..20{coeff[64+i]=i16::from(entry[79+i]);}
+        let pixels=quant.render(&coeff,optimized);
+        if let Some(target)=self.render.get_mut(line){
+            *target=RenderLine{slot:idx as u32,generation:quant.generation(),pixels};
+            Ok(Some(line))
+        }else{
+            *scratch=pixels;
+            Ok(None)
+        }
+    }
+
 }
 #[cfg(test)]
 mod tests{
@@ -275,6 +357,32 @@ mod tests{
         let s=c.attribution();assert_eq!(c.misses,s.empty+s.other_tag+s.stale_quant+s.unavailable);
         assert!(c.bytes()<=budget);
         assert_eq!(c.render_entries(),if MODE==UNCACHED{0}else{RENDER_SLOTS});
+    }
+
+    #[test]
+    fn cache_policy_borrowed_hit_miss_and_uncached_storage(){
+        fn check<const M:u8>(budget:usize){
+            let mut c=Cache::<M,true>::default();let mut reference=Cache::<M,true>::default();
+            let mut q=Quant::default();let mut scratch=[0;64];
+            for i in 0..8{
+                let mut entry=[0;ENTRY];entry[0]=i*3;
+                c.insert(entry,budget).unwrap();reference.insert(entry,budget).unwrap();
+            }
+            for i in 0..64{
+                let idx=1+i%8;
+                let expected=reference.load(idx,&q,true,budget).unwrap();
+                let got=c.load_borrowed(idx,&q,true,budget,&mut scratch).unwrap();
+                assert_eq!(*got,expected);
+                if i%11==0{let mut p=[(i+1) as u8;129];p[0]=2;assert!(q.update(&p));}
+            }
+            assert_eq!((c.refs,c.hits,c.misses,c.attribution()),(reference.refs,reference.hits,reference.misses,reference.attribution()));
+            assert_eq!(c.load_borrowed(0,&q,true,budget,&mut scratch),Err(Error::Invalid));
+            assert!(c.bytes()<=budget);
+        }
+        let base=Cache::<DIRECT,false>::coefficient_budget();
+        let full=base+Cache::<DIRECT,false>::render_budget();
+        check::<DIRECT>(full);check::<HASHED>(full);check::<TWO_WAY>(full);
+        check::<FOUR_WAY>(full);check::<UNCACHED>(full);check::<DIRECT>(base);
     }
 
     #[test]

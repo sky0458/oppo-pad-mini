@@ -155,6 +155,8 @@ jobs:
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/benchmark-native-store.sh 5 60 | tee "$RUNNER_TEMP/native-store-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-tile-compare -- 5 24 | tee "$RUNNER_TEMP/mvs-tile-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-compare -- 5 | tee "$RUNNER_TEMP/native-cache-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --verify
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- 5 | tee "$RUNNER_TEMP/native-cache-packet-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --budget | tee "$RUNNER_TEMP/native-memory-budget.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --compare 5 120 350 60 | tee "$RUNNER_TEMP/native-concurrent-presenter.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --refresh-compare 5 120 350 60 | tee "$RUNNER_TEMP/native-version-compare.csv"
@@ -255,6 +257,7 @@ jobs:
             ${{ runner.temp }}/native-mvs-profile.csv
             ${{ runner.temp }}/native-reader-timing.csv
             ${{ runner.temp }}/native-cache-compare.csv
+            ${{ runner.temp }}/native-cache-packet-compare.csv
             ${{ runner.temp }}/native-store-compare.csv
             ${{ runner.temp }}/mvs-tile-compare.csv
             ${{ runner.temp }}/native-memory-budget.csv
