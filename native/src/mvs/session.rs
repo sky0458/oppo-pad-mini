@@ -13,9 +13,42 @@
 use super::packet::{Decoder,Error,Outcome,Stats};
 use crate::pixel_store::{Identity,Rect,Store,Reader,Traffic,PIXEL_BUDGET};
 use super::profile::WORDS;
+use super::state::{DIRECT,FIXED_BYTES};
+
+/// One active codec, selected once at transport creation. Dispatch only at
+/// packet/control boundaries; all tile-level flags remain compile-time.
+type Tuned=Decoder<DIRECT,false,true,true,true,true>;
+enum TransportCodec{Reference(Decoder),Tuned(Tuned)}
+macro_rules! dispatch_codec{
+    ($self:expr,$method:ident($($arg:expr),*))=>{
+        match $self{
+            TransportCodec::Reference(c)=>c.$method($($arg),*),
+            TransportCodec::Tuned(c)=>c.$method($($arg),*),
+        }
+    }
+}
+impl TransportCodec{
+    fn new(policy:i32,w:usize,h:usize,budget:usize,optimized:bool)->Result<Self,Error>{
+        match policy{
+            0=>Ok(Self::Reference(Decoder::new(w,h,budget,optimized)?)),
+            1=>Ok(Self::Tuned(Tuned::new_candidate(w,h,budget,optimized)?)),
+            _=>Err(Error::Invalid),
+        }
+    }
+    fn policy(&self)->i32{match self{Self::Reference(_)=>0,Self::Tuned(_)=>1}}
+    fn stats(&self)->Stats{dispatch_codec!(self,stats())}
+    fn enable_profile(&mut self,v:bool){dispatch_codec!(self,enable_profile(v))}
+    fn profile_stats(&self)->[u64;WORDS]{dispatch_codec!(self,profile_stats())}
+    fn decode(&mut self,p:&[u8],r:Rect,s:&mut Store)->Result<Outcome,Error>{dispatch_codec!(self,decode(p,r,s))}
+    fn resize(&mut self,w:usize,h:usize)->Result<(),Error>{dispatch_codec!(self,resize(w,h))}
+    fn retire(&mut self){dispatch_codec!(self,retire())}
+}
+// Both variants share one inline allocation, and all dynamic state is charged
+// by Decoder. Leave room in the fixed codec allowance for the static LUT too.
+const _:()=assert!(std::mem::size_of::<TransportCodec>()+2560<=FIXED_BYTES);
 
 pub struct Session{
-    pixels:Option<Store>,codec:Decoder,open:bool,retired:bool,retired_traffic:Traffic,incremental:bool,
+    pixels:Option<Store>,codec:TransportCodec,open:bool,retired:bool,retired_traffic:Traffic,incremental:bool,
 }
 impl Session{
     pub fn new(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
@@ -24,12 +57,17 @@ impl Session{
     }
     pub fn new_with_refresh(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
                codec_budget:usize,optimized:bool,incremental:bool)->Result<Self,Error>{
+        Self::new_with_policy(identity,w,h,tw,th,pixel_budget,codec_budget,optimized,incremental,0)
+    }
+    pub(crate) fn new_with_policy(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
+               codec_budget:usize,optimized:bool,incremental:bool,policy:i32)->Result<Self,Error>{
+        let codec=TransportCodec::new(policy,w,h,codec_budget,optimized)?;
         let pixels=Store::new_with_refresh(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET),incremental)?;
-        let codec=Decoder::new(w,h,codec_budget,optimized)?;
         Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default(),incremental})
     }
     pub fn reader(&self)->Reader{self.pixels.as_ref().expect("active geometry").reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
+    pub(crate) fn codec_policy(&self)->i32{self.codec.policy()}
     pub(crate) fn enable_profile(&mut self,enabled:bool){self.codec.enable_profile(enabled);}
     fn traffic(&self)->Traffic{
         let current=self.pixels.as_ref().map_or_else(Traffic::default,Store::traffic);
@@ -115,6 +153,29 @@ mod tests{
     use super::*;
     fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
     fn create()->Session{Session::new(Identity{session:1,transport:2,geometry:3},32,16,16,16,PIXEL_BUDGET,32*1024*1024,true).unwrap()}
+    #[test]
+    fn codec_policy_transport_frozen_and_budget(){
+        for policy in [0,1]{
+            let mut s=Session::new_with_policy(Identity{session:1,transport:2,geometry:3},32,16,64,32,
+                PIXEL_BUDGET,32*1024*1024,true,true,policy).unwrap();
+            assert_eq!(s.codec_policy(),policy);
+            s.begin().unwrap();let mut q=[19u8;129];q[0]=2;
+            s.packet(Rect{x:0,y:0,w:0,h:0},&q).unwrap();
+            let full=hex("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4");
+            s.packet(Rect{x:0,y:0,w:32,h:16},&full).unwrap();s.commit(true).unwrap();
+            let old=s.reader().acquire().unwrap();
+            assert_eq!(s.resize(Identity{session:1,transport:2,geometry:4},32,16,64,32,PIXEL_BUDGET),
+                Err(Error::Pixels(crate::pixel_store::Error::Busy)));
+            drop(old);
+            s.resize(Identity{session:1,transport:2,geometry:4},32,16,64,32,PIXEL_BUDGET).unwrap();
+            assert_eq!(s.codec_policy(),policy);assert_eq!(s.stats().quant,1);
+            assert!(s.stats().state_bytes<=32*1024*1024);
+            s.begin().unwrap();assert!(s.packet(Rect{x:0,y:0,w:32,h:16},&[1,0,0,255,255,255]).is_err());
+            assert!(s.is_retired());
+        }
+        assert!(Session::new_with_policy(Identity{session:1,transport:2,geometry:3},32,16,64,32,
+            PIXEL_BUDGET,32*1024*1024,true,true,2).is_err());
+    }
     #[test]
     fn resize_fences_old_readers_and_preserves_quant_state(){
         let mut s=create();let reader=s.reader();

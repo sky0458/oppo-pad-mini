@@ -97,7 +97,7 @@ public final class NativeWireSession implements AutoCloseable {
         if (required < 0 || required > budget) return null;
         int wire = wireBytes(width, height);
         long remaining = budget - wire - NativeLosslessReader.RESERVATION_BYTES;
-        var session = NativeFrameSession.open(logical, transport, geometry, width, height,
+        var session = NativeFrameSession.CodecSelection.open(logical, transport, geometry, width, height,
                 tileWidth, tileHeight, outputStride, remaining, codecBudget, incremental);
         if (session == null) return null;
         return allocate(session, new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride, budget, incremental),
@@ -225,6 +225,8 @@ public final class NativeWireSession implements AutoCloseable {
     public synchronized long reservedBytes() { return geometry.reservedBytes(); }
 
     public synchronized String readerTimingSummary() { return timing.summary(); }
+
+    public String codecPolicy() { return session.codecPolicy(); }
 
     public NativeFrameSession.Lease acquire(long outputGeneration) {
         var published = acquirePublished(outputGeneration);

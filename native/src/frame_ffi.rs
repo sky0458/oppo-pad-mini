@@ -94,12 +94,18 @@ pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32
 #[no_mangle]
 pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
     tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32)->i64{
+    evnc_frame_create_codec(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,optimized,incremental,0)
+}
+/// Codec extension v1, independent of ABI7 and Store v1. Reject unknown IDs.
+#[no_mangle]
+pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
+    tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32,policy:i32)->i64{
     boundary(||{
         let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
         let incremental=incremental!=0;
         let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
         if session==0||transport==0||geometry==0||bytes>pixel_budget.min(PIXEL_BUDGET)
-            ||codec_budget>MAX_CODEC{return INVALID;}
+            ||codec_budget>MAX_CODEC||!matches!(policy,0|1){return INVALID;}
         {
             let Ok(mut r)=registry().lock() else{return FAILED;};
             if r.creating||r.reserved.strong_count()!=0||r.owner.is_some()||r.capture.is_some(){return FAILED;}
@@ -107,7 +113,7 @@ pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,
         }
         let _guard=Creating;
         let store_budget=Store::required_bytes_with_refresh(w,h,tw,th,incremental).expect("validated reservation");
-        let Ok(s)=Session::new_with_refresh(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental)
+        let Ok(s)=Session::new_with_policy(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental,policy)
             else{return FAILED;};
         let mut scratch=Vec::new();
         if scratch.try_reserve_exact(RAW_PIXELS).is_err(){return FAILED;}
@@ -122,6 +128,15 @@ pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,
         r.reserved=Arc::downgrade(&o);
         r.owner=Some((id,o));
         id as i64
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_codec_policy(id:u64)->i64{
+    boundary(||{
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        i64::from(w.session.codec_policy())
     })
 }
 /// Returns 1 for a live lease (retryable), 0 on success, negative on fatal rejection.

@@ -28,6 +28,7 @@ public final class NativeReaderTimingBenchmark {
             var full=new DataInputStream(new ByteArrayInputStream(FULL));
             var partial=new DataInputStream(new ByteArrayInputStream(PARTIAL))){
             require(s!=null,"candidate budget");
+            require(s.codecPolicy().equals(System.getProperty("externalvnc.nativeCodec","TUNED_DIRECT")),"actual native codec policy");
             s.beginUpdate();
             s.readRectangle(raw,new RectangleHeader(0,0,W,H,EncodingId.RAW),id->id==EncodingId.RAW);
             require(s.finishUpdate().sequence()==1,"baseline");
@@ -67,9 +68,32 @@ public final class NativeReaderTimingBenchmark {
         in.reset();s.beginUpdate();s.readRectangle(in,h,id->id==EncodingId.ARD_MVS);
         require(s.finishUpdate().sequence()==sequence,"transaction sequence");
     }
+    private static Result codecRun(String scene,boolean tuned,byte[] baseline,ByteBuffer output)throws Exception{
+        System.setProperty("externalvnc.nativeCodec",tuned?"TUNED_DIRECT":"REFERENCE");
+        return run(scene,false,baseline,output);
+    }
+    private static void codecCompare(byte[] baseline,ByteBuffer output)throws Exception{
+        System.out.println("scene,trial,tuned,updates,thread_cpu_ns,wall_ns,crc32,correct,warmup_updates");
+        for(String scene:new String[]{"clustered","fragmented"}){
+            Result ref=codecRun(scene,false,baseline,output);
+            require(codecRun(scene,true,baseline,output).crc==ref.crc,"warmup codec parity");
+            for(int trial=1;trial<=5;trial++){
+                for(boolean tuned:new boolean[]{trial%2==0,trial%2!=0}){
+                    Result x=codecRun(scene,tuned,baseline,output);
+                    require(x.crc==ref.crc,"codec CRC mismatch");
+                    System.out.printf(java.util.Locale.ROOT,"%s,%d,%b,%d,%d,%d,%08x,PASS,%d%n",
+                            scene,trial,tuned,UPDATES,x.cpu,x.wall,x.crc,WARM);
+                }
+            }
+        }
+    }
     public static void main(String[] args)throws Exception{
         byte[] baseline=new byte[W*H*4];
         ByteBuffer output=ByteBuffer.allocateDirect(W*H*4).order(ByteOrder.nativeOrder());
+        if(args.length>0&&args[0].equals("--codec")){
+            codecCompare(baseline,output);return;
+        }
+        System.setProperty("externalvnc.nativeCodec","TUNED_DIRECT");
         System.out.println("scene,trial,timing_enabled,updates,thread_cpu_ns,wall_ns,crc32,correct,sample_stride,warmup_updates");
         for(String scene:new String[]{"clustered","fragmented"}){
             Result warmOff=run(scene,false,baseline,output),warmOn=run(scene,true,baseline,output);

@@ -63,7 +63,7 @@ final class PixelBackendSelector {
             if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
                     reservation, id.transportEpoch());
-            reportNative(policy, surface, store);
+            reportNative(policy, surface, store, wire.codecPolicy());
             transferred = true;
             return selected;
         } finally {
@@ -74,10 +74,10 @@ final class PixelBackendSelector {
         }
     }
 
-    private void reportNative(Policy policy, boolean surface, NativeStorePolicy store) {
+    private void reportNative(Policy policy, boolean surface, NativeStorePolicy store, String codec) {
         listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
                 + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x" + store.height
-                + " storePolicy=" + store + " output=" + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
+                + " storePolicy=" + store + " codecPolicy=" + codec + " output=" + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
     }
 
     private PixelDataPlane unavailable(Policy policy, PixelDataPlane reference, String reason) {

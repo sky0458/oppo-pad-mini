@@ -171,6 +171,7 @@ fn main(){
         verify::<TWO_WAY,true,false,false,false>(&frames);verify::<FOUR_WAY,true,false,false,false>(&frames);verify::<UNCACHED,true,false,false,false>(&frames);
         println!("PASS 4K cache packet per-version pixel and held lease differential");return;
     }
+    if args.get(1).is_some_and(|s|s=="--joint"){joint_compare();return;}
     if args.get(1).is_some_and(|s|s=="--color"){color_compare();return;}
     if args.get(1).is_some_and(|s|s=="--entropy"){entropy_compare();return;}
     if args.get(1).is_some_and(|s|s=="--compute"){
@@ -260,6 +261,41 @@ fn color_compare(){
                     assert_eq!((x.hits,x.misses,x.bytes,x.dct,x.decoded),(reference.hits,reference.misses,reference.bytes,reference.dct,reference.decoded));
                     println!("{scene},{trial},{color},{PACKETS},{},{},{},{},{},{},{},{},{},{},{:016x},PASS",
                         x.dct,x.decoded,x.cpu,x.wall,q(&x.tails,50),q(&x.tails,95),q(&x.tails,99),
+                        x.traffic.written_bytes,x.traffic.cow_bytes,x.bytes,x.crc);
+                }
+            }
+        }
+    }
+}
+
+fn joint_run(mode:u8,frames:&[Frame])->Row{
+    match mode{
+        0=>run::<DIRECT,false,false,false,false>(frames),
+        1=>run::<DIRECT,true,true,true,true>(frames),
+        2=>run::<HASHED,true,true,true,true>(frames),
+        3=>run::<FOUR_WAY,true,true,true,true>(frames),
+        _=>unreachable!(),
+    }
+}
+fn joint_compare(){
+    println!("scene,trial,candidate,mode,packets,cpu_ns,wall_ns,writer_p50_ns,writer_p95_ns,writer_p99_ns,hits,misses,dct_tiles,write_bytes,cow_bytes,codec_bytes,crc,correct");
+    for scene in ["hot","conflict","mixed","dense","dct-short","dct-long"]{
+        let frames=trace(scene);
+        verify::<DIRECT,true,true,true,true>(&frames);
+        verify::<HASHED,true,true,true,true>(&frames);
+        verify::<FOUR_WAY,true,true,true,true>(&frames);
+        let reference=joint_run(0,&frames);
+        for candidate in [1,2,3]{
+            let warm=joint_run(candidate,&frames);assert_eq!(warm.crc,reference.crc);
+            for trial in 1..=5{
+                let modes=if trial%2==0{[candidate,0]}else{[0,candidate]};
+                for mode in modes{
+                    let x=joint_run(mode,&frames);
+                    assert_eq!(x.crc,reference.crc);assert_eq!(x.traffic,reference.traffic);
+                    assert_eq!((x.hits+x.misses,x.dct,x.decoded),(reference.hits+reference.misses,reference.dct,reference.decoded));
+                    assert!(x.bytes<=CODEC);
+                    println!("{scene},{trial},{candidate},{mode},{PACKETS},{},{},{},{},{},{},{},{},{},{},{},{:016x},PASS",
+                        x.cpu,x.wall,q(&x.tails,50),q(&x.tails,95),q(&x.tails,99),x.hits,x.misses,x.dct,
                         x.traffic.written_bytes,x.traffic.cow_bytes,x.bytes,x.crc);
                 }
             }

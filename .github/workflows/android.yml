@@ -38,6 +38,7 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml compute_candidate_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml entropy_candidate_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml color_candidate_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml codec_policy_transport_
             RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
@@ -195,6 +196,7 @@ jobs:
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml compute_candidate_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml entropy_candidate_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml codec_policy_transport_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
       - name: Verify actual JNI path and compare complete Zlib decode
@@ -206,6 +208,7 @@ jobs:
             export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
             export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
             export NATIVE_READER_TIMING_CSV="$RUNNER_TEMP/native-reader-timing.csv"
+            export NATIVE_CODEC_WIRE_CSV="$RUNNER_TEMP/native-codec-wire-compare.csv"
           fi
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare frozen baseline and candidate under paired 4K workloads
@@ -265,6 +268,7 @@ jobs:
             ${{ runner.temp }}/native-mvs-jni.csv
             ${{ runner.temp }}/native-mvs-profile.csv
             ${{ runner.temp }}/native-reader-timing.csv
+            ${{ runner.temp }}/native-codec-wire-compare.csv
             ${{ runner.temp }}/native-cache-compare.csv
             ${{ runner.temp }}/native-cache-packet-compare.csv
             ${{ runner.temp }}/native-compute-packet-compare.csv

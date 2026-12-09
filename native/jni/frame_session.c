@@ -15,6 +15,8 @@ extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,ui
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
 extern int64_t evnc_frame_required_mode(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t);
 extern int64_t evnc_frame_create_mode(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t);
+extern int64_t evnc_frame_create_codec(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t,int32_t);
+extern int64_t evnc_frame_codec_policy(uint64_t);
 extern int64_t evnc_frame_store_stats(uint64_t,int64_t*,size_t);
 extern int64_t evnc_frame_begin(uint64_t);
 extern int64_t evnc_frame_packet(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
@@ -92,6 +94,19 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeThreadCpuNanos)(JNIEnv *env,jclass type) 
     struct timespec t;
     if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)!=0)return BAD;
     return (jlong)t.tv_sec*1000000000LL+t.tv_nsec;
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeCodecVersion)(JNIEnv *env,jclass type) {
+    UNUSED;return 1;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCreateCodec)(JNIEnv *env,jclass type,jlong session,jlong transport,jlong geometry,
+        jint w,jint h,jint tw,jint th,jint stride,jlong pixel,jlong codec,jboolean incremental,jint policy) {
+    UNUSED;
+    if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<0
+            ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024||policy<0||policy>1)return BAD;
+    return evnc_frame_create_codec(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,1,incremental,policy);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCodecPolicy)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return evnc_frame_codec_policy(id);
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeStoreVersion)(JNIEnv *env,jclass type) {
     UNUSED;return 1;

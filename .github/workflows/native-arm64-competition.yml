@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for filter in color_candidate_ entropy_candidate_ compute_candidate_ cache_policy_; do
+          for filter in color_candidate_ entropy_candidate_ compute_candidate_ cache_policy_ codec_policy_transport_; do
             cargo +1.85.1 test --locked --release --lib --manifest-path native/Cargo.toml "$filter"
           done
       - name: Native ARM64 color competition
@@ -50,6 +50,11 @@ jobs:
           set -euo pipefail
           cargo +1.85.1 run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --compute | tee "$RUNNER_TEMP/native-arm64-compute-compare.csv"
           cargo +1.85.1 run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --entropy | tee "$RUNNER_TEMP/native-arm64-entropy-compare.csv"
+      - name: Joint production candidate comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --joint | tee "$RUNNER_TEMP/native-arm64-joint-compare.csv"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -57,6 +62,7 @@ jobs:
           path: |
             ${{ runner.temp }}/native-arm64-environment.txt
             ${{ runner.temp }}/native-arm64-color-compare.csv
+            ${{ runner.temp }}/native-arm64-joint-compare.csv
             ${{ runner.temp }}/native-arm64-compute-compare.csv
             ${{ runner.temp }}/native-arm64-entropy-compare.csv
           if-no-files-found: error

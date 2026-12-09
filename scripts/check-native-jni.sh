@@ -73,6 +73,10 @@ if [[ -n ${NATIVE_READER_TIMING_CSV:-} ]]; then
     javac -cp "$scratch/classes" -d "$scratch/classes" scripts/benchmark/NativeReaderTimingBenchmark.java
     java -Xmx256m -XX:MaxDirectMemorySize=384m -XX:ActiveProcessorCount=2 -Djava.library.path="$scratch" \
         -cp "$scratch/classes" NativeReaderTimingBenchmark > "$NATIVE_READER_TIMING_CSV"
+    if [[ -n ${NATIVE_CODEC_WIRE_CSV:-} ]]; then
+        java -Xmx256m -XX:MaxDirectMemorySize=384m -XX:ActiveProcessorCount=2 -Djava.library.path="$scratch" \
+            -cp "$scratch/classes" NativeReaderTimingBenchmark --codec > "$NATIVE_CODEC_WIRE_CSV"
+    fi
 fi
 revision=$(git rev-parse HEAD)
 echo 'backend,revision,trial,format,scene,decode_p50_ms,decode_p95_ms,wire_bytes,reported_damage_pixels,crc32,correct'

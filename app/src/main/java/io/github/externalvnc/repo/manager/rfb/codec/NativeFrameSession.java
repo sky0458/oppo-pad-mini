@@ -72,6 +72,45 @@ public final class NativeFrameSession implements AutoCloseable {
         return id > 0 ? new NativeFrameSession(id) : null;
     }
 
+    /** Production wire selection is frozen before negotiation. Legacy APIs remain reference. */
+    static final class CodecSelection {
+        private static final boolean V1 = available();
+        private CodecSelection() { }
+
+        private static boolean available() {
+            if (!AVAILABLE) return false;
+            try { return nativeCodecVersion() == 1; }
+            catch (LinkageError | SecurityException unavailable) { return false; }
+        }
+
+        static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
+                                       int tw, int th, int stride, long pixel, long codec, boolean incremental) {
+            String requested = System.getProperty("externalvnc.nativeCodec", "TUNED_DIRECT");
+            int policy = switch (requested) {
+                case "REFERENCE" -> 0;
+                case "TUNED_DIRECT" -> 1;
+                default -> -1;
+            };
+            if (policy < 0) return null;
+            if (!V1) return NativeFrameSession.open(session, transport, geometry, width, height, tw, th, stride,
+                    pixel, codec, incremental);
+            long id = nativeCreateCodec(session, transport, geometry, width, height, tw, th, stride,
+                    pixel, codec, incremental, policy);
+            return id > 0 ? new NativeFrameSession(id) : null;
+        }
+
+        static String label(long id) {
+            if (!V1) return "REFERENCE_LEGACY";
+            return switch ((int) nativeCodecPolicy(id)) {
+                case 0 -> "REFERENCE";
+                case 1 -> "TUNED_DIRECT";
+                default -> "UNAVAILABLE";
+            };
+        }
+    }
+
+    public String codecPolicy() { return CodecSelection.label(handle.get()); }
+
     public boolean storeStats(long[] destination) {
         return STORE_V1 && destination != null && destination.length == 16
                 && nativeStoreStats(handle.get(), destination);
@@ -245,6 +284,11 @@ public final class NativeFrameSession implements AutoCloseable {
 
     private static native int nativeFrameVersion();
     private static native int nativeStoreVersion();
+    private static native int nativeCodecVersion();
+    private static native long nativeCreateCodec(long session, long transport, long geometry, int w, int h,
+                                                 int tw, int th, int stride, long pixel, long codec,
+                                                 boolean incremental, int policy);
+    private static native long nativeCodecPolicy(long id);
     private static native int nativeTimingVersion();
     private static native long nativeThreadCpuNanos();
     private static native long nativeRequiredMode(int w, int h, int tw, int th, int stride);

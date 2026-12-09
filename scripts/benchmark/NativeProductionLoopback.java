@@ -246,7 +246,8 @@ public final class NativeProductionLoopback {
                     apply(trusted, resized, reference.frame.pixels());
                 }
                 require(events.logs.stream().anyMatch(l -> l.contains("pixelBackend=NATIVE policy=NATIVE_REQUIRED")
-                        && l.contains("storePolicy="+System.getProperty("externalvnc.nativeStore"))), "no native store selection evidence");
+                        && l.contains("storePolicy="+System.getProperty("externalvnc.nativeStore"))
+                        && l.contains("codecPolicy="+System.getProperty("externalvnc.nativeCodec"))), "no native store/codec selection evidence");
                 require(events.logs.stream().anyMatch(l -> l.contains("nativeTransactions=")
                         && l.contains("javaCanonicalBytes=0") && l.contains("legacyCaptureAttempts=0")), "no native resource evidence");
             }
@@ -330,10 +331,13 @@ public final class NativeProductionLoopback {
                 + " appOwnedOutputWouldRequire=" + appBuffer);
         System.setProperty("externalvnc.pixelBackend", "NATIVE_REQUIRED");
         rejected();
-        System.setProperty("externalvnc.nativeStore", "INCREMENTAL_64X32");
-        test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
-        System.setProperty("externalvnc.nativeStore", "FULL_64X64");
-        test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
+        for(String codec:new String[]{"REFERENCE","TUNED_DIRECT"}){
+            System.setProperty("externalvnc.nativeCodec", codec);
+            System.setProperty("externalvnc.nativeStore", "INCREMENTAL_64X32");
+            test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
+            System.setProperty("externalvnc.nativeStore", "FULL_64X64");
+            test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
+        }
         referenceBackend();
     }
 }
