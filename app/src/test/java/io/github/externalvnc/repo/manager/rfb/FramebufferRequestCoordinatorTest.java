@@ -407,6 +407,81 @@ public class FramebufferRequestCoordinatorTest {
         }
     }
 
+    @Test public void ownedRecoveryBypassesPassiveProbeCooldownAtReservationAndClaim() throws Exception {
+        try (var f = new Fixture()) {
+            var queue = f.requests;
+            queue.start(true);
+            f.send(INITIAL_SYNC);
+            f.update();
+            // Relative clock from real log: 02.622 -> 15.631 -> 30.639.
+            long probe = TimeUnit.MILLISECONDS.toNanos(2622);
+            long recovery = TimeUnit.MILLISECONDS.toNanos(15631);
+            f.clock.set(probe);
+            assertTrue(queue.offer(HEALTH_PROBE, 1));
+            f.send(HEALTH_PROBE);
+            f.update();
+
+            f.clock.set(recovery);
+            assertTrue(queue.offer(HEALTH_PROBE, 1));
+            assertNull("ordinary probe must remain throttled", queue.take());
+            var owner = OperationIdentity.of(2, 1, 1, 0, 0, 1, OperationType.FRAME_RECOVERY_L3);
+            assertTrue(queue.offer(HEALTH_PROBE, 1, owner));
+            queue.clearHealthIntent();
+            var request = queue.take();
+            assertNotNull("owned L3 must not wait past its safety deadline", request);
+            assertEquals(HEALTH_PROBE, request.reason());
+            assertEquals(owner, request.intents().get(0).owner());
+            assertEquals(FramebufferRequestCoordinator.IntentState.SENT, queue.intentSnapshot().state());
+            assertNull(queue.expire(recovery + TimeUnit.SECONDS.toNanos(15), false));
+            long flush = recovery + TimeUnit.MILLISECONDS.toNanos(2);
+            assertEquals(List.of(owner), queue.sent(request, flush).stream()
+                    .map(FramebufferRequestCoordinator.Intent::owner).toList());
+            assertNull(queue.expire(flush + FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS - 1, false));
+            f.clock.set(flush + TimeUnit.MILLISECONDS.toNanos(441));
+            f.update();
+            assertEquals(FramebufferRequestCoordinator.IntentState.RESPONSE_OBSERVED, queue.intentSnapshot().state());
+
+            // Owned send still updates the passive anti-storm timestamp.
+            assertTrue(queue.offer(HEALTH_PROBE, 1));
+            f.clock.set(flush + FramebufferRequestCoordinator.PROBE_INTERVAL_NS - 1);
+            assertNull(queue.take());
+            f.clock.incrementAndGet();
+            f.send(HEALTH_PROBE);
+        }
+    }
+
+    @Test public void ownedProbeRespectsFullFenceReaderBoundaryAndCancellation() throws Exception {
+        try (var f = new Fixture()) {
+            var queue = f.requests;
+            queue.start(true);
+            f.send(INITIAL_SYNC);
+            f.update();
+            f.clock.set(TimeUnit.SECONDS.toNanos(1));
+            assertTrue(queue.offer(HEALTH_PROBE, 1));
+            f.send(HEALTH_PROBE);
+            var owner = OperationIdentity.of(2, 1, 1, 0, 0, 1, OperationType.FRAME_RECOVERY_L3);
+            assertTrue(queue.offer(HEALTH_PROBE, 1, owner));
+            assertNull("existing full response still fences owned probe", queue.take());
+            queue.beginMessage(true, f.clock.get());
+            assertNull("no write across reader boundary", queue.take());
+            queue.endMessage(true, false);
+            assertNull("state-only update does not release Apple full fence", queue.take());
+            f.update();
+            queue.beginMessage(false, f.clock.get());
+            assertNull(queue.take());
+            queue.endMessage(false, false);
+            queue.cancel(owner);
+            assertNull(queue.take());
+            assertFalse(queue.offer(HEALTH_PROBE, 1, owner));
+            var next = OperationIdentity.of(2, 1, 1, 0, 0, 2, OperationType.FRAME_RECOVERY_L3);
+            assertTrue(queue.offer(HEALTH_PROBE, 1, next));
+            var request = f.send(HEALTH_PROBE);
+            assertEquals(next, request.intents().get(0).owner());
+            assertTrue(queue.offer(HEALTH_PROBE, 1, next));
+            assertNull("same owner cannot send twice", queue.take());
+        }
+    }
+
     @Test public void writerSelectedBeforeReaderBoundaryDefersExactlyOneOwnedRequest() throws Exception {
         try (var fixture = new OwnedRequests()) {
             var owner = fixture.owner(1);

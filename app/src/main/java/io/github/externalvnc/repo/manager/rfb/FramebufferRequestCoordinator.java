@@ -31,6 +31,10 @@ final class FramebufferRequestCoordinator {
     enum AppleFallback { NONE, REQUEST_FULL, EXPIRED }
 
     record Intent(RefreshReason reason, long generation, OperationIdentity owner) {
+        // Owned L3 already consumes the bounded recovery budget; an ownerless
+        // health probe instead uses the ordinary 30-second anti-storm interval.
+        long probeInterval() { return owner == null ? PROBE_INTERVAL_NS : 0L; }
+
         RecoveryRefreshEvent event(Phase phase, long flushedAt, boolean apple) {
             return new RecoveryRefreshEvent(owner, reason, phase, flushedAt, apple);
         }
@@ -65,6 +69,7 @@ final class FramebufferRequestCoordinator {
     private long fullQueuedAt, fullFlushedAt, fullReceiptAt;
     private boolean fullFencesRecovery;
     private final AppleFallbackWindow appleFallback = new AppleFallbackWindow();
+    private final RequestEligibility eligibility = new RequestEligibility();
 
     FramebufferRequestCoordinator(ScheduledExecutorService timer, BooleanSupplier post, LongSupplier clock) {
         this(timer, ignored -> post.getAsBoolean(), clock, ignored -> { });
@@ -305,7 +310,7 @@ final class FramebufferRequestCoordinator {
         long now = clock.getAsLong();
         if (intents.isEmpty()) return null;
         RefreshReason reason = intents.get(0).reason();
-        if (pausedAtBoundary(reason, now)) {
+        if (pausedAtBoundary(intents.get(0), now)) {
             for (Intent intent : intents) {
                 if (pending.putIfAbsent(intent.reason(), intent) != null) retired.add(intent);
             }
@@ -328,8 +333,10 @@ final class FramebufferRequestCoordinator {
         return request;
     }
 
-    private boolean pausedAtBoundary(RefreshReason reason, long now) {
-        return readingMessage || delay(reason, now) > 0;
+    private boolean pausedAtBoundary(Intent selected, long now) {
+        // The selected intent has already left pending. Re-check its actual
+        // owner after cancellation/supersession rather than looking at the map.
+        return readingMessage || eligibility.delay(selected.reason(), selected, now) > 0;
     }
 
     List<Intent> sent(Request request, long flushedAt) { return sent(request, flushedAt, flushedAt); }
@@ -381,9 +388,10 @@ final class FramebufferRequestCoordinator {
     private Request reserve() {
         if (!enabled || stopped || readingMessage || reserved != null) return null;
         long now = clock.getAsLong();
-        RefreshReason reason = pending.keySet().stream().filter(candidate -> delay(candidate, now) == 0)
+        RefreshReason reason = pending.keySet().stream()
+                .filter(candidate -> eligibility.delay(candidate, pending.get(candidate), now) == 0)
                 .findFirst().orElse(RefreshReason.INCREMENTAL);
-        if (delay(reason, now) != 0) return null;
+        if (eligibility.delay(reason, pending.get(reason), now) != 0) return null;
         List<Intent> intents = new ArrayList<>();
         if (isFull(reason)) {
             for (Intent intent : pending.values()) if (isFull(intent.reason())) intents.add(intent);
@@ -398,33 +406,38 @@ final class FramebufferRequestCoordinator {
         return new Request(++nextBatch, reason, Collections.unmodifiableList(intents), latestGeneration);
     }
 
-    private long delay(RefreshReason reason, long now) {
-        return switch (reason) {
-            case INCREMENTAL -> push || ordinary || waitFull ? Long.MAX_VALUE
-                    : remaining(sentOrdinary, lastOrdinary, 1_000_000_000L / fps, now);
-            case USER_REFRESH -> fullDelay(sentUser, lastUser, MANUAL_INTERVAL_NS, now);
-            case HEALTH_PROBE -> fullDelay(sentProbe, lastProbe, PROBE_INTERVAL_NS, now);
-            case APPLE_REARM -> push ? 0 : Long.MAX_VALUE;
-            case INITIAL_SYNC, DESKTOP_RESIZE -> layoutDelay();
-            default -> fullDelay(false, 0, 0, now);
-        };
-    }
+    /** Evaluated only under the coordinator monitor. No extra wake or queue. */
+    private final class RequestEligibility {
+        long delay(RefreshReason reason, Intent intent, long now) {
+            return switch (reason) {
+                case INCREMENTAL -> push || ordinary || waitFull ? Long.MAX_VALUE
+                        : remaining(sentOrdinary, lastOrdinary, 1_000_000_000L / fps, now);
+                case APPLE_REARM -> push ? 0 : Long.MAX_VALUE;
+                default -> fullRequestDelay(reason, intent, now);
+            };
+        }
 
-    private long fullDelay(boolean sent, long last, long interval, long now) {
-        return waitsForFullResponse() ? Long.MAX_VALUE : remaining(sent, last, interval, now);
-    }
+        private long fullRequestDelay(RefreshReason reason, Intent intent, long now) {
+            return switch (reason) {
+                case USER_REFRESH -> fullDelay(sentUser, lastUser, MANUAL_INTERVAL_NS, now);
+                case HEALTH_PROBE -> fullDelay(sentProbe, lastProbe, intent.probeInterval(), now);
+                case INITIAL_SYNC, DESKTOP_RESIZE -> appleFallback.blocksFull() ? Long.MAX_VALUE : 0;
+                default -> fullDelay(false, 0, 0, now);
+            };
+        }
 
-    private long layoutDelay() {
-        return appleFallback.blocksFull() ? Long.MAX_VALUE : 0;
-    }
+        private long fullDelay(boolean sent, long last, long interval, long now) {
+            return waitsForFullResponse() ? Long.MAX_VALUE : remaining(sent, last, interval, now);
+        }
 
-    private boolean waitsForFullResponse() {
-        return appleFallback.blocksFull() || waitFull || (fullFencesRecovery
-                && (fullState == IntentState.WAITING_RESPONSE || fullState == IntentState.SENT));
-    }
+        private boolean waitsForFullResponse() {
+            return appleFallback.blocksFull() || waitFull || (fullFencesRecovery
+                    && (fullState == IntentState.WAITING_RESPONSE || fullState == IntentState.SENT));
+        }
 
-    private static long remaining(boolean sent, long last, long interval, long now) {
-        return sent ? Math.max(0, interval - (now - last)) : 0;
+        private long remaining(boolean sent, long last, long interval, long now) {
+            return sent ? Math.max(0, interval - (now - last)) : 0;
+        }
     }
 
     private void arm() {
@@ -433,8 +446,10 @@ final class FramebufferRequestCoordinator {
         wake = null;
         if (!enabled || stopped || readingMessage || reserved != null) return;
         long now = clock.getAsLong();
-        long delay = delay(RefreshReason.INCREMENTAL, now);
-        for (RefreshReason reason : pending.keySet()) delay = Math.min(delay, delay(reason, now));
+        long delay = eligibility.delay(RefreshReason.INCREMENTAL, null, now);
+        for (Intent intent : pending.values()) {
+            delay = Math.min(delay, eligibility.delay(intent.reason(), intent, now));
+        }
         if (delay != Long.MAX_VALUE) wake = timer.schedule(() -> post(version), delay, TimeUnit.NANOSECONDS);
     }
 
