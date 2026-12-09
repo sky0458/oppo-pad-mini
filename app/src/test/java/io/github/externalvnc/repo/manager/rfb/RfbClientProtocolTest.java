@@ -4,6 +4,10 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.RecoveryRefreshEvent;
+import io.github.externalvnc.common.RefreshReason;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.ResolutionEvidence.Admission;
@@ -119,6 +123,80 @@ public class RfbClientProtocolTest {
             }
             serverFuture.get(6, TimeUnit.SECONDS);
             assertNull(failure.get());
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test public void ownedAppleRecoverySurvivesControlAndEmptyUpdatesOnSameSocket() throws Exception {
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            BlockingQueue<Integer> pixels = new LinkedBlockingQueue<>();
+            BlockingQueue<RecoveryRefreshEvent> events = new LinkedBlockingQueue<>();
+            AtomicReference<BusinessException> failure = new AtomicReference<>();
+            CountDownLatch nonPixelSent = new CountDownLatch(1), allowPixels = new CountDownLatch(1);
+            var identity = new OperationIdentity.SessionIdentity(7, 3);
+            var pipeline = new FramePipelineProgress(3, System::nanoTime);
+            Future<?> peer = threads.submit(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(6000);
+                    var in = new DataInputStream(socket.getInputStream());
+                    var out = new DataOutputStream(socket.getOutputStream());
+                    initializeDesktop(in, out, true, 2, 2);
+                    readAppleFullRefresh(in, 2, 2);
+                    sendPixelUpdate(out, 0xf800, 2, 2);
+                    readAppleFullRefresh(in, 2, 2);
+                    out.writeByte(4); // Apple ServerAck.
+                    out.writeByte(7); // Apple NOP.
+                    out.writeInt(0); // Empty framebuffer update.
+                    out.flush();
+                    nonPixelSent.countDown();
+                    assertTrue(allowPixels.await(4, TimeUnit.SECONDS));
+                    sendPixelUpdate(out, 0x07e0, 2, 2);
+                    assertEquals(-1, in.read()); // no duplicate full request or rearm
+                    return null;
+                }
+            });
+            try (var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, new DesktopEvents() {
+                @Override public OperationIdentity.SessionIdentity sessionIdentity() { return identity; }
+                @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
+                @Override public void onRecoveryRefreshEvent(RecoveryRefreshEvent event) { events.offer(event); }
+                @Override public void onConnected(String name, int w, int h) { }
+                @Override public void onFrame(int w, int h, int[] frame) { pixels.offer(frame[0]); }
+                @Override public void onError(BusinessException error) { failure.set(error); }
+                @Override public void onDisconnected() { }
+                @Override public void onDiagnostic(LogLevel level, String message) { }
+            })) {
+                Future<?> run = threads.submit(client::runBlocking);
+                try {
+                    assertEquals(Integer.valueOf(0xffff0000), pixels.poll(4, TimeUnit.SECONDS));
+                    long gen = pipeline.snapshot().generation();
+                    var owner = OperationIdentity.of(7, 3, gen, 0, 0, 1,
+                            OperationIdentity.OperationType.FRAME_RECOVERY_L3);
+                    assertTrue(client.requestRefresh(RefreshReason.USER_REFRESH, owner));
+                    var sending = events.poll(3, TimeUnit.SECONDS);
+                    var flushed = events.poll(3, TimeUnit.SECONDS);
+                    assertNotNull(sending);
+                    assertNotNull(flushed);
+                    assertEquals(owner, sending.identity());
+                    assertEquals(owner, flushed.identity());
+                    assertEquals(RecoveryRefreshEvent.Phase.SENDING, sending.phase());
+                    assertEquals(RecoveryRefreshEvent.Phase.FLUSHED, flushed.phase());
+                    assertTrue(flushed.appleResubscribed());
+                    assertTrue(nonPixelSent.await(2, TimeUnit.SECONDS));
+                    assertNull(pixels.poll(250, TimeUnit.MILLISECONDS));
+                    assertNull(events.poll(100, TimeUnit.MILLISECONDS));
+                    assertTrue(client.requestRefresh(RefreshReason.USER_REFRESH, owner)); // coalesced
+                    allowPixels.countDown();
+                    assertEquals(Integer.valueOf(0xff00ff00), pixels.poll(4, TimeUnit.SECONDS));
+                    assertNull(failure.get());
+                } finally {
+                    allowPixels.countDown();
+                    client.close();
+                    run.get(4, TimeUnit.SECONDS);
+                }
+            }
+            peer.get(4, TimeUnit.SECONDS);
         } finally {
             threads.shutdownNow();
         }

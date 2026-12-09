@@ -22,7 +22,7 @@ final class OutboundScheduler {
     static final long CRITICAL_WAIT_NS = TimeUnit.MILLISECONDS.toNanos(8);
     private static final long WHEEL_MERGE_NS = TimeUnit.MILLISECONDS.toNanos(16);
     enum Kind {
-        MOVE, WHEEL, TOUCHPAD_WHEEL, INPUT, CONTROL, CLEANUP;
+        MOVE, WHEEL, TOUCHPAD_WHEEL, INPUT, INCREMENTAL_REFRESH, CONTROL, CLEANUP;
 
         boolean wheel() { return this == WHEEL || this == TOUCHPAD_WHEEL; }
     }
@@ -71,7 +71,7 @@ final class OutboundScheduler {
             return batch;
         }
 
-        boolean input() { return kind != Kind.CONTROL && kind != Kind.CLEANUP; }
+        boolean input() { return kind != Kind.CONTROL && kind != Kind.CLEANUP && kind != Kind.INCREMENTAL_REFRESH; }
     }
 
     private final ArrayDeque<Work> queue = new ArrayDeque<>(CAPACITY);
@@ -227,7 +227,8 @@ final class OutboundScheduler {
     }
 
     private boolean criticalWaiting(long now) {
-        // Cancel stale wheel work without moving keys, buttons or protocol barriers.
+        // Cancel stale wheel prefixes without moving keys, buttons or protocol barriers.
+        // A routine incremental refresh is not a semantic input barrier; it remains FIFO.
         for (Work work : queue) {
             if (work.kind == Kind.CONTROL) return false;
             if (work.kind == Kind.INPUT || work.kind == Kind.CLEANUP) {

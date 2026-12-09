@@ -193,7 +193,8 @@ public final class RfbClient implements RemoteConnection {
         resizeRequests = new RfbResizeRequests(resolutions, sessionIdentity, resolutionDiagnostic, this::resizeState,
                 task -> enqueueOutbound(task, false), writeLock, () -> output, framebuffer::generation, this::finish);
         requests = new FramebufferRequestCoordinator(timers,
-                request -> enqueueOutbound(() -> sendNextRequest(request), false), System::nanoTime,
+                request -> enqueueOutbound(() -> sendNextRequest(request), false,
+                        request.reason() == RefreshReason.INCREMENTAL ? Kind.INCREMENTAL_REFRESH : Kind.CONTROL), System::nanoTime,
                 listener::onRecoveryRefreshEvent);
         this.dialer = dialer;
         displayRequests = new RfbDisplayRequests(sessionIdentity, pipeline, framebuffer::generation, writeLock,
@@ -1164,9 +1165,13 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private boolean enqueueOutbound(OutboundTask task, boolean fatalOnRejection) {
+        return enqueueOutbound(task, fatalOnRejection, Kind.CONTROL);
+    }
+
+    private boolean enqueueOutbound(OutboundTask task, boolean fatalOnRejection, Kind kind) {
         if (!ready.get() || closing) return false;
-        InputResult result = outbound.offer(new Work(Kind.CONTROL, 0, 0, 0, 0, 1,
-                false, ignored -> task.run()), true);
+        InputResult result = outbound.offer(new Work(kind, 0, 0, 0, 0, 1,
+                false, ignored -> task.run()), kind != Kind.INCREMENTAL_REFRESH);
         if (fatalOnRejection && result == InputResult.REJECTED && backlogScheduled.compareAndSet(false, true))
             timers.execute(this::signalBacklog);
         return result.accepted();
