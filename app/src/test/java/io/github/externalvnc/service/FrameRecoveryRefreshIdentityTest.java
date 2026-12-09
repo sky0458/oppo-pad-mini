@@ -299,6 +299,53 @@ public class FrameRecoveryRefreshIdentityTest {
         assertEquals(FAILED, fixture.recovery.status().phase());
     }
 
+    @Test public void recoveryTimingSeparatesAdmissionSendFlushPixelAndApply() {
+        var fixture = new Fixture();
+        fixture.manual();
+        var owner = fixture.refresh;
+        fixture.now += 2 * SEC;
+        fixture.event(owner, Phase.SENDING, fixture.now);
+        fixture.now += SEC;
+        fixture.event(owner, Phase.FLUSHED, fixture.now);
+        fixture.now += 2 * SEC;
+        long pixelAt = fixture.now;
+        fixture.progress.recordValidPixelDecoded(pixelAt, true, true);
+        fixture.tick(false);
+        fixture.tick(false);
+        fixture.now += SEC;
+        fixture.recovery.onFrameApplied(1, 1, 2, true, pixelAt, fixture.now);
+        assertEquals(SUCCEEDED, fixture.recovery.status().phase());
+        var timing = fixture.logs.stream().filter(message -> message.startsWith("schema=1 event=")).toList();
+        assertEquals(3, timing.size());
+        assertTrue(timing.stream().allMatch(message -> message.contains(" token=" + owner.operationToken() + " ")));
+        assertTrue(timing.get(0).contains("event=FLUSHED"));
+        assertTrue(timing.get(0).contains("admissionToSendMs=2000 sendToFlushMs=1000"));
+        assertTrue(timing.get(1).contains("event=PIXEL_OBSERVED"));
+        assertTrue(timing.get(1).contains("flushToPixelMs=2000"));
+        assertTrue(timing.get(2).contains("event=APPLIED"));
+        assertTrue(timing.get(2).contains("pixelToEventMs=1000"));
+    }
+
+    @Test public void recoveryTimingDoesNotTurnPreFlushPixelsOrMissingSendingIntoZeroDelay() {
+        var early = new Fixture();
+        early.manual();
+        var owner = early.refresh;
+        early.event(owner, Phase.SENDING, early.now);
+        early.apply(2, true);
+        early.now += SEC;
+        early.event(owner, Phase.FLUSHED, early.now);
+        assertEquals(SUCCEEDED, early.recovery.status().phase());
+        assertTrue(early.logs.stream().anyMatch(message -> message.startsWith("schema=1 event=APPLIED")
+                && message.contains("flushToPixelMs=-1") && message.contains("sendToPixelMs=1000")));
+
+        var unsent = new Fixture();
+        unsent.manual();
+        unsent.now += 15 * SEC;
+        unsent.tick(false);
+        assertTrue(unsent.logs.stream().anyMatch(message -> message.startsWith("schema=1 event=L3_UNFLUSHED_TIMEOUT")
+                && message.contains("admissionToSendMs=-1") && message.contains("snapshot=matched")));
+    }
+
     @Test public void timeoutCallbackBeforeMonitorTickHonorsCurrentPixelEvidence() {
         var fixture = new Fixture();
         fixture.manual();

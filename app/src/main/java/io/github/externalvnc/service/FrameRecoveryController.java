@@ -430,6 +430,7 @@ final class FrameRecoveryController {
     private void recordRemoteFlush(RefreshReason reason, long flushedAtNs, boolean appleResubscribed) {
         l3Flushed = true;
         l3FlushedAtNs = flushedAtNs;
+        traceRemoteTiming("FLUSHED", 0L, flushedAtNs, null);
         if (manualActive) {
             actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                     "Remote refresh sent reason=" + reason + " applePush=" + appleResubscribed);
@@ -587,20 +588,27 @@ final class FrameRecoveryController {
         if (l3ObservedPixels || (logicalSessionId != 0 && !l3Flushed)) return;
         if (policy.hasRemotePixelEvidence(progress, activeEpoch, activeGeneration,
                 priorPixelChangeNs, remoteSendStartedAt)) {
-            markRemotePixelsObserved(now);
+            markRemotePixelsObserved(now, progress.lastActualPixelChangeNs());
         }
     }
 
-    private void markRemotePixelsObserved(long now) {
+    private void markRemotePixelsObserved(long now, long pixelAt) {
         l3ObservedPixels = true;
         l3VerifyingSinceNs = now;
         phase = Phase.VERIFYING;
+        traceRemoteTiming("PIXEL_OBSERVED", pixelAt, now, null);
+    }
+
+    private void traceRemoteTiming(String event, long pixelAt, long eventAt, FramePipelineProgress.Snapshot progress) {
+        RecoveryTiming.log(actions, remoteRefresh, event, actionStartedNs, remoteSendStartedAt,
+                l3FlushedAtNs, l3VerifyingSinceNs, pixelAt, eventAt, progress);
     }
 
     private void considerRemoteFrame(long sequence, boolean fullFrame, long actualPixelChangeNs, long now) {
         if (actualPixelChangeNs <= Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) return;
-        if (!l3ObservedPixels) markRemotePixelsObserved(now);
+        if (!l3ObservedPixels) markRemotePixelsObserved(now, actualPixelChangeNs);
         if (l3RequiresFullSeed && !fullFrame) return;
+        traceRemoteTiming("APPLIED", actualPixelChangeNs, now, null);
         lastRecoveredSequence = sequence;
         if (manualActive) actions.log(LogLevel.INFO, "FRAME_RECOVERY",
                 "Frame synchronized epoch=" + activeEpoch + " generation=" + activeGeneration + " seq=" + sequence);
@@ -785,6 +793,7 @@ final class FrameRecoveryController {
                                               String reason) {
         FrameRecoveryLevel failed = activeLevel;
         reason = policy.timeoutEvidence(failed, l3Flushed, reason);
+        traceRemoteTiming(reason, 0L, nowNs, progress);
         boolean wasManual = manualActive;
         lastLevel = failed;
         lastResult = Result.TIMED_OUT;
