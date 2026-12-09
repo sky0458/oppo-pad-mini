@@ -138,7 +138,9 @@ def parse_line(line):
     header, sep, payload = rest.partition(" | ")
     if not sep:
         payload, header = rest, ""
-    fields = dict(KV.findall(payload))
+    # Java record toString places its first field immediately after '['.
+    # Keep this normalization restricted to the known telemetry category.
+    fields = dict(KV.findall(payload.replace("[", " ") if category == "FRAME_PERFORMANCE" else payload))
     envelope = dict(KV.findall(header))
     identity = {k: envelope.get(k, fields.get(k)) for k in IDENTITY}
     # The reader's explicitly scoped values are more precise than an asynchronous UI envelope.
