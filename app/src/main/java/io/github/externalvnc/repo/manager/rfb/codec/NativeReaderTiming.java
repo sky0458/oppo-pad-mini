@@ -8,13 +8,19 @@ import java.util.function.LongSupplier;
 final class NativeReaderTiming {
     private static final int STRIDE = 32;
     private final Phase read, decode, begin, commit;
+    private final boolean enabled;
     private final PacketMix mix = new PacketMix();
 
     NativeReaderTiming(LongSupplier wall, LongSupplier cpu) {
-        read = new Phase(wall, cpu);
-        decode = new Phase(wall, cpu);
-        begin = new Phase(wall, cpu);
-        commit = new Phase(wall, cpu);
+        this(wall, cpu, true);
+    }
+
+    NativeReaderTiming(LongSupplier wall, LongSupplier cpu, boolean enabled) {
+        this.enabled = enabled;
+        read = new Phase(wall, cpu, enabled);
+        decode = new Phase(wall, cpu, enabled);
+        begin = new Phase(wall, cpu, enabled);
+        commit = new Phase(wall, cpu, enabled);
     }
 
     void startRead() { read.start(); }
@@ -29,7 +35,7 @@ final class NativeReaderTiming {
     void endCommit() { commit.end(); }
 
     String summary() {
-        return " readerTimingV=1 timingScope=transport sampleStride=32"
+        return " readerTimingV=1 readerTimingEnabled=" + enabled + " timingScope=transport sampleStride=32"
                 + " sampleTuple=eligible/valid/invalid/wallNs/cpuNs/offCpuNs/maxWallNs"
                 + " readTiming=" + read.summary() + " decodeTiming=" + decode.summary()
                 + " beginTiming=" + begin.summary() + " commitTiming=" + commit.summary()
@@ -38,13 +44,17 @@ final class NativeReaderTiming {
 
     private static final class Phase {
         private final LongSupplier wall, cpu;
+        private final boolean enabled;
         private long eligible, valid, invalid, wallTotal, cpuTotal, offCpuTotal, maxWall;
         private long startedWall, startedCpu;
         private boolean selected;
 
-        Phase(LongSupplier wall, LongSupplier cpu) { this.wall = wall; this.cpu = cpu; }
+        Phase(LongSupplier wall, LongSupplier cpu, boolean enabled) {
+            this.wall = wall; this.cpu = cpu; this.enabled = enabled;
+        }
 
         void start() {
+            if (!enabled) return;
             long n = eligible++;
             // Shift phase once per 32 candidates to reduce fixed-period aliasing.
             // The selection still is deterministic, not an unbiased random sample.

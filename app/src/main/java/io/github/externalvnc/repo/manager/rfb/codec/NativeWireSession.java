@@ -19,7 +19,8 @@ public final class NativeWireSession implements AutoCloseable {
     private final NativeLosslessReader lossless;
     private final DecodeContext context;
     private final NativeWireRectangles rectangles;
-    private final NativeReaderTiming timing = new NativeReaderTiming(System::nanoTime, NativeFrameSession::threadCpuNanos);
+    private final NativeReaderTiming timing = new NativeReaderTiming(System::nanoTime, NativeFrameSession::threadCpuNanos,
+            Boolean.parseBoolean(System.getProperty("externalvnc.readerTiming", "true")));
     private final NativeWirePublication publication;
     private boolean closed;
     private boolean updating;

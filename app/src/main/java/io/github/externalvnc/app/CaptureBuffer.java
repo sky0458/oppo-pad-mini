@@ -90,6 +90,6 @@ final class CaptureBuffer {
             out.write(tail, 0, size - n);
             pos = (pos + size) % tail.length;
         }
-        return out.toString(java.nio.charset.StandardCharsets.UTF_8);
+        return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
     }
 }

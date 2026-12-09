@@ -191,6 +191,7 @@ jobs:
           if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' ]]; then
             export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
             export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
+            export NATIVE_READER_TIMING_CSV="$RUNNER_TEMP/native-reader-timing.csv"
           fi
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare frozen baseline and candidate under paired 4K workloads
@@ -249,6 +250,7 @@ jobs:
             ${{ runner.temp }}/native-jni-zlib.csv
             ${{ runner.temp }}/native-mvs-jni.csv
             ${{ runner.temp }}/native-mvs-profile.csv
+            ${{ runner.temp }}/native-reader-timing.csv
             ${{ runner.temp }}/native-store-compare.csv
             ${{ runner.temp }}/mvs-tile-compare.csv
             ${{ runner.temp }}/native-memory-budget.csv

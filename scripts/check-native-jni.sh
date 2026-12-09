@@ -69,6 +69,11 @@ if [[ -n ${NATIVE_MVS_JNI_CSV:-} ]]; then
             -cp "$scratch/mvs-classes" NativeMvsJniBenchmark --profile-compare 5 > "$NATIVE_MVS_PROFILE_CSV"
     fi
 fi
+if [[ -n ${NATIVE_READER_TIMING_CSV:-} ]]; then
+    javac -cp "$scratch/classes" -d "$scratch/classes" scripts/benchmark/NativeReaderTimingBenchmark.java
+    java -Xmx256m -XX:MaxDirectMemorySize=384m -XX:ActiveProcessorCount=2 -Djava.library.path="$scratch" \
+        -cp "$scratch/classes" NativeReaderTimingBenchmark > "$NATIVE_READER_TIMING_CSV"
+fi
 revision=$(git rev-parse HEAD)
 echo 'backend,revision,trial,format,scene,decode_p50_ms,decode_p95_ms,wire_bytes,reported_damage_pixels,crc32,correct'
 for ((trial=1; trial<=trials; trial++)); do
