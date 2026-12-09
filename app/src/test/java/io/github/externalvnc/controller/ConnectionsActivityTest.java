@@ -212,17 +212,20 @@ public class ConnectionsActivityTest {
             assertEquals(100f, buttons.getValueTo(), 0);
             assertEquals(50f, buttons.getValue(), 0);
             assertEquals(.25f, scrolling.getValueFrom(), 0);
-            assertEquals(48f, scrolling.getValueTo(), 0);
-            assertEquals(48f, settingsSlider(activity, R.string.settings_scroll_speed).getValueTo(), 0);
+            assertEquals(96f, scrolling.getValueTo(), 0);
+            assertEquals(96f, settingsSlider(activity, R.string.settings_scroll_speed).getValueTo(), 0);
             assertEquals(8f, scrolling.getValue(), 0);
 
             KeyEvent right = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);
             assertTrue(buttons.onKeyDown(right.getKeyCode(), right));
             assertTrue(scrolling.onKeyDown(right.getKeyCode(), right));
+            // Exercise persistence above the previous 48x cap via real user input.
+            scrolling.setValue(48f);
+            assertTrue(scrolling.onKeyDown(right.getKeyCode(), right));
             opacity = buttons.getValue();
             speed = scrolling.getValue();
             assertTrue(opacity > 50f);
-            assertTrue(speed > 8f);
+            assertTrue(speed > 48f);
         }
         try (ActivityController<MainActivity> window = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = window.get();
