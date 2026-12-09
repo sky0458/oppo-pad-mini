@@ -22,12 +22,31 @@ public class NativeReaderTimingTest {
         assertTrue(s.contains("partialMix=1/100/5"));
     }
 
+    @Test public void completeRotatingPeriodSamplesBothAlternatingPacketKinds() {
+        var wall = new AtomicLong();
+        var cpu = new AtomicLong();
+        var timing = new NativeReaderTiming(() -> wall.addAndGet(100), () -> cpu.addAndGet(10));
+        for (int i=0;i<128*128;i++) {
+            timing.startDecode();
+            timing.endDecode(i&1,1,1);
+        }
+        String result=timing.summary();
+        assertTrue(result.contains("decodeTiming=16384/128/0/"));
+        assertTrue(result.contains("fullMix=64/64/64"));
+        assertTrue(result.contains("partialMix=64/64/64"));
+        var off = new NativeReaderTiming(() -> {throw new AssertionError("disabled wall");},
+                () -> {throw new AssertionError("disabled CPU");}, false);
+        off.startDecode();off.endDecode(0,1,1);
+        assertTrue(off.summary().contains("decodeTiming=0/0/0/0/0/0/0"));
+    }
+
     @Test public void boundedSampleCadenceAndUnavailableClockExplicit() {
         var calls = new AtomicLong();
         var timing = new NativeReaderTiming(() -> 100, () -> { calls.incrementAndGet(); return -1; });
         for (int i=0;i<1024;i++){timing.startDecode();timing.endDecode(0,1,1);}
-        assertEquals(64,calls.get());
-        assertTrue(timing.summary().contains("decodeTiming=1024/0/32/0/0/0/0"));
+        assertEquals(16,calls.get());
+        assertTrue(timing.summary().contains("decodeTiming=1024/0/8/0/0/0/0"));
         assertTrue(timing.summary().contains("fullMix=0/0/0"));
+        assertTrue(timing.summary().contains("sampleStride=128"));
     }
 }
