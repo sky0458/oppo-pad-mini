@@ -299,6 +299,73 @@ public class FrameRecoveryRefreshIdentityTest {
         assertEquals(FAILED, fixture.recovery.status().phase());
     }
 
+    @Test public void timeoutCallbackBeforeMonitorTickHonorsCurrentPixelEvidence() {
+        var fixture = new Fixture();
+        fixture.manual();
+        var owner = fixture.refresh;
+        long sent = fixture.now;
+        fixture.event(owner, Phase.SENDING, sent);
+        fixture.event(owner, Phase.FLUSHED, sent);
+        fixture.now += 10 * SEC;
+        fixture.progress.recordValidPixelDecoded(fixture.now, true, true);
+        fixture.event(owner, Phase.TIMED_OUT, sent);
+        assertEquals(FrameRecoveryStatus.Phase.VERIFYING, fixture.recovery.status().phase());
+        assertTrue(fixture.cancelled.isEmpty());
+        fixture.now += 5 * SEC;
+        fixture.event(owner, Phase.TIMED_OUT, sent);
+        fixture.tick(false);
+        assertEquals(FrameRecoveryStatus.Phase.VERIFYING, fixture.recovery.status().phase());
+        fixture.now += SEC;
+        fixture.tick(false);
+        assertEquals(FAILED, fixture.recovery.status().phase());
+        assertTrue(fixture.logs.stream().anyMatch(message -> message.contains("L3_VERIFY_TIMED_OUT")));
+        assertEquals(List.of(owner), fixture.cancelled);
+    }
+
+    @Test public void timeoutRaceStillRequiresCurrentPixelsAndPhysicalSend() {
+        for (int scenario = 0; scenario < 5; scenario++) {
+            var fixture = new Fixture();
+            fixture.manual();
+            var owner = fixture.refresh;
+            fixture.now += SEC;
+            if (scenario == 0) fixture.progress.recordValidPixelDecoded(fixture.now, true, true);
+            long sent = ++fixture.now;
+            fixture.event(owner, Phase.SENDING, sent);
+            fixture.event(owner, Phase.FLUSHED, sent);
+            fixture.now += 10 * SEC;
+            var progress = fixture.progress;
+            if (scenario == 1) {
+                progress.recordMvsStateUpdate(fixture.now);
+                progress.recordProtocolMessageCompleted(fixture.now, true);
+                progress.recordValidPixelDecoded(fixture.now, false, true);
+            } else if (scenario == 2 || scenario == 3) {
+                progress = new FramePipelineProgress(scenario == 2 ? 9 : 1, () -> fixture.now);
+                progress.recordGenerationChanged(scenario == 3 ? 9 : 1, fixture.now);
+                progress.recordValidPixelDecoded(fixture.now, true, true);
+            }
+            fixture.recovery.onRemoteRefreshEvent(new RecoveryRefreshEvent(owner, RefreshReason.USER_REFRESH,
+                    Phase.TIMED_OUT, sent, true), scenario == 4 ? null : progress.snapshot(fixture.now),
+                    false, false);
+            assertEquals(FAILED, fixture.recovery.status().phase());
+            assertEquals(List.of(owner), fixture.cancelled);
+        }
+    }
+
+    @Test public void legacyTimeoutAlsoReconcilesPixelsBeforeFailure() {
+        var fixture = new Fixture();
+        fixture.recovery.onTransportStarted(1, fixture.now);
+        fixture.manual();
+        long sent = fixture.now;
+        fixture.recovery.onRefreshFlushed(1, 1, RefreshReason.USER_REFRESH, sent, false);
+        fixture.now += 10 * SEC;
+        fixture.progress.recordValidPixelDecoded(fixture.now, true, false);
+        fixture.recovery.onRefreshTimedOut(1, 1, RefreshReason.USER_REFRESH, sent,
+                fixture.progress.snapshot(fixture.now), false, false);
+        assertEquals(FrameRecoveryStatus.Phase.VERIFYING, fixture.recovery.status().phase());
+        fixture.apply(2, true);
+        assertEquals(SUCCEEDED, fixture.recovery.status().phase());
+    }
+
     @Test public void twoRemoteRefreshesThenUnavailableSnapshotRespectTheExistingWindowBudget() {
         var fixture = new Fixture();
         fixture.stallTransportAndExpireTwoRefreshes(false, false);

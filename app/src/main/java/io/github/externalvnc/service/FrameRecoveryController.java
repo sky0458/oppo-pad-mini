@@ -232,12 +232,7 @@ final class FrameRecoveryController {
                     postLockAction = evaluateRedraw(nowNs, progress, autoReconnect, reconnectBudgetAvailable);
                 } else if (activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
                     boolean largeMessageActive = isLargeMessageActivelyReading(nowNs, progress, actionStartedNs);
-                    if (!l3ObservedPixels && (logicalSessionId == 0 || l3Flushed)
-                            && progress.lastActualPixelChangeNs() > Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) {
-                        l3ObservedPixels = true;
-                        l3VerifyingSinceNs = nowNs;
-                        phase = Phase.VERIFYING;
-                    }
+                    observeRemotePixels(nowNs, progress);
                     boolean timedOut = false;
                     String timeoutReason = "L3_TIMED_OUT";
                     if (l3ObservedPixels) {
@@ -455,9 +450,11 @@ final class FrameRecoveryController {
                            boolean autoReconnect, boolean reconnectBudgetAvailable) {
         Runnable postLock;
         synchronized (this) {
-            if (!matchesLegacyRefresh(epoch, generation, reason) || l3ObservedPixels) return;
+            if (!matchesLegacyRefresh(epoch, generation, reason)) return;
             if (!l3Flushed || (flushedAtNs > 0L && l3FlushedAtNs > 0L && flushedAtNs != l3FlushedAtNs)) return;
             long nowNs = clock.getAsLong();
+            observeRemotePixels(nowNs, progress);
+            if (l3ObservedPixels) return;
             if (manualActive) {
                 actions.log(LogLevel.WARN, "FRAME_RECOVERY",
                         "Refresh timed out epoch=" + activeEpoch + " reason=" + reason);
@@ -485,9 +482,12 @@ final class FrameRecoveryController {
                     }
                 }
                 case TIMED_OUT -> {
-                    if (l3Flushed && !l3ObservedPixels && l3FlushedAtNs == event.flushedAtNs()) {
-                        next = handleLevelFailureLocked(now, progress, autoReconnect, reconnectBudgetAvailable,
-                                "COORDINATOR_TIMEOUT");
+                    if (l3Flushed && l3FlushedAtNs == event.flushedAtNs()) {
+                        observeRemotePixels(now, progress);
+                        if (!l3ObservedPixels) {
+                            next = handleLevelFailureLocked(now, progress, autoReconnect, reconnectBudgetAvailable,
+                                    "COORDINATOR_TIMEOUT");
+                        }
                     }
                 }
                 case REJECTED -> enterExhaustedLocked(now, "L3_SEND_REJECTED");
@@ -585,13 +585,24 @@ final class FrameRecoveryController {
         }
     }
 
+    /** Reconcile the current snapshot before deciding a response deadline has expired. */
+    private void observeRemotePixels(long now, FramePipelineProgress.Snapshot progress) {
+        if (l3ObservedPixels || (logicalSessionId != 0 && !l3Flushed)) return;
+        if (policy.hasRemotePixelEvidence(progress, activeEpoch, activeGeneration,
+                priorPixelChangeNs, remoteSendStartedAt)) {
+            markRemotePixelsObserved(now);
+        }
+    }
+
+    private void markRemotePixelsObserved(long now) {
+        l3ObservedPixels = true;
+        l3VerifyingSinceNs = now;
+        phase = Phase.VERIFYING;
+    }
+
     private void considerRemoteFrame(long sequence, boolean fullFrame, long actualPixelChangeNs, long now) {
         if (actualPixelChangeNs <= Math.max(priorPixelChangeNs, remoteSendStartedAt - 1)) return;
-        if (!l3ObservedPixels) {
-            l3ObservedPixels = true;
-            l3VerifyingSinceNs = now;
-            phase = Phase.VERIFYING;
-        }
+        if (!l3ObservedPixels) markRemotePixelsObserved(now);
         if (l3RequiresFullSeed && !fullFrame) return;
         lastRecoveredSequence = sequence;
         if (manualActive) actions.log(LogLevel.INFO, "FRAME_RECOVERY",

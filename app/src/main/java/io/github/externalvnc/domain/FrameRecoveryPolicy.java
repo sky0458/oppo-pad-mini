@@ -2,6 +2,7 @@ package io.github.externalvnc.domain;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.FrameHealthState;
+import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRecoveryLevel;
 
 /**
@@ -118,6 +119,16 @@ public final class FrameRecoveryPolicy {
             }
             case L4_RECONNECT_TRANSPORT, L5_ENCODING_FALLBACK, NONE -> FrameRecoveryLevel.NONE;
         };
+    }
+
+    /**
+     * Pixel decode evidence stops a response deadline, not the independent apply deadline.
+     * Control messages, all-skip updates and stale geometry cannot establish this evidence.
+     */
+    public boolean hasRemotePixelEvidence(FramePipelineProgress.Snapshot progress, long epoch, long generation,
+                                          long priorPixelNs, long sendStartedNs) {
+        return progress != null && progress.epoch() == epoch && progress.generation() == generation
+                && progress.lastActualPixelChangeNs() > Math.max(priorPixelNs, sendStartedNs - 1);
     }
 
     /** Never diagnose a remote response timeout for a request that was not flushed. */
