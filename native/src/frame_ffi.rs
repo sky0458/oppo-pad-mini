@@ -72,12 +72,16 @@ impl Drop for Creating{
 
 #[no_mangle]
 pub extern "C" fn evnc_frame_required(w:u32,h:u32,tw:u32,th:u32,stride:u32)->i64{
-    boundary(||required(w as usize,h as usize,tw as usize,th as usize,stride as usize)
+    evnc_frame_required_mode(w,h,tw,th,stride,0)
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_required_mode(w:u32,h:u32,tw:u32,th:u32,stride:u32,incremental:i32)->i64{
+    boundary(||required(w as usize,h as usize,tw as usize,th as usize,stride as usize,incremental!=0)
         .map_or(INVALID,|n|n as i64))
 }
-fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize)->Option<usize>{
+fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize,incremental:bool)->Option<usize>{
     if stride!=0&&(stride<w.checked_mul(4)?||stride%4!=0){return None;}
-    let pixels=Store::required_bytes(w,h,tw,th).ok()?;
+    let pixels=Store::required_bytes_with_refresh(w,h,tw,th,incremental).ok()?;
     // Zero stride is exclusively the Android system-owned NativeWindow target.
     // No application-owned full output allocation exists in this mode.
     pixels.checked_add(stride.checked_mul(h)?)?.checked_add(RAW_PIXELS*4+FIXED)
@@ -85,9 +89,15 @@ fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize)->Option<usize>{
 #[no_mangle]
 pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
     tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32)->i64{
+    evnc_frame_create_mode(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,optimized,0)
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
+    tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32)->i64{
     boundary(||{
         let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
-        let Some(bytes)=required(w,h,tw,th,stride) else{return INVALID;};
+        let incremental=incremental!=0;
+        let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
         if session==0||transport==0||geometry==0||bytes>pixel_budget.min(PIXEL_BUDGET)
             ||codec_budget>MAX_CODEC{return INVALID;}
         {
@@ -96,8 +106,8 @@ pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32
             r.creating=true;
         }
         let _guard=Creating;
-        let store_budget=Store::required_bytes(w,h,tw,th).expect("validated reservation");
-        let Ok(s)=Session::new(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0)
+        let store_budget=Store::required_bytes_with_refresh(w,h,tw,th,incremental).expect("validated reservation");
+        let Ok(s)=Session::new_with_refresh(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental)
             else{return FAILED;};
         let mut scratch=Vec::new();
         if scratch.try_reserve_exact(RAW_PIXELS).is_err(){return FAILED;}
@@ -119,15 +129,16 @@ pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32
 pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:u32,stride:u32,budget:usize)->i64{
     boundary(||{
         let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
-        let Some(bytes)=required(w,h,tw,th,stride) else{return INVALID;};
-        if bytes>budget.min(PIXEL_BUDGET){return INVALID;}
         let Some(o)=owner(id) else{return INVALID;};
         // Lock order: geometry -> writer -> applied. Registry lookup has already ended.
         let Ok(mut g)=o.geometry.lock() else{return FAILED;};
         let Ok(mut writer)=o.writer.lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire)||generation<=g.identity.geometry{return INVALID;}
+        let incremental=writer.session.incremental_refresh();
+        let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
+        if bytes>budget.min(PIXEL_BUDGET){return INVALID;}
         let identity=Identity{geometry:generation,..g.identity};
-        let Ok(store_budget)=Store::required_bytes(w,h,tw,th) else{return INVALID;};
+        let Ok(store_budget)=Store::required_bytes_with_refresh(w,h,tw,th,incremental) else{return INVALID;};
         match writer.session.resize(identity,w,h,tw,th,store_budget){
             Ok(())=>{
                 *g=Geometry{identity,reader:writer.session.reader(),width:w,height:h,output_stride:stride};
@@ -138,6 +149,22 @@ pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:
             Err(crate::mvs::packet::Error::Pixels(crate::pixel_store::Error::Busy))=>1,
             Err(_)=>FAILED,
         }
+    })
+}
+/// Store extension v1: geometry-scoped counters; unchanged ABI7 profile schema.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_store_stats(id:u64,out:*mut i64,len:usize)->i64{
+    boundary(||{
+        if out.is_null()||len!=16{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        let Some(values)=w.session.store_stats() else{return INVALID;};
+        for (i,n) in values.iter().enumerate(){
+            // SAFETY: caller provides 16 writable i64 values for this call.
+            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        }
+        0
     })
 }
 #[no_mangle]

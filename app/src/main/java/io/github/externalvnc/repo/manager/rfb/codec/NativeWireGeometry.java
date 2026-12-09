@@ -8,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Reader-owned geometry and wire reservation, separate from persistent decoder streams. */
 final class NativeWireGeometry implements AutoCloseable {
-    record Spec(int width, int height, int tileWidth, int tileHeight, int stride, long budget) {
+    record Spec(int width, int height, int tileWidth, int tileHeight, int stride, long budget, boolean incremental) {
         int wireBytes() { return MvsPacketReader.maxPayloadBytes(width, height); }
         long nativeBudget() { return budget - wireBytes() - NativeLosslessReader.RESERVATION_BYTES; }
     }
@@ -25,6 +25,11 @@ final class NativeWireGeometry implements AutoCloseable {
 
     ByteBuffer buffer() { return memory.buffer(); }
 
+    long reservedBytes() {
+        return NativeWireSession.requiredBytes(spec.width(), spec.height(), spec.tileWidth(), spec.tileHeight(),
+                spec.stride(), spec.incremental());
+    }
+
     void validate(RectangleHeader h) throws DecodeException {
         if (h.x() < 0 || h.y() < 0 || h.width() <= 0 || h.height() <= 0
                 || (long) h.x() + h.width() > spec.width() || (long) h.y() + h.height() > spec.height())
@@ -32,8 +37,8 @@ final class NativeWireGeometry implements AutoCloseable {
     }
 
     void resize(long generation, int width, int height, int stride) throws IOException {
-        var next = new Spec(width, height, spec.tileWidth(), spec.tileHeight(), stride, spec.budget());
-        long required = NativeFrameSession.requiredBytes(width, height, next.tileWidth(), next.tileHeight(), stride);
+        var next = new Spec(width, height, spec.tileWidth(), spec.tileHeight(), stride, spec.budget(), spec.incremental());
+        long required = NativeFrameSession.requiredBytes(width, height, next.tileWidth(), next.tileHeight(), stride, next.incremental());
         if (required < 0 || required > next.nativeBudget()) throw new IOException("Native geometry exceeds reservation");
         // Free old packet scratch before admitting the next Store, preventing overlap
         // even when the new geometry has a larger packet cap.

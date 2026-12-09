@@ -11,6 +11,13 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class NativeFrameSession implements AutoCloseable {
     private static final boolean AVAILABLE = available();
+    private static final boolean STORE_V1 = storeAvailable();
+
+    private static boolean storeAvailable() {
+        if (!AVAILABLE) return false;
+        try { return nativeStoreVersion() == 1; }
+        catch (LinkageError | SecurityException unavailable) { return false; }
+    }
     private final AtomicLong handle;
     // One native lease at a time. Reuse the small JNI telemetry buffer for the
     // owner's lifetime, and consume it before finishing that lease.
@@ -29,6 +36,12 @@ public final class NativeFrameSession implements AutoCloseable {
         return nativeRequired(width, height, tileWidth, tileHeight, outputStride);
     }
 
+    public static long requiredBytes(int width, int height, int tileWidth, int tileHeight, int outputStride,
+                                     boolean incremental) {
+        if (!incremental) return requiredBytes(width, height, tileWidth, tileHeight, outputStride);
+        return STORE_V1 ? nativeRequiredMode(width, height, tileWidth, tileHeight, outputStride) : -1;
+    }
+
     public static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
                                           int tileWidth, int tileHeight, int outputStride,
                                           long pixelBudget, long codecBudget) {
@@ -36,6 +49,22 @@ public final class NativeFrameSession implements AutoCloseable {
         long id = nativeCreate(session, transport, geometry, width, height, tileWidth, tileHeight,
                 outputStride, pixelBudget, codecBudget, true);
         return id > 0 ? new NativeFrameSession(id) : null;
+    }
+
+    public static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
+                                          int tileWidth, int tileHeight, int outputStride,
+                                          long pixelBudget, long codecBudget, boolean incremental) {
+        if (!incremental) return open(session, transport, geometry, width, height, tileWidth, tileHeight,
+                outputStride, pixelBudget, codecBudget);
+        if (!STORE_V1) return null;
+        long id = nativeCreateMode(session, transport, geometry, width, height, tileWidth, tileHeight,
+                outputStride, pixelBudget, codecBudget);
+        return id > 0 ? new NativeFrameSession(id) : null;
+    }
+
+    public boolean storeStats(long[] destination) {
+        return STORE_V1 && destination != null && destination.length == 16
+                && nativeStoreStats(handle.get(), destination);
     }
 
     /** Busy leases are retryable without invalidating the transport codec history. */
@@ -205,6 +234,11 @@ public final class NativeFrameSession implements AutoCloseable {
     }
 
     private static native int nativeFrameVersion();
+    private static native int nativeStoreVersion();
+    private static native long nativeRequiredMode(int w, int h, int tw, int th, int stride);
+    private static native long nativeCreateMode(long session, long transport, long geometry, int w, int h,
+                                                int tw, int th, int stride, long pixelBudget, long codecBudget);
+    private static native boolean nativeStoreStats(long id, long[] destination);
     private static native long nativeRequired(int w, int h, int tw, int th, int stride);
     private static native long nativeCreate(long session, long transport, long geometry, int w, int h,
                                             int tw, int th, int stride, long pixelBudget, long codecBudget,

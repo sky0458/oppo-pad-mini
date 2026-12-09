@@ -454,6 +454,14 @@ impl Store {
     pub fn traffic(&self) -> Traffic { self.traffic }
     pub fn version_stats(&self) -> VersionStats { self.version_stats }
     pub fn version_entry_bytes() -> usize { size_of::<Entry>() }
+    /// Store extension v1: exact geometry-scoped counters, not transport deltas.
+    pub(crate) fn diagnostic_snapshot(&self)->[u64;16]{
+        let s=self.version_stats;
+        [1,u64::from(self.pending_refresh.is_some()),self.g.tw as u64,self.g.th as u64,
+            self.g.count() as u64,self.reservation as u64,s.begins,s.commits,s.aborts,s.refreshes,
+            s.scanned_entries,s.replaced_entries,s.seeded_entries,s.full_refreshes,
+            s.incremental_refreshes,s.dense_fallbacks]
+    }
     pub fn reader(&self) -> Reader { Reader(self.publication.clone()) }
 
     /// Permanently fence new readers before dropping a geometry. A successful

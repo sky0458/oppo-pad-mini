@@ -14,6 +14,8 @@ final class NativeMvsProfileTelemetry {
             "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy"};
     private final long epoch;
     private final long[] values = new long[40];
+    private final long[] store = new long[16];
+    private boolean storeAvailable;
     private boolean enabled;
 
     NativeMvsProfileTelemetry(long epoch) { this.epoch = epoch; }
@@ -23,6 +25,7 @@ final class NativeMvsProfileTelemetry {
                 || NativeProfilingControl.active(listener.sessionIdentity(), now);
         if (!terminal && wanted != enabled && wire.setMvsProfiling(wanted)) enabled = wanted;
         boolean available = wire.mvsProfileStats(values);
+        storeAvailable = wire.storeStats(store);
         listener.onDiagnostic(LogLevel.INFO, "NATIVE_MVS_PROFILE", format(available, generation, now, terminal));
     }
 
@@ -32,7 +35,21 @@ final class NativeMvsProfileTelemetry {
                 .append(" statsAvailable=").append(available)
                 .append(" timingScope=sampledCalls clock=wall storeTrafficScope=allCodecsIncludingAbortedWrites");
         if (available) appendSnapshot(line);
+        appendStore(line);
         return line.toString();
+    }
+
+    private void appendStore(StringBuilder line) {
+        if (!storeAvailable) return;
+        line.append(" storeScope=geometry storeV=").append(store[0])
+                .append(" incremental=").append(store[1])
+                .append(" tile=").append(store[2]).append('x').append(store[3])
+                .append(" blocks=").append(store[4]).append(" storeReserve=").append(store[5])
+                .append(" storeBegins=").append(store[6]).append(" storeCommits=").append(store[7])
+                .append(" storeAborts=").append(store[8]).append(" refreshes=").append(store[9])
+                .append(" scanEntries=").append(store[10]).append(" replaceEntries=").append(store[11])
+                .append(" seedEntries=").append(store[12]).append(" fullRefresh=").append(store[13])
+                .append(" incrementalRefresh=").append(store[14]).append(" denseFallback=").append(store[15]);
     }
 
     private void appendSnapshot(StringBuilder line) {

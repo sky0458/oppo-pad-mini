@@ -15,8 +15,7 @@ import java.util.function.BooleanSupplier;
 final class PixelBackendSelector {
     private static final long PIXELS = 160L * 1024 * 1024;
     private static final long CODEC = 64L * 1024 * 1024;
-    private static final int TILE = 64;
-
+ 
     enum Policy { JAVA_REFERENCE, NATIVE_REQUIRED, AUTO }
 
     private final FramebufferState geometry;
@@ -56,14 +55,15 @@ final class PixelBackendSelector {
         boolean surface = listener.usesNativeSurfaceDelivery();
         int stride = surface ? 0 : width * Integer.BYTES;
         try {
+            var store = NativeStorePolicy.select(width, height, stride, PIXELS);
             wire = NativeWireSession.open(id.logicalSessionId(), id.transportEpoch(), geometry.generation() + 1,
-                    width, height, TILE, TILE, stride, PIXELS, CODEC,
-                    context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress());
+                    width, height, 64, store.height, stride, PIXELS, CODEC,
+                    context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress(), store.incremental);
             if (wire == null) return unavailable(policy, reference, "ABI-format-budget-or-owner-rejected");
             if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
                     reservation, id.transportEpoch());
-            reportNative(policy, surface);
+            reportNative(policy, surface, store);
             transferred = true;
             return selected;
         } finally {
@@ -74,10 +74,10 @@ final class PixelBackendSelector {
         }
     }
 
-    private void reportNative(Policy policy, boolean surface) {
+    private void reportNative(Policy policy, boolean surface, NativeStorePolicy store) {
         listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
-                + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x64 output="
-                + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
+                + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x" + store.height
+                + " storePolicy=" + store + " output=" + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
     }
 
     private PixelDataPlane unavailable(Policy policy, PixelDataPlane reference, String reason) {

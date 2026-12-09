@@ -245,7 +245,8 @@ public final class NativeProductionLoopback {
                     require(events.pipeline.snapshot().latestValidFrameSequence() == beforeFailure, "failed update published");
                     apply(trusted, resized, reference.frame.pixels());
                 }
-                require(events.logs.stream().anyMatch(l -> l.contains("pixelBackend=NATIVE policy=NATIVE_REQUIRED")), "no native selection evidence");
+                require(events.logs.stream().anyMatch(l -> l.contains("pixelBackend=NATIVE policy=NATIVE_REQUIRED")
+                        && l.contains("storePolicy="+System.getProperty("externalvnc.nativeStore"))), "no native store selection evidence");
                 require(events.logs.stream().anyMatch(l -> l.contains("nativeTransactions=")
                         && l.contains("javaCanonicalBytes=0") && l.contains("legacyCaptureAttempts=0")), "no native resource evidence");
             }
@@ -321,9 +322,18 @@ public final class NativeProductionLoopback {
         long system = NativeWireSession.requiredBytes(4740, 2160, 64, 64, 0);
         long appBuffer = NativeWireSession.requiredBytes(4740, 2160, 64, 64, 4740 * 4);
         require(system > 0 && system <= budget && appBuffer > budget, "observed combined geometry reservation");
+        long candidate = NativeWireSession.requiredBytes(4740,2160,64,32,0,true);
+        require(candidate > system && candidate <= budget, "incremental system-owned output reservation");
+        require(NativeWireSession.requiredBytes(4740,2160,64,32,4740*4,true)>budget,"incremental app-owned rejection");
+        System.out.println("PASS incremental 4740x2160 reservation bytes=" + candidate);
         System.out.println("PASS 4740x2160 bounded system-owned output reservation bytes=" + system
                 + " appOwnedOutputWouldRequire=" + appBuffer);
         System.setProperty("externalvnc.pixelBackend", "NATIVE_REQUIRED");
-        rejected(); test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE); referenceBackend();
+        rejected();
+        System.setProperty("externalvnc.nativeStore", "INCREMENTAL_64X32");
+        test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
+        System.setProperty("externalvnc.nativeStore", "FULL_64X64");
+        test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
+        referenceBackend();
     }
 }

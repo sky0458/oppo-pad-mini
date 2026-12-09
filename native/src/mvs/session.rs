@@ -15,14 +15,18 @@ use crate::pixel_store::{Identity,Rect,Store,Reader,Traffic,PIXEL_BUDGET};
 use super::profile::WORDS;
 
 pub struct Session{
-    pixels:Option<Store>,codec:Decoder,open:bool,retired:bool,retired_traffic:Traffic,
+    pixels:Option<Store>,codec:Decoder,open:bool,retired:bool,retired_traffic:Traffic,incremental:bool,
 }
 impl Session{
     pub fn new(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
                codec_budget:usize,optimized:bool)->Result<Self,Error>{
-        let pixels=Store::new(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET))?;
+        Self::new_with_refresh(identity,w,h,tw,th,pixel_budget,codec_budget,optimized,false)
+    }
+    pub fn new_with_refresh(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
+               codec_budget:usize,optimized:bool,incremental:bool)->Result<Self,Error>{
+        let pixels=Store::new_with_refresh(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET),incremental)?;
         let codec=Decoder::new(w,h,codec_budget,optimized)?;
-        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default()})
+        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default(),incremental})
     }
     pub fn reader(&self)->Reader{self.pixels.as_ref().expect("active geometry").reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
@@ -41,6 +45,8 @@ impl Session{
         values[4..7].copy_from_slice(&[t.written_bytes,t.cow_bytes,t.changed_tiles]);
         values
     }
+    pub(crate) fn incremental_refresh(&self)->bool{self.incremental}
+    pub(crate) fn store_stats(&self)->Option<[u64;16]>{self.pixels.as_ref().map(Store::diagnostic_snapshot)}
     pub fn pixel_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::reservation_bytes)}
     pub fn is_retired(&self)->bool{self.retired}
     pub fn begin(&mut self)->Result<(),Error>{
@@ -82,13 +88,13 @@ impl Session{
     pub fn resize(&mut self,identity:Identity,w:usize,h:usize,tw:usize,th:usize,
                   pixel_budget:usize)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
-        if Store::required_bytes(w,h,tw,th)?>pixel_budget.min(PIXEL_BUDGET){return Err(Error::Budget);}
+        if Store::required_bytes_with_refresh(w,h,tw,th,self.incremental)?>pixel_budget.min(PIXEL_BUDGET){return Err(Error::Budget);}
         self.pixels.as_ref().ok_or(Error::Retired)?.retire_for_resize()?;
         self.retired_traffic=self.traffic();
         drop(self.pixels.take());
         let result=(||{
             self.codec.resize(w,h)?;
-            let mut next=Store::new(identity,w,h,tw,th,pixel_budget)?;
+            let mut next=Store::new_with_refresh(identity,w,h,tw,th,pixel_budget,self.incremental)?;
             if self.open{next.begin()?;}
             self.pixels=Some(next);
             Ok(())

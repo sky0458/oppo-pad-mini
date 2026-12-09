@@ -32,7 +32,32 @@ public final class NativeFrameSessionCheck {
         }
         return out;
     }
+    private static void incrementalBudgetAndResize() {
+        int w=64,h=64;
+        long old=NativeFrameSession.requiredBytes(w,h,64,32,0);
+        long required=NativeFrameSession.requiredBytes(w,h,64,32,0,true);
+        require(required>old,"incremental metadata charged");
+        require(NativeFrameSession.open(9,9,1,w,h,64,32,0,required-1,CODEC,true)==null,"incremental over-budget rejected");
+        try(var s=NativeFrameSession.open(9,9,1,w,h,64,32,0,required,CODEC,true)){
+            require(s!=null,"incremental exact budget");
+            long[] v=new long[16];
+            require(s.storeStats(v)&&v[0]==1&&v[1]==1&&v[2]==64&&v[3]==32&&v[4]==2,"store extension");
+            require(!s.storeStats(new long[15]),"short store stats");
+            ByteBuffer raw=ByteBuffer.allocateDirect(w*h*4);
+            s.begin();s.raw(0,0,w,h,4,raw,raw.capacity());require(s.commit(true)==1,"initial");
+            try(var lease=s.acquire(1)){
+                require(lease!=null,"initial lease");
+                require(!s.tryResize(2,32,32,64,32,0,PIXEL),"held lease fences resize");
+            }
+            long next=NativeFrameSession.requiredBytes(32,32,64,32,0,true);
+            require(s.tryResize(2,32,32,64,32,0,next),"incremental exact resize");
+            require(s.storeStats(v)&&v[1]==1&&v[4]==1&&v[6]==0,"mode persists, geometry counters reset");
+            require(s.acquire(1)==null,"resize private baseline");
+        }
+    }
+
     public static void main(String[] args)throws Exception{
+        incrementalBudgetAndResize();
         long required=NativeFrameSession.requiredBytes(W,H,16,16,STRIDE);
         require(required>0,"reservation");
         require(open(1,required-1)==null,"over-budget");

@@ -13,6 +13,9 @@
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t);
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
+extern int64_t evnc_frame_required_mode(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t);
+extern int64_t evnc_frame_create_mode(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t);
+extern int64_t evnc_frame_store_stats(uint64_t,int64_t*,size_t);
 extern int64_t evnc_frame_begin(uint64_t);
 extern int64_t evnc_frame_packet(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
 extern int64_t evnc_frame_mvs_stats(uint64_t,int64_t*,size_t);
@@ -78,6 +81,31 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeProfileStats)(JNIEnv *env,jclass type,
     jlong copy[40];
     for(size_t i=0;i<40;i++)copy[i]=(jlong)values[i];
     (*env)->SetLongArrayRegion(env,target,0,40,copy);
+    return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeStoreVersion)(JNIEnv *env,jclass type) {
+    UNUSED;return 1;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeRequiredMode)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,jint stride) {
+    UNUSED;
+    if(w<=0||h<=0||tw<=0||th<=0||stride<0)return BAD;
+    return evnc_frame_required_mode(w,h,tw,th,stride,1);
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCreateMode)(JNIEnv *env,jclass type,jlong session,jlong transport,jlong geometry,
+        jint w,jint h,jint tw,jint th,jint stride,jlong pixel,jlong codec) {
+    UNUSED;
+    if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw<=0||th<=0||stride<0
+            ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024)return BAD;
+    return evnc_frame_create_mode(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,1,1);
+}
+JNIEXPORT jboolean JNICALL JNI_NAME(nativeStoreStats)(JNIEnv *env,jclass type,jlong id,jlongArray target) {
+    (void)type;
+    if(!target||(*env)->GetArrayLength(env,target)!=16)return JNI_FALSE;
+    int64_t values[16];
+    if(evnc_frame_store_stats(id,values,16)!=0)return JNI_FALSE;
+    jlong copy[16];
+    for(size_t i=0;i<16;i++)copy[i]=(jlong)values[i];
+    (*env)->SetLongArrayRegion(env,target,0,16,copy);
     return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeBegin)(JNIEnv *env,jclass type,jlong id) {

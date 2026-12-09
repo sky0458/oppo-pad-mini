@@ -60,7 +60,12 @@ public final class NativeWireSession implements AutoCloseable {
     }
 
     public static long requiredBytes(int width, int height, int tileWidth, int tileHeight, int outputStride) {
-        long store = NativeFrameSession.requiredBytes(width, height, tileWidth, tileHeight, outputStride);
+        return requiredBytes(width, height, tileWidth, tileHeight, outputStride, false);
+    }
+
+    public static long requiredBytes(int width, int height, int tileWidth, int tileHeight, int outputStride,
+                                     boolean incremental) {
+        long store = NativeFrameSession.requiredBytes(width, height, tileWidth, tileHeight, outputStride, incremental);
         return store < 0 ? -1 : store + wireBytes(width, height) + NativeLosslessReader.RESERVATION_BYTES;
     }
 
@@ -76,16 +81,24 @@ public final class NativeWireSession implements AutoCloseable {
                                          int tileWidth, int tileHeight, int outputStride,
                                          long pixelBudget, long codecBudget, PixelFormat format, boolean apple,
                                          LongSupplier clock, DecodeProgressObserver progress) {
+        return open(logical, transport, geometry, width, height, tileWidth, tileHeight, outputStride,
+                pixelBudget, codecBudget, format, apple, clock, progress, false);
+    }
+
+    public static NativeWireSession open(long logical, long transport, long geometry, int width, int height,
+                                         int tileWidth, int tileHeight, int outputStride,
+                                         long pixelBudget, long codecBudget, PixelFormat format, boolean apple,
+                                         LongSupplier clock, DecodeProgressObserver progress, boolean incremental) {
         if (!supported(format) || !Boolean.parseBoolean(System.getProperty("externalvnc.nativeZlib", "true"))) return null;
-        long required = requiredBytes(width, height, tileWidth, tileHeight, outputStride);
+        long required = requiredBytes(width, height, tileWidth, tileHeight, outputStride, incremental);
         long budget = Math.min(pixelBudget, LIMIT);
         if (required < 0 || required > budget) return null;
         int wire = wireBytes(width, height);
         long remaining = budget - wire - NativeLosslessReader.RESERVATION_BYTES;
         var session = NativeFrameSession.open(logical, transport, geometry, width, height,
-                tileWidth, tileHeight, outputStride, remaining, codecBudget);
+                tileWidth, tileHeight, outputStride, remaining, codecBudget, incremental);
         if (session == null) return null;
-        return allocate(session, new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride, budget),
+        return allocate(session, new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride, budget, incremental),
                 format, apple, clock, progress);
     }
 
@@ -197,6 +210,12 @@ public final class NativeWireSession implements AutoCloseable {
     public synchronized boolean mvsProfileStats(long[] destination) {
         return !closed && session.mvsProfileStats(destination);
     }
+
+    public synchronized boolean storeStats(long[] destination) {
+        return !closed && session.storeStats(destination);
+    }
+
+    public synchronized long reservedBytes() { return geometry.reservedBytes(); }
 
     public NativeFrameSession.Lease acquire(long outputGeneration) {
         var published = acquirePublished(outputGeneration);

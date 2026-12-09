@@ -86,7 +86,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
         if (installed) wire.resize(geometry.generation() + 1, width, height, stride);
         installed = true;
         long generation = publication.installGeometry(width, height);
-        nativeMetrics.reserved(NativeWireSession.requiredBytes(width, height, 64, 64, stride));
+        nativeMetrics.reserved(wire.reservedBytes());
         return generation;
     }
 
