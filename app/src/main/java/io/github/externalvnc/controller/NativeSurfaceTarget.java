@@ -8,7 +8,7 @@ import java.util.function.BooleanSupplier;
 final class NativeSurfaceTarget {
     private final Object surface;
     private final NativeSurfaceGeometry crop;
-    private boolean retired;
+    private volatile boolean retired;
     private FrameDelivery.SurfaceWindow window;
 
     NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop) {
@@ -18,9 +18,14 @@ final class NativeSurfaceTarget {
 
     synchronized long post(FrameDelivery delivery, BooleanSupplier current) {
         if (retired || !current.getAsBoolean()) return -1;
-        if (window == null) window = delivery.openNativeWindow(surface, crop.width(), crop.height());
         long copied = -1;
         try {
+            if (window == null) {
+                window = delivery.openNativeWindow(surface, crop.width(), crop.height());
+                // Opening a window can block. Recheck identity before the first native
+                // write, without adding a callback on the cached-window steady path.
+                if (retired || !current.getAsBoolean()) return -1;
+            }
             copied = window == null
                     ? delivery.applyNativeSurface(surface, crop.x(), crop.y(), crop.width(), crop.height())
                     : delivery.applyNativeWindow(window, crop.x(), crop.y(), crop.width(), crop.height());
@@ -34,8 +39,10 @@ final class NativeSurfaceTarget {
 
     void retire() {
         long started = System.nanoTime();
+        // Publish retirement intent before waiting for the current producer.
+        // The monitor still drains any post already admitted before retirement.
+        retired = true;
         synchronized (this) {
-            retired = true;
             var previous = window;
             window = null;
             if (previous != null) previous.retire(System.nanoTime() - started);

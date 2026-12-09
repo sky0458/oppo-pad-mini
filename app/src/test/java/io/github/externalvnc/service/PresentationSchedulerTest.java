@@ -421,6 +421,28 @@ public class PresentationSchedulerTest {
         assertTrue(h.ui.isEmpty());
     }
 
+    @Test public void closeWhileEarlyNativeLeaseWaitsFencesCancelledDeadlineCallback() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.captureMs = 3;
+        h.offer(1, false);
+        h.drain();
+        h.captureMs = 0;
+        h.offer(2, false);
+        h.timeNs = h.timers.peek().at();
+        h.runTimer();
+        h.worker.removeFirst().run();
+        assertEquals(2, h.target.captures);
+        assertEquals(1, h.target.released);
+        h.scheduler.close();
+        assertEquals(2, h.target.released);
+        h.advanceTo(100); // Harness deliberately delivers cancelled timer callbacks.
+        assertEquals(List.of(1), h.target.frames);
+        assertEquals(2, h.target.released);
+        assertTrue(h.worker.isEmpty());
+        assertTrue(h.ui.isEmpty());
+    }
+
     @Test public void earlyNativeCaptureResumesAtDeadlineWithoutUi() {
         Harness h = new Harness();
         h.target.direct = true;

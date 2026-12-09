@@ -31,6 +31,28 @@ public class NativeSurfaceTargetTest {
         assertEquals(0, calls.get());
     }
 
+    @Test public void bindingInvalidatedWhileOpeningWindowClosesWithoutPosting() {
+        var target = new NativeSurfaceTarget(new Object(), new NativeSurfaceGeometry(0, 0, 1, 1, 0, 0, 1, 1));
+        var valid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var opens = new AtomicInteger();
+        var closes = new AtomicInteger();
+        var frame = (FrameDelivery) Proxy.newProxyInstance(FrameDelivery.class.getClassLoader(),
+                new Class<?>[]{FrameDelivery.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("openNativeWindow")) {
+                        opens.incrementAndGet();
+                        valid.set(false);
+                        return (FrameDelivery.SurfaceWindow) closes::incrementAndGet;
+                    }
+                    throw new AssertionError("invalid binding must not reach " + method.getName());
+                });
+        assertEquals(-1L, target.post(frame, valid::get));
+        assertEquals(1, opens.get());
+        assertEquals(1, closes.get());
+        target.retire();
+        assertEquals(-1L, target.post(frame, () -> true));
+        assertEquals(1, closes.get());
+    }
+
     @Test public void cachedWindowIsOpenedOnceAndClosedExactlyOnce() {
         var target = new NativeSurfaceTarget(new Object(), new NativeSurfaceGeometry(0, 0, 1, 1, 0, 0, 1, 1));
         var opens = new AtomicInteger();
