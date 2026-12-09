@@ -65,6 +65,48 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual("DESCRIPTIVE_ONLY", analysis.compare(summary, summary, "A", "A")["status"])
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, analysis.report(rows, True), "A", "A")["status"])
 
+    def test_sparse_soak_does_not_claim_continuous_performance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "soak.txt"
+            path.write_text("Capture Status: state=COMPLETE elapsedMs=7200000 requestedMs=7200000 "
+                            "mode=SOAK sampleIntervalMs=120000 filteredRecords=500 "
+                            "eventOmittedRecords=2 appWideDroppedSinceStart=0\n" +
+                            "\n".join(line(i * 6000, i * 120_000_000_000,
+                                           extra="surfacePostFps=55 rateWindowNs=2000000000")
+                                      for i in range(1, 7)), encoding="utf-8")
+            rows, rotated, capture = analysis.read_capture(path)
+        summary = analysis.report(rows, rotated, capture)
+        self.assertIn("SPARSE_SOAK_NOT_CONTINUOUS", summary["flags"])
+        self.assertIn("SOAK_EVENT_OMISSIONS", summary["flags"])
+        self.assertEqual("NOT_ESTABLISHED", summary["deviceAcceptance"])
+        g = summary["groups"][0]
+        self.assertEqual(0, g["surfacePostRateWindows"])
+        self.assertEqual(55, g["sampledPostFpsMedian"])
+        self.assertEqual(4000, g["reportedWindowP99"]["nativePresentation"]["maxReportedUs"])
+        self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, summary, "A", "A")["status"])
+
+    def test_budget_flags_and_partial_capture_are_explicit(self):
+        rows = [analysis.parse_line(line(1, 1, extra="nativePeakBytes=167772161 peakCodecStateBytes=67108865 "
+                                                   "ordinaryUiNativePreparationCalls=1")),
+                analysis.parse_line(line(2, 2_000_000_001))]
+        summary = analysis.report(rows, capture={"state": "COMPLETE", "elapsedMs": 1000, "requestedMs": 30000})
+        self.assertIn("CAPTURE_INCOMPLETE", summary["flags"])
+        flags = summary["groups"][0]["flags"]
+        self.assertIn("NATIVE_PIXEL_BUDGET_EXCEEDED", flags)
+        self.assertIn("CODEC_BUDGET_EXCEEDED", flags)
+        self.assertIn("ORDINARY_UI_PREPARATION_OBSERVED_REQUIRES_CONTEXT", flags)
+        self.assertEqual("NOT_ESTABLISHED", summary["deviceAcceptance"])
+
+    def test_device_telemetry_fields_are_whitelisted(self):
+        row = analysis.parse_line("2026-12-08T12:00:00.000Z [DEBUG] [FRAME_PERFORMANCE] @v1 "
+                                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | "
+                                  "FramePerformance[liveHeapBytes=123, heapBudgetBytes=456] "
+                                  "deviceSampleNs=1000 thermalStatus=2 processCpuMs=100 secret=abc")
+        self.assertEqual(123, row["metrics"]["liveHeapBytes"])
+        self.assertEqual(456, row["metrics"]["heapBudgetBytes"])
+        self.assertEqual(2, row["metrics"]["thermalStatus"])
+        self.assertNotIn("secret", row["metrics"])
+
     def test_retention_and_pending_lease_are_not_leak_claims(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "log.txt"

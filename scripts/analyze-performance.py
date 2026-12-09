@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCHEMA = 1
-CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK"}
+CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK", "FRAME_PERFORMANCE"}
 IDENTITY = ("buildSha", "runId", "session", "epoch", "generation")
 ENVELOPE = re.compile(r"^(?:\[LEGACY\] )?(\S+) \[(?:DEBUG|INFO|WARN|ERROR)\] \[([A-Z_]+)\] (.*)$")
 KV = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
@@ -37,6 +37,7 @@ GAUGES = (
     "baselineSlabs", "baselineSlabBytes", "cacheSlots", "quantGeneration", "lastPostOutputRevision",
     "pendingWheel", "surfaceExpansionRatio", "surfacePostFps", "logicalAckFps",
     "profileEnabled", "profilePacketStride", "profileTileStride",
+    "thermalStatus", "processCpuMs", "liveHeapBytes", "heapBudgetBytes", "mvsDecoderEstimatedBytes",
 )
 TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",
@@ -52,7 +53,7 @@ PROXY_FIELDS = ("inputProxyFlushSerial", "inputProxyMatched", "inputProxyReplace
     for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG", "TOUCHPAD_WHEEL")
     for stage in ("Decode", "Post") for suffix in ("Samples", "P95Ms", "P99Ms"))
 NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + (
-    "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs",
+    "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs", "deviceSampleNs",
     "capturedSamples", "WHEEL_QUEUED", "WHEEL_SENT", "WHEEL_CANCELLED", "WHEEL_EXPIRED",
     "WHEEL_REJECTED", "WHEEL_PREEMPTED", "MERGED", "REJECTED",
 ))
@@ -103,7 +104,7 @@ def normalize(category, identity, metrics):
     if schema is not None and numeric(schema) != SCHEMA:
         return None
     normalized = {k: n for k, v in metrics.items() if k in NUMERIC_FIELDS
-                  if (n := numeric(v)) is not None}
+                  if (n := numeric(v.rstrip(",]") if isinstance(v, str) and category == "FRAME_PERFORMANCE" else v)) is not None}
     normalized.update({k: q for k, v in metrics.items() if k in TIMINGS
                        if (q := quantile_tuple(v)) is not None})
     # A terminal report may race final lease retirement. Keep the evidence,
@@ -146,7 +147,7 @@ def parse_line(line):
     return normalize(category, identity, fields)
 
 
-def summarize_group(records):
+def summarize_group(records, sparse=False):
     flags = set()
     identity = records[0]["identity"]
     if "UNKNOWN" in identity.values():
@@ -156,7 +157,8 @@ def summarize_group(records):
     per_window = defaultdict(list)
     peaks = {}
     latest = {}
-    fps, ack_fps = [], []
+    fps, ack_fps, sampled_fps = [], [], []
+    timing_p99 = defaultdict(list)
     previous = None
     reset_count, gap_count = 0, 0
     for rec in records:
@@ -164,6 +166,10 @@ def summarize_group(records):
         for name in TIMINGS:
             if name in values:
                 per_window[name].append(values[name][2])
+                timing_p99[name].append(values[name][3])
+        if (values.get("rateWindowNs", 0) > 0 and "surfacePostFps" in values
+                and rec["category"] == "NATIVE_PLANE"):
+            sampled_fps.append(values["surfacePostFps"])
         for name in INPUT_FIELDS + PROXY_FIELDS:
             if name.endswith(("P95Ms", "P99Ms")) and name in values:
                 per_window[name].append(values[name])
@@ -193,13 +199,19 @@ def summarize_group(records):
             else:
                 flags.add("MISSING_MONOTONIC_SAMPLE_TIME")
         previous = values
+    if sparse:
+        flags.add("SPARSE_SUMMARY_NOT_CONTINUOUS")
+    if peaks.get("nativePeakBytes", 0) > 160 * 1024 * 1024:
+        flags.add("NATIVE_PIXEL_BUDGET_EXCEEDED")
+    if peaks.get("codecStateBytes", 0) > 64 * 1024 * 1024 or peaks.get("peakCodecStateBytes", 0) > 64 * 1024 * 1024:
+        flags.add("CODEC_BUDGET_EXCEEDED")
     if peaks.get("javaCanonicalBytes", 0) > 0:
         flags.add("JAVA_CANONICAL_BYTES_PRESENT")
     if peaks.get("peakOutstandingLeaseCount", 0) > 1:
         flags.add("LEASE_COUNT_EXCEEDS_ONE")
     if latest.get("finalReport") and latest.get("outstandingLeaseCount", 0) > 0:
         flags.add("TERMINAL_LEASE_PENDING_NOT_PROOF_OF_LEAK")
-    if latest.get("ordinaryUiNativePreparationCalls", 0) > 0:
+    if any(r["metrics"].get("ordinaryUiNativePreparationCalls", 0) > 0 for r in records):
         flags.add("ORDINARY_UI_PREPARATION_OBSERVED_REQUIRES_CONTEXT")
     def median_or_none(items):
         return statistics.median(items) if items else None
@@ -208,6 +220,10 @@ def summarize_group(records):
         "reports": len(records), "counterResets": reset_count, "sampleGaps": gap_count,
         "surfacePostFpsMedian": median_or_none(fps), "surfacePostRateWindows": len(fps),
         "logicalAckFpsMedian": median_or_none(ack_fps), "logicalAckRateWindows": len(ack_fps),
+        "sampledPostFpsMedian": median_or_none(sampled_fps), "sampledPostRateReports": len(sampled_fps),
+        "reportedWindowP99": {name: {"reports": len(items), "medianReportedUs": statistics.median(items),
+                                     "maxReportedUs": max(items)}
+                              for name, items in sorted(timing_p99.items())},
         "reportedWindowQuantiles": {
             name: {"reports": len(items), "medianReportedValue": statistics.median(items),
                    "maxReportedValue": max(items), "unit": "ms" if name.endswith("Ms") else "us"}
@@ -216,7 +232,7 @@ def summarize_group(records):
     }
 
 
-def report(records, rotated=False):
+def report(records, rotated=False, capture=None):
     grouped = defaultdict(list)
     for record in records:
         identity = record["identity"]
@@ -228,12 +244,23 @@ def report(records, rotated=False):
         flags.append("ROTATION_OR_EVICTION_REPORTED")
     if len({r["identity"]["buildSha"] for r in records}) > 1:
         flags.append("MIXED_BUILDS")
+    capture = capture or {}
+    sparse = capture.get("mode") == "SOAK"
+    if sparse:
+        flags.append("SPARSE_SOAK_NOT_CONTINUOUS")
+    if capture and (capture.get("state") != "COMPLETE"
+                    or capture.get("elapsedMs", 0) < capture.get("requestedMs", 0)):
+        flags.append("CAPTURE_INCOMPLETE")
+    if capture.get("eventOmittedRecords", 0):
+        flags.append("SOAK_EVENT_OMISSIONS")
     return {
         "schemaVersion": SCHEMA, "reports": len(records), "flags": flags,
         "actualPresentedFps": "UNKNOWN", "causalInputToDisplay": "UNKNOWN",
         "scope": "transport counters; generation labels identify report-time geometry; output attribution is not exact",
         "quantilePolicy": "median/max of reported overlapping window quantiles; never pooled percentiles",
-        "groups": [summarize_group(group) for _, group in sorted(grouped.items())],
+        "capture": capture,
+        "deviceAcceptance": "NOT_ESTABLISHED",
+        "groups": [summarize_group(group, sparse) for _, group in sorted(grouped.items())],
     }
 
 
@@ -257,18 +284,38 @@ def compare(candidate, baseline, workload, baseline_workload):
             "reason": "operator-labelled workload; not proof of physical or causal latency improvement"}
 
 
-def read_file(path):
-    records, rotated = [], False
+CAPTURE_FIELDS = ("elapsedMs", "requestedMs", "records", "omittedRecords", "appWideDroppedSinceStart",
+                  "firstRecordMs", "lastRecordMs", "sampleIntervalMs", "filteredRecords", "eventRecords",
+                  "eventOmittedRecords", "eventFirstMs", "eventLastMs", "totalOccupiedBytes")
+
+
+def read_capture(path):
+    records, rotated, capture = [], False, {}
     with path.open(encoding="utf-8", errors="replace") as source:
         for line in source:
             if re.match(r"(?:Evicted Segments|Rotations) This Run:\s*[1-9]\d*", line):
                 rotated = True
-            if line.startswith("Capture Status: ") and re.search(
-                    r"(?:omittedRecords|appWideDroppedSinceStart)=[1-9]\d*", line):
+            if line.startswith("Capture Status: "):
+                fields = dict(KV.findall(line))
+                capture = {key: n for key in CAPTURE_FIELDS
+                           if (n := numeric(fields.get(key))) is not None}
+                if fields.get("mode") == "SOAK":
+                    capture["mode"] = "SOAK"
+                if fields.get("state") in ("RUNNING", "COMPLETE", "EMPTY"):
+                    capture["state"] = fields["state"]
+                if any(capture.get(k, 0) > 0 for k in
+                       ("omittedRecords", "eventOmittedRecords", "appWideDroppedSinceStart")):
+                    rotated = True
+            if re.match(r"Dropped This Run:\s*[1-9]\d*", line):
                 rotated = True
             record = parse_line(line)
             if record:
                 records.append(record)
+    return records, rotated, capture
+
+
+def read_file(path):
+    records, rotated, _ = read_capture(path)
     return records, rotated
 
 
@@ -278,6 +325,9 @@ def markdown(summary, out):
     print("\n" + summary["quantilePolicy"] + ".", file=out)
     if summary["flags"]:
         print("\nFlags: " + ", ".join(summary["flags"]), file=out)
+    print("\nDevice acceptance: NOT ESTABLISHED (requires controlled device evidence).", file=out)
+    if summary["capture"]:
+        print("\nCapture metadata: " + json.dumps(summary["capture"], sort_keys=True), file=out)
     print("\n| Category | Build | Session / Epoch / Gen | Reports | Post FPS median | Flags |", file=out)
     print("|---|---|---|---:|---:|---|", file=out)
     for group in summary["groups"]:
@@ -293,6 +343,12 @@ def markdown(summary, out):
             print(f"- {name}: median reported {q['medianReportedValue']} {q['unit']}, "
                   f"max reported {q['maxReportedValue']} {q['unit']} ({q['reports']} reports)", file=out)
         print("- Observed gauge peaks: " + json.dumps(group["peakObservedGauges"], sort_keys=True), file=out)
+        if group["sampledPostRateReports"]:
+            print(f"- Sampled reported Post rate median: {group['sampledPostFpsMedian']:.2f} FPS "
+                  f"({group['sampledPostRateReports']} reports; not continuous active-workload FPS)", file=out)
+        for name, q in group["reportedWindowP99"].items():
+            print(f"- {name} P99: median reported {q['medianReportedUs']} us, "
+                  f"max reported {q['maxReportedUs']} us ({q['reports']} reports)", file=out)
     if "comparison" in summary:
         print("\nComparison: " + json.dumps(summary["comparison"], sort_keys=True), file=out)
 
@@ -305,11 +361,11 @@ def main():
     parser.add_argument("--baseline-workload")
     parser.add_argument("--format", choices=("markdown", "json", "jsonl", "csv"), default="markdown")
     args = parser.parse_args()
-    records, rotated = read_file(args.log)
-    summary = report(records, rotated)
+    records, rotated, capture = read_capture(args.log)
+    summary = report(records, rotated, capture)
     if args.baseline:
-        old, old_rotated = read_file(args.baseline)
-        summary["comparison"] = compare(summary, report(old, old_rotated), args.workload, args.baseline_workload)
+        old, old_rotated, old_capture = read_capture(args.baseline)
+        summary["comparison"] = compare(summary, report(old, old_rotated, old_capture), args.workload, args.baseline_workload)
         if args.format not in ("markdown", "json"):
             parser.error("comparison requires markdown or json")
     if args.format == "jsonl":
