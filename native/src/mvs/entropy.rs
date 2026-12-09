@@ -41,6 +41,43 @@ const fn lookup()->[u16;256]{
 }
 const LOOKUP:[u16;256]=lookup();
 
+// All canonical codes longer than 8 bits start with 0xfb..=0xff.
+// Bounded 5 * 256 * 2 = 2560 bytes of immutable binary data; no heap.
+const fn long_lookup()->[u16;1280]{
+    let mut table=[0;1280];let mut code=0usize;let mut index=0;let mut len=1;
+    while len<=16{
+        let mut n=0;
+        while n<COUNTS[len-1] as usize{
+            if len>8{
+                let base=((code+n)<<(16-len))-0xfb00;
+                let mut i=0;
+                while i<1<<(16-len){
+                    table[base+i]=((len as u16)<<8)|VALUES[index+n] as u16;i+=1;
+                }
+            }
+            n+=1;
+        }
+        index+=n;code=(code+n)<<1;len+=1;
+    }
+    table
+}
+static LONG_LOOKUP:[u16;1280]=long_lookup();
+
+#[inline]
+pub fn symbol_fast(bs:&mut Bits<'_>)->Result<u8,Error>{
+    if bs.remaining()>=8{
+        let prefix=bs.peek(8)? as usize;
+        let hit=LOOKUP[prefix];
+        if hit!=0{bs.read(u32::from(hit>>8))?;return Ok(hit as u8);}
+        if prefix>=0xfb&&bs.remaining()>=16{
+            let hit=LONG_LOOKUP[bs.peek(16)? as usize-0xfb00];
+            if hit!=0{bs.read(u32::from(hit>>8))?;return Ok(hit as u8);}
+        }
+    }
+    // Preserve exact consumed bits and errors for invalid/truncated slices.
+    symbol(bs)
+}
+
 pub fn symbol(bs:&mut Bits<'_>)->Result<u8,Error>{
     if bs.remaining()>=8{
         let hit=LOOKUP[bs.peek(8)? as usize];
@@ -64,9 +101,12 @@ pub fn symbol(bs:&mut Bits<'_>)->Result<u8,Error>{
 }
 
 pub fn huffman_ac(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Error>{
+    huffman_ac_with::<false>(bs,coeff,limit)
+}
+pub(crate) fn huffman_ac_with<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Error>{
     let mut k=0;
     while k<limit.min(64){
-        let sym=symbol(bs)?;
+        let sym=if FAST{symbol_fast(bs)?}else{symbol(bs)?};
         let run=usize::from(sym>>4);
         let n=u32::from(sym&15);
         if n==0{
@@ -140,9 +180,52 @@ pub fn ac(bs:&mut Bits<'_>,pos:usize,threshold:usize)->Result<Ac,Error>{
     })
 }
 
+/// Common Full AC short prefixes. Rice, skip/EOB and truncated inputs
+/// retain the reference path and exact bit consumption.
+#[inline]
+pub fn ac_fast(bs:&mut Bits<'_>,pos:usize,threshold:usize)->Result<Ac,Error>{
+    if bs.remaining()>=3{
+        match bs.peek(3)?{
+            0=>{bs.read(3)?;return Ok(Ac::Value(0));}
+            2=>{bs.read(3)?;return Ok(Ac::Value(quant_step(pos,threshold)));}
+            3=>{bs.read(3)?;return Ok(Ac::Value(-quant_step(pos,threshold)));}
+            _=>{}
+        }
+    }
+    ac(bs,pos,threshold)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn entropy_candidate_all_prefixes_offsets_and_truncation(){
+        assert_eq!(std::mem::size_of_val(&LONG_LOOKUP),2560);
+        for word in 0..=65535u32{
+            // Every 16-bit prefix and every bit alignment, plus short tails.
+            for offset in 0..8{
+                let raw=(word<<(16-offset)).to_be_bytes();
+                for len in [2,3,4]{
+                    let mut a=Bits::new(&raw[..len]);let mut b=Bits::new(&raw[..len]);
+                    a.read(offset).unwrap();b.read(offset).unwrap();
+                    assert_eq!(symbol(&mut a),symbol_fast(&mut b),"prefix {word:x} offset {offset} len {len}");
+                    assert_eq!(a.remaining(),b.remaining());
+                }
+            }
+        }
+        for word in 0..=255u8{
+            for offset in 0..8{
+                for pos in [1,5,6,14,15,63]{
+                    for threshold in [0,6,14,15,63,255]{
+                        let bytes=[word];let mut a=Bits::new(&bytes);let mut b=Bits::new(&bytes);
+                        a.read(offset).unwrap();b.read(offset).unwrap();
+                        assert_eq!(ac(&mut a,pos,threshold),ac_fast(&mut b,pos,threshold));
+                        assert_eq!(a.remaining(),b.remaining());
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn every_canonical_code_and_suffix(){
         let mut code=0u32;
