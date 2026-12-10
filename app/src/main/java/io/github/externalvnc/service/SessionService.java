@@ -672,10 +672,7 @@ public final class SessionService {
     public ViewerSettings viewerSettings() { return hasSessionSettings() ? sessionSettings : preferences.read(); }
 
     public void changeKeyboardMapping(boolean swap) {
-        input.release();
-        var saved = preferences.read();
-        preferences.save(saved.withKeyboard(saved.keyboard.withSwap(swap)));
-        if (sessionSettings != null) sessionSettings = sessionSettings.withKeyboard(sessionSettings.keyboard.withSwap(swap));
+        sessionSettings = input.changeKeyboardMapping(preferences, sessionSettings, swap);
     }
 
     public void changeInputSettings(InputSettings input) {

@@ -4,6 +4,8 @@ import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.InputDiagnostics.Stage;
 import io.github.externalvnc.common.InputSettings;
 import io.github.externalvnc.common.InputSource;
+import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.domain.ViewerPreferences;
 import io.github.externalvnc.domain.DisplayScopeController;
 import io.github.externalvnc.domain.RelativePointer;
 import io.github.externalvnc.domain.ScrollMotion;
@@ -35,6 +37,13 @@ public final class SessionInput {
         this.metrics = metrics;
         this.clock = clock;
         this.settings = settings;
+    }
+
+    ViewerSettings changeKeyboardMapping(ViewerPreferences preferences, ViewerSettings active, boolean swap) {
+        release();
+        var saved = preferences.read();
+        preferences.save(saved.withKeyboard(saved.keyboard.withSwap(swap)));
+        return active == null ? null : active.withKeyboard(active.keyboard.withSwap(swap));
     }
 
     void applySettings(InputSettings previous, InputSettings input) {
