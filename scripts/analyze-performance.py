@@ -221,7 +221,7 @@ def summarize_group(records, sparse=False):
             if name in values:
                 per_window[name].append(values[name][2])
                 timing_p99[name].append(values[name][3])
-        if (values.get("rateWindowNs", 0) > 0 and "surfacePostFps" in values
+        if (0 < values.get("rateWindowNs", 0) <= MAX_GAP_NS and "surfacePostFps" in values
                 and rec["category"] == "NATIVE_PLANE"):
             sampled_fps.append(values["surfacePostFps"])
         for name in INPUT_FIELDS + PROXY_FIELDS:
@@ -253,6 +253,12 @@ def summarize_group(records, sparse=False):
             else:
                 flags.add("MISSING_MONOTONIC_SAMPLE_TIME")
         previous = values
+    if records[0]["category"] == "NATIVE_PLANE":
+        revisions = {r["metrics"].get("lastPostOutputRevision") for r in records}
+        if None in revisions or 0 in revisions:
+            flags.add("OUTPUT_REVISION_UNKNOWN")
+        if len(revisions - {None, 0}) > 1:
+            flags.add("MIXED_OUTPUT_REVISIONS")
     if sparse:
         flags.add("SPARSE_SUMMARY_NOT_CONTINUOUS")
     if peaks.get("nativePeakBytes", 0) > 160 * 1024 * 1024:
@@ -348,7 +354,8 @@ def compare(candidate, baseline, workload, baseline_workload):
         return [g for g in summary["groups"] if g["category"] == "NATIVE_PLANE"
                 and g["surfacePostRateWindows"] >= 5 and not (
                     set(g["flags"]) & {"UNKNOWN_IDENTITY", "COUNTER_RESET", "SAMPLE_GAP",
-                                      "NON_MONOTONIC_SAMPLE_TIME"})]
+                                      "NON_MONOTONIC_SAMPLE_TIME", "MISSING_MONOTONIC_SAMPLE_TIME",
+                                      "OUTPUT_REVISION_UNKNOWN", "MIXED_OUTPUT_REVISIONS"})]
     new, old = eligible(candidate), eligible(baseline)
     if len(new) != 1 or len(old) != 1 or candidate["flags"] or baseline["flags"]:
         return {"status": "INSUFFICIENT_EVIDENCE", "reason": "need one complete comparable group per export"}
@@ -358,7 +365,8 @@ def compare(candidate, baseline, workload, baseline_workload):
     before, after = old[0]["surfacePostFpsMedian"], new[0]["surfacePostFpsMedian"]
     return {"status": "DESCRIPTIVE_ONLY", "surfacePostFpsBefore": before,
             "surfacePostFpsAfter": after, "surfacePostFpsDelta": after - before,
-            "reason": "operator-labelled workload; not proof of physical or causal latency improvement"}
+            "reason": "operator-labelled workload and stable observed output revision within each export; "
+                      "not proof of exact output attribution, physical or causal latency improvement"}
 
 
 CAPTURE_FIELDS = ("elapsedMs", "requestedMs", "records", "omittedRecords", "appWideDroppedSinceStart",

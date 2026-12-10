@@ -58,12 +58,43 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertIsNone(analysis.quantile_tuple("257/1/2/3"))
 
     def test_comparison_needs_matching_workload_and_complete_groups(self):
-        rows = [analysis.parse_line(line(i * 80, i * 2_000_000_000)) for i in range(1, 7)]
+        rows = [analysis.parse_line(line(i * 80, i * 2_000_000_000, extra="lastPostOutputRevision=1"))
+                for i in range(1, 7)]
         summary = analysis.report(rows)
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, summary, None, None)["status"])
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, summary, "A", "B")["status"])
         self.assertEqual("DESCRIPTIVE_ONLY", analysis.compare(summary, summary, "A", "A")["status"])
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, analysis.report(rows, True), "A", "A")["status"])
+
+    def test_comparison_rejects_missing_time_and_unknown_or_mixed_output_revision(self):
+        rows = [analysis.parse_line(line(i * 80, i * 2_000_000_000, extra="lastPostOutputRevision=1"))
+                for i in range(1, 9)]
+        baseline = analysis.report(rows)
+        for field, value, flag in (
+                ("sampledAtNs", None, "MISSING_MONOTONIC_SAMPLE_TIME"),
+                ("lastPostOutputRevision", None, "OUTPUT_REVISION_UNKNOWN"),
+                ("lastPostOutputRevision", 0, "OUTPUT_REVISION_UNKNOWN"),
+                ("lastPostOutputRevision", 2, "MIXED_OUTPUT_REVISIONS")):
+            modified = [dict(row, metrics=dict(row["metrics"])) for row in rows]
+            if value is None:
+                del modified[0]["metrics"][field]
+            else:
+                modified[0]["metrics"][field] = value
+            summary = analysis.report(modified)
+            self.assertGreaterEqual(summary["groups"][0]["surfacePostRateWindows"], 5)
+            self.assertIn(flag, summary["groups"][0]["flags"])
+            self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, baseline, "A", "A")["status"])
+        # Revision numbers are local to an export, not cross-device identifiers.
+        other = [dict(row, metrics=dict(row["metrics"], lastPostOutputRevision=7)) for row in rows]
+        self.assertEqual("DESCRIPTIVE_ONLY", analysis.compare(analysis.report(other), baseline, "A", "A")["status"])
+
+    def test_sampled_rate_rejects_overlong_or_zero_report_windows(self):
+        rows = [analysis.parse_line(line(i, i * 2_000_000_000,
+                                        extra=f"surfacePostFps={fps} rateWindowNs={window}"))
+                for i, (fps, window) in enumerate([(100, 0), (99, 6_000_000_001), (55, 2_000_000_000)], 1)]
+        group = analysis.report(rows)["groups"][0]
+        self.assertEqual(1, group["sampledPostRateReports"])
+        self.assertEqual(55, group["sampledPostFpsMedian"])
 
     def test_sparse_soak_does_not_claim_continuous_performance(self):
         with tempfile.TemporaryDirectory() as temp:
