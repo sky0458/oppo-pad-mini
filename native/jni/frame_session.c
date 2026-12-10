@@ -27,6 +27,7 @@ extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint3
 extern int64_t evnc_frame_copy(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_commit(uint64_t,int32_t);
 extern int64_t evnc_frame_commit_auto(uint64_t);
+extern int64_t evnc_frame_commit_auto_damage(uint64_t);
 extern int64_t evnc_frame_abort(uint64_t);
 extern int64_t evnc_frame_close(uint64_t);
 extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
@@ -163,6 +164,12 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCommit)(JNIEnv *env,jclass type,jlong id,
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCommitAuto)(JNIEnv *env,jclass type,jlong id) {
     UNUSED;return evnc_frame_commit_auto(id);
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeDamageVersion)(JNIEnv *env,jclass type) {
+    UNUSED;return 1;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeCommitAutoDamage)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return evnc_frame_commit_auto_damage(id);
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeAbort)(JNIEnv *env,jclass type,jlong id) {
     UNUSED;return evnc_frame_abort(id);

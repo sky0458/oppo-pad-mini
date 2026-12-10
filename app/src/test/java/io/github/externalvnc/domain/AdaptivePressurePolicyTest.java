@@ -113,6 +113,23 @@ public class AdaptivePressurePolicyTest {
         assertTrue(outputFast.local());
     }
 
+    @Test public void nativePostAliasesAreNotUiPressure() {
+        showOutput(false);
+        pipeline.recordGenerationChanged(1, now.get());
+        pipeline.recordNativeFrameCommitted(io.github.externalvnc.common.FrameMetadata.trusted(
+                1, 1, 1, now.get(), now.get(), true, false, true, 0), 1);
+        recordFrames(4, 2, 15);
+        for (int i = 0; i < 4; i++) metrics.timings().recordStage(SessionMetrics.Stage.DRAW, 15 * MS);
+        advance();
+        var window = metrics.controlWindowAfter(0);
+        var result = new TrafficPressureEvaluator().assess(window, null, null, pipeline.snapshot(), 60, 60, now.get());
+        assertEquals(Bottleneck.NATIVE_PRESENTATION_PRESSURE, result.primary());
+        assertFalse(result.evidence().contains(Bottleneck.UI_APPLY_PRESSURE));
+        assertFalse(result.evidence().contains(Bottleneck.DRAW_PRESSURE));
+        assertTrue(result.local());
+        assertFalse(result.request());
+    }
+
     private void showOutput(boolean switching) {
         pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, switching, now.get());
     }

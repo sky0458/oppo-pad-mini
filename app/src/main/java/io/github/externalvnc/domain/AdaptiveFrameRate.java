@@ -39,7 +39,7 @@ public final class AdaptiveFrameRate {
             return switch (trigger) {
                 case FRAMEBUFFER_LOCK -> lockMs;
                 case COPY_PRESSURE -> copyMs;
-                case UI_APPLY_PRESSURE -> applyMs;
+                case UI_APPLY_PRESSURE, NATIVE_PRESENTATION_PRESSURE -> applyMs;
                 case DRAW_PRESSURE -> drawMs;
                 case DECODER_PRESSURE -> decodeMs;
                 case NETWORK_WAIT -> payloadMs;

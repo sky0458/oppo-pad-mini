@@ -277,6 +277,13 @@ pub extern "C" fn evnc_frame_commit_auto(id:u64)->i64{
         .and_then(|v|i64::try_from(v).ok()).unwrap_or(FAILED)))
 }
 #[no_mangle]
+pub extern "C" fn evnc_frame_commit_auto_damage(id:u64)->i64{
+    boundary(||writer(id,|s|s.session.commit_auto_damage().ok()
+        .and_then(|(seq,changed)|i64::try_from(seq).ok()
+            .and_then(|v|v.checked_mul(2)).map(|v|v|i64::from(changed)))
+        .unwrap_or(FAILED)))
+}
+#[no_mangle]
 pub extern "C" fn evnc_frame_abort(id:u64)->i64{
     boundary(||writer(id,|s|{s.session.abort();0}))
 }
@@ -335,6 +342,7 @@ unsafe fn rgba_row_scalar(src:&[u32],dst:*mut u32){
     for (i,&s) in src.iter().enumerate(){unsafe{dst.add(i).write(rgba(s));}}
 }
 #[cfg(all(target_arch="aarch64",target_endian="little"))]
+#[inline]
 #[target_feature(enable="neon")]
 unsafe fn rgba_row_neon(src:&[u32],dst:*mut u32){
     use std::arch::aarch64::*;
@@ -669,6 +677,44 @@ mod surface_tests {
         assert_eq!(cropped[0],0xff212121);
         assert_eq!(cropped[32],0);
         assert_eq!(evnc_frame_finish(cap,1),0);
+        // Restore the full output then move a block through 24 committed
+        // updates. Skip two publications each time, never drop wire updates.
+        // Compare every accepted output to the deterministic pixel oracle.
+        let mut oracle=vec![0x212121u32;(w*h) as usize];
+        let cap=evnc_frame_acquire(id,3) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        for (dst,&p) in oracle.iter_mut().zip(output.iter()){*dst=p;}
+        for frame in 0..24u32{
+            let x=(frame*13)%(w-7);let y=(frame*11)%(h-7);
+            let raw=vec![0x40u8+frame as u8;8*8*4];
+            assert_eq!(evnc_frame_begin(id),0);
+            if frame>0{
+                let px=((frame-1)*13)%(w-7);let py=((frame-1)*11)%(h-7);
+                let erase=[0x21u8;8*8*4];
+                assert_eq!(unsafe{evnc_frame_raw(id,px,py,8,8,4,erase.as_ptr(),erase.len())},0);
+                for yy in py..py+8{for xx in px..px+8{
+                    oracle[(yy*w+xx) as usize]=0xff212121;
+                }}
+            }
+            assert_eq!(unsafe{evnc_frame_raw(id,x,y,8,8,4,raw.as_ptr(),raw.len())},0);
+            let packed=evnc_frame_commit_auto_damage(id);
+            assert_eq!(packed,((5+frame as i64)*2)|1);
+            let c=0x40+frame;
+            for yy in y..y+8{for xx in x..x+8{
+                oracle[(yy*w+xx) as usize]=0xff000000|c<<16|c<<8|c;
+            }}
+            if frame%3!=2{continue;}
+            let cap=evnc_frame_acquire(id,3) as u64;
+            assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+            assert!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,damage[0] as u32,damage[1] as u32,
+                damage[2] as u32,damage[3] as u32,output.as_mut_ptr(),output.len()*4,(w*4) as usize)}>0);
+            assert_eq!(output,oracle,"skipped-commit damage at frame {frame}");
+            assert_eq!(evnc_frame_finish(cap,1),0);
+        }
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(evnc_frame_commit_auto_damage(id),58);
         assert_eq!(evnc_frame_close(id),0);
     }
 }

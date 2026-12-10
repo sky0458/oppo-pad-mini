@@ -31,7 +31,10 @@ public final class NativeWireSession implements AutoCloseable {
         public DecodeEffect effect() { return result.effect(); }
         public long affectedPixels() { return result.affectedPixels(); }
     }
-    public record UpdateOutcome(long sequence, long affectedPixels) {
+    public record UpdateOutcome(long sequence, long affectedPixels, boolean hasDamage) {
+        public UpdateOutcome(long sequence, long affectedPixels) {
+            this(sequence, affectedPixels, affectedPixels > 0);
+        }
         public boolean publishable() { return sequence > 0 && affectedPixels > 0; }
     }
 

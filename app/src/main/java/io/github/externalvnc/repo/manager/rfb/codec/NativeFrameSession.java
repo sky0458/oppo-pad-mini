@@ -13,6 +13,13 @@ public final class NativeFrameSession implements AutoCloseable {
     private static final boolean AVAILABLE = available();
     private static final boolean STORE_V1 = storeAvailable();
     private static final boolean TIMING_V1 = timingAvailable();
+    private static final boolean DAMAGE_V1 = damageAvailable();
+
+    private static boolean damageAvailable() {
+        if (!AVAILABLE) return false;
+        try { return nativeDamageVersion() == 1; }
+        catch (LinkageError | SecurityException unavailable) { return false; }
+    }
 
     private static boolean timingAvailable() {
         if (!AVAILABLE) return false;
@@ -161,6 +168,14 @@ public final class NativeFrameSession implements AutoCloseable {
 
     /** Zero means a private initial update, not a publishable baseline. */
     long commitAuto() { return checked(nativeCommitAuto(handle.get())); }
+
+    /** Sequence in high bits, conservative changed-block flag in low bit.
+     * Older libraries retain original notification behavior. */
+    long commitAutoDamage() {
+        if (DAMAGE_V1) return checked(nativeCommitAutoDamage(handle.get()));
+        long sequence = commitAuto();
+        return sequence == 0 ? 0 : Math.addExact(Math.multiplyExact(sequence, 2), 1);
+    }
 
     public void abort() { nativeAbort(handle.get()); }
 
@@ -316,6 +331,8 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeCopy(long id, int sx, int sy, int x, int y, int w, int h);
     private static native long nativeCommit(long id, boolean complete);
     private static native long nativeCommitAuto(long id);
+    private static native int nativeDamageVersion();
+    private static native long nativeCommitAutoDamage(long id);
     private static native long nativeAbort(long id);
     private static native long nativeClose(long id);
     private static native long nativeAcquire(long id, long output);

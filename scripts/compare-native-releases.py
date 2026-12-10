@@ -12,7 +12,8 @@ import sys
 import tempfile
 
 BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
-         "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb"}
+         "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb",
+         "0192": "5ada6773e508d7055f05465fc2d9645267bd7f91"}
 SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
 FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
           "hits", "misses", "packets", "decoded", "written_bytes", "cow_bytes", "changed_blocks")
@@ -56,7 +57,7 @@ def compare(pairs):
               f"outside={outside}/{len(ratios)} limit={limit:.4f} {status}", flush=True)
     return failures
 
-def loopback(paths):
+def loopback(paths, baseline=BASES["0190"]):
     failed = []
     for path in paths:
         with open(path, newline="") as source:
@@ -75,7 +76,7 @@ def loopback(paths):
         ratios = []
         for pair in pairs.values():
             a, b = pair["D"], pair["E"]
-            if a["revision"] != BASES["0190"] or a["crc32"] != b["crc32"]:
+            if a["revision"] != baseline or a["crc32"] != b["crc32"]:
                 raise ValueError("Wrong reference or different final pixels")
             before, after = float(a["active_fps"]), float(b["active_fps"])
             if not 0 < before < float("inf") or not 0 < after < float("inf"):
@@ -90,10 +91,10 @@ def loopback(paths):
         raise SystemExit("Loopback gate not passed: " + ", ".join(failed))
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "--loopback":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--loopback", "--loopback-0192"):
         if len(sys.argv) != 5:
             raise SystemExit("Expected three loopback CSV files")
-        loopback(sys.argv[2:])
+        loopback(sys.argv[2:], BASES["0192"] if sys.argv[1] == "--loopback-0192" else BASES["0190"])
         return
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()

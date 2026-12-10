@@ -6,6 +6,6 @@ public record FramePerformance(SessionMetrics.Performance stages, Bottleneck bot
                                long appliedSequence, long drawnSequence, long liveHeapBytes, long heapBudgetBytes) {
     public enum Bottleneck {
         NORMAL, IDLE, NETWORK_WAIT, DECODER_PRESSURE, FRAMEBUFFER_LOCK, COPY_PRESSURE, UI_APPLY_PRESSURE,
-        DRAW_PRESSURE, MEMORY_PRESSURE, INPUT_PRESSURE, MIXED, UNKNOWN
+        DRAW_PRESSURE, NATIVE_PRESENTATION_PRESSURE, MEMORY_PRESSURE, INPUT_PRESSURE, MIXED, UNKNOWN
     }
 }

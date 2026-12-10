@@ -73,7 +73,9 @@ final class NativeFramePublication {
                 true, false, evidence.hasPixels(), evidence.encodingObservation());
         beforePublish.accept(meta);
         latest = meta;
-        if (evidence.hasPixels()) {
+        boolean deliverPixels = needsPixelDelivery(evidence, outcome, first);
+        if (evidence.hasPixels() && !deliverPixels) nativeMetrics.noDamageSkipped();
+        if (deliverPixels) {
             pixelSequence = sequence;
             pixelAt = evidence.decodedAtNs();
             pendingPixels = (int) Math.min((long) geometry.width() * geometry.height(),
@@ -83,11 +85,18 @@ final class NativeFramePublication {
             encodingSequence = sequence;
             encodingObservation = evidence.encodingObservation();
         }
-        pipeline.recordNativeFrameCommitted(meta, outcome.sequence());
+        pipeline.recordNativeFrameCommitted(meta, outcome.sequence(), deliverPixels);
         pipeline.recordPendingPixels(meta.frameGeneration(), pendingPixels, pixelAt);
         metrics.timings().frameCommitted();
-        boolean notify = first || evidence.hasPixels();
+        boolean notify = first || deliverPixels;
         return new PixelDataPlane.Commit(notify, first, notify ? meta.frameGeneration() : 0);
+    }
+
+    private boolean needsPixelDelivery(FrameUpdateEvidence.Snapshot evidence,
+                                       NativeWireSession.UpdateOutcome outcome, boolean first) {
+        return evidence.hasPixels() && (first || outcome.hasDamage()
+                || evidence.encodingObservation() > 0 || snapshot != null || appliedOutput == 0
+                || !pipeline.maySkipNativeNoDamage());
     }
 
     FrameDelivery acquire(long generation, long output, boolean baseline) {

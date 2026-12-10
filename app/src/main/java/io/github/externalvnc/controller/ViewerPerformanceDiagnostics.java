@@ -45,6 +45,7 @@ final class ViewerPerformanceDiagnostics {
             case COPY_PRESSURE -> R.string.frame_performance_copying;
             case UI_APPLY_PRESSURE -> R.string.frame_performance_applying;
             case DRAW_PRESSURE -> R.string.frame_performance_drawing;
+            case NATIVE_PRESENTATION_PRESSURE -> R.string.frame_performance_native_presentation;
             case MEMORY_PRESSURE -> R.string.frame_performance_memory;
             case INPUT_PRESSURE -> R.string.frame_performance_input;
             case MIXED -> R.string.frame_performance_mixed;

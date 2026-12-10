@@ -825,6 +825,10 @@ impl Store {
     /// Once trusted, an invalid update must be aborted and the codec state retired.
     /// Commit a complete wire update. Initial private commits may accumulate coverage;
     /// return zero until the store itself proves a complete baseline.
+    // Conservative: any block written during the transaction may need
+    // presentation, even if a later write restores its old pixels.
+    pub(crate) fn has_working_damage(&self) -> bool { !self.dirty.is_empty() }
+
     pub fn commit_auto(&mut self) -> Result<u64, Error> {
         let complete = self.trust.complete || self.trust.working.missing == 0;
         let sequence = self.commit(complete)?;
@@ -1002,10 +1006,17 @@ impl Lease {
         let g = self.owner.geometry;
         g.check(region)?;
         let v = self.version.as_ref().unwrap();
+        let left=region.x/g.tw;
+        let right=(region.x+region.w-1)/g.tw;
         for ty in region.y/g.th..=(region.y+region.h-1)/g.th {
-            for tx in region.x/g.tw..=(region.x+region.w-1)/g.tw {
-                let tile = ty*g.cols+tx;
-                visit(g.rect(tile), &v.entries[tile].block.pixels);
+            let y=ty*g.th;
+            let h=g.th.min(g.height-y);
+            let first=ty*g.cols+left;
+            let mut x=left*g.tw;
+            for entry in &v.entries[first..first+right-left+1] {
+                let w=g.tw.min(g.width-x);
+                visit(Rect{x,y,w,h}, &entry.block.pixels);
+                x+=g.tw;
             }
         }
         Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })

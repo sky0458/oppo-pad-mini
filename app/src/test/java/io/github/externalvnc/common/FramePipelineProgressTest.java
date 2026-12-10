@@ -137,4 +137,35 @@ public class FramePipelineProgressTest {
         assertEquals(0L, afterGen2.appliedSequence());
         assertEquals(0L, afterGen2.drawnSequence());
     }
+
+    @Test public void noDamageSuppressionRequiresStableTrustedPushAndNoOutstandingRefresh() {
+        FramePipelineProgress p = new FramePipelineProgress(7, () -> 100 * MS);
+        p.recordGenerationChanged(1, MS);
+        p.setServerPush(true);
+        p.recordOutputState(FramePipelineProgress.OutputType.HDMI, 3, true, false, 2 * MS);
+        assertFalse(p.maySkipNativeNoDamage());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 1, 3 * MS, 4 * MS,
+                true, false, true, 0), 1);
+        p.recordFrameDrawn(1, 1, 5 * MS);
+        assertTrue(p.maySkipNativeNoDamage());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 2, 6 * MS, 7 * MS,
+                true, false, true, 0), 2, false);
+        assertEquals(1, p.snapshot().nativePixelCommitSourceSequence());
+        assertEquals(2, p.snapshot().latestValidFrameSequence());
+        p.recordRefreshSent(8 * MS);
+        assertFalse(p.maySkipNativeNoDamage());
+        p.recordFrameDrawn(1, 2, 9 * MS);
+        assertFalse(p.maySkipNativeNoDamage());
+        p.recordNativeFrameCommitted(FrameMetadata.trusted(7, 1, 3, 9 * MS, 10 * MS,
+                true, false, true, 0), 3);
+        assertFalse(p.maySkipNativeNoDamage());
+        p.recordFrameDrawn(1, 3, 10 * MS);
+        assertTrue(p.maySkipNativeNoDamage());
+        p.recordOutputState(FramePipelineProgress.OutputType.HDMI, 4, true, true, 10 * MS);
+        assertFalse(p.maySkipNativeNoDamage());
+        p.setServerPush(false);
+        p.recordOutputState(FramePipelineProgress.OutputType.HDMI, 4, true, false, 11 * MS);
+        assertFalse(p.maySkipNativeNoDamage());
+    }
+
 }

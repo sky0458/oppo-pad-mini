@@ -118,6 +118,11 @@ impl Session{
         if result.is_ok(){self.open=false;}else{self.fail();}
         result
     }
+    pub(crate) fn commit_auto_damage(&mut self)->Result<(u64,bool),Error>{
+        let changed=self.pixels.as_ref().ok_or(Error::Retired)?.has_working_damage();
+        let sequence=self.commit_auto()?;
+        Ok((sequence,sequence>0&&changed))
+    }
     pub fn commit(&mut self,complete_baseline:bool)->Result<u64,Error>{
         if !self.open||self.retired{return Err(Error::Retired);}
         let result=self.pixels.as_mut().ok_or(Error::Retired)?.commit(complete_baseline).map_err(Error::from);

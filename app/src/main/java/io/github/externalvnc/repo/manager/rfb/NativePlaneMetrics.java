@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Bounded transport counters, with no per-rectangle logging or pixel allocations. */
 final class NativePlaneMetrics {
     private long transactions, commits, aborted, mvsPackets, affectedPixels;
-    private long reserved, peakReserved, nextReport;
+    private long reserved, peakReserved, nextReport, noDamageSkipped;
     private final AtomicLong acquired = new AtomicLong(), rejected = new AtomicLong();
     private final AtomicLong applied = new AtomicLong(), failedApply = new AtomicLong(), deliveryBytes = new AtomicLong();
     private final AtomicLong publicationWait = new AtomicLong(), publicationHeld = new AtomicLong();
@@ -45,6 +45,7 @@ final class NativePlaneMetrics {
     void begin() { transactions++; }
     void committed(long sequence) { if (sequence > 0) commits++; }
     void aborted() { aborted++; }
+    void noDamageSkipped() { noDamageSkipped++; }
     void rectangle(DecodeResult result) {
         if (result.encodingId() == EncodingId.ARD_MVS) mvsPackets++;
         affectedPixels += result.pixelCount();
@@ -208,6 +209,7 @@ final class NativePlaneMetrics {
                 + " sampledAtNs=" + now + " counterScope=transport finalReport=" + finalReport
                 + " javaCanonicalBytes=" + javaBytes + " nativeTransactions=" + transactions
                 + " nativeCommittedVersions=" + commits + " nativeAbortedUpdates=" + aborted
+                + " nativeNoDamageSkipped=" + noDamageSkipped
                 + " nativeMvsPackets=" + mvsPackets + " nativeAffectedPixels=" + affectedPixels
                 + " nativeLeaseAcquired=" + acquired.get() + " nativeLeaseRejected=" + rejected.get()
                 + " nativeLeaseApplied=" + applied.get() + " nativeLeaseFailed=" + failedApply.get()
