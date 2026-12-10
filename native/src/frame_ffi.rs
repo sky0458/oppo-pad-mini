@@ -343,7 +343,23 @@ unsafe fn rgba_row_neon(src:&[u32],dst:*mut u32){
     let groups=src.len()/4;
     unsafe{
         let indices=vld1q_u8(order.as_ptr());
-        for i in 0..groups{
+        // Tile rows are usually 32/64 pixels. Issue four independent table
+        // lookups per iteration so loads, shuffles and stores can overlap.
+        // The remaining complete vectors and scalar tail retain exact bounds.
+        let wide=groups/4*4;
+        for i in (0..wide).step_by(4){
+            let from=src.as_ptr().add(i*4);
+            let to=dst.add(i*4);
+            let a=vld1q_u8(from.cast());
+            let b=vld1q_u8(from.add(4).cast());
+            let c=vld1q_u8(from.add(8).cast());
+            let d=vld1q_u8(from.add(12).cast());
+            vst1q_u8(to.cast(),vqtbl1q_u8(a,indices));
+            vst1q_u8(to.add(4).cast(),vqtbl1q_u8(b,indices));
+            vst1q_u8(to.add(8).cast(),vqtbl1q_u8(c,indices));
+            vst1q_u8(to.add(12).cast(),vqtbl1q_u8(d,indices));
+        }
+        for i in wide..groups{
             let pixels=vld1q_u8(src.as_ptr().add(i*4).cast());
             vst1q_u8(dst.add(i*4).cast(),vqtbl1q_u8(pixels,indices));
         }
@@ -392,6 +408,35 @@ fn intersection(a:Rect,b:Rect)->Option<Rect>{
     let x=a.x.max(b.x);let y=a.y.max(b.y);
     let r=(a.x+a.w).min(b.x+b.w);let d=(a.y+a.h).min(b.y+b.h);
     if r<=x||d<=y{None}else{Some(Rect{x,y,w:r-x,h:d-y})}
+}
+// Caller has validated the output crop, region, pointer, alignment, stride
+// and length. The immutable tile storage is tightly packed. Only the
+// intersection may be written; destination padding is never touched.
+#[inline]
+unsafe fn copy_surface_tile(tile:Rect,src:&[u32],expanded:Rect,crop:Rect,
+                            dst:*mut u32,stride:usize)->u64{
+    let Some(r)=intersection(tile,expanded) else{return 0;};
+    let first=(r.y-tile.y)*tile.w+r.x-tile.x;
+    let to=(r.y-crop.y)*stride+r.x-crop.x;
+    if r.w==tile.w {
+        // The common interior tile has contiguous source rows. Take one
+        // bounded slice for the entire span, not a bounds check for each row.
+        let rows=&src[first..first+r.w*r.h];
+        if stride==r.w {
+            unsafe{rgba_row(rows,dst.add(to));}
+        }else{
+            for (y,row) in rows.chunks_exact(r.w).enumerate(){
+                unsafe{rgba_row(row,dst.add(to+y*stride));}
+            }
+        }
+    }else{
+        // Partial first/last tile columns retain exact clipping.
+        for y in 0..r.h{
+            let from=first+y*tile.w;
+            unsafe{rgba_row(&src[from..from+r.w],dst.add(to+y*stride));}
+        }
+    }
+    (r.w*r.h*4) as u64
 }
 fn surface_crop(c:&Capture,x:u32,y:u32,w:u32,h:u32)->Option<Rect>{
     let r=rect(x,y,w,h);
@@ -454,16 +499,9 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         let stride=stride/4;
         let mut bytes=0u64;
         let applied=held.lease.apply_region(expanded,c.output,|tile,src|{
-            if let Some(r)=intersection(tile,expanded){
-                for y in 0..r.h{
-                    let from=(r.y-tile.y+y)*tile.w+r.x-tile.x;
-                    let to=(r.y-crop.y+y)*stride+r.x-crop.x;
-                    // SAFETY: crop, expanded region, stride, alignment and total
-                    // length validated; source and system buffer cannot alias.
-                    unsafe{rgba_row(&src[from..from+r.w],p.add(to));}
-                }
-                bytes+=(r.w*r.h*4) as u64;
-            }
+            // SAFETY: crop, expanded region, stride, alignment and total
+            // length validated; source and system buffer cannot alias.
+            bytes+=unsafe{copy_surface_tile(tile,src,expanded,crop,p,stride)};
         });
         let Ok(applied)=applied else{return FAILED;};
         held.applied=Some(applied);
@@ -515,6 +553,43 @@ mod surface_tests {
                 for i in 0..output.len(){
                     let expected=if i>=offset&&i<offset+len{rgba(input[i])}else{0x12345678};
                     assert_eq!(output[i],expected,"offset={offset} len={len} index={i}");
+                }
+            }
+        }
+    }
+
+    // Independent per-pixel reference verifies full source rows, clipped
+    // edges, disjoint tiles, contiguous destination and padded stride.
+    #[test]
+    fn surface_tile_copy_matches_reference_with_clipping_and_padding(){
+        let mut seed=123u32;
+        for tw in [8usize,31,32,63,64]{
+            let tile=Rect{x:7,y:9,w:tw,h:17};
+            let src:Vec<u32>=(0..tw*17).map(|_|{
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);seed
+            }).collect();
+            for crop in [tile,Rect{x:3,y:4,w:tw+12,h:25},
+                Rect{x:8,y:10,w:tw-2,h:15}]{
+                for region in [crop,Rect{x:crop.x,y:crop.y,w:crop.w,h:1},
+                    Rect{x:crop.x+1,y:crop.y+1,w:crop.w-2,h:crop.h-2},
+                    Rect{x:crop.x+crop.w-1,y:crop.y+crop.h-1,w:1,h:1}]{
+                    for padding in [0usize,1,7]{
+                        let stride=crop.w+padding;
+                        let mut actual=vec![0x12345678u32;stride*crop.h+2];
+                        let mut expected=actual.clone();
+                        let mut count=0;
+                        for y in region.y..region.y+region.h{
+                            for x in region.x..region.x+region.w{
+                                if x>=tile.x&&x<tile.x+tile.w&&y>=tile.y&&y<tile.y+tile.h{
+                                    expected[1+(y-crop.y)*stride+x-crop.x]=rgba(src[(y-tile.y)*tw+x-tile.x]);
+                                    count+=4;
+                                }
+                            }
+                        }
+                        let bytes=unsafe{copy_surface_tile(tile,&src,region,crop,actual.as_mut_ptr().add(1),stride)};
+                        assert_eq!(bytes,count);
+                        assert_eq!(actual,expected,"tile={tw} crop={crop:?} region={region:?} stride={stride}");
+                    }
                 }
             }
         }
