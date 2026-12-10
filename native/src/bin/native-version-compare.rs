@@ -257,7 +257,14 @@ fn main(){
                         for incremental in [trial%2==0,trial%2!=0]{
                             let r=run(scene,tw,th,Config{incremental,..c});
                             assert_eq!(reference.presenter.checksum,r.presenter.checksum);
-                            assert_eq!(reference.traffic,r.traffic);
+                            // COW bytes now depend on which committed physical slot
+                            // the concurrently scheduled presenter leaves reusable.
+                            // Logical writer traffic must still match exactly.
+                            assert_eq!(reference.traffic.written_bytes,r.traffic.written_bytes);
+                            assert_eq!(reference.traffic.changed_tiles,r.traffic.changed_tiles);
+                            for traffic in [reference.traffic,r.traffic] {
+                                assert!(traffic.cow_bytes<=traffic.changed_tiles*(tw*th*4) as u64);
+                            }
                             let s=r.stats;let p=&r.presenter;
                             println!("{scene},{trial},{tw},{th},{incremental},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{:016x},PASS",
                                 r.writer.len(),p.samples.len(),q(&r.writer,95),q(&r.writer,99),q(&r.begin,95),q(&r.commit,95),q(&p.samples,95),q(&p.samples,99),

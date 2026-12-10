@@ -84,6 +84,9 @@ const DAMAGE_BAND: usize = 8;
 struct Block {
     pixels: Box<[u32]>,
     bands: Box<[u64]>,
+    // Exact provenance of this physical slot's pixels. None after any
+    // uncommitted mutation; only the transaction commit establishes it.
+    committed_sequence: Option<u64>,
 }
 
 impl Block {
@@ -91,7 +94,35 @@ impl Block {
         let n = r.w.div_ceil(DAMAGE_BAND) + r.h.div_ceil(DAMAGE_BAND);
         let mut bands = capacity(n)?;
         bands.resize(n, 0);
-        Ok(Self { pixels: zero_pixels(r.w*r.h)?, bands: bands.into_boxed_slice() })
+        Ok(Self { pixels: zero_pixels(r.w*r.h)?, bands: bands.into_boxed_slice(),
+            committed_sequence: Some(0) })
+    }
+
+    /// Reconcile a reusable physical slot against the current committed tile.
+    /// Both belong to this tile in the same geometry; committed sequences
+    /// cannot alias aborted writes. Bands conservatively cover all pixels
+    /// changed since the slot's last valid contents.
+    fn reconcile(&mut self, source: &Self, tile: Rect) -> u64 {
+        let old = self.committed_sequence;
+        let current = source.committed_sequence;
+        let damage = match (old, current) {
+            (Some(a), Some(b)) if a == b => None,
+            (Some(a), Some(b)) if a < b => Some(source.damage(tile, a).unwrap_or(tile)),
+            _ => Some(tile),
+        };
+        self.bands.copy_from_slice(&source.bands);
+        let Some(r) = damage else { return 0; };
+        let first = (r.y-tile.y)*tile.w+r.x-tile.x;
+        if r.w == tile.w {
+            let end = first+r.w*r.h;
+            self.pixels[first..end].copy_from_slice(&source.pixels[first..end]);
+        } else {
+            for y in 0..r.h {
+                let at=first+y*tile.w;
+                self.pixels[at..at+r.w].copy_from_slice(&source.pixels[at..at+r.w]);
+            }
+        }
+        (r.w*r.h*size_of::<u32>()) as u64
     }
 
     fn mark(&mut self, tile: Rect, r: Rect, sequence: u64) {
@@ -534,12 +565,13 @@ impl Store {
             let slot = slots.iter().position(|s| s.as_ref().is_some_and(|b| Arc::strong_count(b) == 1))
                 .ok_or(Error::Busy)?;
             let mut block = slots[slot].take().expect("free slot");
+            let next = Arc::get_mut(&mut block).expect("exclusive free block");
             if !overwrite {
-                let next = Arc::get_mut(&mut block).expect("exclusive free block");
-                next.pixels.copy_from_slice(&entry.block.pixels);
-                next.bands.copy_from_slice(&entry.block.bands);
-                self.traffic.cow_bytes += (block.pixels.len() * size_of::<u32>()) as u64;
+                self.traffic.cow_bytes += next.reconcile(&entry.block, self.g.rect(tile));
             }
+            // Invalidate before any mutation, including complete overwrites.
+            // Aborted/poisoned transactions must never certify this slot.
+            next.committed_sequence = None;
             *entry = Entry { slot, version: v.sequence, block };
             v.row_versions[tile / self.g.cols] = v.sequence;
             self.dirty.push(tile);
@@ -722,10 +754,14 @@ impl Store {
         result
     }
 
-    fn return_blocks(&mut self, i: usize) {
+    fn return_blocks(&mut self, i: usize, committed: bool) {
         let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
         for tile in self.dirty.drain(..) {
-            let e = &v.entries[tile];
+            let e = &mut v.entries[tile];
+            if committed {
+                Arc::get_mut(&mut e.block).expect("exclusive committed block")
+                    .committed_sequence = Some(v.sequence);
+            }
             self.pool[tile][e.slot] = Some(e.block.clone());
         }
     }
@@ -753,7 +789,7 @@ impl Store {
                 if j!=i{changes.record(&self.dirty);}
             }
         }
-        self.return_blocks(i);
+        self.return_blocks(i, true);
         self.working = None;
         self.current = i;
         self.trust.commit(complete_baseline);
@@ -769,7 +805,7 @@ impl Store {
     pub fn abort(&mut self) -> Result<(), Error> {
         let i = self.working.take().ok_or(Error::NoTransaction)?;
         self.trust.abort();
-        self.return_blocks(i);
+        self.return_blocks(i, false);
         Arc::get_mut(&mut self.versions[i]).expect("exclusive aborted table").entries.clear();
         self.version_stats.aborts += 1;
         Ok(())
@@ -1313,6 +1349,64 @@ mod tests {
             let latest=reader.acquire().unwrap();
             assert_eq!(latest.damage_bounds(Some(latest_token),1,crop).unwrap().0,
                 Some(rect(0,32,8,8)));
+        }
+    }
+
+    #[test]
+    fn sparse_cow_reconciles_only_committed_damage_and_invalidates_aborts() {
+        for incremental in [false,true] {
+            let (w,h)=(64,32);
+            let whole=rect(0,0,w,h);
+            let mut s=Store::new_with_refresh(id(),w,h,w,h,PIXEL_BUDGET,incremental).unwrap();
+            let reader=s.reader();
+            let mut expected=vec![1;w*h];
+            s.begin().unwrap();
+            s.write_rect(whole,&expected,w).unwrap();
+            s.commit(true).unwrap();
+            // Warm both physical slots; the first update may require a full reconcile.
+            s.begin().unwrap();
+            s.write_mvs_tile(rect(0,0,8,8),&[2;64],8).unwrap();
+            s.commit(true).unwrap();
+            for y in 0..8 {expected[y*w..y*w+8].fill(2);}
+            let start=s.traffic().cow_bytes;
+            s.begin().unwrap();
+            s.write_mvs_tile(rect(8,0,8,8),&[3;64],8).unwrap();
+            s.commit(true).unwrap();
+            assert_eq!(s.traffic().cow_bytes-start,256);
+            for y in 0..8 {expected[y*w+8..y*w+16].fill(3);}
+            let old=reader.acquire().unwrap();
+            let old_expected=expected.clone();
+            // Force abort pollution at a sequence subsequently reused.
+            s.begin().unwrap();
+            s.write_mvs_tile(rect(16,0,8,8),&[99;64],8).unwrap();
+            s.abort().unwrap();
+            s.begin().unwrap();
+            s.write_mvs_tile(rect(24,0,8,8),&[4;64],8).unwrap();
+            s.commit(true).unwrap();
+            for y in 0..8 {expected[y*w+24..y*w+32].fill(4);}
+            for n in 5..40u32 {
+                s.begin().unwrap();
+                let x=(n as usize%8)*8;
+                let y=(n as usize%4)*8;
+                s.write_mvs_tile(rect(x,y,8,8),&[n;64],8).unwrap();
+                if n%7==0 {s.abort().unwrap();}
+                else {
+                    s.commit(true).unwrap();
+                    for row in y..y+8 {expected[row*w+x..row*w+x+8].fill(n);}
+                }
+            }
+            let mut output=vec![0;w*h];
+            snapshot(&old,&mut output,None,1);
+            assert_eq!(output,old_expected);
+            drop(old);
+            snapshot(&reader.acquire().unwrap(),&mut output,None,1);
+            assert_eq!(output,expected);
+            // A dense replacement needs no prior pixels at all.
+            let before=s.traffic().cow_bytes;
+            s.begin().unwrap();
+            s.write_rect(whole,&[101;64*32],w).unwrap();
+            s.commit(true).unwrap();
+            assert_eq!(s.traffic().cow_bytes,before);
         }
     }
 
