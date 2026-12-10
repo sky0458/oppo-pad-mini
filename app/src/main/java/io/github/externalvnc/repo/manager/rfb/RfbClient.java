@@ -52,9 +52,7 @@ import java.net.Inet6Address;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
@@ -95,7 +93,7 @@ public final class RfbClient implements RemoteConnection {
     static {
         timers.setRemoveOnCancelPolicy(true);
     }
-    private final Set<Integer> keysDown = new LinkedHashSet<>(); // Accepted, including queued keys.
+    private final RfbKeyState keysDown = new RfbKeyState(); // Accepted, including queued keys.
     private final ExecutorService writer = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "rfb-outbound");
         thread.setDaemon(true);
@@ -1295,14 +1293,9 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
-        if (keysym == 0 || (!pressed && !keysDown.contains(keysym))) return InputResult.IGNORED;
-        InputResult result = submit(new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
-                ignored -> inputWire.key(keysym, pressed)), !pressed);
-        if (result.accepted()) {
-            if (pressed) keysDown.add(keysym);
-            else keysDown.remove(keysym);
-        }
-        return result;
+        return keysDown.send(keysym, pressed, (wire, down) -> submit(
+                new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
+                        ignored -> inputWire.key(wire, down)), !down));
     }
 
     @Override public synchronized void releaseInput() {
@@ -1315,7 +1308,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private boolean queueRelease(boolean end) {
-        List<Integer> keys = new ArrayList<>(keysDown);
+        List<Integer> keys = keysDown.snapshot();
         int x = cursorX, y = cursorY, buttons = buttonMask;
         return outbound.offer(new Work(end ? Kind.CLEANUP : Kind.CONTROL, x, y, buttons, 0, 1,
                 false, ignored -> {

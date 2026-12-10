@@ -33,5 +33,7 @@
     <item type="id" name="tools_status"/>
     <item type="id" name="tools_onscreen_keyboard"/>
     <item type="id" name="tools_keyboard_drag"/>
+    <item type="id" name="tools_keyboard_dismiss"/>
+    <item type="id" name="tools_keyboard_swap_alt_command"/>
     <item type="id" name="tools_remote_display_list"/>
 </resources>

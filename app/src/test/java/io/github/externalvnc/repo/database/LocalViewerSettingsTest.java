@@ -86,6 +86,17 @@ public class LocalViewerSettingsTest {
         assertEquals(TouchScrollDirection.NATURAL, settings.read().touchScrollDirection);
     }
 
+    @Test public void keyboardMappingMigratesAndSurvivesOtherSettingsChanges() {
+        assertFalse(settings.read().keyboard.swapAltCommand());
+        var chosen = settings.read();
+        settings.save(chosen.withKeyboard(chosen.keyboard.withSwap(true)));
+        assertTrue(settings.read().keyboard.swapAltCommand());
+        settings.save(settings.read().withTouchScrollDirection(TouchScrollDirection.TRADITIONAL));
+        assertTrue(settings.read().keyboard.swapAltCommand());
+        saved.edit().putString("keyboardSwapAltCommand", "invalid").commit();
+        assertFalse(settings.read().keyboard.swapAltCommand());
+    }
+
     @Test public void keyboardAppearanceDefaultsAndSurvivesOtherSettingsChanges() {
         assertEquals(KeyboardAppearance.DEFAULT, settings.read().keyboard);
         saved.edit().putFloat("keyboardOpacity", .56f).putFloat("keyboardScale", .74f).commit();

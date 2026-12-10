@@ -671,6 +671,13 @@ public final class SessionService {
     private boolean hasSessionSettings() { return active() || canRetry(); }
     public ViewerSettings viewerSettings() { return hasSessionSettings() ? sessionSettings : preferences.read(); }
 
+    public void changeKeyboardMapping(boolean swap) {
+        input.release();
+        var saved = preferences.read();
+        preferences.save(saved.withKeyboard(saved.keyboard.withSwap(swap)));
+        if (sessionSettings != null) sessionSettings = sessionSettings.withKeyboard(sessionSettings.keyboard.withSwap(swap));
+    }
+
     public void changeInputSettings(InputSettings input) {
         preferences.save(preferences.read().withInput(input));
         applyInputSettings(input);
@@ -1021,7 +1028,9 @@ public final class SessionService {
         Events events = current;
         return events == null ? null : events.metrics.interaction();
     }
-    public boolean key(int sym, boolean down) { return input.key(sym, down); }
+    public boolean key(int sym, boolean down) {
+        return input.key(viewerSettings().keyboard.mapKeysym(sym), down);
+    }
     public void move(int x, int y) { input.move(x, y); }
     public void scrollSteps(boolean up, int steps) { input.scroll(up, steps); }
     public int getFramebufferWidth() { return session.frameWidth(); }

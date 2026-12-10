@@ -18,8 +18,8 @@ final class PerformanceCapture {
     private static final int SOAK_SECONDS = 7200;
     private static final int ANOMALY_BYTES = 128 * 1024;
     private static final long SOAK_INTERVAL_NS = TimeUnit.SECONDS.toNanos(120);
-    private static final Set<String> SOAK_SAMPLES = Set.of("NATIVE_PLANE", "NATIVE_MVS_PROFILE",
-            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY");
+    private static final Set<String> SOAK_SAMPLES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE",
+            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH");
     private static final Set<String> SOAK_EVENTS = Set.of("CONNECT", "FRAME_RECOVERY", "FRAME_RECOVERY_TIMING",
             "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION");
     private final LongSupplier clock;

@@ -72,6 +72,8 @@ public class PerformanceCaptureTest {
         assertFalse(NativeProfilingControl.active(new OperationIdentity.SessionIdentity(2, 1), clock.get()));
         capture.record("NATIVE_PLANE", session, bytes("first-summary\n"));
         capture.record("NATIVE_PLANE", session, bytes("filtered-summary\n"));
+        capture.record("NATIVE_MVS", session, bytes("decode-summary\n"));
+        capture.record("FRAME_HEALTH", session, bytes("health-summary\n"));
         capture.record("FRAME_RECOVERY_TIMING", session, bytes("first-anomaly\n"));
         capture.record("FRAME_RECOVERY_TIMING", SESSION, bytes("other-session\n"));
         clock.addAndGet(120_000_000_000L);
@@ -85,6 +87,8 @@ public class PerformanceCaptureTest {
         assertTrue(report.contains("mode=SOAK sampleIntervalMs=120000 filteredRecords=1"));
         assertTrue(report.contains("first-summary"));
         assertTrue(report.contains("second-summary"));
+        assertTrue(report.contains("decode-summary"));
+        assertTrue(report.contains("health-summary"));
         assertFalse(report.contains("filtered-summary"));
         assertFalse(report.contains("other-session"));
         assertTrue(report.contains("first-anomaly"));

@@ -1,19 +1,19 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0, feat/performance-v0.19.1]
   pull_request:
   workflow_dispatch:
 # Native memory experiments must retain their own performance artifacts even if
 # the next candidate is pushed. Scope this branch by commit, leaving other refs unchanged.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' && format('{0}-{1}', github.ref, github.sha) || (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id) }}
-  cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || github.ref == 'refs/heads/feat/native-low-latency-v0.19.0') }}
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1') && format('{0}-{1}', github.ref, github.sha) || (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id) }}
+  cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1')) }}
 jobs:
   # Keep the fast host correctness gate independent of Android SDK installation,
   # PMD, and performance benchmarks; all existing full-build gates still run.
   native-correctness-preflight:
-    if: (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/main')
+    if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1') || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -154,7 +154,7 @@ jobs:
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-core.log"
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets.log"
       - name: Compare bounded Native ownership candidates (host only)
-        if: (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/main')
+        if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1') || github.ref == 'refs/heads/main')
         shell: bash
         run: |
           set -o pipefail
@@ -206,7 +206,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' || "$GITHUB_REF" == 'refs/heads/main' ]]; then
+          if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' || "$GITHUB_REF" == 'refs/heads/feat/performance-v0.19.1' || "$GITHUB_REF" == 'refs/heads/main' ]]; then
             export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
             export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
             export NATIVE_READER_TIMING_CSV="$RUNNER_TEMP/native-reader-timing.csv"
@@ -214,12 +214,12 @@ jobs:
           fi
           RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
       - name: Compare frozen baseline and candidate under paired 4K workloads
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/main'))
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1') || github.ref == 'refs/heads/main'))
         shell: bash
         run: |
           set -o pipefail
           for scene in sparse fragmented dense; do
-            if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/main ]]; then
+            if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || "$GITHUB_REF" == refs/heads/main ]]; then
               bash scripts/benchmark-rfb-loopback.sh --mvs-de \
                 02b6dcca48e349b1682f73124348abc09679bb70 3840 2160 60 180 60 "$scene" 5 \
                 | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
@@ -230,10 +230,10 @@ jobs:
             fi
           done
           input_base=be6779f821b87874f670ac3d488734d03d8dcec2
-          if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/main ]]; then input_base=02b6dcca48e349b1682f73124348abc09679bb70; fi
+          if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || "$GITHUB_REF" == refs/heads/main ]]; then input_base=02b6dcca48e349b1682f73124348abc09679bb70; fi
           bash scripts/benchmark-rfb-loopback.sh --input-compare "$input_base" | tee "$RUNNER_TEMP/input-compare.csv"
       - name: Verify large Zlib rectangles and compare reported damage
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/main'))
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1') || github.ref == 'refs/heads/main'))
         shell: bash
         run: |
           set -o pipefail

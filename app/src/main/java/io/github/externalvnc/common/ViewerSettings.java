@@ -105,6 +105,11 @@ public final class ViewerSettings {
         return withInput(input.withDirection(value));
     }
 
+    public ViewerSettings withKeyboard(KeyboardAppearance next) {
+        return new ViewerSettings(directTouch, immersiveMouse, quality, encodingMode, trafficControl,
+                cursorScale, buttonOpacity, next, input);
+    }
+
     public ViewerSettings withInput(InputSettings next) {
         return new ViewerSettings(directTouch, immersiveMouse, quality, encodingMode, trafficControl,
                 cursorScale, buttonOpacity, keyboard, next);

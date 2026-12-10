@@ -440,6 +440,7 @@
     <string name="tools_keyboard_close">关闭浮动键盘</string>
     <string name="tools_keyboard_help">拖动键盘顶部的把手可移动键盘。在「设置 → 输入」调整大小和不透明度。</string>
     <string name="tools_keyboard_drag">拖动键盘</string>
+    <string name="tools_keyboard_swap_alt_command">Windows 键位：Alt 与 Cmd/Win 对调</string>
     <string name="tools_keyboard_keys">87 键远程键盘</string>
     <string name="tools_display_changing">正在切换至%1$s</string>
     <string name="tools_display_selected">当前%1$s · %2$d×%3$d</string>

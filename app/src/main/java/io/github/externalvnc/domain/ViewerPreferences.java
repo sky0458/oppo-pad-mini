@@ -29,7 +29,8 @@ public final class ViewerPreferences {
                 bounded(value.buttonOpacity, ViewerSettings.MIN_BUTTON_OPACITY, 1f, DEFAULTS.buttonOpacity),
                 new KeyboardAppearance(
                         bounded(value.keyboard.opacity(), KeyboardAppearance.MIN_OPACITY, 1f, DEFAULTS.keyboard.opacity()),
-                        bounded(value.keyboard.scale(), KeyboardAppearance.MIN_SCALE, 1f, DEFAULTS.keyboard.scale())),
+                        bounded(value.keyboard.scale(), KeyboardAppearance.MIN_SCALE, 1f, DEFAULTS.keyboard.scale()),
+                        value.keyboard.swapAltCommand()),
                 value.input);
     }
 

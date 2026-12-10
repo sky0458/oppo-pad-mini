@@ -21,7 +21,7 @@ import io.github.externalvnc.common.QualitySettings;
 final class SettingsPanel extends ScrollView {
     private final LinearLayout settings;
     private final Consumer<ViewerSettings> onChanged;
-    private final MaterialSwitch directTouch, immersiveMouse;
+    private final MaterialSwitch directTouch, immersiveMouse, swapAltCommand;
     private final Slider cursorScale, buttonOpacity;
     private final InputControls inputControls;
     private final Slider keyboardOpacity, keyboardScale;
@@ -73,6 +73,7 @@ final class SettingsPanel extends ScrollView {
                 KeyboardAppearance.MIN_OPACITY);
         keyboardScale = percentSlider(R.string.settings_keyboard_size, initial.keyboard.scale(),
                 KeyboardAppearance.MIN_SCALE);
+        swapAltCommand = toggle(R.string.tools_keyboard_swap_alt_command, initial.keyboard.swapAltCommand());
         accessibilityButton = action(R.string.settings_accessibility);
         accessibilityButton.setOnClickListener(view -> accessibility.run());
 
@@ -166,7 +167,7 @@ final class SettingsPanel extends ScrollView {
     private void publish() {
         onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
                 quality, encodingMode, trafficControl, cursorScale.getValue(), buttonOpacity.getValue() / 100f,
-                new KeyboardAppearance(keyboardOpacity.getValue() / 100f, keyboardScale.getValue() / 100f),
+                new KeyboardAppearance(keyboardOpacity.getValue() / 100f, keyboardScale.getValue() / 100f, swapAltCommand.isChecked()),
                 inputControls.settings()));
     }
 }

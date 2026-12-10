@@ -248,7 +248,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         onscreenKeyboard = new FloatingKeyboardView(this, options.keyboard, (sym, down) -> {
             sessions.input().captured(InputSource.VIRTUAL_KEYBOARD, 0, -1L);
             sessions.key(sym, down);
-        });
+        }, this::toggleOnscreenKeyboard);
         onscreenKeyboard.setId(R.id.tools_onscreen_keyboard);
         onscreenKeyboard.setVisibility(View.GONE);
         surface.addView(onscreenKeyboard, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT));
@@ -274,6 +274,16 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void buildKeyboardPanel(LinearLayout layout) {
         keyboardButton = panelAction(layout, R.string.tools_keyboard_open, this::toggleOnscreenKeyboard);
+        var mapping = new com.google.android.material.materialswitch.MaterialSwitch(this);
+        mapping.setId(R.id.tools_keyboard_swap_alt_command);
+        mapping.setText(R.string.tools_keyboard_swap_alt_command);
+        mapping.setChecked(sessions.viewerSettings().keyboard.swapAltCommand());
+        mapping.setOnCheckedChangeListener((view, checked) -> {
+            onscreenKeyboard.releaseModifiers();
+            sessions.changeKeyboardMapping(checked);
+            onscreenKeyboard.setSwapAltCommand(checked);
+        });
+        layout.addView(mapping);
         layout.addView(label(getString(R.string.tools_keyboard_help), 14));
     }
 

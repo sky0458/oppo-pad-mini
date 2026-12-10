@@ -8,6 +8,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.ImageButton;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import androidx.core.graphics.Insets;
@@ -27,7 +28,7 @@ final class FloatingKeyboardView extends LinearLayout {
     private float horizontal = .5f, vertical = 1f;
     private float dragOffsetX, dragOffsetY;
 
-    FloatingKeyboardView(Context context, KeyboardAppearance appearance, BiConsumer<Integer, Boolean> keyListener) {
+    FloatingKeyboardView(Context context, KeyboardAppearance appearance, BiConsumer<Integer, Boolean> keyListener, Runnable closeKeyboard) {
         super(context);
         margin = Ui.dp(context, 8);
         handleHeight = Ui.dp(context, 36);
@@ -44,12 +45,20 @@ final class FloatingKeyboardView extends LinearLayout {
         setBackground(background);
         setClipToOutline(true);
 
-        ImageButton handle = createHandle(context);
-        LayoutParams gripPosition = new LayoutParams(Ui.dp(context, 64), handleHeight);
-        gripPosition.gravity = Gravity.CENTER_HORIZONTAL;
-        addView(handle, gripPosition);
+        FrameLayout bar = new FrameLayout(context);
+        bar.addView(createHandle(context), new FrameLayout.LayoutParams(Ui.dp(context, 64), handleHeight, Gravity.CENTER));
+        ImageButton close = new ImageButton(context);
+        close.setId(R.id.tools_keyboard_dismiss);
+        close.setImageResource(R.drawable.ic_keyboard_close);
+        close.setContentDescription(context.getText(R.string.tools_keyboard_close));
+        close.setBackgroundColor(Color.TRANSPARENT);
+        close.setScaleType(ImageView.ScaleType.CENTER);
+        close.setOnClickListener(view -> closeKeyboard.run());
+        bar.addView(close, new FrameLayout.LayoutParams(Ui.dp(context, 48), handleHeight, Gravity.END | Gravity.CENTER_VERTICAL));
+        addView(bar, new LayoutParams(LayoutParams.MATCH_PARENT, handleHeight));
         keys = new OnScreenKeyboardView(context);
         keys.setKeyListener(keyListener);
+        keys.setSwapAltCommand(appearance.swapAltCommand());
         addView(keys, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
         ViewCompat.setOnApplyWindowInsetsListener(this, (view, insets) -> {
             Insets next = insets.getInsetsIgnoringVisibility(
@@ -128,6 +137,8 @@ final class FloatingKeyboardView extends LinearLayout {
     }
 
     void releaseModifiers() { keys.releaseModifiers(); }
+
+    void setSwapAltCommand(boolean swap) { keys.setSwapAltCommand(swap); }
 
     void savePosition(Bundle state) {
         state.putFloat("keyboardX", horizontal);

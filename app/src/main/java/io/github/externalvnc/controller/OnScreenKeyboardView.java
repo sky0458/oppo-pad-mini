@@ -97,7 +97,7 @@ final class OnScreenKeyboardView extends View {
     private final Set<Integer> heldModifiers = new LinkedHashSet<>();
     private BiConsumer<Integer, Boolean> keyListener;
     private Hit pressed;
-    private boolean caps;
+    private boolean caps, swapAltCommand;
 
     OnScreenKeyboardView(Context context) {
         super(context);
@@ -110,6 +110,21 @@ final class OnScreenKeyboardView extends View {
         releaseModifiers();
         keyListener = next;
         invalidate();
+    }
+
+    void setSwapAltCommand(boolean swap) {
+        releaseModifiers();
+        swapAltCommand = swap;
+        invalidate();
+    }
+
+    private String caption(Key key) {
+        if (!swapAltCommand) return key.caption;
+        return switch (key.sym) {
+            case ALT_L, ALT_R -> "⌘";
+            case CMD_L, CMD_R -> "⌥ Opt";
+            default -> key.caption;
+        };
     }
 
     void releaseModifiers() {
@@ -179,7 +194,7 @@ final class OnScreenKeyboardView extends View {
             paint.setTextAlign(Paint.Align.CENTER);
             Paint.FontMetrics metrics = paint.getFontMetrics();
             float baseline = area.centerY() - (metrics.ascent + metrics.descent) / 2f;
-            canvas.drawText(key.caption, area.centerX(), baseline, paint);
+            canvas.drawText(caption(key), area.centerX(), baseline, paint);
             x += width + gap;
         }
     }

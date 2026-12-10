@@ -57,7 +57,8 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode, trafficControl,
                 value(values, "cursorScale", defaults.cursorScale), value(values, "buttonOpacity", defaults.buttonOpacity),
                 new KeyboardAppearance(value(values, "keyboardOpacity", defaults.keyboard.opacity()),
-                        value(values, "keyboardScale", defaults.keyboard.scale())), readInput(values, defaults.input));
+                        value(values, "keyboardScale", defaults.keyboard.scale()),
+                        value(values, "keyboardSwapAltCommand", defaults.keyboard.swapAltCommand())), readInput(values, defaults.input));
     }
 
     private InputSettings readInput(Map<String, ?> values, InputSettings defaults) {
@@ -101,6 +102,7 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 .putBoolean("scrollAcceleration", settings.input.scrollAcceleration())
                 .putString("touchScrollDirection", settings.input.direction().name())
                 .putFloat("keyboardOpacity", settings.keyboard.opacity()).putFloat("keyboardScale", settings.keyboard.scale())
+                .putBoolean("keyboardSwapAltCommand", settings.keyboard.swapAltCommand())
                 .putFloat("buttonOpacity", settings.buttonOpacity).apply();
     }
 
