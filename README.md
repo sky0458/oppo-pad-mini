@@ -156,7 +156,7 @@ gradle --no-daemon :app:qualityGate :app:assembleDebug
 
 ### 正式版本与覆盖安装
 
-[v0.19.0 Release](https://github.com/sky0458/oppo-pad-mini/releases/tag/v0.19.0) 由主分支 Android CI 在完整质量门禁、Native 四 ABI / 16 KiB 对齐验证及固定证书签名通过后发布。使用 `external-vnc-v0.19.0.apk`，并可核对同页 `SHA256SUMS.txt`。该 APK 使用 Release 构建类型，并沿用原测试包固定证书以保留覆盖安装兼容性；临时开发签名 APK 不保证兼容。首次正式发布的自动化仅授权 v0.19.0，后续版本须显式更新发布条件；已存在 Release 或标签不得被覆盖或移动。最新候选的实机持续性能及物理输入延迟仍待验证，详情见 [验收说明](docs/v0.19.0-alpha5.2c2c5-final-acceptance.md)。
+[v0.19.0 Release](https://github.com/sky0458/oppo-pad-mini/releases/tag/v0.19.0) 由主分支 Android CI 在完整质量门禁、Native 四 ABI / 16 KiB 对齐验证及固定证书签名通过后发布。使用 `external-vnc-v0.19.0.apk`，并可核对同页 `SHA256SUMS.txt`。该 APK 使用 Release 构建类型，采用用户明确要求的新固定 PKCS12 证书；旧证书安装需要一次性迁移，后续使用相同新证书可覆盖安装。临时开发签名 APK 不保证兼容。首次正式发布的自动化仅授权 v0.19.0，后续版本须显式更新发布条件；已存在 Release 或标签不得被覆盖或移动。最新候选的实机持续性能及物理输入延迟仍待验证，详情见 [验收说明](docs/v0.19.0-alpha5.2c2c5-final-acceptance.md)。
 
 ### 测试包与覆盖安装
 
@@ -164,21 +164,28 @@ gradle --no-daemon :app:qualityGate :app:assembleDebug
 
 遇到签名冲突时先保留旧安装，检查旧包的证书指纹，并尽量找回对应密钥。原密钥无法找回时，切换到固定签名需要一次性卸载旧包，重新录入连接配置和密码。
 
-本地构建完成后，在装有 Android SDK Build Tools 35.0.0 的环境中运行下面的命令。密钥使用固定测试包对应的 Android debug keystore，路径指向仓库外的受限文件。签名脚本在输出前校验证书指纹。
+本地构建完成后，在装有 Android SDK Build Tools 35.0.0 的环境中运行下面的命令。密钥使用新固定 PKCS12 文件（alias `externalvnc`），路径指向仓库外的受限文件。密码由环境变量提供，签名脚本在输出前校验证书指纹。
 
 ```sh
-export EXTERNALVNC_TEST_KEYSTORE=/path/to/private/debug.keystore
+export EXTERNALVNC_TEST_KEYSTORE=/path/to/private/external-vnc-release.p12
+read -r -s -p 'Keystore password: ' EXTERNALVNC_TEST_KEYSTORE_PASSWORD; echo
+export EXTERNALVNC_TEST_KEYSTORE_PASSWORD
 bash scripts/sign-test-apk.sh \
   app/build/outputs/apk/debug/app-debug.apk \
   app/build/outputs/apk/debug/external-vnc-test.apk
+unset EXTERNALVNC_TEST_KEYSTORE_PASSWORD
 ```
 
-仓库维护者在 GitHub 的 Settings → Environments 中创建 `android-test-signing`，将部署分支限制为 `main`，再把同一个 keystore 作为 Base64 写入该环境的 `EXTERNALVNC_TEST_KEYSTORE_B64` Secret。已登录 GitHub CLI 且有环境管理权限时，可从持有密钥的可信机器执行下列命令。
+仓库维护者在 GitHub 的 Settings → Environments 中创建 `android-test-signing`，将部署分支限制为 `main`，再把同一个 keystore 作为 Base64 写入该环境的 `EXTERNALVNC_TEST_KEYSTORE_B64` Secret，密码原文写入 `EXTERNALVNC_TEST_KEYSTORE_PASSWORD` Secret。两者都只配置到环境 Secrets，不提交 Git。已登录 GitHub CLI 且有环境管理权限时，可从持有密钥的可信机器执行下列命令。
 
 ```sh
 base64 < "$EXTERNALVNC_TEST_KEYSTORE" | tr -d '\r\n' | \
   gh secret set EXTERNALVNC_TEST_KEYSTORE_B64 --env android-test-signing --repo sky0458/oppo-pad-mini
+tr -d '\r\n' < /path/to/private/external-vnc-keystore-password.txt | \
+  gh secret set EXTERNALVNC_TEST_KEYSTORE_PASSWORD --env android-test-signing --repo sky0458/oppo-pad-mini
 ```
+
+固定证书公开 SHA-256 指纹：`b9f68f0f383440448b14e5419d60e3850caf61edb5b6b028692c8cdd1ace0078`。私钥和密码必须独立加密备份；不要重新生成或共享。
 
 在新云环境中可恢复这份密钥的受限备份，也可直接使用 Actions 签好的 APK。每次对外分发新的测试版本时递增 `versionCode`。
 

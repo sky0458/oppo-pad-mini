@@ -246,7 +246,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(jq -er '.versionName' app/build/outputs/apk/debug/output-metadata.json)
+          # AGP output-metadata schema v3 nests versions under elements.
+          version=$(jq -er '.elements | if length == 1 then .[0].versionName | select(type == "string" and length > 0) else error("Expected one APK output") end' app/build/outputs/apk/debug/output-metadata.json)
           if [[ "$version" == '0.19.0' ]]; then
             echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
@@ -375,6 +376,7 @@ jobs:
       - name: Sign and verify test APK
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
+          EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
         run: >-
           bash scripts/sign-test-apk.sh
           build/test-apk-input/app-debug.apk
@@ -395,6 +397,7 @@ jobs:
         if: needs.build.outputs.release_version == '0.19.0'
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
+          EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail

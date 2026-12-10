@@ -3,8 +3,8 @@ set +x
 set -euo pipefail
 umask 077
 
-# Keep the certificate used by the previous Codex test APK.
-readonly expected_sha256=2a47637d0f4f92d7f2afdbf892181cb0cc51929c6836a84303ebab659adbb900
+# Permanent v0.19.0+ signing certificate. Only its public fingerprint belongs in Git.
+readonly expected_sha256=b9f68f0f383440448b14e5419d60e3850caf61edb5b6b028692c8cdd1ace0078
 readonly application_id=io.github.externalvnc
 
 fail() {
@@ -27,8 +27,10 @@ if [[ -n "$keystore" && -n ${EXTERNALVNC_TEST_KEYSTORE_B64:-} ]]; then
     fail "Set only one of EXTERNALVNC_TEST_KEYSTORE and EXTERNALVNC_TEST_KEYSTORE_B64."
 fi
 if [[ -z "$keystore" && -z ${EXTERNALVNC_TEST_KEYSTORE_B64:-} ]]; then
-    fail "Set EXTERNALVNC_TEST_KEYSTORE to the original debug keystore or configure EXTERNALVNC_TEST_KEYSTORE_B64."
+    fail "Set EXTERNALVNC_TEST_KEYSTORE to the fixed PKCS12 keystore or configure EXTERNALVNC_TEST_KEYSTORE_B64."
 fi
+[[ -n ${EXTERNALVNC_TEST_KEYSTORE_PASSWORD:-} ]] || fail "Configure EXTERNALVNC_TEST_KEYSTORE_PASSWORD."
+export EXTERNALVNC_TEST_KEYSTORE_PASSWORD
 if [[ -n "$keystore" ]]; then
     [[ -f "$keystore" && -r "$keystore" ]] || fail "The configured keystore file is not readable."
     if [[ "$keystore" -ef "$output_apk" ]]; then
@@ -71,9 +73,10 @@ fi
 output_dir=$(dirname -- "$output_apk")
 mkdir -p -- "$output_dir"
 staged_apk=$(mktemp "$output_dir/.external-vnc-test.XXXXXXXX")
-"$apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
-    --ks-pass pass:android --key-pass pass:android --v4-signing-enabled false \
-    --in "$input_apk" --out "$staged_apk" || fail "Check the Android debug keystore."
+"$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias externalvnc \
+    --ks-pass env:EXTERNALVNC_TEST_KEYSTORE_PASSWORD --key-pass env:EXTERNALVNC_TEST_KEYSTORE_PASSWORD \
+    --v4-signing-enabled false --in "$input_apk" --out "$staged_apk" || fail "Check the fixed PKCS12 keystore and its password."
+unset EXTERNALVNC_TEST_KEYSTORE_PASSWORD
 
 # Match the complete signer list before replacing any existing output.
 certificates=$("$apksigner" verify --print-certs "$staged_apk") || fail "The signed APK did not verify."
