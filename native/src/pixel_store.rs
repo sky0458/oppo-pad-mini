@@ -546,27 +546,32 @@ impl Store {
         let i = self.working.ok_or(Error::NoTransaction)?;
         let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
         let entry = &mut v.entries[tile];
-        let slots = &mut self.pool[tile];
-        if slots[entry.slot].is_some() {
-            let slot = slots.iter().position(|s| s.as_ref().is_some_and(|b| Arc::strong_count(b) == 1))
-                .ok_or(Error::Busy)?;
-            let mut block = slots[slot].take().expect("free slot");
-            let next = Arc::get_mut(&mut block).expect("exclusive free block");
-            // No history traversal or strip-copy planning. The first exclusive
-            // slot either has an exact committed version (including pristine
-            // zero pixels) or needs one contiguous full copy.
-            if !overwrite && next.committed_version != Some(entry.version) {
-                next.pixels.copy_from_slice(&entry.block.pixels);
-                next.bands.copy_from_slice(&entry.block.bands);
-                self.traffic.cow_bytes += (next.pixels.len() * size_of::<u32>()) as u64;
-            }
-            next.committed_version = None;
-            *entry = Entry { slot, version: v.sequence, block };
-            v.row_versions[tile / self.g.cols] = v.sequence;
-            self.dirty.push(tile);
-            self.traffic.changed_tiles += 1;
+        // begin() assigns current+1 after refreshing every retired table.
+        // Only a first write assigns that sequence to an entry; abort clears
+        // the table. Therefore a matching sequence proves writer ownership.
+        if entry.version == v.sequence {
+            debug_assert!(self.pool[tile][entry.slot].is_none());
+            return Ok(Arc::get_mut(&mut entry.block).expect("exclusive working block"));
         }
-        Ok(Arc::get_mut(&mut entry.block).expect("working block cannot be published"))
+        let slots = &mut self.pool[tile];
+        debug_assert!(slots[entry.slot].is_some());
+        let slot = slots.iter().position(|s| s.as_ref().is_some_and(|b| Arc::strong_count(b) == 1))
+            .ok_or(Error::Busy)?;
+        let block = slots[slot].take().expect("free slot");
+        // Move the previous Arc into a local rather than cloning it. Install
+        // the selected block first, then acquire its mutable reference once.
+        let previous = std::mem::replace(entry, Entry { slot, version: v.sequence, block });
+        v.row_versions[tile / self.g.cols] = v.sequence;
+        self.dirty.push(tile);
+        self.traffic.changed_tiles += 1;
+        let next = Arc::get_mut(&mut entry.block).expect("exclusive free block");
+        if !overwrite && next.committed_version != Some(previous.version) {
+            next.pixels.copy_from_slice(&previous.block.pixels);
+            next.bands.copy_from_slice(&previous.block.bands);
+            self.traffic.cow_bytes += (next.pixels.len() * size_of::<u32>()) as u64;
+        }
+        next.committed_version = None;
+        Ok(next)
     }
 
     /// A validated source rectangle; src stride counts u32 pixels. Bounds are checked
@@ -604,11 +609,38 @@ impl Store {
         let old = &self.versions[i].entries[tile].block.pixels;
         // Fixed eight-row loop; no variable-width chunks iterator or
         // division in the unchanged-tile path.
-        if (0..8).all(|y|old[d0+y*b.w..d0+y*b.w+8]==src[y*8..y*8+8]) {
+        let unchanged = if b.w == 64 {
+            Self::matches_mvs_64(old,d0,src)
+        } else {
+            old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+                .all(|(row,pixels)| &row[..8]==pixels)
+        };
+        if unchanged {
             return Ok(());
         }
         let sequence=self.versions[i].sequence;
         self.write_changed_mvs(tile,b,r,d0,src,sequence)
+    }
+
+    // Production 64-wide storage blocks dominate aligned MVS writes.
+    // A fixed-size checked span allows constant row offsets and eliminates
+    // repeated variable-stride bounds arithmetic. No read past the final row.
+    const MVS_64_SPAN: usize = 7*64+8;
+
+    #[inline]
+    fn matches_mvs_64(old:&[u32],start:usize,src:&[u32;64])->bool {
+        let span:&[u32;Self::MVS_64_SPAN]=old[start..start+Self::MVS_64_SPAN]
+            .try_into().expect("validated aligned tile span");
+        (0..8).all(|y|span[y*64..y*64+8]==src[y*8..y*8+8])
+    }
+
+    #[inline]
+    fn copy_mvs_64(dst:&mut[u32],start:usize,src:&[u32;64]) {
+        let span:&mut[u32;Self::MVS_64_SPAN]=(&mut dst[start..start+Self::MVS_64_SPAN])
+            .try_into().expect("validated aligned tile span");
+        for y in 0..8 {
+            span[y*64..y*64+8].copy_from_slice(&src[y*8..y*8+8]);
+        }
     }
 
     #[inline]
@@ -617,9 +649,12 @@ impl Store {
         // Aligned 8x8 changes exactly one column and one row damage band.
         block.bands[(r.x-b.x)/8] = sequence;
         block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
-        for y in 0..8 {
-            let at=d0+y*b.w;
-            block.pixels[at..at+8].copy_from_slice(&src[y*8..y*8+8]);
+        if b.w==64 {
+            Self::copy_mvs_64(&mut block.pixels,d0,src);
+        }else{
+            for (row,pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)){
+                row[..8].copy_from_slice(pixels);
+            }
         }
         self.traffic.written_bytes += 256;
         Ok(())
@@ -1543,7 +1578,7 @@ mod tests {
 
     #[test]
     fn mvs_fast_path_matches_generic_pixels_damage_traffic_and_held_lease() {
-        for (tw,th) in [(8,8),(16,16),(16,32),(32,64),(64,64),(128,128)] {
+        for (tw,th) in [(8,8),(16,16),(16,32),(32,64),(64,32),(64,64),(128,128)] {
             let mut fast=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
             let mut slow=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
             let initial:Vec<u32>=(0..67*39).collect();
@@ -1587,6 +1622,35 @@ mod tests {
             assert_eq!(da,db);
             snapshot(&fa,&mut a,Some(ta),1);snapshot(&fb,&mut b,Some(tb),1);
             assert_eq!(a,b);
+        }
+    }
+
+    #[test]
+    fn mvs_fixed_stride_matches_and_copies_all_legal_tile_positions() {
+        for height in [8,16,24,32,64,128] {
+            let initial:Vec<u32>=(0..64*height).map(|n|(n as u32).wrapping_mul(7919)).collect();
+            for y in (0..height).step_by(8) {
+                for x in (0..64).step_by(8) {
+                    let start=y*64+x;
+                    let original:[u32;64]=std::array::from_fn(|i|initial[start+i/8*64+i%8]);
+                    assert!(Store::matches_mvs_64(&initial,start,&original));
+                    let mut changed=original;
+                    for i in [0,7,56,63] {
+                        changed[i]^=0xffffffff;
+                        assert!(!Store::matches_mvs_64(&initial,start,&changed));
+                        let mut dst=initial.clone();
+                        Store::copy_mvs_64(&mut dst,start,&changed);
+                        assert!(Store::matches_mvs_64(&dst,start,&changed));
+                        for (i,&pixel) in dst.iter().enumerate() {
+                            let (px,py)=(i%64,i/64);
+                            let expected=if (x..x+8).contains(&px)&&(y..y+8).contains(&py){
+                                changed[(py-y)*8+px-x]
+                            }else{initial[i]};
+                            assert_eq!(pixel,expected);
+                        }
+                    }
+                }
+            }
         }
     }
 
