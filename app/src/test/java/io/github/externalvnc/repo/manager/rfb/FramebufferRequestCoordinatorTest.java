@@ -243,6 +243,53 @@ public class FramebufferRequestCoordinatorTest {
         }
     }
 
+    @Test public void responseBeforeWriterReceiptNeverReopensCompletedFullFence() throws Exception {
+        try (var f = new OwnedRequests()) {
+            var owner = f.owner(1);
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, owner));
+            var claimed = f.requests.begin(f.queued(), 1);
+            assertEquals(FramebufferRequestCoordinator.IntentState.SENT, f.requests.intentSnapshot().state());
+            // Reader may finish immediately after actual socket flush but before writer
+            // publishes its receipt. The receipt must not resurrect WAITING_RESPONSE.
+            f.requests.beginMessage(true, f.time.get());
+            f.time.incrementAndGet();
+            f.requests.endMessage(true, true);
+            f.time.incrementAndGet();
+            assertEquals(1, f.requests.sent(claimed, f.time.get()).size());
+            assertEquals(FramebufferRequestCoordinator.IntentState.RESPONSE_OBSERVED, f.requests.intentSnapshot().state());
+            assertFalse(f.requests.intentSnapshot().waitingFull());
+            assertNull(f.requests.expire(f.time.get() + 60_000_000_000L, false));
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, f.owner(2)));
+            var next = f.requests.begin(f.queued(), 1);
+            assertNotNull(next);
+            assertTrue(next.batch() > claimed.batch());
+            // A delayed receipt of an old batch cannot replace the new batch's receipt.
+            assertTrue(f.requests.sent(claimed, f.time.get()).isEmpty());
+            assertEquals(0L, f.requests.intentSnapshot().flushedAtNs());
+            assertEquals(FramebufferRequestCoordinator.IntentState.SENT, f.requests.intentSnapshot().state());
+        }
+    }
+
+    @Test public void cancelledOwnerAfterClaimCannotReceiveLateFlushOrLendGrace() throws Exception {
+        try (var f = new OwnedRequests()) {
+            var owner = f.owner(1);
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, owner));
+            var claimed = f.requests.begin(f.queued(), 1);
+            f.requests.cancel(owner);
+            assertEquals(owner, f.event(RecoveryRefreshEvent.Phase.CANCELLED).identity());
+            f.time.incrementAndGet();
+            assertTrue(f.requests.sent(claimed, f.time.get()).isEmpty());
+            assertNull(f.requests.recoveryObservation(f.time.get()));
+            // The already-written full request still has its transport fence;
+            // cancellation retires the owner, not the bytes already on the wire.
+            assertEquals(FramebufferRequestCoordinator.IntentState.WAITING_RESPONSE, f.requests.intentSnapshot().state());
+            assertTrue(f.requests.intentSnapshot().waitingFull());
+            f.requests.endMessage(true, true);
+            assertFalse(f.requests.intentSnapshot().waitingFull());
+            assertNull(f.requests.expire(f.time.get() + 60_000_000_000L, false));
+        }
+    }
+
     @Test public void recoveryObservationSeparatesReaderBoundaryReservationClaimAndResponse() throws Exception {
         try (var f = new OwnedRequests()) {
             var owner = f.owner(1);
