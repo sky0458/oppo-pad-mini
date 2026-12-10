@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.InputResult;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -20,12 +21,25 @@ final class RfbKeyState {
         Integer previous = held.get(raw);
         if (!down && previous == null) return InputResult.IGNORED;
         int wire = previous != null ? previous : shifted(raw);
+        // Distinct raw symbols can collapse to one wire identity (e.g. Shift+a and A).
+        // Keep the wire key held until its last accepted raw owner releases.
+        if (!down && hasOtherOwner(raw, wire)) {
+            held.remove(raw);
+            return InputResult.COALESCED;
+        }
         InputResult result = sender.send(wire, down);
         if (result.accepted()) {
             if (down) held.put(raw, wire);
             else held.remove(raw);
         }
         return result;
+    }
+
+    private boolean hasOtherOwner(int raw, int wire) {
+        for (var entry : held.entrySet()) {
+            if (entry.getKey() != raw && entry.getValue() == wire) return true;
+        }
+        return false;
     }
 
     private int shifted(int raw) {
@@ -35,7 +49,7 @@ final class RfbKeyState {
         return index < 0 ? raw : SHIFTED.charAt(index);
     }
 
-    List<Integer> snapshot() { return new ArrayList<>(held.values()); }
+    List<Integer> snapshot() { return new ArrayList<>(new LinkedHashSet<>(held.values())); }
     boolean isEmpty() { return held.isEmpty(); }
     void clear() { held.clear(); }
 }

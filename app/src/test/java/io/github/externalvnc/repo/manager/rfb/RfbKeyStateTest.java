@@ -68,6 +68,46 @@ public class RfbKeyStateTest {
         assertTrue(keys.isEmpty());
     }
 
+    @Test public void collapsedWireIdentityReleasesOnlyAfterLastRawOwner() {
+        var keys = new RfbKeyState();
+        var events = new ArrayList<Integer>();
+        RfbKeyState.Sender wire = (sym, down) -> {
+            events.add(down ? sym : -sym);
+            return InputResult.ACCEPTED;
+        };
+        keys.send(LEFT, true, wire);
+        keys.send('a', true, wire);
+        keys.send('A', true, wire);
+        keys.send('1', true, wire);
+        keys.send('!', true, wire);
+        assertEquals(List.of(LEFT, (int) 'A', (int) '!'), keys.snapshot());
+        keys.send(LEFT, false, wire);
+        assertEquals(InputResult.COALESCED, keys.send('a', false, wire));
+        assertEquals(InputResult.COALESCED, keys.send('!', false, wire));
+        assertEquals(List.of((int) 'A', (int) '!'), keys.snapshot());
+        assertEquals(InputResult.REJECTED, keys.send('A', false, (sym, down) -> InputResult.REJECTED));
+        assertEquals(List.of((int) 'A', (int) '!'), keys.snapshot());
+        keys.send('A', false, wire);
+        keys.send('1', false, wire);
+        assertTrue(keys.isEmpty());
+        assertEquals(List.of(LEFT, (int) 'A', (int) 'A', (int) '!', (int) '!', -LEFT,
+                -(int) 'A', -(int) '!'), events);
+    }
+
+    @Test public void rejectedAliasDoesNotCreateAdditionalWireOwner() {
+        var keys = new RfbKeyState();
+        RfbKeyState.Sender accepted = (sym, down) -> InputResult.ACCEPTED;
+        keys.send(RIGHT, true, accepted);
+        keys.send('a', true, accepted);
+        assertEquals(InputResult.REJECTED, keys.send('A', true, (sym, down) -> InputResult.REJECTED));
+        assertEquals(InputResult.ACCEPTED, keys.send('a', false, (sym, down) -> {
+            assertEquals('A', sym);
+            assertFalse(down);
+            return InputResult.ACCEPTED;
+        }));
+        assertEquals(List.of(RIGHT), keys.snapshot());
+    }
+
     @Test public void swapOnlyAltAndCommandWithLeftRightIdentityPreserved() {
         var normal = KeyboardAppearance.DEFAULT;
         var swapped = normal.withSwap(true);
