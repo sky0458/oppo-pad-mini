@@ -13,13 +13,6 @@ public final class NativeFrameSession implements AutoCloseable {
     private static final boolean AVAILABLE = available();
     private static final boolean STORE_V1 = storeAvailable();
     private static final boolean TIMING_V1 = timingAvailable();
-    private static final boolean DAMAGE_V1 = damageAvailable();
-
-    private static boolean damageAvailable() {
-        if (!AVAILABLE) return false;
-        try { return nativeDamageVersion() == 1; }
-        catch (LinkageError | SecurityException unavailable) { return false; }
-    }
 
     private static boolean timingAvailable() {
         if (!AVAILABLE) return false;
@@ -171,10 +164,29 @@ public final class NativeFrameSession implements AutoCloseable {
 
     /** Sequence in high bits, conservative changed-block flag in low bit.
      * Older libraries retain original notification behavior. */
-    long commitAutoDamage() {
-        if (DAMAGE_V1) return checked(nativeCommitAutoDamage(handle.get()));
-        long sequence = commitAuto();
-        return sequence == 0 ? 0 : Math.addExact(Math.multiplyExact(sequence, 2), 1);
+    long commitAutoDamage() { return DamageCommit.commit(this); }
+
+    /** Optional, lazily negotiated JNI extension; the base transaction API
+     * remains usable with older Native libraries. */
+    private static final class DamageCommit {
+        private static final boolean V1 = available();
+
+        private DamageCommit() { }
+
+        private static boolean available() {
+            if (!AVAILABLE) return false;
+            try { return nativeDamageVersion() == 1; }
+            catch (LinkageError | SecurityException unavailable) { return false; }
+        }
+
+        static long commit(NativeFrameSession session) {
+            if (V1) return session.checked(nativeCommitAutoDamage(session.handle.get()));
+            long sequence = session.commitAuto();
+            return sequence == 0 ? 0 : Math.addExact(Math.multiplyExact(sequence, 2), 1);
+        }
+
+        private static native int nativeDamageVersion();
+        private static native long nativeCommitAutoDamage(long id);
     }
 
     public void abort() { nativeAbort(handle.get()); }
@@ -331,8 +343,6 @@ public final class NativeFrameSession implements AutoCloseable {
     private static native long nativeCopy(long id, int sx, int sy, int x, int y, int w, int h);
     private static native long nativeCommit(long id, boolean complete);
     private static native long nativeCommitAuto(long id);
-    private static native int nativeDamageVersion();
-    private static native long nativeCommitAutoDamage(long id);
     private static native long nativeAbort(long id);
     private static native long nativeClose(long id);
     private static native long nativeAcquire(long id, long output);
