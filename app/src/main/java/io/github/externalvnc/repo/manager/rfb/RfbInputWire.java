@@ -10,6 +10,10 @@ import java.util.function.Supplier;
 
 /** Writer-owned RFB input encoding and successfully flushed held state. */
 final class RfbInputWire {
+    private static final int POINTER_BYTES = 6;
+    private static final int PULSE_BYTES = 2 * POINTER_BYTES;
+    // Exclusively owned by the single outbound writer. Never exposed or retained by callers.
+    private final byte[] packet = new byte[OutboundScheduler.WHEEL_BATCH * PULSE_BYTES];
     private final Supplier<DataOutputStream> stream;
     private final SessionMetrics metrics;
     private final InputDiagnostics interaction;
@@ -36,16 +40,19 @@ final class RfbInputWire {
         if (wheelSteps > 0) interaction.count(InputDiagnostics.Event.WHEEL_SENT, wheelSteps);
     }
 
-    private static void pointerPacket(DataOutputStream out, int x, int y, int buttons) throws IOException {
-        out.writeByte(5);
-        out.writeByte(buttons);
-        out.writeShort(x);
-        out.writeShort(y);
+    private void pointerPacket(int at, int x, int y, int mask) {
+        packet[at] = 5;
+        packet[at + 1] = (byte) mask;
+        packet[at + 2] = (byte) (x >>> 8);
+        packet[at + 3] = (byte) x;
+        packet[at + 4] = (byte) (y >>> 8);
+        packet[at + 5] = (byte) y;
     }
 
     void pointer(int x, int y, int mask) throws IOException {
         DataOutputStream out = stream.get();
-        pointerPacket(out, x, y, mask);
+        pointerPacket(0, x, y, mask);
+        out.write(packet, 0, POINTER_BYTES);
         flush(out);
         buttons = mask;
         updateHeld();
@@ -53,19 +60,33 @@ final class RfbInputWire {
 
     void pulses(int x, int y, int mask, int pulse, int count) throws IOException {
         DataOutputStream out = stream.get();
-        for (int index = 0; index < count; index++) {
-            pointerPacket(out, x, y, mask | pulse);
-            pointerPacket(out, x, y, mask);
+        // All pulses in one work item use identical coordinates and masks.
+        // Encode once, then duplicate the fixed 12-byte pair into the bounded buffer.
+        // The scheduler normally passes at most WHEEL_BATCH; larger callers still
+        // retain exact wire order and one final flush without allocating.
+        pointerPacket(0, x, y, mask | pulse);
+        pointerPacket(POINTER_BYTES, x, y, mask);
+        int prepared = Math.min(count, OutboundScheduler.WHEEL_BATCH);
+        for (int index = 1; index < prepared; index++) {
+            System.arraycopy(packet, 0, packet, index * PULSE_BYTES, PULSE_BYTES);
+        }
+        for (int remaining = count; remaining > 0; remaining -= prepared) {
+            out.write(packet, 0, Math.min(remaining, prepared) * PULSE_BYTES);
         }
         flush(out);
     }
 
     void key(int keysym, boolean pressed) throws IOException {
         DataOutputStream out = stream.get();
-        out.writeByte(4);
-        out.writeByte(pressed ? 1 : 0);
-        out.writeShort(0);
-        out.writeInt(keysym);
+        packet[0] = 4;
+        packet[1] = (byte) (pressed ? 1 : 0);
+        packet[2] = 0;
+        packet[3] = 0;
+        packet[4] = (byte) (keysym >>> 24);
+        packet[5] = (byte) (keysym >>> 16);
+        packet[6] = (byte) (keysym >>> 8);
+        packet[7] = (byte) keysym;
+        out.write(packet, 0, 8);
         flush(out);
         if (pressed) keys.add(keysym);
         else keys.remove(keysym);
