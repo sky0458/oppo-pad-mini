@@ -1,0 +1,599 @@
+//! Packet-sized C ABI for the native session candidate. Integer handles never
+//! encode addresses. The registry is held only for admission/lookup, never decode
+//! or presentation. One owner (including retired leases) is admitted at a time.
+use crate::mvs::session::Session;
+use crate::pixel_store::{Applied, Identity, Lease, Reader, Rect, Store, PIXEL_BUDGET};
+use crate::pixels::{self,Format};
+use std::sync::{Arc,Weak,Mutex,OnceLock,atomic::{AtomicBool,Ordering}};
+use std::panic::{catch_unwind,AssertUnwindSafe};
+
+const RAW_BYTES:usize=256*1024;
+const RAW_PIXELS:usize=RAW_BYTES/2;
+const MAX_PACKET:usize=16*1024*1024;
+const MAX_CODEC:usize=64*1024*1024;
+const FIXED:usize=16*1024;
+const INVALID:i64=-1;
+const FAILED:i64=-2;
+
+struct Writer{session:Session,scratch:Vec<u32>}
+struct Geometry {
+    identity:Identity,reader:Reader,width:usize,height:usize,output_stride:usize,
+}
+struct Owner{
+    writer:Mutex<Writer>,geometry:Mutex<Geometry>,applied:Mutex<Option<Applied>>,
+    closed:AtomicBool,
+}
+#[derive(Clone,Copy)]
+struct SurfacePlan{crop:Rect,damage:Option<Rect>,token:Applied}
+struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool,plan:Option<SurfacePlan>}
+struct Capture{owner:Arc<Owner>,held:Mutex<Held>,output:u64,width:usize,height:usize,output_stride:usize}
+#[derive(Default)]
+struct Registry{
+    next:u64,
+    owner:Option<(u64,Arc<Owner>)>,
+    reserved:Weak<Owner>,
+    capture:Option<(u64,Arc<Capture>)>,
+    creating:bool,
+}
+impl Registry{
+    fn id(&mut self)->Option<u64>{
+        let n=self.next.checked_add(1)?;
+        if n>i64::MAX as u64{return None;}
+        self.next=n;Some(n)
+    }
+}
+fn registry()->&'static Mutex<Registry>{
+    static REG:OnceLock<Mutex<Registry>>=OnceLock::new();
+    REG.get_or_init(||Mutex::new(Registry::default()))
+}
+fn owner(id:u64)->Option<Arc<Owner>>{
+    registry().lock().ok()?.owner.as_ref().filter(|(n,_)|*n==id).map(|(_,v)|v.clone())
+}
+fn capture(id:u64)->Option<Arc<Capture>>{
+    registry().lock().ok()?.capture.as_ref().filter(|(n,_)|*n==id).map(|(_,v)|v.clone())
+}
+fn boundary(f:impl FnOnce()->i64)->i64{
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(FAILED)
+}
+fn writer(id:u64,f:impl FnOnce(&mut Writer)->i64)->i64{
+    let Some(o)=owner(id) else{return INVALID;};
+    let Ok(mut w)=o.writer.lock() else{return FAILED;};
+    if o.closed.load(Ordering::Acquire)||w.session.is_retired(){return FAILED;}
+    f(&mut w)
+}
+fn status<T>(v:Result<T,crate::mvs::packet::Error>)->i64{if v.is_ok(){0}else{FAILED}}
+fn rect(x:u32,y:u32,w:u32,h:u32)->Rect{Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize}}
+
+// The creation guard clears the reservation-in-progress even on allocation failure/panic.
+struct Creating;
+impl Drop for Creating{
+    fn drop(&mut self){if let Ok(mut r)=registry().lock(){r.creating=false;}}
+}
+
+#[no_mangle]
+pub extern "C" fn evnc_frame_required(w:u32,h:u32,tw:u32,th:u32,stride:u32)->i64{
+    evnc_frame_required_mode(w,h,tw,th,stride,0)
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_required_mode(w:u32,h:u32,tw:u32,th:u32,stride:u32,incremental:i32)->i64{
+    boundary(||required(w as usize,h as usize,tw as usize,th as usize,stride as usize,incremental!=0)
+        .map_or(INVALID,|n|n as i64))
+}
+fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize,incremental:bool)->Option<usize>{
+    if stride!=0&&(stride<w.checked_mul(4)?||stride%4!=0){return None;}
+    let pixels=Store::required_bytes_with_refresh(w,h,tw,th,incremental).ok()?;
+    // Zero stride is exclusively the Android system-owned NativeWindow target.
+    // No application-owned full output allocation exists in this mode.
+    pixels.checked_add(stride.checked_mul(h)?)?.checked_add(RAW_PIXELS*4+FIXED)
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
+    tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32)->i64{
+    evnc_frame_create_mode(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,optimized,0)
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
+    tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32)->i64{
+    evnc_frame_create_codec(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,optimized,incremental,0)
+}
+/// Codec extension v2 adds hashed mode 2; previous IDs and entry points unchanged.
+#[no_mangle]
+pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
+    tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32,policy:i32)->i64{
+    boundary(||{
+        let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
+        let incremental=incremental!=0;
+        let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
+        if session==0||transport==0||geometry==0||bytes>pixel_budget.min(PIXEL_BUDGET)
+            ||codec_budget>MAX_CODEC||!matches!(policy,0|1|2){return INVALID;}
+        {
+            let Ok(mut r)=registry().lock() else{return FAILED;};
+            if r.creating||r.reserved.strong_count()!=0||r.owner.is_some()||r.capture.is_some(){return FAILED;}
+            r.creating=true;
+        }
+        let _guard=Creating;
+        let store_budget=Store::required_bytes_with_refresh(w,h,tw,th,incremental).expect("validated reservation");
+        let Ok(s)=Session::new_with_policy(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental,policy)
+            else{return FAILED;};
+        let mut scratch=Vec::new();
+        if scratch.try_reserve_exact(RAW_PIXELS).is_err(){return FAILED;}
+        scratch.resize(RAW_PIXELS,0);
+        let reader=s.reader();
+        let o=Arc::new(Owner{writer:Mutex::new(Writer{session:s,scratch}),
+            geometry:Mutex::new(Geometry{identity:Identity{session,transport,geometry},reader,
+                width:w,height:h,output_stride:stride}),
+            applied:Mutex::new(None),closed:AtomicBool::new(false)});
+        let Ok(mut r)=registry().lock() else{return FAILED;};
+        let Some(id)=r.id() else{return FAILED;};
+        r.reserved=Arc::downgrade(&o);
+        r.owner=Some((id,o));
+        id as i64
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_codec_policy(id:u64)->i64{
+    boundary(||{
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        i64::from(w.session.codec_policy())
+    })
+}
+/// Returns 1 for a live lease (retryable), 0 on success, negative on fatal rejection.
+#[no_mangle]
+pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:u32,stride:u32,budget:usize)->i64{
+    boundary(||{
+        let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
+        let Some(o)=owner(id) else{return INVALID;};
+        // Lock order: geometry -> writer -> applied. Registry lookup has already ended.
+        let Ok(mut g)=o.geometry.lock() else{return FAILED;};
+        let Ok(mut writer)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire)||generation<=g.identity.geometry{return INVALID;}
+        let incremental=writer.session.incremental_refresh();
+        let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
+        if bytes>budget.min(PIXEL_BUDGET){return INVALID;}
+        let identity=Identity{geometry:generation,..g.identity};
+        let Ok(store_budget)=Store::required_bytes_with_refresh(w,h,tw,th,incremental) else{return INVALID;};
+        match writer.session.resize(identity,w,h,tw,th,store_budget){
+            Ok(())=>{
+                *g=Geometry{identity,reader:writer.session.reader(),width:w,height:h,output_stride:stride};
+                let Ok(mut applied)=o.applied.lock() else{return FAILED;};
+                *applied=None;
+                0
+            }
+            Err(crate::mvs::packet::Error::Pixels(crate::pixel_store::Error::Busy))=>1,
+            Err(_)=>FAILED,
+        }
+    })
+}
+/// Store extension v1: geometry-scoped counters; unchanged ABI7 profile schema.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_store_stats(id:u64,out:*mut i64,len:usize)->i64{
+    boundary(||{
+        if out.is_null()||len!=16{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        let Some(values)=w.session.store_stats() else{return INVALID;};
+        for (i,n) in values.iter().enumerate(){
+            // SAFETY: caller provides 16 writable i64 values for this call.
+            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        }
+        0
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_begin(id:u64)->i64{
+    boundary(||writer(id,|w|status(w.session.begin())))
+}
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_packet(id:u64,x:u32,y:u32,w:u32,h:u32,p:*const u8,n:usize)->i64{
+    boundary(||{
+        if p.is_null()||n==0||n>MAX_PACKET{return INVALID;}
+        // SAFETY: caller supplies a readable direct buffer of n bytes, never retained.
+        let bytes=unsafe{std::slice::from_raw_parts(p,n)};
+        writer(id,|s|s.session.packet(rect(x,y,w,h),bytes).ok()
+            .and_then(|v|i64::try_from(v.changed_pixels).ok()).unwrap_or(FAILED))
+    })
+}
+/// Reader-owned diagnostic snapshot, including a retired decoder after a failed packet.
+    /// SAFETY: caller provides 32 writable i64 values. No pointer retained.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_mvs_stats(id:u64,out:*mut i64,len:usize)->i64{
+    boundary(||{
+        if out.is_null()||len!=32{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        let s=w.session.stats();
+        let mut v=[0u64;32];
+        v[..20].copy_from_slice(&[1,s.full,s.partial,s.quant,s.decoded,s.changed,s.dct,
+            s.cache_slots as u64,s.cache_refs,s.cache_hits,s.cache_misses,s.state_bytes as u64,
+            s.slab_count as u64,s.slab_bytes as u64,s.quant_generation as u64,s.peak_state_bytes as u64,
+            s.attempts,s.payload_bytes,s.failures,s.invalid_cache_refs]);
+        v[20..28].copy_from_slice(&s.full_types);
+        v[28..32].copy_from_slice(&s.partial_types);
+        for (i,n) in v.iter().enumerate(){
+            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        }
+        0
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_profile_enable(id:u64,enabled:i32)->i64{
+    boundary(||writer(id,|w|{w.session.enable_profile(enabled!=0);0}))
+}
+/// SAFETY: out is writable for len i64 values. No pointer retained.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_profile_stats(id:u64,out:*mut i64,len:usize)->i64{
+    boundary(||{
+        if out.is_null()||len!=40{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        for (i,n) in w.session.profile_stats().iter().enumerate(){
+            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        }
+        0
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_raw(id:u64,x:u32,y:u32,w:u32,h:u32,format:u32,p:*const u8,n:usize)->i64{
+    boundary(||{
+        // 5 = ARD big-endian RGB555 (two wire bytes), 2/4 = negotiated RFB.
+        let stride=match format{2|5=>2,4=>4,_=>return INVALID};
+        let Some(count)=(w as usize).checked_mul(h as usize) else{return INVALID;};
+        if p.is_null()||count==0||n>RAW_BYTES||count>RAW_PIXELS
+            ||count.checked_mul(stride)!=Some(n){return INVALID;}
+        // SAFETY: caller supplies a readable direct buffer for this synchronous operation.
+        let bytes=unsafe{std::slice::from_raw_parts(p,n)};
+        writer(id,|s|{
+            let scratch=&mut s.scratch[..count];
+            match format {
+                2=>pixels::convert(Format::Rgb565,bytes,scratch),
+                4=>pixels::convert(Format::Rgb888,bytes,scratch),
+                _=>for (b,d) in bytes.chunks_exact(2).zip(scratch.iter_mut()) {
+                    let v=u32::from(u16::from_be_bytes([b[0],b[1]]));
+                    let expand=|n:u32| (n<<3)|(n>>2);
+                    *d=0xff000000|(expand((v>>10)&31)<<16)|(expand((v>>5)&31)<<8)|expand(v&31);
+                }
+            }
+            status(s.session.raw(rect(x,y,w,h),scratch,w as usize))
+        })
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_copy(id:u64,sx:u32,sy:u32,x:u32,y:u32,w:u32,h:u32)->i64{
+    boundary(||writer(id,|s|status(s.session.copy_rect(sx as usize,sy as usize,rect(x,y,w,h)))))
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_commit(id:u64,complete:i32)->i64{
+    boundary(||writer(id,|s|s.session.commit(complete!=0).ok()
+        .and_then(|v|i64::try_from(v).ok()).unwrap_or(FAILED)))
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_commit_auto(id:u64)->i64{
+    boundary(||writer(id,|s|s.session.commit_auto().ok()
+        .and_then(|v|i64::try_from(v).ok()).unwrap_or(FAILED)))
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_abort(id:u64)->i64{
+    boundary(||writer(id,|s|{s.session.abort();0}))
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_close(id:u64)->i64{
+    boundary(||{
+        let removed={
+            let Ok(mut r)=registry().lock() else{return FAILED;};
+            if !r.owner.as_ref().is_some_and(|(n,_)|*n==id){return INVALID;}
+            let (_,o)=r.owner.take().unwrap();
+            o.closed.store(true,Ordering::Release);
+            o
+        };
+        // Destruction and outstanding writer drain occur outside registry lock.
+        drop(removed);0
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_acquire(id:u64,output:u64)->i64{
+    boundary(||{
+        if output==0{return INVALID;}
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(g)=o.geometry.lock() else{return FAILED;};
+        let Some(lease)=g.reader.acquire() else{return 0;};
+        let (width,height,output_stride)=(g.width,g.height,g.output_stride);
+        let Ok(mut r)=registry().lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire)||!r.owner.as_ref().is_some_and(|(n,_)|*n==id)
+            ||r.capture.is_some(){return 0;}
+        let Some(n)=r.id() else{return FAILED;};
+        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false,plan:None}),output,width,height,output_stride})));
+        n as i64
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_sequence(id:u64)->i64{
+    boundary(||{
+        let Some(c)=capture(id) else{return INVALID;};
+        let Ok(h)=c.held.lock() else{return FAILED;};
+        i64::try_from(h.lease.sequence()).unwrap_or(FAILED)
+    })
+}
+#[inline]
+fn rgba(p:u32)->u32{(p&0xff00ff00)|((p&0xff)<<16)|((p>>16)&0xff)}
+
+// The system buffer may be uninitialized. Store through raw pointers, never
+// construct &mut [u32] from that memory. ARM64 Android guarantees ASIMD.
+#[inline]
+unsafe fn rgba_row(src:&[u32], dst:*mut u32){
+    #[cfg(all(target_arch="aarch64",target_endian="little",target_feature="neon"))]
+    unsafe{rgba_row_neon(src,dst);}
+    #[cfg(not(all(target_arch="aarch64",target_endian="little",target_feature="neon")))]
+    unsafe{rgba_row_scalar(src,dst);}
+}
+#[inline]
+unsafe fn rgba_row_scalar(src:&[u32],dst:*mut u32){
+    for (i,&s) in src.iter().enumerate(){unsafe{dst.add(i).write(rgba(s));}}
+}
+#[cfg(all(target_arch="aarch64",target_endian="little"))]
+#[target_feature(enable="neon")]
+unsafe fn rgba_row_neon(src:&[u32],dst:*mut u32){
+    use std::arch::aarch64::*;
+    // Four BGRA pixels in memory -> four RGBA pixels. Same alpha and green.
+    let order=[2u8,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15];
+    let groups=src.len()/4;
+    unsafe{
+        let indices=vld1q_u8(order.as_ptr());
+        for i in 0..groups{
+            let pixels=vld1q_u8(src.as_ptr().add(i*4).cast());
+            vst1q_u8(dst.add(i*4).cast(),vqtbl1q_u8(pixels,indices));
+        }
+        rgba_row_scalar(&src[groups*4..],dst.add(groups*4));
+    }
+}
+/// Output format 0 = native u32 ARGB; 1 = little-endian RGBA bytes for Android Bitmap.
+/// SAFETY: caller supplies exclusive writable initialized memory for len bytes. No alias with
+/// native store; output belongs to caller and must not be concurrently rendered/mutated.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usize,format:i32)->i64{
+    boundary(||{
+        let Some(c)=capture(id) else{return INVALID;};
+        let o=&c.owner;
+        let Some(needed)=stride.checked_mul(c.height) else{return INVALID;};
+        if c.output_stride==0||p.is_null()||!p.is_aligned()||stride%4!=0||stride<c.width*4
+            ||stride>c.output_stride||needed>len||needed>PIXEL_BUDGET||!(0..=1).contains(&format){
+            return INVALID;
+        }
+        let Ok(mut held)=c.held.lock() else{return FAILED;};
+        if held.attempted||held.finished{return INVALID;}
+        held.attempted=true;
+        let previous=match o.applied.lock(){Ok(v)=>*v,Err(_)=>return FAILED};
+        // SAFETY: pointer alignment, size and stride validated; JNI owns the destination.
+        let dst=unsafe{std::slice::from_raw_parts_mut(p,needed/4)};
+        let mut bytes=0u64;
+        let stride=stride/4;
+        let applied=held.lease.apply(previous,c.output,|r,src|{
+            for y in 0..r.h{
+                let start=(r.y+y)*stride+r.x;
+                let target=&mut dst[start..start+r.w];
+                let source=&src[y*r.w..(y+1)*r.w];
+                if format==0{target.copy_from_slice(source);}
+                else{for (d,&s) in target.iter_mut().zip(source){*d=rgba(s);}}
+            }
+            bytes+=(r.w*r.h*4) as u64;
+            Ok::<_,()>(())
+        }).expect("infallible checked pixel copy");
+        held.applied=Some(applied);
+        bytes as i64
+    })
+}
+// NativeWindow buffers are managed by Android. Each lock returns a dirty rectangle
+// which may expand the requested damage; every pixel in that expanded region is restored.
+fn intersection(a:Rect,b:Rect)->Option<Rect>{
+    let x=a.x.max(b.x);let y=a.y.max(b.y);
+    let r=(a.x+a.w).min(b.x+b.w);let d=(a.y+a.h).min(b.y+b.h);
+    if r<=x||d<=y{None}else{Some(Rect{x,y,w:r-x,h:d-y})}
+}
+fn surface_crop(c:&Capture,x:u32,y:u32,w:u32,h:u32)->Option<Rect>{
+    let r=rect(x,y,w,h);
+    if c.output_stride!=0||r.w==0||r.h==0||r.x>=c.width||r.y>=c.height
+        ||r.w>c.width-r.x||r.h>c.height-r.y{None}else{Some(r)}
+}
+fn surface_damage(c:&Capture,h:&mut Held,crop:Rect)->Result<SurfacePlan,i64>{
+    if let Some(plan)=h.plan.filter(|plan|plan.crop==crop){return Ok(plan);}
+    let previous=*c.owner.applied.lock().map_err(|_|FAILED)?;
+    let (damage,token)=h.lease.damage_bounds(previous,c.output,crop).map_err(|_|FAILED)?;
+    let plan=SurfacePlan{crop,damage,token};
+    h.plan=Some(plan);
+    Ok(plan)
+}
+/// SAFETY: caller provides four writable int32 values. Damage is crop-relative.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_surface_plan(id:u64,x:u32,y:u32,w:u32,h:u32,out:*mut i32)->i64{
+    boundary(||{
+        if out.is_null(){return INVALID;}
+        let Some(c)=capture(id) else{return INVALID;};
+        let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
+        let Ok(mut held)=c.held.lock() else{return FAILED;};
+        if held.attempted||held.finished{return INVALID;}
+        let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
+        let damage=plan.damage;
+        let values=damage.map_or([0;4],|d|[(d.x-crop.x) as i32,(d.y-crop.y) as i32,
+            (d.x+d.w-crop.x) as i32,(d.y+d.h-crop.y) as i32]);
+        unsafe{std::ptr::copy_nonoverlapping(values.as_ptr(),out,4);}
+        if damage.is_some(){1}else{0}
+    })
+}
+/// SAFETY: caller owns an exclusive Android buffer for len bytes, with RGBA8888
+/// pixels. No Java or Native pointers are retained. A zero-area call acknowledges
+/// a version with no changes inside the output crop without posting a fake frame.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32,
+    left:u32,top:u32,right:u32,bottom:u32,p:*mut u32,len:usize,stride:usize)->i64{
+    boundary(||{
+        let Some(c)=capture(id) else{return INVALID;};
+        let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
+        let Ok(mut held)=c.held.lock() else{return FAILED;};
+        if held.attempted||held.finished{return INVALID;}
+        let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
+        if plan.damage.is_none()&&left==right&&top==bottom{
+            held.attempted=true;
+            held.applied=Some(plan.token);
+            return 0;
+        }
+        let (l,t,r,b)=(left as usize,top as usize,right as usize,bottom as usize);
+        if l>=r||t>=b||r>crop.w||b>crop.h||p.is_null()||!p.is_aligned()
+            ||stride%4!=0||stride<crop.w*4{return INVALID;}
+        let Some(needed)=stride.checked_mul(crop.h) else{return INVALID;};
+        // Separate system buffer bound, including stride padding; no app allocation.
+        if needed>len||needed>72*1024*1024{return INVALID;}
+        let expanded=Rect{x:crop.x+l,y:crop.y+t,w:r-l,h:b-t};
+        if plan.damage.is_some_and(|d|intersection(d,expanded)!=Some(d)){return INVALID;}
+        held.attempted=true;
+        // A newly dequeued system buffer can be uninitialized. Write through the
+        // validated raw pointer; never construct a reference to its uninitialized pixels.
+        let stride=stride/4;
+        let mut bytes=0u64;
+        let applied=held.lease.apply_region(expanded,c.output,|tile,src|{
+            if let Some(r)=intersection(tile,expanded){
+                for y in 0..r.h{
+                    let from=(r.y-tile.y+y)*tile.w+r.x-tile.x;
+                    let to=(r.y-crop.y+y)*stride+r.x-crop.x;
+                    // SAFETY: crop, expanded region, stride, alignment and total
+                    // length validated; source and system buffer cannot alias.
+                    unsafe{rgba_row(&src[from..from+r.w],p.add(to));}
+                }
+                bytes+=(r.w*r.h*4) as u64;
+            }
+        });
+        let Ok(applied)=applied else{return FAILED;};
+        held.applied=Some(applied);
+        bytes as i64
+    })
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
+    boundary(||{
+        let c={
+            let Ok(mut r)=registry().lock() else{return FAILED;};
+            if !r.capture.as_ref().is_some_and(|(n,_)|*n==id){return INVALID;}
+            r.capture.take().unwrap().1
+        };
+        let Ok(mut h)=c.held.lock() else{return FAILED;};
+        h.finished=true;
+        if applied!=0{
+            let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
+            if let Some(token)=h.applied{
+                *previous=Some(token);
+            }else{
+                if h.plan.is_some(){*previous=None;}
+                return INVALID;
+            }
+        }else if h.plan.is_some(){
+            // After a planned Android surface operation we cannot prove the
+            // system buffer remains intact (lock validation/copy/post may fail).
+            // Force a full crop restore on the next lease, even if the caller
+            // reuses its output token. A direct-buffer discard is different.
+            let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
+            *previous=None;
+        }
+        0
+    })
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    #[test]
+    fn surface_row_conversion_matches_scalar_for_all_alignment_and_tail_lengths(){
+        let mut seed=9u32;
+        let mut input=[0u32;137];
+        for p in &mut input{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);*p=seed;}
+        for offset in 0..4{
+            for len in 0..=129{
+                let mut output=[0x12345678u32;137];
+                unsafe{rgba_row(&input[offset..offset+len],output.as_mut_ptr().add(offset));}
+                for i in 0..output.len(){
+                    let expected=if i>=offset&&i<offset+len{rgba(input[i])}else{0x12345678};
+                    assert_eq!(output[i],expected,"offset={offset} len={len} index={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_output_damage_and_expansion_preserve_pixels() {
+        let w=64;let h=64;let required=evnc_frame_required(w,h,32,32,0);
+        assert!(required>0);
+        assert_eq!(evnc_frame_required(w,h,32,32,w*4)-required,(w*h*4) as i64);
+        let id=evnc_frame_create(9,9,1,w,h,32,32,0,required as usize,16*1024*1024,0) as u64;
+        assert!(id>0);
+        let raw=vec![0x21u8;(w*h*4) as usize];
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(unsafe{evnc_frame_raw(id,0,0,w,h,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),1);
+        let cap=evnc_frame_acquire(id,1) as u64;
+        let mut damage=[0;4];
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,64,64]);
+        let mut output=vec![0u32;(w*h) as usize];
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        assert_eq!(evnc_frame_begin(id),0);
+        let raw=[0u8,0,0xff,0];
+        assert_eq!(unsafe{evnc_frame_raw(id,1,1,1,1,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),2);
+        let cap=evnc_frame_acquire(id,1) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,8,8]);
+        // A repeated plan uses the same immutable capture and crop.
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,8,8]);
+        // Android may expand the dirty region. Restore unchanged pixels there too.
+        output.fill(0);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,0,0,w,h,0,0,w,h,output.as_mut_ptr(),output.len()*4,(w*4) as usize)},(w*h*4) as i64);
+        assert_eq!(output[0],0xff212121);
+        assert_eq!(output[65],0xff0000ff);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        // New crop/output identity forces a full baseline of the crop, not the old window.
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        // Changing crop invalidates the cached plan rather than reusing its coordinates.
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,0,0,w,h,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,64,64]);
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        let mut cropped=vec![0u32;40*32];
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,32,32,cropped.as_mut_ptr(),cropped.len()*4,40*4)},4096);
+        assert_eq!(cropped[0],0xff212121);
+        assert_eq!(cropped[32],0); // stride padding untouched
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        // Update outside the output crop: logical apply without a new physical post.
+        assert_eq!(evnc_frame_begin(id),0);
+        let raw=[0xffu8,0,0,0];
+        assert_eq!(unsafe{evnc_frame_raw(id,1,1,1,1,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),3);
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},0);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,0,0,std::ptr::null_mut(),0,0)},0);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        // A failure after planning must invalidate even a same-output history.
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(unsafe{evnc_frame_raw(id,33,33,1,1,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),4);
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,8,8]);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,1,1,cropped.as_mut_ptr(),cropped.len()*4,40*4)},INVALID);
+        assert_eq!(evnc_frame_finish(cap,0),0);
+        let cap=evnc_frame_acquire(id,2) as u64;
+        assert_eq!(unsafe{evnc_frame_surface_plan(cap,32,32,32,32,damage.as_mut_ptr())},1);
+        assert_eq!(damage,[0,0,32,32]);
+        cropped.fill(0);
+        assert_eq!(unsafe{evnc_frame_surface_apply(cap,32,32,32,32,0,0,32,32,cropped.as_mut_ptr(),cropped.len()*4,40*4)},4096);
+        assert_eq!(cropped[0],0xff212121);
+        assert_eq!(cropped[32],0);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        assert_eq!(evnc_frame_close(id),0);
+    }
+}

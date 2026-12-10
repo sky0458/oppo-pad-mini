@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FindBugsFilter>
+    <!-- Generated Android resource and build metadata classes -->
+    <Match>
+        <Or>
+            <Class name="~.*\.R(\$.*)?"/>
+            <Class name="~.*\.BuildConfig"/>
+            <Class name="~.*\.Manifest(\$.*)?"/>
+        </Or>
+    </Match>
+
+    <!-- Application-scoped services and injected stores have a shared lifecycle. -->
+    <Match>
+        <Class name="io.github.externalvnc.app.VncApplication"/>
+        <Method name="~diagnostics|profiles|sessions"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="~io\.github\.externalvnc\.domain\.Saved(Passwords|Profiles)"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="store"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.service.ProfileService"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="profiles"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.RfbConnections"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="connectivity"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
+    <!-- The reader borrows live pixels under the framebuffer lock. Snapshot pixels are isolated
+         once and transferred to the render queue. Neither accessor may create another full copy. -->
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.FramebufferState"/>
+        <Method name="pixels"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.FramebufferState$FullSnapshot"/>
+        <Method name="pixels"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.FramebufferState$FullSnapshot"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="pixels"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
+    <!-- A FrameCapture leases a batch solely for synchronous application. Copying at this
+         boundary would allocate the full frame twice. The writer's framebuffer is isolated
+         before construction, regions are read-only, and the lease ends after the callback. -->
+    <Match>
+        <Class name="io.github.externalvnc.common.FrameCapture"/>
+        <Method name="~pixels|regions"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.common.FrameCapture"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="~pixels|regions"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
+    <!-- Reader-only decoder buffers, packet views, and inflater state. -->
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.DecodeContext"/>
+        <Method name="~compressedChunk|flushScratch|inflateChunk|stripBuffer|pixelFormat"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.ZlibChunkedReader"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="inflater"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsBitStream"/>
+        <Method name="reset"/>
+        <Field name="data"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsPacketReader$Packet"/>
+        <Method name="data"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsTileBaseline$PhaseSlab"/>
+        <Field name="yCoeffs"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+
+    <!-- Remote display descriptors and dirty rectangles contain immutable values. -->
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.RfbClient"/>
+        <Method name="getRemoteDisplays"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.DecodeResult"/>
+        <Method name="dirtyRects"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsPartialUpdateDecoder$Outcome"/>
+        <Method name="dirtyRects"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.repo.manager.rfb.codec.ard.mvs.MvsPartialUpdateDecoder$Outcome"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="dirtyRects"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
+    <!-- Shared diagnostic exception preserves cause and stack trace across state callbacks. -->
+    <Match>
+        <Class name="~io\.github\.externalvnc\.service\.SessionService(\$Status)?"/>
+        <Method name="failure"/>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
+    <Match>
+        <Class name="io.github.externalvnc.service.SessionService$Status"/>
+        <Method name="&lt;init&gt;"/>
+        <Field name="failure"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+</FindBugsFilter>

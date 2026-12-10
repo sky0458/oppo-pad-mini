@@ -1,0 +1,37 @@
+<resources>
+    <item name="pad_desktop" type="id"/>
+    <item name="control_surface" type="id"/>
+    <item name="local_display" type="id"/>
+    <item name="host" type="id"/>
+    <item name="port" type="id"/>
+    <item name="username" type="id"/>
+    <item name="auth_mode" type="id"/>
+    <item name="connection_mode" type="id"/>
+    <item name="connection_menu" type="id"/>
+
+    <item name="navigation_drawer" type="id"/>
+    <item name="navigation_items" type="id"/>
+    <item name="navigation_home" type="id"/>
+    <item name="navigation_settings" type="id"/>
+    <item name="connection_list" type="id"/>
+    <item name="connection_search" type="id"/>
+    <item name="connection_card" type="id"/>
+    <item name="connection_actions" type="id"/>
+    <item name="add_connection" type="id"/>
+    <item name="profile_name" type="id"/>
+    <item name="profile_password" type="id"/>
+    <item name="remember_password" type="id"/>
+    <item name="session_tools" type="id"/>
+    <item name="session_keyboard" type="id"/>
+    <item type="id" name="touch_scroll_natural"/>
+    <item type="id" name="touch_scroll_traditional"/>
+    <item type="id" name="tools_operate"/>
+    <item type="id" name="tools_display"/>
+    <item type="id" name="tools_quality"/>
+    <item type="id" name="tools_more"/>
+    <item type="id" name="tools_close"/>
+    <item type="id" name="tools_status"/>
+    <item type="id" name="tools_onscreen_keyboard"/>
+    <item type="id" name="tools_keyboard_drag"/>
+    <item type="id" name="tools_remote_display_list"/>
+</resources>

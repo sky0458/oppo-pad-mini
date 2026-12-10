@@ -1,0 +1,58 @@
+name: Native Memory Competition
+on:
+  push:
+    branches: [feat/native-low-latency-v0.19.0]
+    paths:
+      - 'native/src/pixel_store.rs'
+      - 'native/src/bin/native-version-compare.rs'
+      - '.github/workflows/native-memory-competition.yml'
+  workflow_dispatch:
+    inputs:
+      frames:
+        description: 'Transactions per trial (1000+ for writer P99; Presenter sample count separate)'
+        required: true
+        default: '1000'
+      writer_rate:
+        description: 'Writer commits/s (0 for saturated)'
+        required: true
+        default: '350'
+      presenter_rate:
+        description: 'Presenter polls/s (0 for saturated polling)'
+        required: true
+        default: '60'
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install frozen Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Verify and compare all budget-eligible layouts
+        shell: bash
+        env:
+          FRAMES: ${{ inputs.frames || '120' }}
+          WRITER_RATE: ${{ inputs.writer_rate || '350' }}
+          PRESENTER_RATE: ${{ inputs.presenter_rate || '60' }}
+        run: |
+          set -euo pipefail
+          export RUSTUP_TOOLCHAIN=1.85.1
+          cargo test --locked --lib --manifest-path native/Cargo.toml incremental_refresh_
+          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
+          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --budget | tee "$RUNNER_TEMP/native-memory-budget.csv"
+          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --layout-compare 5 "$FRAMES" "$WRITER_RATE" "$PRESENTER_RATE" | tee "$RUNNER_TEMP/native-layout-compare.csv"
+          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --layout-compare 5 24 0 60 dense | tee "$RUNNER_TEMP/native-layout-dense.csv"
+          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --layout-compare 5 120 350 60 static | tee "$RUNNER_TEMP/native-layout-static.csv"
+          git rev-parse HEAD > "$RUNNER_TEMP/native-memory-build.txt"
+          printf 'reference=0e9c6741cf0988a797e16df3d3b0703bcbf5f78d\nframes=%s\nwriter_rate=%s\npresenter_rate=%s\n' "$FRAMES" "$WRITER_RATE" "$PRESENTER_RATE" >> "$RUNNER_TEMP/native-memory-build.txt"
+          rustc --version --verbose >> "$RUNNER_TEMP/native-memory-build.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-layout-competition
+          path: |
+            ${{ runner.temp }}/native-memory-budget.csv
+            ${{ runner.temp }}/native-layout-compare.csv
+            ${{ runner.temp }}/native-layout-dense.csv
+            ${{ runner.temp }}/native-layout-static.csv
+            ${{ runner.temp }}/native-memory-build.txt

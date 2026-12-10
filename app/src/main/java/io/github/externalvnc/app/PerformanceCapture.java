@@ -1,0 +1,132 @@
+package io.github.externalvnc.app;
+
+import io.github.externalvnc.common.DiagnosticContext;
+import io.github.externalvnc.common.NativeProfilingControl;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/** One process-local, session-scoped capture. AppLog's existing writer is the owner.
+ * No timer/thread, no additional per-entry allocation, no dependency on file rotation. */
+final class PerformanceCapture {
+    static final int MAX_BYTES = 512 * 1024;
+    private static final Set<String> CATEGORIES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "FRAME_PERFORMANCE",
+            "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "QUALITY", "TRAFFIC", "TRAFFIC_PRESSURE",
+            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK");
+    private static final int SOAK_SECONDS = 7200;
+    private static final int ANOMALY_BYTES = 128 * 1024;
+    private static final long SOAK_INTERVAL_NS = TimeUnit.SECONDS.toNanos(120);
+    private static final Set<String> SOAK_SAMPLES = Set.of("NATIVE_PLANE", "NATIVE_MVS_PROFILE",
+            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY");
+    private static final Set<String> SOAK_EVENTS = Set.of("CONNECT", "FRAME_RECOVERY", "FRAME_RECOVERY_TIMING",
+            "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION");
+    private final LongSupplier clock;
+    private CaptureBuffer data, events;
+    private final java.util.Map<String, Long> lastSample = new java.util.HashMap<>();
+    private long filteredRecords;
+    private long session, startNs, durationNs, elapsedNs, droppedBefore;
+    private boolean active;
+    private Instant started;
+    private String environment;
+
+    PerformanceCapture(LongSupplier clock) { this.clock = clock; }
+
+    synchronized void start(int seconds, long sessionId, String environment, Instant started, long dropped) throws IOException {
+        if (sessionId <= 0) throw new IOException("No remote session");
+        if (seconds != 30 && seconds != 60 && seconds != 120 && seconds != SOAK_SECONDS)
+            throw new IOException("Unsupported capture duration");
+        NativeProfilingControl.stop(session);
+        boolean soak = seconds == SOAK_SECONDS;
+        data = new CaptureBuffer(soak ? MAX_BYTES - ANOMALY_BYTES : MAX_BYTES);
+        events = soak ? new CaptureBuffer(ANOMALY_BYTES) : null;
+        lastSample.clear();
+        filteredRecords = 0;
+        session = sessionId;
+        startNs = clock.getAsLong();
+        durationNs = TimeUnit.SECONDS.toNanos(seconds);
+        elapsedNs = 0;
+        active = true;
+        this.started = started;
+        this.environment = environment;
+        droppedBefore = dropped;
+        if (!soak) NativeProfilingControl.start(session, startNs, durationNs);
+    }
+
+    synchronized void record(String category, DiagnosticContext context, byte[] encoded) {
+        if (!active || context.sessionId() != session) return;
+        update(false);
+        if (!active) return;
+        if (events == null) {
+            if (CATEGORIES.contains(category)) data.append(encoded, elapsedNs);
+        } else recordSoak(category, encoded);
+    }
+
+    /** Existing diagnostic writer only; fixed categories, no high-detail profiling request. */
+    private void recordSoak(String category, byte[] encoded) {
+        if (SOAK_EVENTS.contains(category)) {
+            events.append(encoded, elapsedNs);
+        } else if (SOAK_SAMPLES.contains(category)) {
+            long bucket = elapsedNs / SOAK_INTERVAL_NS;
+            Long previous = lastSample.get(category);
+            if (previous != null && previous == bucket) {
+                filteredRecords++;
+                return;
+            }
+            data.append(encoded, elapsedNs);
+            lastSample.put(category, bucket);
+        }
+    }
+
+    private void update(boolean stop) {
+        if (!active) return;
+        elapsedNs = Math.min(durationNs, Math.max(0, clock.getAsLong() - startNs));
+        if (stop || elapsedNs >= durationNs) {
+            active = false;
+            NativeProfilingControl.stop(session);
+        }
+    }
+
+    synchronized String status(boolean stop, long dropped) {
+        if (data == null) return "state=EMPTY";
+        update(stop);
+        return "state=" + (active ? "RUNNING" : "COMPLETE") + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(elapsedNs)
+                + " requestedMs=" + TimeUnit.NANOSECONDS.toMillis(durationNs) + " records=" + data.records()
+                + " retainedBytes=" + data.bytes() + " occupiedBytes=" + data.occupied()
+                + " omittedRecords=" + data.omitted()
+                + " firstRecordMs=" + millis(data.firstNs()) + " prefixEndMs=" + millis(data.prefixEndNs())
+                + " tailStartMs=" + millis(data.tailStartNs()) + " lastRecordMs=" + millis(data.lastNs())
+                + " appWideDroppedSinceStart=" + Math.max(0, dropped - droppedBefore)
+                + (events == null ? "" : soakStatus());
+    }
+
+    private String soakStatus() {
+        return " mode=SOAK sampleIntervalMs=120000 filteredRecords=" + filteredRecords
+                + " eventRecords=" + events.records() + " eventOccupiedBytes=" + events.occupied()
+                + " eventOmittedRecords=" + events.omitted() + " eventFirstMs=" + millis(events.firstNs())
+                + " eventLastMs=" + millis(events.lastNs())
+                + " totalOccupiedBytes=" + (data.occupied() + events.occupied());
+    }
+
+    private static long millis(long ns) { return ns < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(ns); }
+
+    synchronized String export(boolean stop, long dropped) throws IOException {
+        if (data == null) throw new IOException("No performance capture");
+        String state = status(stop, dropped);
+        return "Performance Capture Schema: 2\nCapture Scope: SESSION\nCapture Session: " + session
+                + "\nCapture Start: " + started + "\nCapture End (monotonic estimate): " + started.plusNanos(elapsedNs)
+                + "\nCapture Environment: " + environment + "\nCapture Status: " + state
+                + "\nCapture clock: ordered diagnostic writer observation time; immutable prefix and rolling tail; gaps possible\n"
+                + data.text() + (events == null ? "" : "\nSoak events (separate retained chronology):\n" + events.text());
+    }
+
+    synchronized void clear() {
+        NativeProfilingControl.stop(session);
+        data = events = null;
+        lastSample.clear();
+        active = false;
+        environment = null;
+        started = null;
+    }
+}

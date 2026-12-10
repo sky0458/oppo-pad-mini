@@ -1,0 +1,1369 @@
+//! Bounded single-writer, immutable committed tile versions. No unsafe code.
+//! Protocol history validation and transport reservation are caller responsibilities.
+//! The store enforces initial coverage and poisons failed pixel transactions.
+//! At most one renderer lease can coexist with the latest commit and the working version.
+use std::mem::size_of;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
+pub mod flat;
+
+const SLOTS: usize = 3;
+pub const PIXEL_BUDGET: usize = 160 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub session: u64,
+    pub transport: u64,
+    pub geometry: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Geometry,
+    Budget,
+    Allocation,
+    Busy,
+    NoTransaction,
+    Sequence,
+    Untrusted,
+    Poisoned,
+    Bounds,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub cow_bytes: u64,
+    pub written_bytes: u64,
+    pub changed_tiles: u64,
+}
+
+/// Exact writer-side operation counts. Entry updates count logical metadata
+/// replacement/initialization, not machine instructions or DRAM traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VersionStats {
+    pub begins: u64,
+    pub commits: u64,
+    pub aborts: u64,
+    pub refreshes: u64,
+    pub scanned_entries: u64,
+    pub replaced_entries: u64,
+    pub seeded_entries: u64,
+    pub full_refreshes: u64,
+    pub incremental_refreshes: u64,
+    pub dense_fallbacks: u64,
+}
+impl VersionStats {
+    pub fn since(self, previous: Self) -> Self {
+        Self {
+            begins: self.begins-previous.begins, commits: self.commits-previous.commits,
+            aborts: self.aborts-previous.aborts, refreshes: self.refreshes-previous.refreshes,
+            scanned_entries: self.scanned_entries-previous.scanned_entries,
+            replaced_entries: self.replaced_entries-previous.replaced_entries,
+            seeded_entries: self.seeded_entries-previous.seeded_entries,
+            full_refreshes: self.full_refreshes-previous.full_refreshes,
+            incremental_refreshes: self.incremental_refreshes-previous.incremental_refreshes,
+            dense_fallbacks: self.dense_fallbacks-previous.dense_fallbacks,
+        }
+    }
+}
+
+// Separate COW storage granularity (up to 128x128) from damage granularity.
+// Column/row bands retain the last write version, not just the last rectangle.
+// Their Cartesian bounding rectangle can overestimate damage but cannot omit
+// any changed pixel, even if the renderer skips arbitrarily many commits.
+const DAMAGE_BAND: usize = 8;
+
+struct Block {
+    pixels: Box<[u32]>,
+    bands: Box<[u64]>,
+}
+
+impl Block {
+    fn new(r: Rect) -> Result<Self, Error> {
+        let n = r.w.div_ceil(DAMAGE_BAND) + r.h.div_ceil(DAMAGE_BAND);
+        let mut bands = capacity(n)?;
+        bands.resize(n, 0);
+        Ok(Self { pixels: zero_pixels(r.w*r.h)?, bands: bands.into_boxed_slice() })
+    }
+
+    fn mark(&mut self, tile: Rect, r: Rect, sequence: u64) {
+        let cols = tile.w.div_ceil(DAMAGE_BAND);
+        let x = r.x-tile.x;
+        let y = r.y-tile.y;
+        self.bands[x/DAMAGE_BAND..=(x+r.w-1)/DAMAGE_BAND].fill(sequence);
+        self.bands[cols+y/DAMAGE_BAND..=cols+(y+r.h-1)/DAMAGE_BAND].fill(sequence);
+    }
+
+    fn damage(&self, tile: Rect, since: u64) -> Option<Rect> {
+        let cols = tile.w.div_ceil(DAMAGE_BAND);
+        let (xs, ys) = self.bands.split_at(cols);
+        let x0 = xs.iter().position(|&v| v>since)?*DAMAGE_BAND;
+        let x1 = ((xs.iter().rposition(|&v| v>since)?+1)*DAMAGE_BAND).min(tile.w);
+        let y0 = ys.iter().position(|&v| v>since)?*DAMAGE_BAND;
+        let y1 = ((ys.iter().rposition(|&v| v>since)?+1)*DAMAGE_BAND).min(tile.h);
+        Some(Rect { x: tile.x+x0, y: tile.y+y0, w: x1-x0, h: y1-y0 })
+    }
+}
+
+#[derive(Clone)]
+struct Entry {
+    slot: usize,
+    version: u64,
+    block: Arc<Block>,
+}
+
+/// Writer-private change index for a table, including a table held by the reader.
+/// Deduplicated entries are bounded by a quarter of the geometry (minimum one).
+/// Saturation discards the index, never the information that full refresh is needed.
+struct PendingRefresh {
+    bits: Vec<u64>,
+    indices: Vec<usize>,
+    limit: usize,
+    full: bool,
+}
+impl PendingRefresh {
+    fn limit(n: usize) -> usize { (n/4).max(1) }
+    fn reserved(n: usize) -> usize {
+        n.div_ceil(64)*size_of::<u64>() + Self::limit(n)*size_of::<usize>() + 256
+    }
+    fn new(n: usize) -> Result<Self, Error> {
+        let mut bits=capacity(n.div_ceil(64))?;
+        bits.resize(n.div_ceil(64),0);
+        let limit=Self::limit(n);
+        Ok(Self{bits,indices:capacity(limit)?,limit,full:false})
+    }
+    fn clear(&mut self) {
+        for i in self.indices.drain(..) {
+            self.bits[i/64] &= !(1u64<<(i%64));
+        }
+        self.full=false;
+    }
+    fn record(&mut self, dirty: &[usize]) {
+        if self.full { return; }
+        // Dense shortcut: each transaction's dirty list contains unique indices.
+        if dirty.len()>self.limit { self.clear(); self.full=true; return; }
+        for &i in dirty {
+            let mask=1u64<<(i%64);
+            if self.bits[i/64]&mask!=0 { continue; }
+            if self.indices.len()==self.limit {
+                self.clear();self.full=true;return;
+            }
+            self.bits[i/64]|=mask;
+            self.indices.push(i);
+        }
+    }
+}
+
+struct Version {
+    sequence: u64,
+    entries: Vec<Entry>,
+}
+
+impl Version {
+    /// Retired tables are private. Refresh only entries whose committed tile
+    /// version differs, dropping all stale block references before any write.
+    /// An aborted table is empty and must be seeded again.
+    fn refresh_from(&mut self, source: &Self, stats: &mut VersionStats) {
+        stats.refreshes += 1;
+        stats.full_refreshes += 1;
+        if self.entries.is_empty() {
+            self.entries.extend(source.entries.iter().cloned());
+            stats.seeded_entries += source.entries.len() as u64;
+        } else {
+            debug_assert_eq!(self.entries.len(), source.entries.len());
+            let mut replaced = 0;
+            for (entry, latest) in self.entries.iter_mut().zip(&source.entries) {
+                if entry.version != latest.version {
+                    *entry = latest.clone();
+                    replaced += 1;
+                }
+            }
+            stats.scanned_entries += source.entries.len() as u64;
+            stats.replaced_entries += replaced;
+        }
+        self.sequence = source.sequence;
+    }
+
+    fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats) {
+        if self.entries.is_empty() || pending.full {
+            if pending.full {stats.dense_fallbacks+=1;}
+            self.refresh_from(source,stats);
+        } else {
+            stats.refreshes+=1;
+            stats.incremental_refreshes+=1;
+            stats.scanned_entries+=pending.indices.len() as u64;
+            for &i in &pending.indices {
+                let latest=&source.entries[i];
+                if self.entries[i].version!=latest.version {
+                    self.entries[i]=latest.clone();
+                    stats.replaced_entries+=1;
+                }
+            }
+            self.sequence=source.sequence;
+        }
+        pending.clear();
+    }
+}
+
+struct Published {
+    latest: Mutex<Option<Arc<Version>>>,
+    leased: AtomicBool,
+    geometry: Geometry,
+    identity: Identity,
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    width: usize,
+    height: usize,
+    tw: usize,
+    th: usize,
+    cols: usize,
+    rows: usize,
+}
+
+impl Geometry {
+    fn new(width: usize, height: usize, tw: usize, th: usize) -> Result<Self, Error> {
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384
+            || width.checked_mul(height).is_none_or(|n| n > 16_777_216)
+            || !(8..=128).contains(&tw) || !(8..=128).contains(&th)
+            || !tw.is_power_of_two() || !th.is_power_of_two() {
+            return Err(Error::Geometry);
+        }
+        Ok(Self { width, height, tw, th, cols: width.div_ceil(tw), rows: height.div_ceil(th) })
+    }
+
+    fn rect(self, tile: usize) -> Rect {
+        let x = tile % self.cols * self.tw;
+        let y = tile / self.cols * self.th;
+        Rect { x, y, w: self.tw.min(self.width - x), h: self.th.min(self.height - y) }
+    }
+
+    fn check(self, r: Rect) -> Result<(), Error> {
+        if r.w == 0 || r.h == 0 || r.x >= self.width || r.y >= self.height
+            || r.w > self.width - r.x || r.h > self.height - r.y {
+            return Err(Error::Bounds);
+        }
+        Ok(())
+    }
+
+    fn count(self) -> usize { self.cols * self.rows }
+
+    /// Exact pixel backing plus fixed-size metadata reservation. Allocator overhead
+    /// is separately conservatively charged per allocation, not hidden in pixel bytes.
+    fn reservation(self) -> Result<usize, Error> {
+        let pixels = self.width.checked_mul(self.height)
+            .and_then(|n| n.checked_mul(size_of::<u32>() * SLOTS)).ok_or(Error::Budget)?;
+        // Charge the band backing and one additional allocation conservatively
+        // at full tile dimensions, including partially clipped edge tiles.
+        let band_bytes = (self.tw.div_ceil(DAMAGE_BAND)+self.th.div_ceil(DAMAGE_BAND))*size_of::<u64>();
+        let per_tile = size_of::<[Option<Arc<Block>>; SLOTS]>()
+            + SLOTS * (size_of::<Entry>() + size_of::<Block>() + 2 * size_of::<usize>() + 128 + band_bytes + 128)
+            + size_of::<usize>();
+        pixels.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
+            .and_then(|n| n.checked_add(self.width * size_of::<u32>()))
+            .and_then(|n| n.checked_add(Trust::bytes(self)))
+            .and_then(|n| n.checked_add(4096)).ok_or(Error::Budget)
+    }
+}
+
+/// A zero-valued pixel is not proof of coverage. Keep two preallocated initial
+/// coverage bitmaps until the first trusted baseline, then bypass them entirely.
+/// A failed write cannot publish even if the caller accidentally requests commit.
+struct Coverage {
+    bits: Vec<u64>,
+    missing: usize,
+}
+impl Coverage {
+    fn new(n: usize) -> Result<Self, Error> {
+        let mut bits = capacity(n.div_ceil(64))?;
+        bits.resize(n.div_ceil(64), 0);
+        Ok(Self { bits, missing: n })
+    }
+    fn copy_from(&mut self, other: &Self) {
+        self.bits.copy_from_slice(&other.bits);
+        self.missing = other.missing;
+    }
+    fn mark(&mut self, mut at: usize, end: usize) {
+        while at < end {
+            let n = (64 - at % 64).min(end - at);
+            let mask = (u64::MAX >> (64 - n)) << (at % 64);
+            let word = &mut self.bits[at / 64];
+            self.missing -= (mask & !*word).count_ones() as usize;
+            *word |= mask;
+            at += n;
+        }
+    }
+    fn contains(&self, mut at: usize, end: usize) -> bool {
+        while at < end {
+            let n = (64 - at % 64).min(end - at);
+            let mask = (u64::MAX >> (64 - n)) << (at % 64);
+            if self.bits[at / 64] & mask != mask { return false; }
+            at += n;
+        }
+        true
+    }
+}
+struct Trust {
+    width: usize,
+    complete: bool,
+    failed: bool,
+    committed: Coverage,
+    working: Coverage,
+}
+impl Trust {
+    fn bytes(g: Geometry) -> usize { 2 * (g.width * g.height).div_ceil(64) * size_of::<u64>() }
+    fn new(g: Geometry) -> Result<Self, Error> {
+        let n = g.width * g.height;
+        Ok(Self { width: g.width, complete: false, failed: false,
+            committed: Coverage::new(n)?, working: Coverage::new(n)? })
+    }
+    fn begin(&mut self) {
+        self.failed = false;
+        if !self.complete { self.working.copy_from(&self.committed); }
+    }
+    fn usable(&self) -> Result<(), Error> {
+        if self.failed { Err(Error::Poisoned) } else { Ok(()) }
+    }
+    fn record_write(&mut self, r: Rect, result: Result<(), Error>) -> Result<(), Error> {
+        if result.is_err() { self.failed = true; }
+        else if !self.complete {
+            for y in r.y..r.y + r.h {
+                let start = y * self.width + r.x;
+                self.working.mark(start, start + r.w);
+            }
+        }
+        result
+    }
+    /// Bounds have already been validated by Geometry.
+    fn check_source(&self, r: Rect) -> Result<(), Error> {
+        self.usable()?;
+        if !self.complete {
+            for y in r.y..r.y + r.h {
+                let start = y * self.width + r.x;
+                if !self.working.contains(start, start + r.w) { return Err(Error::Untrusted); }
+            }
+        }
+        Ok(())
+    }
+    fn validate_commit(&self, complete: bool) -> Result<(), Error> {
+        self.usable()?;
+        if (self.complete && !complete) || (complete && !self.complete && self.working.missing != 0) {
+            return Err(Error::Untrusted);
+        }
+        Ok(())
+    }
+    fn commit(&mut self, complete: bool) {
+        if !self.complete { std::mem::swap(&mut self.committed, &mut self.working); }
+        self.complete = complete;
+    }
+    fn abort(&mut self) { self.failed = false; }
+}
+
+fn capacity<T>(n: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
+    Ok(v)
+}
+
+fn zero_pixels(n: usize) -> Result<Box<[u32]>, Error> {
+    let mut v = capacity(n)?;
+    v.resize(n, 0);
+    Ok(v.into_boxed_slice())
+}
+
+/// The caller must charge reservation_bytes() against the transport-wide budget before
+/// construction and keep it charged until both Store and all readers/leases are retired.
+pub struct Store {
+    g: Geometry,
+    publication: Arc<Published>,
+    // The pool owns all non-working blocks. A working block is moved out of its slot
+    // into the exclusive working version, so subsequent writes need no locks/refcounts.
+    pool: Vec<[Option<Arc<Block>>; SLOTS]>,
+    versions: [Arc<Version>; SLOTS],
+    current: usize,
+    working: Option<usize>,
+    dirty: Vec<usize>,
+    row: Vec<u32>,
+    trust: Trust,
+    reservation: usize,
+    traffic: Traffic,
+    version_stats: VersionStats,
+    pending_refresh: Option<[PendingRefresh; SLOTS]>,
+}
+
+impl Store {
+    pub fn required_bytes(width: usize, height: usize, tw: usize, th: usize) -> Result<usize, Error> {
+        Geometry::new(width, height, tw, th)?.reservation()
+    }
+
+    pub fn new(identity: Identity, width: usize, height: usize, tw: usize, th: usize,
+               budget: usize) -> Result<Self, Error> {
+        Self::new_with_refresh(identity,width,height,tw,th,budget,false)
+    }
+
+    /// Candidate selection happens at construction, never per MVS tile.
+    pub fn required_bytes_with_refresh(width:usize,height:usize,tw:usize,th:usize,incremental:bool)->Result<usize,Error>{
+        let g=Geometry::new(width,height,tw,th)?;
+        g.reservation()?.checked_add(if incremental {SLOTS*PendingRefresh::reserved(g.count())}else{0}).ok_or(Error::Budget)
+    }
+
+    pub fn new_with_refresh(identity: Identity, width: usize, height: usize, tw: usize, th: usize,
+                            budget:usize,incremental:bool)->Result<Self,Error>{
+        let g = Geometry::new(width, height, tw, th)?;
+        let reservation = Self::required_bytes_with_refresh(width,height,tw,th,incremental)?;
+        if reservation > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
+        let n = g.count();
+        let pending_refresh=if incremental {
+            Some([PendingRefresh::new(n)?,PendingRefresh::new(n)?,PendingRefresh::new(n)?])
+        }else{None};
+        let mut pool = capacity(n)?;
+        let mut initial = capacity(n)?;
+        for tile in 0..n {
+            let r = g.rect(tile);
+            let make = || -> Result<Option<Arc<Block>>, Error> {
+                Ok(Some(Arc::new(Block::new(r)?)))
+            };
+            let slots = [make()?, make()?, make()?];
+            initial.push(Entry { slot: 0, version: 0, block: slots[0].as_ref().unwrap().clone() });
+            pool.push(slots);
+        }
+        let versions = [
+            Arc::new(Version { sequence: 0, entries: initial }),
+            Arc::new(Version { sequence: 0, entries: capacity(n)? }),
+            Arc::new(Version { sequence: 0, entries: capacity(n)? }),
+        ];
+        let mut row = capacity(width)?;
+        row.resize(width, 0);
+        Ok(Self { g, pool, versions, current: 0, working: None, dirty: capacity(n)?, row,
+            trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
+            version_stats: VersionStats::default(), pending_refresh,
+            publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
+                geometry: g, identity }) })
+    }
+
+    pub fn reservation_bytes(&self) -> usize { self.reservation }
+    pub fn traffic(&self) -> Traffic { self.traffic }
+    pub fn version_stats(&self) -> VersionStats { self.version_stats }
+    pub fn version_entry_bytes() -> usize { size_of::<Entry>() }
+    /// Store extension v1: exact geometry-scoped counters, not transport deltas.
+    pub(crate) fn diagnostic_snapshot(&self)->[u64;16]{
+        let s=self.version_stats;
+        [1,u64::from(self.pending_refresh.is_some()),self.g.tw as u64,self.g.th as u64,
+            self.g.count() as u64,self.reservation as u64,s.begins,s.commits,s.aborts,s.refreshes,
+            s.scanned_entries,s.replaced_entries,s.seeded_entries,s.full_refreshes,
+            s.incremental_refreshes,s.dense_fallbacks]
+    }
+    pub fn reader(&self) -> Reader { Reader(self.publication.clone()) }
+
+    /// Permanently fence new readers before dropping a geometry. A successful
+    /// CAS proves that no outstanding Lease retains any old tile table.
+    pub(crate) fn retire_for_resize(&self) -> Result<(), Error> {
+        self.publication.leased.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Busy)?;
+        *self.publication.latest.lock().unwrap() = None;
+        Ok(())
+    }
+
+    pub fn begin(&mut self) -> Result<(), Error> {
+        if self.working.is_some() { return Err(Error::Busy); }
+        if self.versions[self.current].sequence == u64::MAX { return Err(Error::Sequence); }
+        // Only the current published table can be acquired by a new reader.
+        // Synchronize every reusable retired table to the current entries before
+        // mutation: neither retired metadata nor a slow lease may strand a
+        // fourth distinct block in a three-slot tile pool.
+        let current = self.current;
+        let mut free = None;
+        for i in 0..SLOTS {
+            if i == current { continue; }
+            let (src, dst) = if current < i {
+                let (a, b) = self.versions.split_at_mut(i);
+                (&a[current], &mut b[0])
+            } else {
+                let (a, b) = self.versions.split_at_mut(current);
+                (&b[0], &mut a[i])
+            };
+            if let Some(table) = Arc::get_mut(dst) {
+                if let Some(pending)=self.pending_refresh.as_mut(){
+                    table.refresh_pending(src,&mut pending[i],&mut self.version_stats);
+                }else{
+                    table.refresh_from(src, &mut self.version_stats);
+                }
+                free = Some(i);
+            }
+        }
+        let i = free.ok_or(Error::Busy)?;
+        Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table").sequence += 1;
+        self.working = Some(i);
+        self.trust.begin();
+        self.dirty.clear();
+        self.version_stats.begins += 1;
+        Ok(())
+    }
+
+    fn writable(&mut self, tile: usize, overwrite: bool) -> Result<&mut Block, Error> {
+        let i = self.working.ok_or(Error::NoTransaction)?;
+        let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
+        let entry = &mut v.entries[tile];
+        let slots = &mut self.pool[tile];
+        if slots[entry.slot].is_some() {
+            let slot = slots.iter().position(|s| s.as_ref().is_some_and(|b| Arc::strong_count(b) == 1))
+                .ok_or(Error::Busy)?;
+            let mut block = slots[slot].take().expect("free slot");
+            if !overwrite {
+                let next = Arc::get_mut(&mut block).expect("exclusive free block");
+                next.pixels.copy_from_slice(&entry.block.pixels);
+                next.bands.copy_from_slice(&entry.block.bands);
+                self.traffic.cow_bytes += (block.pixels.len() * size_of::<u32>()) as u64;
+            }
+            *entry = Entry { slot, version: v.sequence, block };
+            self.dirty.push(tile);
+            self.traffic.changed_tiles += 1;
+        }
+        Ok(Arc::get_mut(&mut entry.block).expect("working block cannot be published"))
+    }
+
+    /// A validated source rectangle; src stride counts u32 pixels. Bounds are checked
+    /// before mutation. Full tile replacement avoids reading/copying the previous tile.
+    /// An identical span does not take ownership or advance its tile version.
+    pub fn write_rect(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.write_inner(r, src, stride);
+        self.trust.record_write(r, result)
+    }
+
+    /// MVS aligned 8x8 write, preserving the same trust/poisoning contract
+    /// as write_rect. Other rectangles use the generic reference path.
+    pub fn write_mvs_tile(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.write_mvs_inner(r, src, stride);
+        self.trust.record_write(r, result)
+    }
+
+    #[inline]
+    fn write_mvs_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if r.w != 8 || r.h != 8 || stride != 8 || (r.x | r.y) & 7 != 0 {
+            return self.write_inner(r, src, stride);
+        }
+        self.g.check(r)?;
+        let src = src.get(..64).ok_or(Error::Bounds)?;
+        // Geometry guarantees power-of-two block dimensions >=8. An aligned
+        // complete 8x8 rectangle is wholly within a single (possibly edge) block.
+        let g = self.g;
+        let tx = r.x / g.tw;
+        let ty = r.y / g.th;
+        let tile = ty * g.cols + tx;
+        let b = Rect { x: tx*g.tw, y: ty*g.th,
+            w: g.tw.min(g.width-tx*g.tw), h: g.th.min(g.height-ty*g.th) };
+        let d0 = (r.y-b.y)*b.w + r.x-b.x;
+        let i = self.working.ok_or(Error::NoTransaction)?;
+        let old = &self.versions[i].entries[tile].block.pixels;
+        if old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+            .all(|(row, pixels)| &row[..8] == pixels) {
+            return Ok(());
+        }
+        let sequence = self.versions[i].sequence;
+        let block = self.writable(tile, b.w == 8 && b.h == 8)?;
+        // Aligned 8x8 changes exactly one column and one row damage band.
+        block.bands[(r.x-b.x)/8] = sequence;
+        block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
+        for (row, pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)) {
+            row[..8].copy_from_slice(pixels);
+        }
+        self.traffic.written_bytes += 256;
+        Ok(())
+    }
+
+    fn write_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        self.g.check(r)?;
+        let i = self.working.ok_or(Error::NoTransaction)?;
+        if stride < r.w || (r.h - 1).checked_mul(stride).and_then(|n| n.checked_add(r.w))
+            .is_none_or(|n| n > src.len()) { return Err(Error::Bounds); }
+        for ty in r.y / self.g.th..=(r.y + r.h - 1) / self.g.th {
+            for tx in r.x / self.g.tw..=(r.x + r.w - 1) / self.g.tw {
+                let tile = ty * self.g.cols + tx;
+                let b = self.g.rect(tile);
+                let x = r.x.max(b.x);
+                let y = r.y.max(b.y);
+                let w = (r.x + r.w).min(b.x + b.w) - x;
+                let h = (r.y + r.h).min(b.y + b.h) - y;
+                let s0 = (y - r.y) * stride + x - r.x;
+                let d0 = (y - b.y) * b.w + x - b.x;
+                let old = &self.versions[i].entries[tile].block.pixels;
+                if (0..h).all(|row| old[d0 + row*b.w..d0 + row*b.w+w]
+                    == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
+                let sequence = self.versions[i].sequence;
+                let block = self.writable(tile, w == b.w && h == b.h)?;
+                // Full overwrite marks every band; partial COW preserves the
+                // preceding versions for bands outside the actual write span.
+                block.mark(b, Rect { x, y, w, h }, sequence);
+                for row in 0..h {
+                    block.pixels[d0 + row*b.w..d0 + row*b.w+w]
+                        .copy_from_slice(&src[s0 + row*stride..s0 + row*stride+w]);
+                }
+                self.traffic.written_bytes += (w * h * size_of::<u32>()) as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the current working state (including prior rectangles in this transaction).
+    pub fn read_row(&self, x: usize, y: usize, dst: &mut [u32]) -> Result<(), Error> {
+        self.g.check(Rect { x, y, w: dst.len(), h: 1 })?;
+        let v = &self.versions[self.working.ok_or(Error::NoTransaction)?];
+        self.trust.check_source(Rect { x, y, w: dst.len(), h: 1 })?;
+        let mut pos = 0;
+        while pos < dst.len() {
+            let tile = y / self.g.th * self.g.cols + (x + pos) / self.g.tw;
+            let b = self.g.rect(tile);
+            let local = x + pos - b.x;
+            let take = (b.w - local).min(dst.len() - pos);
+            let start = (y - b.y) * b.w + local;
+            dst[pos..pos + take].copy_from_slice(&v.entries[tile].block.pixels[start..start + take]);
+            pos += take;
+        }
+        Ok(())
+    }
+
+    /// CopyRect memmove semantics across tile boundaries using the preallocated row.
+    pub fn copy_rect(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.copy_inner(src_x, src_y, dst, false);
+        self.trust.record_write(dst, result)
+    }
+
+    /// MVS spatial copy: snapshot a small source before any mutation.
+    /// A single-block source is located once; cross-block and clipped sources
+    /// retain the original read_row path and complete coverage checks.
+    pub fn copy_mvs_tile(&mut self, src_x: usize, src_y: usize, dst: Rect) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.copy_inner(src_x, src_y, dst, true);
+        self.trust.record_write(dst, result)
+    }
+
+    fn read_mvs_source(&self, source: Rect, pixels: &mut [u32;64]) -> bool {
+        if source.w != 8 || source.h != 8 { return false; }
+        let g = self.g;
+        let tx = source.x / g.tw;
+        let ty = source.y / g.th;
+        let tile = ty*g.cols+tx;
+        let b = Rect { x:tx*g.tw,y:ty*g.th,w:g.tw.min(g.width-tx*g.tw),h:g.th.min(g.height-ty*g.th) };
+        let x = source.x-b.x;
+        let y = source.y-b.y;
+        if x+8>b.w || y+8>b.h { return false; }
+        // Caller already validated the whole source and working transaction.
+        let i = self.working.expect("checked working transaction");
+        let src = &self.versions[i].entries[tile].block.pixels;
+        let start = y*b.w+x;
+        for (row, dst) in src[start..].chunks(b.w).take(8).zip(pixels.chunks_exact_mut(8)) {
+            dst.copy_from_slice(&row[..8]);
+        }
+        true
+    }
+
+    fn copy_inner(&mut self, src_x: usize, src_y: usize, dst: Rect, mvs: bool) -> Result<(), Error> {
+        self.g.check(dst)?;
+        let source = Rect { x: src_x, y: src_y, w: dst.w, h: dst.h };
+        self.g.check(source)?;
+        self.trust.check_source(source)?;
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        // MVS match tiles are at most 8x8. Snapshot the complete small source
+        // before mutation, so overlap is safe and one rectangle write replaces
+        // up to eight repeated tile comparisons/COW lookups.
+        if dst.w <= 8 && dst.h <= 8 {
+            let mut tile = [0u32; 64];
+            if !mvs || !self.read_mvs_source(source, &mut tile) {
+                for y in 0..dst.h {
+                    self.read_row(src_x, src_y + y, &mut tile[y*dst.w..(y+1)*dst.w])?;
+                }
+            }
+            return if mvs { self.write_mvs_inner(dst, &tile, dst.w) }
+                else { self.write_inner(dst, &tile, dst.w) };
+        }
+        let mut row = std::mem::take(&mut self.row);
+        let result = (|| {
+            for n in 0..dst.h {
+                let y = if dst.y > src_y { dst.h - 1 - n } else { n };
+                self.read_row(src_x, src_y + y, &mut row[..dst.w])?;
+                self.write_rect(Rect { x: dst.x, y: dst.y + y, w: dst.w, h: 1 }, &row[..dst.w], dst.w)?;
+            }
+            Ok(())
+        })();
+        self.row = row;
+        result
+    }
+
+    fn return_blocks(&mut self, i: usize) {
+        let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
+        for tile in self.dirty.drain(..) {
+            let e = &v.entries[tile];
+            self.pool[tile][e.slot] = Some(e.block.clone());
+        }
+    }
+
+    /// Called ONLY after the entire enclosing protocol update is validated. Before the
+    /// initial complete baseline, commit(false) advances private state without publishing.
+    /// Once trusted, an invalid update must be aborted and the codec state retired.
+    /// Commit a complete wire update. Initial private commits may accumulate coverage;
+    /// return zero until the store itself proves a complete baseline.
+    pub fn commit_auto(&mut self) -> Result<u64, Error> {
+        let complete = self.trust.complete || self.trust.working.missing == 0;
+        let sequence = self.commit(complete)?;
+        Ok(if complete { sequence } else { 0 })
+    }
+
+    pub fn commit(&mut self, complete_baseline: bool) -> Result<u64, Error> {
+        let i = self.working.ok_or(Error::NoTransaction)?;
+        self.trust.validate_commit(complete_baseline)?;
+        // The selected table was refreshed before writing. All other tables
+        // now lag precisely these committed dirty indices. A held table itself
+        // is never touched; only its writer-private index changes.
+        if let Some(pending)=self.pending_refresh.as_mut(){
+            debug_assert!(!pending[i].full && pending[i].indices.is_empty());
+            for (j,changes) in pending.iter_mut().enumerate(){
+                if j!=i{changes.record(&self.dirty);}
+            }
+        }
+        self.return_blocks(i);
+        self.working = None;
+        self.current = i;
+        self.trust.commit(complete_baseline);
+        self.version_stats.commits += 1;
+        let sequence = self.versions[i].sequence;
+        if complete_baseline {
+            // Only a pointer exchange under this lock: renderer callbacks never hold it.
+            *self.publication.latest.lock().unwrap() = Some(self.versions[i].clone());
+        }
+        Ok(sequence)
+    }
+
+    pub fn abort(&mut self) -> Result<(), Error> {
+        let i = self.working.take().ok_or(Error::NoTransaction)?;
+        self.trust.abort();
+        self.return_blocks(i);
+        Arc::get_mut(&mut self.versions[i]).expect("exclusive aborted table").entries.clear();
+        self.version_stats.aborts += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Outstanding leases retain their pixels but no new lease can start.
+        *self.publication.latest.lock().unwrap() = None;
+    }
+}
+
+#[derive(Clone)]
+pub struct Reader(Arc<Published>);
+
+impl Reader {
+    pub fn acquire(&self) -> Option<Lease> {
+        if self.0.leased.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
+        }
+        let version = self.0.latest.lock().unwrap().clone();
+        match version {
+            Some(v) => Some(Lease { version: Some(v), owner: self.0.clone() }),
+            None => {
+                self.0.leased.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
+/// Identity of an output after a successful complete apply. No public constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Applied {
+    identity: Identity,
+    output: u64,
+    sequence: u64,
+}
+
+pub struct Lease {
+    version: Option<Arc<Version>>,
+    owner: Arc<Published>,
+}
+
+impl Lease {
+    pub fn sequence(&self) -> u64 { self.version.as_ref().unwrap().sequence }
+
+    /// The visitor runs entirely outside the publication lock. Failed applications
+    /// return no new token; retry with the last successfully applied token.
+    /// The caller must invalidate its token if the target surface changes.
+    pub fn apply<E>(&self, previous: Option<Applied>, output: u64,
+                    mut visit: impl FnMut(Rect, &[u32]) -> Result<(), E>) -> Result<Applied, E> {
+        let v = self.version.as_ref().unwrap();
+        let since = previous.filter(|p| p.identity == self.owner.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        for (tile, entry) in v.entries.iter().enumerate() {
+            if since.is_none_or(|s| entry.version > s) {
+                visit(self.owner.geometry.rect(tile), &entry.block.pixels)?;
+            }
+        }
+        Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
+    }
+
+    /// Crop-limited bounding damage for Android's single Dirty Rect contract.
+    /// A missing output baseline needs exactly the crop; a union equal to the
+    /// crop cannot grow further. Neither path scans irrelevant tile metadata.
+    pub(crate) fn damage_bounds(&self, previous: Option<Applied>, output: u64, crop: Rect)
+        -> Result<(Option<Rect>, Applied), Error> {
+        let g = self.owner.geometry;
+        g.check(crop)?;
+        let v = self.version.as_ref().unwrap();
+        let token = Applied { identity: self.owner.identity, output, sequence: v.sequence };
+        let since = previous.filter(|p| p.identity == token.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        let Some(since) = since else { return Ok((Some(crop), token)); };
+        if since == v.sequence { return Ok((None, token)); }
+        let mut damage: Option<Rect> = None;
+        for ty in crop.y/g.th..=(crop.y+crop.h-1)/g.th {
+            for tx in crop.x/g.tw..=(crop.x+crop.w-1)/g.tw {
+                let tile = ty*g.cols+tx;
+                let entry = &v.entries[tile];
+                if entry.version <= since { continue; }
+                let rect = g.rect(tile);
+                let r = entry.block.damage(rect, since).unwrap_or(rect);
+                let x = r.x.max(crop.x);
+                let y = r.y.max(crop.y);
+                let right = (r.x+r.w).min(crop.x+crop.w);
+                let bottom = (r.y+r.h).min(crop.y+crop.h);
+                if right <= x || bottom <= y { continue; }
+                let n = Rect { x, y, w: right-x, h: bottom-y };
+                damage = Some(match damage {
+                    None => n,
+                    Some(d) => {
+                        let x = d.x.min(n.x);
+                        let y = d.y.min(n.y);
+                        Rect { x, y, w: (d.x+d.w).max(n.x+n.w)-x, h: (d.y+d.h).max(n.y+n.h)-y }
+                    }
+                });
+                if damage == Some(crop) { return Ok((damage, token)); }
+            }
+        }
+        Ok((damage, token))
+    }
+
+    #[cfg(test)]
+    /// Reference for differential tests: native output damage only. Keep the original whole-tile visitor for
+    /// direct-buffer and reference outputs, whose copy contracts are unchanged.
+    pub(crate) fn visit_damage(&self, previous: Option<Applied>, output: u64,
+                               mut visit: impl FnMut(Rect)) -> Applied {
+        let v = self.version.as_ref().unwrap();
+        let since = previous.filter(|p| p.identity == self.owner.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        for (tile, entry) in v.entries.iter().enumerate() {
+            match since {
+                None => visit(self.owner.geometry.rect(tile)),
+                Some(s) if entry.version > s => {
+                    let rect = self.owner.geometry.rect(tile);
+                    // A changed entry always has both changed bands. A full
+                    // tile fallback is conservative even if that invariant fails.
+                    visit(entry.block.damage(rect, s).unwrap_or(rect));
+                }
+                _ => {}
+            }
+        }
+        Applied { identity: self.owner.identity, output, sequence: v.sequence }
+    }
+
+    /// Restore the system-expanded dirty rectangle from the immutable version.
+    /// Visit only intersecting tiles, including unchanged tiles inside the rect.
+    /// No publication lock or extra pixel storage is involved.
+    pub(crate) fn apply_region(&self, region: Rect, output: u64,
+                              mut visit: impl FnMut(Rect, &[u32])) -> Result<Applied, Error> {
+        let g = self.owner.geometry;
+        g.check(region)?;
+        let v = self.version.as_ref().unwrap();
+        for ty in region.y/g.th..=(region.y+region.h-1)/g.th {
+            for tx in region.x/g.tw..=(region.x+region.w-1)/g.tw {
+                let tile = ty*g.cols+tx;
+                visit(g.rect(tile), &v.entries[tile].block.pixels);
+            }
+        }
+        Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Release the old table before allowing the next renderer to claim a lease.
+        drop(self.version.take());
+        self.owner.leased.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn id() -> Identity { Identity { session: 1, transport: 2, geometry: 3 } }
+    fn rect(x: usize, y: usize, w: usize, h: usize) -> Rect { Rect { x, y, w, h } }
+    fn store() -> Store { Store::new(id(), 67, 39, 32, 16, PIXEL_BUDGET).unwrap() }
+    fn snapshot(lease: &Lease, output: &mut [u32], previous: Option<Applied>, generation: u64) -> Applied {
+        lease.apply(previous, generation, |r, pixels| {
+            for y in 0..r.h {
+                let dst = (r.y + y)*67 + r.x;
+                output[dst..dst+r.w].copy_from_slice(&pixels[y*r.w..(y+1)*r.w]);
+            }
+            Ok::<_, ()>(())
+        }).unwrap()
+    }
+
+    #[test]
+    fn incremental_refresh_matches_reference_across_abort_dense_and_long_lease() {
+        for (tw,th) in [(8,8),(16,16),(16,32),(32,32),(64,64)] {
+            let mut reference=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
+            let mut candidate=Store::new_with_refresh(id(),67,39,tw,th,PIXEL_BUDGET,true).unwrap();
+            let mut seed=123456789u64;
+            let mut old_ref=None;
+            let mut old_candidate=None;
+            let mut a=vec![0;67*39];
+            let mut b=a.clone();
+            let mut ta=None;
+            let mut tb=None;
+            let mut saved=Vec::new();
+            for s in [&mut reference,&mut candidate] {
+                s.begin().unwrap();s.write_rect(rect(0,0,67,39),&[0;67*39],67).unwrap();
+                s.commit(false).unwrap();
+                s.begin().unwrap();s.commit(true).unwrap();
+            }
+            for n in 1..=1100u32 {
+                reference.begin().unwrap();candidate.begin().unwrap();
+                seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x=((seed>>32) as usize)%60;let y=((seed>>16) as usize)%32;
+                for s in [&mut reference,&mut candidate] {
+                    if n%29==0 {s.write_rect(rect(0,0,67,39),&[n;67*39],67).unwrap();}
+                    else{
+                        s.write_mvs_tile(rect(x,y,8,8),&[n;64],8).unwrap();
+                        s.copy_mvs_tile(x,y,rect((x+3)%60,(y+5)%32,8,8)).unwrap();
+                    }
+                }
+                if n%11==0{reference.abort().unwrap();candidate.abort().unwrap();}
+                else{assert_eq!(reference.commit(true),candidate.commit(true));}
+                assert_eq!(reference.traffic(),candidate.traffic());
+                if n==10{
+                    let ra=reference.reader().acquire().unwrap();
+                    let rb=candidate.reader().acquire().unwrap();
+                    ta=Some(snapshot(&ra,&mut a,None,1));tb=Some(snapshot(&rb,&mut b,None,1));
+                    assert_eq!(a,b);saved=a.clone();old_ref=Some(ra);old_candidate=Some(rb);
+                }else if n==1050{
+                    let ra=old_ref.take().unwrap();let rb=old_candidate.take().unwrap();
+                    snapshot(&ra,&mut a,None,1);snapshot(&rb,&mut b,None,1);
+                    assert_eq!(a,saved);assert_eq!(b,saved);
+                }else if old_ref.is_none(){
+                    let ra=reference.reader().acquire().unwrap();let rb=candidate.reader().acquire().unwrap();
+                    assert_eq!(ra.sequence(),rb.sequence());
+                    let mut da=Vec::new();let mut db=Vec::new();
+                    assert_eq!(ra.visit_damage(ta,1,|r|da.push(r)),rb.visit_damage(tb,1,|r|db.push(r)));
+                    assert_eq!(da,db);
+                    ta=Some(snapshot(&ra,&mut a,ta,1));tb=Some(snapshot(&rb,&mut b,tb,1));assert_eq!(a,b);
+                    let mut full=vec![0;67*39];snapshot(&rb,&mut full,None,1);assert_eq!(full,b);
+                }
+            }
+            let stats=candidate.version_stats();
+            assert!(stats.incremental_refreshes>0&&stats.dense_fallbacks>0);
+            assert_eq!(stats.begins,stats.commits+stats.aborts);
+            assert_eq!(stats.refreshes,stats.full_refreshes+stats.incremental_refreshes);
+            assert_eq!(candidate.reservation_bytes(),Store::required_bytes_with_refresh(67,39,tw,th,true).unwrap());
+        }
+    }
+
+    #[test]
+    fn incremental_refresh_pending_index_is_bounded_and_deduplicated() {
+        let mut p=PendingRefresh::new(64).unwrap();
+        for _ in 0..1000{p.record(&[0,1,2]);}
+        assert_eq!(p.indices.len(),3);
+        p.record(&(3..17).collect::<Vec<_>>());
+        assert!(p.full&&p.indices.is_empty());
+        p.record(&[42]);assert!(p.indices.is_empty());
+        p.clear();p.record(&[42,42]);assert_eq!(p.indices,&[42]);
+    }
+
+    #[test]
+    fn version_refresh_counters_distinguish_seed_scan_replace_and_abort() {
+        let mut s = Store::new(id(), 16, 16, 8, 8, PIXEL_BUDGET).unwrap();
+        s.begin().unwrap();
+        let a = s.version_stats();
+        assert_eq!((a.begins,a.refreshes,a.seeded_entries,a.scanned_entries,a.replaced_entries),(1,2,8,0,0));
+        s.write_rect(rect(0,0,16,16), &[0;256],16).unwrap();
+        s.write_mvs_tile(rect(0,0,8,8), &[1;64],8).unwrap();
+        s.commit(true).unwrap();
+        s.begin().unwrap();
+        let b = s.version_stats().since(a);
+        assert_eq!((b.begins,b.commits,b.refreshes,b.scanned_entries,b.replaced_entries,b.seeded_entries),(1,1,2,8,2,0));
+        s.abort().unwrap();
+        let c = s.version_stats();
+        s.begin().unwrap();
+        let d = s.version_stats().since(c);
+        assert_eq!((d.refreshes,d.seeded_entries,d.scanned_entries,d.replaced_entries),(2,4,4,0));
+        s.abort().unwrap();
+        let final_stats=s.version_stats();
+        assert_eq!(final_stats.begins,final_stats.commits+final_stats.aborts);
+    }
+
+    #[test]
+    fn private_baseline_abort_and_unchanged_writes() {
+        let mut s = store();
+        let reader = s.reader();
+        assert!(reader.acquire().is_none());
+        assert_eq!(s.commit(true), Err(Error::NoTransaction));
+        s.begin().unwrap();
+        assert_eq!(s.begin(), Err(Error::Busy));
+        s.write_rect(rect(0,0,67,39), &[7;67*39], 67).unwrap();
+        s.commit(false).unwrap();
+        assert!(reader.acquire().is_none());
+        s.begin().unwrap();
+        s.commit(true).unwrap();
+        let lease = reader.acquire().unwrap();
+        let mut out = vec![0;67*39];
+        let applied = snapshot(&lease, &mut out, None, 1);
+        assert!(out.iter().all(|&p| p == 7));
+        assert!(reader.acquire().is_none());
+        drop(lease);
+        let traffic = s.traffic();
+        s.begin().unwrap();
+        s.write_rect(rect(1,1,2,2), &[7;4], 2).unwrap();
+        assert_eq!(s.traffic(), traffic);
+        s.write_rect(rect(1,1,2,2), &[9;4], 2).unwrap();
+        assert_eq!(s.commit(false), Err(Error::Untrusted));
+        s.abort().unwrap();
+        let lease = reader.acquire().unwrap();
+        assert_eq!(snapshot(&lease, &mut out, Some(applied), 1), applied);
+        assert!(out.iter().all(|&p| p == 7));
+    }
+
+    #[test]
+    fn slow_renderer_never_blocks_writer_and_latest_damage_is_complete() {
+        let mut s = store();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39), &[1;67*39],67).unwrap();
+        s.commit(true).unwrap();
+        let reader = s.reader();
+        let initial = reader.acquire().unwrap();
+        let mut expected = vec![1;67*39];
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let slow = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            let mut out = vec![0;67*39];
+            let applied = snapshot(&initial, &mut out, None, 4);
+            assert!(out.iter().all(|&p| p == 1));
+            (applied, out)
+        });
+        ready_rx.recv().unwrap();
+        for frame in 2..=120 {
+            let x = (frame*13) % 60;
+            let y = (frame*7) % 32;
+            let value = frame as u32;
+            s.begin().unwrap();
+            s.write_rect(rect(x,y,7,7), &[value;49],7).unwrap();
+            // A second write into the same private tile must not allocate/COW again.
+            s.write_rect(rect(x,y,1,1), &[999],1).unwrap();
+            for yy in y..y+7 { expected[yy*67+x..yy*67+x+7].fill(value); }
+            expected[y*67+x] = 999;
+            s.commit(true).unwrap();
+            assert!(reader.acquire().is_none());
+        }
+        finish_tx.send(()).unwrap();
+        let (applied, mut out) = slow.join().unwrap();
+        let latest = reader.acquire().unwrap();
+        snapshot(&latest, &mut out, Some(applied), 4);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn copyrect_matches_memmove_and_validates_before_writing() {
+        let mut s = store();
+        let mut expected: Vec<u32> = (0..67*39).collect();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39), &expected,67).unwrap();
+        for (sx,sy,dx,dy,w,h) in [(0,0,3,4,60,31),(7,7,0,0,50,25),(0,0,5,0,62,3)] {
+            let before = expected.clone();
+            for y in 0..h {
+                expected[(dy+y)*67+dx..(dy+y)*67+dx+w]
+                    .copy_from_slice(&before[(sy+y)*67+sx..(sy+y)*67+sx+w]);
+            }
+            s.copy_rect(sx,sy,rect(dx,dy,w,h)).unwrap();
+        }
+        s.commit(true).unwrap();
+        for kind in 0..3 {
+            s.begin().unwrap();
+            let result = match kind {
+                0 => s.write_rect(rect(66,38,2,1), &[1,2],2),
+                1 => s.write_rect(rect(0,0,2,2), &[1,2,3],2),
+                _ => s.copy_rect(66,0,rect(0,0,2,1)),
+            };
+            assert_eq!(result, Err(Error::Bounds));
+            assert_eq!(s.commit(true), Err(Error::Poisoned));
+            s.abort().unwrap();
+        }
+        let mut out = vec![0;67*39];
+        snapshot(&s.reader().acquire().unwrap(), &mut out, None, 1);
+        assert_eq!(expected,out);
+    }
+
+    #[test]
+    fn refreshed_tables_release_stale_blocks_across_abort_and_held_lease() {
+        let mut s = store();
+        let reader = s.reader();
+        let mut expected = vec![1u32;67*39];
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39), &expected,67).unwrap();
+        s.commit(true).unwrap();
+        let old = reader.acquire().unwrap();
+        for frame in 2..=180 {
+            let x = (frame*7)%60;
+            let y = (frame*11)%32;
+            s.begin().unwrap();
+            s.write_rect(rect(x,y,7,7), &[frame as u32;49],7).unwrap();
+            if frame%7==0 {
+                s.abort().unwrap();
+            } else {
+                for yy in y..y+7 { expected[yy*67+x..yy*67+x+7].fill(frame as u32); }
+                s.commit(true).unwrap();
+            }
+        }
+        let mut output = vec![0;67*39];
+        snapshot(&old,&mut output,None,1);
+        assert!(output.iter().all(|&p|p==1));
+        drop(old);
+        let lease = reader.acquire().unwrap();
+        snapshot(&lease,&mut output,None,1);
+        assert_eq!(output,expected);
+        let mut count=0;
+        let applied = lease.apply_region(rect(31,15,2,2),1,|tile,pixels|{
+            assert_eq!(pixels.len(),tile.w*tile.h);
+            count+=1;
+        }).unwrap();
+        assert_eq!(count,4);
+        assert_eq!(applied,lease.apply(None,1,|_,_|Ok::<_,()>(())).unwrap());
+        assert_eq!(lease.apply_region(rect(66,38,2,1),1,|_,_|panic!("out of bounds")),Err(Error::Bounds));
+    }
+
+    #[test]
+    fn fine_damage_survives_skipped_commits_abort_and_old_lease() {
+        let mut s=Store::new(id(),67,39,64,32,PIXEL_BUDGET).unwrap();
+        let reader=s.reader();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39),&[1;67*39],67).unwrap();
+        s.commit(true).unwrap();
+        let first=reader.acquire().unwrap();
+        let mut baseline=Vec::new();
+        let token=first.visit_damage(None,1,|r|baseline.push(r));
+        assert_eq!(baseline.len(),4);
+        for (r,v) in [(rect(1,1,1,1),2),(rect(23,17,2,1),3),(rect(64,38,3,1),4)] {
+            s.begin().unwrap();
+            s.write_rect(r,&[v;3],r.w).unwrap();
+            s.commit(true).unwrap();
+        }
+        s.begin().unwrap();
+        s.write_rect(rect(48,8,8,8),&[9;64],8).unwrap();
+        s.abort().unwrap();
+        // The old immutable lease must still contain its own baseline.
+        let mut none=0;
+        first.visit_damage(Some(token),1,|_|none+=1);
+        assert_eq!(none,0);
+        drop(first);
+        let latest=reader.acquire().unwrap();
+        let mut damage=Vec::new();
+        let next=latest.visit_damage(Some(token),1,|r|damage.push(r));
+        assert_eq!(damage,vec![rect(0,0,32,24),rect(64,32,3,7)]);
+        let mut rebound=0;
+        latest.visit_damage(Some(token),2,|_|rebound+=1);
+        assert_eq!(rebound,4);
+        drop(latest);
+        s.begin().unwrap();
+        s.write_rect(rect(8,8,1,1),&[5],1).unwrap();
+        s.commit(true).unwrap();
+        let latest=reader.acquire().unwrap();
+        damage.clear();
+        latest.visit_damage(Some(next),1,|r|damage.push(r));
+        assert_eq!(damage,vec![rect(8,8,8,8)]);
+    }
+
+    #[test]
+    fn cropped_damage_bounds_match_reference_across_versions_and_outputs() {
+        let mut s=Store::new(id(),67,39,32,16,PIXEL_BUDGET).unwrap();
+        let reader=s.reader();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39),&[1;67*39],67).unwrap();
+        s.commit(true).unwrap();
+        let first=reader.acquire().unwrap();
+        let token=first.visit_damage(None,1,|_|{});
+        drop(first);
+        for (r,v) in [(rect(1,1,1,1),2),(rect(31,15,4,4),3),(rect(64,38,3,1),4)] {
+            s.begin().unwrap();
+            s.write_rect(r,&[v;16],r.w).unwrap();
+            s.commit(true).unwrap();
+        }
+        s.begin().unwrap();
+        s.write_rect(rect(48,8,8,8),&[9;64],8).unwrap();
+        s.abort().unwrap();
+        let latest=reader.acquire().unwrap();
+        for crop in [rect(0,0,67,39),rect(7,7,30,20),rect(45,0,12,8),rect(63,31,4,8)] {
+            for (prior,output) in [(None,1),(Some(token),1),(Some(token),2)] {
+                let mut reference: Option<Rect>=None;
+                let expected_token=latest.visit_damage(prior,output,|r|{
+                    let x=r.x.max(crop.x);let y=r.y.max(crop.y);
+                    let right=(r.x+r.w).min(crop.x+crop.w);
+                    let bottom=(r.y+r.h).min(crop.y+crop.h);
+                    if right<=x||bottom<=y{return;}
+                    let n=rect(x,y,right-x,bottom-y);
+                    reference=Some(match reference {
+                        None=>n,
+                        Some(d)=>{let x=d.x.min(n.x);let y=d.y.min(n.y);
+                            rect(x,y,(d.x+d.w).max(n.x+n.w)-x,(d.y+d.h).max(n.y+n.h)-y)}
+                    });
+                });
+                assert_eq!(latest.damage_bounds(prior,output,crop),Ok((reference,expected_token)));
+                assert_eq!(latest.damage_bounds(Some(expected_token),output,crop),Ok((None,expected_token)));
+            }
+        }
+        assert_eq!(latest.damage_bounds(Some(token),1,rect(66,38,2,1)),Err(Error::Bounds));
+    }
+
+    #[test]
+    fn small_match_copy_preserves_overlap_and_edge_pixels() {
+        let mut s=store();
+        let mut expected:Vec<u32>=(0..67*39).collect();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39),&expected,67).unwrap();
+        for (sx,sy,dx,dy,w,h) in [(28,12,31,15,8,8),(31,15,28,12,8,8),(60,32,64,36,3,3)] {
+            let before=expected.clone();
+            for y in 0..h {
+                expected[(dy+y)*67+dx..(dy+y)*67+dx+w]
+                    .copy_from_slice(&before[(sy+y)*67+sx..(sy+y)*67+sx+w]);
+            }
+            s.copy_rect(sx,sy,rect(dx,dy,w,h)).unwrap();
+        }
+        s.commit(true).unwrap();
+        let mut output=vec![0;67*39];
+        snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
+        assert_eq!(output,expected);
+    }
+
+    #[test]
+    fn mvs_fast_path_matches_generic_pixels_damage_traffic_and_held_lease() {
+        for (tw,th) in [(8,8),(16,16),(16,32),(32,64),(64,64),(128,128)] {
+            let mut fast=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
+            let mut slow=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
+            let initial:Vec<u32>=(0..67*39).collect();
+            for s in [&mut fast,&mut slow] {
+                s.begin().unwrap();
+                s.write_rect(rect(0,0,67,39),&initial,67).unwrap();
+                s.commit(true).unwrap();
+            }
+            let old_fast=fast.reader().acquire().unwrap();
+            let old_slow=slow.reader().acquire().unwrap();
+            for frame in 1..=30 {
+                fast.begin().unwrap();slow.begin().unwrap();
+                for (r,stride) in [(rect(0,0,8,8),8),(rect(8,8,8,8),8),
+                    (rect(56,24,8,8),8),(rect(29,13,8,8),8),(rect(64,32,3,7),8),
+                    (rect(16,16,8,8),10)] {
+                    let pixels=[frame;80];
+                    fast.write_mvs_tile(r,&pixels,stride).unwrap();
+                    slow.write_rect(r,&pixels,stride).unwrap();
+                    let before=fast.traffic();
+                    fast.write_mvs_tile(r,&pixels,stride).unwrap();
+                    slow.write_rect(r,&pixels,stride).unwrap();
+                    assert_eq!(before,fast.traffic());
+                }
+                for (sx,sy,dst) in [(0,0,rect(8,0,8,8)),(3,3,rect(8,8,8,8)),
+                    (29,13,rect(24,8,8,8)),(56,24,rect(64,32,3,7))] {
+                    fast.copy_mvs_tile(sx,sy,dst).unwrap();
+                    slow.copy_rect(sx,sy,dst).unwrap();
+                }
+                assert_eq!(fast.traffic(),slow.traffic());
+                if frame%7==0{fast.abort().unwrap();slow.abort().unwrap();}
+                else{assert_eq!(fast.commit(true),slow.commit(true));}
+            }
+            let mut a=vec![0;67*39];let mut b=a.clone();
+            let ta=snapshot(&old_fast,&mut a,None,1);
+            let tb=snapshot(&old_slow,&mut b,None,1);
+            assert_eq!(a,initial);assert_eq!(a,b);
+            drop(old_fast);drop(old_slow);
+            let fa=fast.reader().acquire().unwrap();let fb=slow.reader().acquire().unwrap();
+            let mut da=Vec::new();let mut db=Vec::new();
+            assert_eq!(fa.visit_damage(Some(ta),1,|r|da.push(r)),fb.visit_damage(Some(tb),1,|r|db.push(r)));
+            assert_eq!(da,db);
+            snapshot(&fa,&mut a,Some(ta),1);snapshot(&fb,&mut b,Some(tb),1);
+            assert_eq!(a,b);
+        }
+    }
+
+    #[test]
+    fn mvs_fast_path_preserves_private_coverage_bounds_and_poisoning() {
+        let mut s=Store::new(id(),16,16,16,16,PIXEL_BUDGET).unwrap();
+        let r=rect(0,0,8,8);
+        assert_eq!(s.write_mvs_tile(r,&[0;64],8),Err(Error::NoTransaction));
+        s.begin().unwrap();
+        assert_eq!(s.copy_mvs_tile(0,0,rect(8,0,8,8)),Err(Error::Untrusted));
+        assert_eq!(s.commit_auto(),Err(Error::Poisoned));s.abort().unwrap();
+        s.begin().unwrap();
+        assert_eq!(s.write_mvs_tile(r,&[0;63],8),Err(Error::Bounds));
+        assert_eq!(s.commit_auto(),Err(Error::Poisoned));s.abort().unwrap();
+        s.begin().unwrap();
+        assert_eq!(s.write_mvs_tile(rect(usize::MAX-7,0,8,8),&[0;64],8),Err(Error::Bounds));
+        assert_eq!(s.commit_auto(),Err(Error::Poisoned));s.abort().unwrap();
+        s.begin().unwrap();
+        s.write_mvs_tile(r,&[0;64],8).unwrap();
+        s.copy_mvs_tile(0,0,rect(8,0,8,8)).unwrap();
+        s.copy_mvs_tile(0,0,rect(0,8,8,8)).unwrap();
+        s.copy_mvs_tile(8,0,rect(8,8,8,8)).unwrap();
+        assert_eq!(s.traffic(),Traffic::default());
+        assert_eq!(s.commit_auto(),Ok(1));
+        assert!(s.reader().acquire().is_some());
+    }
+
+    #[test]
+    fn budget_and_failed_apply_and_retired_output() {
+        let bytes = Store::required_bytes(67,39,32,16).unwrap();
+        assert!(matches!(Store::new(id(),67,39,32,16,bytes-1),Err(Error::Budget)));
+        assert!(matches!(Store::new(id(),0,39,32,16,bytes),Err(Error::Geometry)));
+        assert!(matches!(Store::new(id(),16384,16384,32,16,PIXEL_BUDGET),Err(Error::Geometry)));
+        // Geometrically valid 4096x4096 still exceeds three-plane budget.
+        assert!(matches!(Store::new(id(),4096,4096,32,16,PIXEL_BUDGET),Err(Error::Budget)));
+        let mut s = Store::new(id(),67,39,32,16,bytes).unwrap();
+        assert_eq!(s.reservation_bytes(),bytes);
+        let reader = s.reader();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,67,39), &[0;67*39],67).unwrap();
+        s.commit(true).unwrap();
+        let l = reader.acquire().unwrap();
+        let a = l.apply(None,1,|_,_| Ok::<_,()>(())).unwrap();
+        drop(l);
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,1,1),&[17],1).unwrap();
+        s.commit(true).unwrap();
+        let l = reader.acquire().unwrap();
+        assert_eq!(l.apply(Some(a),1,|_,_| Err("failed")),Err("failed"));
+        let mut count=0;
+        l.apply(Some(a),1,|_,_| {count+=1;Ok::<_,()>(())}).unwrap();
+        assert_eq!(count,1);
+        count=0;
+        l.apply(Some(a),2,|_,_| {count+=1;Ok::<_,()>(())}).unwrap();
+        assert_eq!(count,9);
+        drop(s);
+        assert_eq!(l.sequence(),2);
+        drop(l);
+        assert!(reader.acquire().is_none());
+    }
+}

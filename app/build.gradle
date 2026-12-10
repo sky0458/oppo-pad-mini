@@ -1,4 +1,31 @@
-plugins { id 'com.android.application' }
+plugins {
+    id 'com.android.application'
+    id 'checkstyle'
+    id 'pmd'
+    id 'jacoco'
+    id 'com.github.spotbugs'
+}
+
+abstract class GenerateBuildIdentity extends DefaultTask {
+    @Input abstract Property<String> getCommitSha()
+    @Input abstract Property<String> getWorktree()
+    @Input abstract Property<String> getApplicationId()
+    @Input abstract Property<String> getVersionName()
+    @Input abstract Property<Integer> getVersionCode()
+    @Input abstract Property<String> getBuildType()
+    @OutputDirectory abstract DirectoryProperty getDestination()
+
+    @TaskAction void generate() {
+        def identity = [applicationId: applicationId.get(), versionName: versionName.get(),
+                        versionCode: versionCode.get(), commitSha: commitSha.get(), worktree: worktree.get(),
+                        buildType: buildType.get(), buildTime: java.time.Instant.now().toString()]
+        def asset = destination.file('external-vnc-build.json').get().asFile
+        asset.parentFile.mkdirs()
+        asset.setText(groovy.json.JsonOutput.toJson(identity), 'UTF-8')
+    }
+}
+
+configurations { robolectricSdk }
 
 android {
     namespace 'io.github.externalvnc'
@@ -8,16 +35,333 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 8
-        versionName '0.8.0'
+        versionCode 31
+        versionName '0.19.0'
+        buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'false'
+        manifestPlaceholders.appLabel = '@string/app_name'
+    }
+
+    buildFeatures { buildConfig true }
+
+    buildTypes {
+        resolutionDiagnostic {
+            initWith debug
+            applicationIdSuffix '.diagnostic'
+            matchingFallbacks = ['debug']
+            buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'true'
+            manifestPlaceholders.appLabel = '@string/diagnostic_app_name'
+        }
+    }
+
+    testOptions.unitTests {
+        includeAndroidResources = true
+        all {
+            inputs.files(configurations.robolectricSdk)
+            jacoco {
+                includeNoLocationClasses = true
+                excludes = ['jdk.internal.*']
+            }
+            doFirst {
+                systemProperty 'robolectric.dependency.dir', configurations.robolectricSdk.singleFile.parent
+            }
+        }
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    lint {
+        abortOnError true
+        warningsAsErrors false
+        checkReleaseBuilds false
+        htmlReport true
+        xmlReport true
+        disable 'GradleDependency', 'AndroidGradlePluginVersion', 'NewerVersionAvailable'
+    }
+}
+
+// Native candidate APKs are opt-in; ordinary builds retain the original Java backend.
+if (providers.gradleProperty('nativeCandidate').orElse('false').get().toBoolean()) {
+    def nativeOutput = layout.buildDirectory.dir('generated/nativeLibs')
+    def buildNativeCore = tasks.register('buildNativeCore', Exec) {
+        workingDir rootProject.projectDir
+        inputs.files(rootProject.fileTree('native') {
+            exclude 'target/**', 'build/**'
+        })
+        inputs.file(rootProject.file('scripts/build-native-core.sh'))
+        inputs.property('ndkVersion', '27.2.12479018')
+        outputs.dir(nativeOutput)
+        commandLine 'bash', 'scripts/build-native-core.sh', nativeOutput.get().asFile.absolutePath
+    }
+    android.sourceSets.main.jniLibs.srcDir(nativeOutput)
+    tasks.configureEach {
+        if (name == 'preBuild' || name.endsWith('JniLibFolders')) dependsOn buildNativeCore
+    }
+}
+
+def gitOutput = { List<String> arguments ->
+    providers.exec {
+        workingDir rootProject.projectDir
+        commandLine(['git', '--no-optional-locks'] + arguments)
+        ignoreExitValue = true
+    }
+}
+def readGit = { List<String> arguments, Closure decode ->
+    def command = gitOutput(arguments)
+    providers.provider {
+        try {
+            command.result.get().exitValue == 0 ? decode(command.standardOutput.asText.get().trim()) : 'UNKNOWN'
+        } catch (GradleException unavailable) {
+            'UNKNOWN'
+        }
+    }
+}
+def checkoutSha = readGit(['rev-parse', 'HEAD']) { sha -> sha ==~ /[0-9a-f]{40}/ ? sha : 'UNKNOWN' }
+def worktreeStatus = readGit(['status', '--porcelain']) { status -> status.isEmpty() ? 'CLEAN' : 'DIRTY' }
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def version = variant.outputs.first()
+    def task = tasks.register("generate${variant.name.capitalize()}BuildIdentity", GenerateBuildIdentity) {
+        outputs.upToDateWhen { false }
+        def ciSha = providers.environmentVariable('GITHUB_SHA').orElse('')
+        commitSha.set(checkoutSha.zip(ciSha) { checkout, ci ->
+            if (ci && ci != checkout) throw new GradleException('CI SHA differs from the checked out commit')
+            ci ?: checkout
+        })
+        worktree.set(worktreeStatus)
+        applicationId.set(variant.applicationId)
+        versionName.set(version.versionName)
+        versionCode.set(version.versionCode)
+        buildType.set(variant.buildType)
+        destination.set(layout.buildDirectory.dir("generated/buildIdentity/${variant.name}"))
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(task, { it.destination })
 }
 
 dependencies {
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'com.tngtech.archunit:archunit-junit4:1.3.0'
+    // Resolve the test Android runtime with Gradle, including on offline CI workers.
+    robolectricSdk 'org.robolectric:android-all-instrumented:15-robolectric-12650502-i7@jar'
+}
+
+checkstyle {
+    toolVersion = '10.17.0'
+    configFile = rootProject.file('config/checkstyle/checkstyle.xml')
+    ignoreFailures = false
+    maxWarnings = 0
+}
+
+tasks.register('checkstyleMain', Checkstyle) {
+    description = 'Runs Checkstyle static checks on main Java sources.'
+    group = 'verification'
+    source 'src/main/java'
+    include '**/*.java'
+    classpath = files()
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+pmd {
+    toolVersion = '7.8.0'
+    ignoreFailures = false
+    ruleSets = []
+    ruleSetFiles = files(rootProject.file('config/pmd/pmd-ruleset.xml'))
+}
+
+tasks.register('pmdMain', Pmd) {
+    dependsOn 'compileDebugJavaWithJavac'
+    description = 'Runs PMD static analysis on main Java sources.'
+    group = 'verification'
+    source 'src/main/java'
+    include '**/*.java'
+    classpath = files(
+            layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+            configurations.debugCompileClasspath
+    )
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+spotbugs {
+    toolVersion = '4.8.6'
+    ignoreFailures = false
+    effort = com.github.spotbugs.snom.Effort.valueOf('DEFAULT')
+    reportLevel = com.github.spotbugs.snom.Confidence.valueOf('MEDIUM')
+    excludeFilter = rootProject.file('config/spotbugs/exclude.xml')
+}
+
+tasks.withType(com.github.spotbugs.snom.SpotBugsTask).configureEach {
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+jacoco {
+    toolVersion = '0.8.12'
+}
+
+def jacocoDebugClasses = fileTree(
+        dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+        excludes: [
+                '**/R.class',
+                '**/R$*.class',
+                '**/BuildConfig.*',
+                '**/Manifest*.*',
+                '**/*Test*.*'
+        ]
+)
+
+def coreModules = [
+        'io.github.externalvnc.service.SessionCursor',
+        'io.github.externalvnc.domain.RelativePointer',
+        'io.github.externalvnc.domain.ScrollMotion',
+        'io.github.externalvnc.repo.manager.rfb.OutboundScheduler',
+        'io.github.externalvnc.domain.TrafficEstimator',
+        'io.github.externalvnc.domain.AdaptiveTrafficController',
+        'io.github.externalvnc.domain.AdaptiveTrafficPolicy',
+        'io.github.externalvnc.domain.TrafficAdjustmentBudget',
+        'io.github.externalvnc.domain.SoftTrafficBudget',
+        'io.github.externalvnc.domain.TrafficPressureEvaluator',
+        'io.github.externalvnc.domain.NetworkPressure',
+        'io.github.externalvnc.domain.DisplayScopeController',
+        'io.github.externalvnc.common.EncodingCapabilities',
+        'io.github.externalvnc.common.OperationIdentity',
+        'io.github.externalvnc.common.FrameMetadata',
+        'io.github.externalvnc.common.PixelCopyStats',
+        'io.github.externalvnc.repo.manager.rfb.codec.TileWrites',
+        'io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator',
+        'io.github.externalvnc.repo.manager.rfb.ApplePushController',
+        'io.github.externalvnc.service.TrafficActionCoordinator',
+        'io.github.externalvnc.service.FrameSyncCoordinator',
+        'io.github.externalvnc.service.FrameDeliveryCoordinator',
+        'io.github.externalvnc.service.FrameRecoveryController',
+        'io.github.externalvnc.domain.FrameHealthMonitor',
+        'io.github.externalvnc.service.SessionTrafficOrchestrator',
+        'io.github.externalvnc.repo.manager.rfb.FramebufferRequestCoordinator',
+        'io.github.externalvnc.service.FrameSnapshotCoordinator',
+        'io.github.externalvnc.service.PresentationScheduler',
+        'io.github.externalvnc.service.SessionPresentation',
+        'io.github.externalvnc.service.ManualRefreshHistory',
+        'io.github.externalvnc.repo.manager.rfb.FramebufferDamage',
+        'io.github.externalvnc.repo.manager.rfb.DamageTiles',
+        'io.github.externalvnc.repo.manager.rfb.PatchPlanner',
+        'io.github.externalvnc.repo.manager.rfb.PixelBufferPool',
+        'io.github.externalvnc.repo.manager.rfb.PixelResourceHandoff',
+        'io.github.externalvnc.repo.manager.rfb.ReaderFramebufferAccess',
+        'io.github.externalvnc.repo.manager.rfb.ResolutionController',
+        'io.github.externalvnc.domain.AdaptiveFrameRate',
+        'io.github.externalvnc.domain.RateWindows',
+        'io.github.externalvnc.repo.manager.rfb.RfbResolution',
+        'io.github.externalvnc.repo.manager.rfb.FramebufferPresentation',
+        'io.github.externalvnc.repo.manager.rfb.FramebufferCaptureLock',
+        'io.github.externalvnc.repo.manager.rfb.CaptureRetry',
+        'io.github.externalvnc.repo.manager.rfb.LegacyFramebufferDelivery',
+        'io.github.externalvnc.service.SessionFrameRates',
+        'io.github.externalvnc.service.SessionRetrySchedule',
+        'io.github.externalvnc.domain.ReconnectBudget',
+        'io.github.externalvnc.controller.OverlayVisibilityController',
+        'io.github.externalvnc.controller.DisplayRailGesture',
+        'io.github.externalvnc.domain.RemoteDisplayNavigation',
+        'io.github.externalvnc.service.SessionDisplayController',
+        'io.github.externalvnc.common.DisplaySwitchCommand',
+        'io.github.externalvnc.service.DisplaySwitchDeadline',
+        'io.github.externalvnc.domain.AdaptivePressurePolicy',
+        'io.github.externalvnc.common.TrafficExperiment',
+        'io.github.externalvnc.service.SessionDisplayAdvice',
+]
+def jacocoCoreStateMachineClasses = fileTree(
+        dir: layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+        includes: coreModules.collectMany { name ->
+            def path = name.replace('.', '/')
+            [path + '.class', path + '$*.class']
+        }
+)
+
+
+tasks.register('jacocoTestDebugUnitTestReport', JacocoReport) {
+    dependsOn 'testDebugUnitTest'
+    description = 'Generates JaCoCo XML and HTML code coverage reports for debug unit tests.'
+    group = 'verification'
+    reports {
+        xml.required = true
+        html.required = true
+    }
+    sourceDirectories.setFrom(files('src/main/java'))
+    classDirectories.setFrom(jacocoDebugClasses)
+    executionData.setFrom(fileTree(dir: layout.buildDirectory, includes: ['jacoco/testDebugUnitTest.exec']))
+}
+
+tasks.register('jacocoCoreCoverageVerification', JacocoCoverageVerification) {
+    dependsOn 'testDebugUnitTest'
+    description = 'Verifies the aggregate 90% instruction threshold for the core modules.'
+    group = 'verification'
+    classDirectories.setFrom(jacocoCoreStateMachineClasses)
+    executionData.setFrom(fileTree(dir: layout.buildDirectory, includes: ['jacoco/testDebugUnitTest.exec']))
+    violationRules {
+        rule {
+            element = 'BUNDLE'
+            limit {
+                counter = 'INSTRUCTION'
+                value = 'COVEREDRATIO'
+                minimum = 0.90
+            }
+        }
+    }
+}
+
+tasks.register('verifyCoreCoverageModules', Exec) {
+    dependsOn 'jacocoTestDebugUnitTestReport'
+    group = 'verification'
+    def xml = layout.buildDirectory.file('reports/jacoco/jacocoTestDebugUnitTestReport/jacocoTestDebugUnitTestReport.xml')
+    def table = layout.buildDirectory.file('reports/quality/core-coverage-summary.md')
+    def verifier = rootProject.file('scripts/verify-quality-reports.py')
+    inputs.file(xml)
+    inputs.file(verifier)
+    inputs.property('coreModules', coreModules)
+    outputs.file(table)
+    commandLine(['python3', verifier, 'coverage',
+            xml.get().asFile, table.get().asFile] + coreModules)
+}
+
+tasks.register('pmdComplexityMain', Pmd) {
+    dependsOn 'compileDebugJavaWithJavac'
+    group = 'verification'
+    source 'src/main/java'
+    include '**/*.java'
+    classpath = files(
+            layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes'),
+            configurations.debugCompileClasspath)
+    ruleSetFiles = files(rootProject.file('config/pmd/complexity-ruleset.xml'))
+    // The verification task below enforces the member-specific baseline using this raw report.
+    ignoreFailures = true
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+tasks.register('verifyPmdComplexity', Exec) {
+    dependsOn 'pmdComplexityMain'
+    group = 'verification'
+    commandLine 'python3', rootProject.file('scripts/verify-quality-reports.py'), 'pmd',
+            layout.buildDirectory.file('reports/pmd/complexityMain.xml').get().asFile,
+            rootProject.file('config/pmd/complexity-baseline.tsv')
+}
+
+tasks.register('qualityGate') {
+    description = 'Runs all v0.15.1 CI quality gates: unit tests (incl. ArchUnit), Checkstyle, PMD, SpotBugs, JaCoCo, and Android Lint.'
+    group = 'verification'
+    dependsOn 'testDebugUnitTest', 'checkstyleMain', 'pmdMain', 'spotbugsDebug',
+            'jacocoTestDebugUnitTestReport', 'jacocoCoreCoverageVerification', 'verifyCoreCoverageModules',
+            'verifyPmdComplexity', 'lintDebug'
 }

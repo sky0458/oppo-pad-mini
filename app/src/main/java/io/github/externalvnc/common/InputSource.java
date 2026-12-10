@@ -1,0 +1,5 @@
+package io.github.externalvnc.common;
+
+public enum InputSource {
+    CAPTURED_MOUSE, SCREEN_MOUSE, TOUCHPAD, DIRECT_TOUCH, PHYSICAL_KEYBOARD, ACCESSIBILITY_KEYBOARD, VIRTUAL_KEYBOARD
+}

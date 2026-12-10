@@ -1,0 +1,61 @@
+package io.github.externalvnc.common;
+
+import java.nio.ByteBuffer;
+
+/** A bounded output lease. No backend-specific class crosses the common boundary. */
+public interface FrameDelivery extends AutoCloseable {
+    FrameMetadata metadata();
+    int width();
+    int height();
+
+    default FrameCapture javaCapture() { return null; }
+    default boolean nativePixels() { return false; }
+    /** True only after a successful application that changed no displayed pixels. */
+    default boolean noVisibleChange() { return false; }
+    default boolean completeBaseline() { return javaCapture() != null && javaCapture().pixels() != null; }
+    /** Opaque, output-owned reference; never a canonical pixel allocation. */
+    interface SurfaceWindow extends AutoCloseable {
+        @Override void close();
+        default void retire(long waitNs) { close(); }
+    }
+    /** Route telemetry is advisory and must not own a lease. */
+    default void recordPresentationRoute(boolean worker, boolean ordinary) { }
+    default void recordWorkerQueue(long nanos) { }
+    default SurfaceWindow openNativeWindow(Object surface, int width, int height) { return null; }
+    default long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) { return -1; }
+
+    /** Source crop in remote pixels; only the system-owned output is writable. */
+    default long applyNativeSurface(Object surface, int x, int y, int width, int height) { return -1; }
+
+    /** Host output consumes a writable native-order ARGB buffer; no intermediate Java surface. */
+    default long applyNative(ByteBuffer destination, int strideBytes) { return -1; }
+
+    void finish(boolean applied);
+    /** Native implementations return the exact applied-token result after retirement. */
+    default boolean finishAcknowledged(boolean applied) {
+        finish(applied);
+        return applied;
+    }
+    @Override default void close() { finish(false); }
+
+    static FrameDelivery of(FrameCapture capture) {
+        return capture == null ? null : new JavaDelivery(capture);
+    }
+
+    final class JavaDelivery implements FrameDelivery {
+        private final FrameCapture capture;
+        private boolean finished;
+
+        JavaDelivery(FrameCapture capture) { this.capture = capture; }
+
+        @Override public FrameMetadata metadata() { return capture.metadata(); }
+        @Override public int width() { return capture.width(); }
+        @Override public int height() { return capture.height(); }
+        @Override public FrameCapture javaCapture() { return capture; }
+        @Override public synchronized void finish(boolean applied) {
+            if (finished) return;
+            finished = true;
+            capture.finish(applied);
+        }
+    }
+}
