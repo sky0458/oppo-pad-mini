@@ -38,6 +38,8 @@ GAUGES = (
     "pendingWheel", "surfaceExpansionRatio", "surfacePostFps", "logicalAckFps",
     "profileEnabled", "profilePacketStride", "profileTileStride",
     "thermalStatus", "processCpuMs", "liveHeapBytes", "heapBudgetBytes", "mvsDecoderEstimatedBytes",
+    "configuredPresentationFixedFps", "configuredPresentationMaximumFps", "configuredPresentationAutoCapFps",
+    "presentationTargetFps", "sampledEffectivePresentationLimitFps",
 )
 TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",
@@ -407,6 +409,14 @@ def markdown(summary, out):
         if group["sampledPostRateReports"]:
             print(f"- Sampled reported Post rate median: {group['sampledPostFpsMedian']:.2f} FPS "
                   f"({group['sampledPostRateReports']} reports; not continuous active-workload FPS)", file=out)
+        if group["category"] == "FRAME_PERFORMANCE":
+            rates = {key: group["lastReport"][key] for key in (
+                "configuredPresentationFixedFps", "configuredPresentationMaximumFps",
+                "configuredPresentationAutoCapFps", "presentationTargetFps",
+                "sampledEffectivePresentationLimitFps") if key in group["lastReport"]}
+            if rates:
+                print("- Last reported rate policy (0 configured = automatic; effective limit sampled): "
+                      + json.dumps(rates, sort_keys=True), file=out)
         if "sampledSoakPhases" in group:
             print("- Sparse phase evidence (not continuous or paired): " +
                   json.dumps(group["sampledSoakPhases"], sort_keys=True), file=out)

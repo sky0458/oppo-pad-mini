@@ -127,6 +127,23 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertIn("ORDINARY_UI_PREPARATION_OBSERVED_REQUIRES_CONTEXT", flags)
         self.assertEqual("NOT_ESTABLISHED", summary["deviceAcceptance"])
 
+    def test_configured_target_and_sampled_limit_are_independent(self):
+        prefix = ("2026-12-08T12:00:00.000Z [DEBUG] [FRAME_PERFORMANCE] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | ")
+        row = analysis.parse_line(prefix + "configuredPresentationFixedFps=0 "
+                                  "configuredPresentationMaximumFps=0 configuredPresentationAutoCapFps=60 "
+                                  "presentationTargetFps=45 sampledEffectivePresentationLimitFps=30")
+        metrics = row["metrics"]
+        self.assertEqual(0, metrics["configuredPresentationFixedFps"])
+        self.assertEqual(0, metrics["configuredPresentationMaximumFps"])
+        self.assertEqual(60, metrics["configuredPresentationAutoCapFps"])
+        self.assertEqual(45, metrics["presentationTargetFps"])
+        self.assertEqual(30, metrics["sampledEffectivePresentationLimitFps"])
+        old = analysis.parse_line(prefix + "liveHeapBytes=123")
+        group = analysis.report([row, old])["groups"][0]
+        self.assertNotIn("sampledEffectivePresentationLimitFps", group["lastReport"])
+        self.assertEqual("UNKNOWN", analysis.report([row])["actualPresentedFps"])
+
     def test_device_telemetry_fields_are_whitelisted(self):
         row = analysis.parse_line("2026-12-08T12:00:00.000Z [DEBUG] [FRAME_PERFORMANCE] @v1 "
                                   "buildSha=abc runId=r session=1 epoch=2 generation=1 | "

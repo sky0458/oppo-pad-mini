@@ -661,7 +661,7 @@ public final class SessionService {
         if (target == null) return;
         TransportStatus info = transportStatus();
         target.observer.onTransportStatus(info);
-        if (periodic) SessionTelemetry.publishPerformance(target, info, framePerformance(), viewerSettings().quality.mode(),
+        if (periodic) SessionTelemetry.publishPerformance(target, info, framePerformance(), viewerSettings().quality,
                 currentRuntimeEncodingMode(), encodingFallback.fallbackCount(), clock.getAsLong(), this::diagnostic,
                 log.includes(LogLevel.DEBUG) ? inputDiagnostics() : null);
     }

@@ -9,6 +9,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.QualityMode;
+import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TrafficControlStatus;
 import io.github.externalvnc.common.TrafficEstimate;
@@ -91,19 +92,20 @@ final class SessionTelemetry {
     }
 
     static void publishPerformance(FrameDeliveryCoordinator target, SessionService.TransportStatus info,
-                                   FramePerformance performance, QualityMode mode, EncodingMode runtimeEncoding,
+                                   FramePerformance performance, QualitySettings quality, EncodingMode runtimeEncoding,
                                    int encodingFallbacks, long now, Logger logger, InputDiagnostics input) {
         SessionMetrics.Sample sample = info.sample();
         if (sample == null) return;
         target.observer.onPerformance(sample.receiveFps(), sample.firstByteP90Ms(), sample.decodeP90Ms());
         long previous = target.lastLogNs();
-        long next = maybeEmitPeriodicLogs(now, previous, info, mode, info.health(), info.sync(), info.targetFps(),
+        long next = maybeEmitPeriodicLogs(now, previous, info, quality.mode(), info.health(), info.sync(), info.targetFps(),
                 runtimeEncoding, encodingFallbacks, info.retryAttempt(), logger);
         if (next != previous && performance != null) {
             var decoder = info.encodingStats() == null ? null : info.encodingStats().mvs();
             long decoderBytes = decoder == null ? -1 : decoder.estimatedMemoryBytes();
             logger.log(LogLevel.DEBUG, "FRAME_PERFORMANCE", performance
-                    + " mvsDecoderEstimatedBytes=" + decoderBytes);
+                    + " mvsDecoderEstimatedBytes=" + decoderBytes
+                    + presentationRateReport(quality, info.targetFps(), performance.stages().presentation().targetFps()));
         }
         if (next != previous && input != null) {
             logger.log(LogLevel.DEBUG, "INPUT_PERFORMANCE", input.summary());
@@ -111,6 +113,16 @@ final class SessionTelemetry {
             if (retained != null) logger.log(LogLevel.DEBUG, "INPUT_ACTIVITY", retained);
         }
         target.setLastLogNs(next);
+    }
+
+    /** Configuration and target at report time; scheduler limit at the existing
+     * performance snapshot. Neither is measured Post FPS or physical display FPS. */
+    static String presentationRateReport(QualitySettings quality, int target, int sampledLimit) {
+        return " configuredPresentationFixedFps=" + quality.fixedFps()
+                + " configuredPresentationMaximumFps=" + quality.maximumFps()
+                + " configuredPresentationAutoCapFps=" + quality.cap()
+                + " presentationTargetFps=" + target
+                + " sampledEffectivePresentationLimitFps=" + sampledLimit;
     }
 
     static boolean handleGeometry(DisplayScopeController scope, SessionTrafficOrchestrator traffic, int w, int h,
