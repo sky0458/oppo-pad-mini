@@ -55,32 +55,7 @@ public final class VncApplication extends Application {
         RemoteSession session = new RemoteSession(new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
-                new SessionService.DiagnosticLog() {
-                    @Override public void accept(LogLevel level, String category, String message) {
-                        diagnostics.log(level, category, message);
-                    }
-
-                    @Override public boolean includes(LogLevel level) { return diagnostics.level().includes(level); }
-
-                    @Override public long presenterThreadCpuNs() {
-                        return diagnostics.level().includes(LogLevel.DEBUG) ? android.os.Debug.threadCpuTimeNanos() : -1;
-                    }
-
-                    @Override public boolean frameTraceEnabled() {
-                        return BuildConfig.RESOLUTION_DIAGNOSTIC && diagnostics.level() == LogLevel.DEBUG;
-                    }
-
-                    @Override public void accept(LogLevel level, String category, DiagnosticContext context,
-                                                  boolean essential, String message) {
-                        if ("FRAME_PERFORMANCE".equals(category) && diagnostics.level().includes(level)) {
-                            message += " nativeHeapBytes=" + android.os.Debug.getNativeHeapAllocatedSize()
-                                    + " artGcCount=" + artStat("art.gc.gc-count")
-                                    + " artGcTimeMs=" + artStat("art.gc.gc-time")
-                                    + SustainedDeviceSample.fields(VncApplication.this);
-                        }
-                        diagnostics.log(level, category, context, essential, message);
-                    }
-                },
+                new SessionDiagnosticAdapter(this, diagnostics),
                 (context, error) -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", context, false, AppLog.safeFailure(error)));
         sessions.enableNativeSurfaceDelivery();
@@ -122,11 +97,6 @@ public final class VncApplication extends Application {
     }
 
     public AppBuildInfo buildInfo() { return buildInfo; }
-
-    private static String artStat(String name) {
-        String value = android.os.Debug.getRuntimeStat(name);
-        return value == null ? "N/A" : value;
-    }
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);

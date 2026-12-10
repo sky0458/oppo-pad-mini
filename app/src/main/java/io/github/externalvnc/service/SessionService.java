@@ -128,11 +128,10 @@ public final class SessionService {
         }
     }
 
-    @FunctionalInterface public interface DiagnosticLog {
+    @FunctionalInterface public interface DiagnosticLog extends PresenterCpuClock {
         void accept(LogLevel level, String category, String message);
 
         default boolean frameTraceEnabled() { return false; }
-        default long presenterThreadCpuNs() { return -1; }
         default boolean includes(LogLevel level) { return true; }
 
         default void accept(LogLevel level, String category, DiagnosticContext context,
