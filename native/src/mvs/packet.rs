@@ -533,12 +533,16 @@ mod cache_policy_tests{
                 for offset in 0..=(len*8).min(7){
                     let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
                     a.read(offset as u32).unwrap();b.read(offset as u32).unwrap();
-                    let expected=a.read(3).and_then(|kind|run_length(&mut a).map(|n|(kind as usize,n)));
+                    let expected: Result<(usize,usize),Error> = a.read(3)
+                        .map_err(Error::from)
+                        .and_then(|kind|run_length(&mut a).map(|n|(kind as usize,n)));
                     assert_eq!(full_run(&mut b),expected);
                     assert_eq!(a.remaining(),b.remaining());
                     let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
                     a.read(offset as u32).unwrap();b.read(offset as u32).unwrap();
-                    let expected=a.bit().and_then(|flag|if flag!=0{Ok(37)}else{a.read(16).map(|n|n as usize)});
+                    let expected: Result<usize,Error> = a.bit()
+                        .and_then(|flag|if flag!=0{Ok(37)}else{a.read(16).map(|n|n as usize)})
+                        .map_err(Error::from);
                     assert_eq!(partial_cache_index(&mut b,||37),expected);
                     assert_eq!(a.remaining(),b.remaining());
                 }
