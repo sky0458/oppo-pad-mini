@@ -165,9 +165,21 @@ impl PendingRefresh {
 struct Version {
     sequence: u64,
     entries: Vec<Entry>,
+    // Max tile version in each geometry row. Immutable while published or leased.
+    row_versions: Vec<u64>,
 }
 
 impl Version {
+    fn new(entries: Vec<Entry>, rows: usize) -> Result<Self, Error> {
+        let mut row_versions = capacity(rows)?;
+        row_versions.resize(rows, 0);
+        Ok(Self { sequence: 0, entries, row_versions })
+    }
+
+    fn refresh_rows(&mut self, source: &Self) {
+        self.row_versions.copy_from_slice(&source.row_versions);
+    }
+
     /// Retired tables are private. Refresh only entries whose committed tile
     /// version differs, dropping all stale block references before any write.
     /// An aborted table is empty and must be seeded again.
@@ -189,6 +201,7 @@ impl Version {
             stats.scanned_entries += source.entries.len() as u64;
             stats.replaced_entries += replaced;
         }
+        self.refresh_rows(source);
         self.sequence = source.sequence;
     }
 
@@ -207,6 +220,7 @@ impl Version {
                     stats.replaced_entries+=1;
                 }
             }
+            self.refresh_rows(source);
             self.sequence=source.sequence;
         }
         pending.clear();
@@ -269,6 +283,8 @@ impl Geometry {
             + SLOTS * (size_of::<Entry>() + size_of::<Block>() + 2 * size_of::<usize>() + 128 + band_bytes + 128)
             + size_of::<usize>();
         pixels.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
+            // One fixed row index per version, including retired/leased tables.
+            .and_then(|n| n.checked_add(SLOTS * (self.rows * size_of::<u64>() + size_of::<Vec<u64>>() + 128)))
             .and_then(|n| n.checked_add(self.width * size_of::<u32>()))
             .and_then(|n| n.checked_add(Trust::bytes(self)))
             .and_then(|n| n.checked_add(4096)).ok_or(Error::Budget)
@@ -437,9 +453,9 @@ impl Store {
             pool.push(slots);
         }
         let versions = [
-            Arc::new(Version { sequence: 0, entries: initial }),
-            Arc::new(Version { sequence: 0, entries: capacity(n)? }),
-            Arc::new(Version { sequence: 0, entries: capacity(n)? }),
+            Arc::new(Version::new(initial, g.rows)?),
+            Arc::new(Version::new(capacity(n)?, g.rows)?),
+            Arc::new(Version::new(capacity(n)?, g.rows)?),
         ];
         let mut row = capacity(width)?;
         row.resize(width, 0);
@@ -525,6 +541,7 @@ impl Store {
                 self.traffic.cow_bytes += (block.pixels.len() * size_of::<u32>()) as u64;
             }
             *entry = Entry { slot, version: v.sequence, block };
+            v.row_versions[tile / self.g.cols] = v.sequence;
             self.dirty.push(tile);
             self.traffic.changed_tiles += 1;
         }
@@ -831,9 +848,15 @@ impl Lease {
         let Some(since) = since else { return Ok((Some(crop), token)); };
         if since == v.sequence { return Ok((None, token)); }
         let mut damage: Option<Rect> = None;
+        let first_col = crop.x/g.tw;
+        let last_col = (crop.x+crop.w-1)/g.tw;
         for ty in crop.y/g.th..=(crop.y+crop.h-1)/g.th {
-            for tx in crop.x/g.tw..=(crop.x+crop.w-1)/g.tw {
-                let tile = ty*g.cols+tx;
+            // All writes since the acknowledged sequence are represented by
+            // the immutable row maximum, even across arbitrarily skipped commits.
+            if v.row_versions[ty] <= since { continue; }
+            let base = ty*g.cols;
+            for tx in first_col..=last_col {
+                let tile = base+tx;
                 let entry = &v.entries[tile];
                 if entry.version <= since { continue; }
                 let rect = g.rect(tile);
@@ -1238,6 +1261,59 @@ mod tests {
             }
         }
         assert_eq!(latest.damage_bounds(Some(token),1,rect(66,38,2,1)),Err(Error::Bounds));
+    }
+
+    #[test]
+    fn damage_row_index_preserves_skipped_versions_abort_and_retained_lease() {
+        for incremental in [false, true] {
+            let (w,h,tw,th)=(257,129,32,32);
+            let mut store=Store::new_with_refresh(id(),w,h,tw,th,PIXEL_BUDGET,incremental).unwrap();
+            let reader=store.reader();
+            let crop=rect(0,0,w,h);
+            store.begin().unwrap();
+            store.write_rect(crop,&vec![1;w*h],w).unwrap();
+            store.commit(true).unwrap();
+            let old=reader.acquire().unwrap();
+            let token=old.damage_bounds(None,1,crop).unwrap().1;
+            assert_eq!(old.version.as_ref().unwrap().row_versions,vec![1;5]);
+            for (r,value) in [(rect(1,1,1,1),2),(rect(40,96,1,1),3),
+                (rect(256,128,1,1),4)] {
+                store.begin().unwrap();
+                store.write_rect(r,&[value],1).unwrap();
+                store.commit(true).unwrap();
+            }
+            store.begin().unwrap();
+            store.write_rect(rect(1,32,1,1),&[5],1).unwrap();
+            store.abort().unwrap();
+            // An empty commit must refresh retired metadata without resurrecting aborted damage.
+            store.begin().unwrap();
+            store.commit(true).unwrap();
+            assert_eq!(old.version.as_ref().unwrap().row_versions,vec![1;5]);
+            assert_eq!(old.damage_bounds(Some(token),1,crop).unwrap().0,None);
+            drop(old);
+            let latest=reader.acquire().unwrap();
+            let v=latest.version.as_ref().unwrap();
+            assert_eq!(v.row_versions,vec![2,1,1,3,4]);
+            for (row,entries) in v.entries.chunks(store.g.cols).enumerate(){
+                assert_eq!(v.row_versions[row],entries.iter().map(|e|e.version).max().unwrap());
+            }
+            assert_eq!(latest.damage_bounds(Some(token),1,crop).unwrap().0,Some(crop));
+            assert_eq!(latest.damage_bounds(Some(token),1,rect(0,32,w,64)).unwrap().0,None);
+            assert_eq!(latest.damage_bounds(Some(token),1,rect(32,96,32,32)).unwrap().0,
+                Some(rect(40,96,8,8)));
+            assert_eq!(latest.damage_bounds(Some(token),1,rect(256,128,1,1)).unwrap().0,
+                Some(rect(256,128,1,1)));
+            assert_eq!(latest.damage_bounds(Some(token),2,rect(0,32,w,64)).unwrap().0,
+                Some(rect(0,32,w,64)));
+            let latest_token=latest.damage_bounds(Some(token),1,crop).unwrap().1;
+            drop(latest);
+            store.begin().unwrap();
+            store.write_rect(rect(1,32,1,1),&[6],1).unwrap();
+            store.commit(true).unwrap();
+            let latest=reader.acquire().unwrap();
+            assert_eq!(latest.damage_bounds(Some(latest_token),1,crop).unwrap().0,
+                Some(rect(0,32,8,8)));
+        }
     }
 
     #[test]
