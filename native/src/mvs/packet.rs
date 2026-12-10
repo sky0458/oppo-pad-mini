@@ -266,7 +266,11 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                             if COMPUTE{quant.render_full_with::<COLOR>(&dpcm,optimized)}else{quant.render_with::<COLOR>(&dpcm,optimized)}
                         });
                     }
-                    prev_dct=Some(slot);o.dct+=1;Some(last_dct_pixels)
+                    // Write the retained tile by reference; do not copy a
+                    // 256-byte array into the general optional pixel path.
+                    prev_dct=Some(slot);o.dct+=1;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&last_dct_pixels,8))?;
+                    None
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};

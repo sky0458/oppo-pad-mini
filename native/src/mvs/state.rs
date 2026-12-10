@@ -152,8 +152,8 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         self.write=if self.write>=SLOTS-1{1}else{self.write+1};
         self.inserts=self.inserts.saturating_add(1);
         self.coeff[self.write]=entry;
-        if MODE==DIRECT{
-            if let Some(line)=self.render.get_mut(self.write&(RENDER_SLOTS-1)){
+        if MODE==DIRECT || MODE==HASHED{
+            if let Some(line)=self.render.get_mut(Self::set(self.write)){
                 if line.slot==self.write as u32{
                     line.slot=0;
                     if ATTR{self.causes.overwrite_invalidations+=1;}

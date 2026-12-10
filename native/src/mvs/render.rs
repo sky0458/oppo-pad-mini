@@ -132,7 +132,35 @@ fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)-
     }
     #[cfg(not(target_arch="aarch64"))]
     let _=optimized;
+    if COLOR{return color_scalar(y,cb,cr);}
     std::array::from_fn(|i|argb(y.at(i),cb.at(i),cr.at(i)))
+}
+
+/// Match the NEON flat-chroma optimization in the scalar fallback. For
+/// non-flat chroma select each plane once, outside the pixel loop. This
+/// gives the compiler fixed contiguous arrays without per-pixel Option tests.
+fn color_scalar(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
+    if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
+        let cb=cb-128;let cr=cr-128;
+        let r=(91881*cr+32768)>>16;
+        let g=(-22554*cb+32768-46802*cr)>>16;
+        let b=(116130*cb+32768)>>16;
+        // All-flat is normally handled by finish_packed; retain exactness
+        // even if this helper is called independently.
+        if let Some(y)=y.flat{return [pack_offsets(y,r,g,b);64];}
+        return y.values.map(|v|pack_offsets(v,r,g,b));
+    }
+    let yf;let cbf;let crf;
+    let y=match y.flat{Some(v)=>{yf=[v;64];&yf},None=>&y.values};
+    let cb=match cb.flat{Some(v)=>{cbf=[v;64];&cbf},None=>&cb.values};
+    let cr=match cr.flat{Some(v)=>{crf=[v;64];&crf},None=>&cr.values};
+    std::array::from_fn(|i|argb(y[i],cb[i],cr[i]))
+}
+
+#[inline]
+fn pack_offsets(y:i32,r:i32,g:i32,b:i32)->u32{
+    0xff000000|((y+r).clamp(0,255) as u32)<<16
+        |((y+g).clamp(0,255) as u32)<<8|(y+b).clamp(0,255) as u32
 }
 
 #[inline]
@@ -223,6 +251,24 @@ mod tests{
                     assert_eq!(actual,expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn scalar_color_modes_exact_for_all_chroma_and_mixed_planes(){
+        let y=Plane{flat:None,values:std::array::from_fn(|i|((i*73+19)&255) as i32)};
+        for cb in 0..=255 {
+            for cr in 0..=255 {
+                let a=Plane{flat:Some(cb),values:[0;64]};
+                let b=Plane{flat:Some(cr),values:[0;64]};
+                assert_eq!(color_scalar(&y,&a,&b),std::array::from_fn(|i|argb(y.values[i],cb,cr)));
+            }
+        }
+        for mask in 0..8 {
+            let plane=|bit,offset|Plane{flat:if mask&bit!=0{Some(offset)}else{None},
+                values:std::array::from_fn(|i|((i*31+offset as usize)&255) as i32)};
+            let y=plane(1,17);let cb=plane(2,129);let cr=plane(4,239);
+            assert_eq!(color_scalar(&y,&cb,&cr),std::array::from_fn(|i|argb(y.at(i),cb.at(i),cr.at(i))));
         }
     }
 

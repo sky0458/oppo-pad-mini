@@ -65,16 +65,18 @@ static LONG_LOOKUP:[u16;1280]=long_lookup();
 
 #[inline]
 pub fn symbol_fast(bs:&mut Bits<'_>)->Result<u8,Error>{
-    if bs.remaining()>=8{
-        let prefix=bs.peek(8)? as usize;
-        let hit=LOOKUP[prefix];
-        if hit!=0{bs.read(u32::from(hit>>8))?;return Ok(hit as u8);}
-        if prefix>=0xfb&&bs.remaining()>=16{
-            let hit=LONG_LOOKUP[bs.peek(16)? as usize-0xfb00];
-            if hit!=0{bs.read(u32::from(hit>>8))?;return Ok(hit as u8);}
+    if let Ok(prefix)=bs.peek(8){
+        let hit=LOOKUP[prefix as usize];
+        if hit!=0{bs.consume_buffered(u32::from(hit>>8))?;return Ok(hit as u8);}
+        if prefix>=0xfb{
+            if let Ok(word)=bs.peek(16){
+                let hit=LONG_LOOKUP[word as usize-0xfb00];
+                if hit!=0{bs.consume_buffered(u32::from(hit>>8))?;return Ok(hit as u8);}
+            }
         }
     }
-    // Preserve exact consumed bits and errors for invalid/truncated slices.
+    // A failed peek consumes no bits. Preserve canonical error/consumption
+    // behavior on truncated and invalid prefixes.
     symbol(bs)
 }
 
@@ -159,7 +161,12 @@ pub fn quant_step(pos:usize,threshold:usize)->i32{
 pub enum Ac{Value(i32),End,Skip(usize)}
 pub fn ac(bs:&mut Bits<'_>,pos:usize,threshold:usize)->Result<Ac,Error>{
     if bs.bit()?!=0{return Ok(Ac::Value(ac_rice(bs,pos<=5)?*quant_step(pos,threshold)));}
-    Ok(match bs.read(2)?{
+    let prefix=bs.read(2)?;
+    ac_short(bs,prefix,pos,threshold)
+}
+#[inline]
+fn ac_short(bs:&mut Bits<'_>,prefix:u32,pos:usize,threshold:usize)->Result<Ac,Error>{
+    Ok(match prefix{
         0=>Ac::Value(0),
         1=>{
             if bs.bit()?==0{Ac::End}else{
@@ -180,17 +187,17 @@ pub fn ac(bs:&mut Bits<'_>,pos:usize,threshold:usize)->Result<Ac,Error>{
     })
 }
 
-/// Common Full AC short prefixes. Rice, skip/EOB and truncated inputs
-/// retain the reference path and exact bit consumption.
+/// Full AC: one buffered prefix lookup for zero, signed quant step,
+/// skip/EOB and Rice. A short final slice uses the bit-exact reference.
 #[inline]
 pub fn ac_fast(bs:&mut Bits<'_>,pos:usize,threshold:usize)->Result<Ac,Error>{
-    if bs.remaining()>=3{
-        match bs.peek(3)?{
-            0=>{bs.read(3)?;return Ok(Ac::Value(0));}
-            2=>{bs.read(3)?;return Ok(Ac::Value(quant_step(pos,threshold)));}
-            3=>{bs.read(3)?;return Ok(Ac::Value(-quant_step(pos,threshold)));}
-            _=>{}
+    if let Ok(prefix)=bs.peek(3){
+        if prefix>=4{
+            bs.consume_buffered(1)?;
+            return Ok(Ac::Value(ac_rice(bs,pos<=5)?*quant_step(pos,threshold)));
         }
+        bs.consume_buffered(3)?;
+        return ac_short(bs,prefix,pos,threshold);
     }
     ac(bs,pos,threshold)
 }

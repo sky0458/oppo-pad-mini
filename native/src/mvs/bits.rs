@@ -60,6 +60,18 @@ impl<'a> Bits<'a> {
         Ok(value)
     }
 
+    /// Consume bits already made available by a successful peek. Unlike read,
+    /// this does not extract the same prefix again or refill the reservoir.
+    /// Invalid callers leave the reservoir unchanged.
+    #[inline]
+    pub(crate) fn consume_buffered(&mut self,n:u32)->Result<(),Error>{
+        if n>31{return Err(Error::Width);}
+        if n>self.available{return Err(Error::Truncated);}
+        self.word<<=n;
+        self.available-=n;
+        Ok(())
+    }
+
     #[inline]
     pub fn bit(&mut self)->Result<u32,Error>{self.read(1)}
 
@@ -145,6 +157,25 @@ mod tests{
             }
         }
     }
+    #[test]
+    fn buffered_consumption_matches_read_and_rejects_invalid_width(){
+        let data=[0x5b,0x97,0x83,0x61,0x4e,0xaa];
+        for offset in 0..8 {
+            for width in 0..=31 {
+                let mut a=Bits::new(&data);let mut b=Bits::new(&data);
+                a.read(offset).unwrap();b.read(offset).unwrap();
+                assert_eq!(a.peek(width),b.read(width));
+                a.consume_buffered(width).unwrap();
+                assert_eq!(a.remaining(),b.remaining());
+                while a.remaining()>0 {assert_eq!(a.bit(),b.bit());}
+            }
+        }
+        let mut b=Bits::new(&data);
+        assert_eq!(b.consume_buffered(1),Err(Error::Truncated));
+        assert_eq!(b.consume_buffered(32),Err(Error::Width));
+        assert_eq!(b.remaining(),48);
+    }
+
     #[test]
     fn unary_and_skip_runs_at_boundaries(){
         let mut b=Bits::new(&[255;1030]);
