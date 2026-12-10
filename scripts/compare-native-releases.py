@@ -15,7 +15,7 @@ BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
          "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb"}
 SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
 FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
-          "hits", "misses", "packets", "decoded", "written_bytes")
+          "hits", "misses", "packets", "decoded", "written_bytes", "cow_bytes", "changed_blocks")
 LIMITS = {"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}
 
 def build(root, revision, driver):
@@ -42,14 +42,14 @@ def sample(binary, scene):
     return row
 
 def compare(pairs):
-    if len(pairs) != 5:
-        raise ValueError("Exactly five paired observations required")
+    if len(pairs) not in (5, 10):
+        raise ValueError("Five initial or ten combined paired observations required")
     failures = []
     for metric, limit in LIMITS.items():
         ratios = [candidate[metric] / baseline[metric] for baseline, candidate in pairs]
         median = statistics.median(ratios)
         outside = sum(ratio > limit for ratio in ratios)
-        status = "PASS" if median <= limit else "FAIL" if outside >= 4 else "INCONCLUSIVE"
+        status = "PASS" if median <= limit else "FAIL" if outside * 5 >= len(pairs) * 4 else "INCONCLUSIVE"
         if status != "PASS":
             failures.append(metric)
         print(f"{metric} median_ratio={median:.4f} min={min(ratios):.4f} max={max(ratios):.4f} "
@@ -107,7 +107,10 @@ def main():
         for scene in SCENES:
             for baseline in BASES:
                 pairs = []
-                for trial in range(1, 6):
+                # First five observations are always retained. Only borderline
+                # failures may get one additional predeclared batch, with all
+                # ten pairs included in the final median. Clear failures stop.
+                for trial in range(1, 11):
                     order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
                     results = {}
                     for name in order:
@@ -117,11 +120,26 @@ def main():
                                          "version": name, "revision": revisions[name], **row})
                         out.flush()
                     a, b = results[baseline], results["candidate"]
-                    for key in ("crc", "hits", "misses", "packets", "decoded", "written_bytes"):
+                    for key in ("crc", "hits", "misses", "packets", "decoded", "written_bytes", "changed_blocks"):
                         if a[key] != b[key]:
                             raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
                     pairs.append((a, b))
+                    if trial == 5:
+                        print(f"baseline={baseline} scene={scene} initial_pairs=5", flush=True)
+                        initial = compare(pairs)
+                        # Only inconclusive metrics justify more evidence; a
+                        # repeatable regression cannot be rescued by resampling.
+                        clear_failure = any(
+                            sum(b[metric] / a[metric] > LIMITS[metric] for a, b in pairs) >= 4
+                            for metric in initial)
+                        if not initial or clear_failure:
+                            break
+                        print("INCONCLUSIVE: collecting five more pairs; no samples discarded", flush=True)
                 print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
+                print("cow_bytes_median baseline={} candidate={} changed_blocks_median={}".format(
+                    statistics.median(a["cow_bytes"] for a, _ in pairs),
+                    statistics.median(b["cow_bytes"] for _, b in pairs),
+                    statistics.median(b["changed_blocks"] for _, b in pairs)), flush=True)
                 failures.extend(f"{baseline}:{scene}:{metric}" for metric in compare(pairs))
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))

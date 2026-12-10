@@ -242,8 +242,23 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
 
     /// A cache hit or cached miss lends the stored pixels for one write.
     /// No mutation of Cache or scratch is possible until the borrow ends.
+    #[inline]
     pub fn load_borrowed<'a>(&'a mut self,idx:usize,quant:&Quant,optimized:bool,budget:usize,
                             scratch:&'a mut [u32;64])->Result<&'a [u32;64],Error>{
+        // Valid nonzero cache tags are installed only after coefficient
+        // validation, and every overwrite invalidates its matching tag.
+        // A matching generation therefore proves a valid reference without
+        // entering allocation, miss rendering, or generic replacement code.
+        if (MODE==DIRECT || MODE==HASHED) && idx!=0 && idx<SLOTS {
+            let line=Self::set(idx);
+            if self.render.get(line).is_some_and(|hit|
+                hit.slot==idx as u32 && hit.generation==quant.generation()) {
+                self.refs+=1;
+                self.hits+=1;
+                self.last=idx;
+                return Ok(&self.render[line].pixels);
+            }
+        }
         match self.resolve(idx,quant,optimized,budget,scratch)?{
             Some(line)=>Ok(&self.render[line].pixels),
             None=>Ok(scratch),
@@ -389,6 +404,41 @@ mod tests{
         let full=base+Cache::<DIRECT,false>::render_budget();
         check::<DIRECT>(full);check::<HASHED>(full);check::<TWO_WAY>(full);
         check::<FOUR_WAY>(full);check::<UNCACHED>(full);check::<DIRECT>(base);
+    }
+
+    #[test]
+    fn borrowed_production_hash_hits_preserve_ring_quant_and_invalid_refs(){
+        let mut cache=Cache::<HASHED,false,true,true>::default();
+        let mut reference=Cache::<HASHED,false,true,true>::default();
+        let mut q=Quant::default();
+        let budget=32*1024*1024;
+        let mut scratch=[0;64];
+        for i in 1..SLOTS {
+            let mut entry=[0;ENTRY];entry[0]=(i%47) as i8-23;
+            cache.insert(entry,budget).unwrap();
+            reference.insert(entry,budget).unwrap();
+        }
+        for i in 0..128 {
+            let idx=1+(i%4)*16384;
+            assert_eq!(*cache.load_borrowed(idx,&q,true,budget,&mut scratch).unwrap(),
+                reference.load(idx,&q,true,budget).unwrap());
+            assert_eq!(cache.next(),reference.next());
+        }
+        assert_eq!(cache.hits,124);
+        let mut entry=[0;ENTRY];entry[0]=10;
+        cache.insert(entry,budget).unwrap();reference.insert(entry,budget).unwrap();
+        assert_eq!(*cache.load_borrowed(1,&q,true,budget,&mut scratch).unwrap(),
+            reference.load(1,&q,true,budget).unwrap());
+        let mut p=[1;129];p[0]=2;assert!(q.update(&p));
+        assert_eq!(*cache.load_borrowed(1,&q,true,budget,&mut scratch).unwrap(),
+            reference.load(1,&q,true,budget).unwrap());
+        for idx in [0,SLOTS,usize::MAX] {
+            assert_eq!(cache.load_borrowed(idx,&q,true,budget,&mut scratch),Err(Error::Invalid));
+            assert_eq!(reference.load(idx,&q,true,budget),Err(Error::Invalid));
+        }
+        assert_eq!((cache.refs,cache.hits,cache.misses,cache.invalid_refs),
+            (reference.refs,reference.hits,reference.misses,reference.invalid_refs));
+        assert!(cache.bytes()<=budget);
     }
 
     #[test]

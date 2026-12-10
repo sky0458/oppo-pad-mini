@@ -182,8 +182,9 @@ fn main(){
         let scene=args.get(2).expect("scene");
         let frames=trace(scene);
         let x=run::<HASHED,true,true,true,true>(&frames);
-        println!("{},{},{},{},{:016x},{},{},{},{},{}",x.cpu,x.wall,
-            q(&x.tails,95),q(&x.tails,99),x.crc,x.hits,x.misses,PACKETS,x.decoded,x.traffic.written_bytes);
+        println!("{},{},{},{},{:016x},{},{},{},{},{},{},{}",x.cpu,x.wall,
+            q(&x.tails,95),q(&x.tails,99),x.crc,x.hits,x.misses,PACKETS,x.decoded,x.traffic.written_bytes,
+            x.traffic.cow_bytes,x.traffic.changed_tiles);
         return;
     }
     if args.get(1).is_some_and(|s|s=="--verify"){

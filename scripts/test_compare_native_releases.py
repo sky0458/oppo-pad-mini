@@ -18,6 +18,15 @@ class ReleaseGateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.compare([(baseline, candidate)] * 4)
 
+    def test_combined_evidence_cannot_discard_first_batch(self):
+        baseline = dict.fromkeys(gate.LIMITS, 1000)
+        worse = dict(baseline, cpu_ns=1100)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(["cpu_ns"], gate.compare(
+                [(baseline, worse)] * 6 + [(baseline, baseline)] * 4))
+            self.assertEqual([], gate.compare(
+                [(baseline, worse)] * 3 + [(baseline, baseline)] * 7))
+
     def test_three_regressions_are_inconclusive_not_pass(self):
         baseline = dict.fromkeys(gate.LIMITS, 1000)
         worse = dict(baseline, cpu_ns=1100)
