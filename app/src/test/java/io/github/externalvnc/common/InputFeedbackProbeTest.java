@@ -7,18 +7,18 @@ import static org.junit.Assert.assertTrue;
 public class InputFeedbackProbeTest {
     private static final long MS = 1_000_000L;
 
-    @Test public void latestMeaningfulFlushMatchesOnlyOnePositivePostWithNewDecodeEvidence() {
+    @Test public void distinctKindsMatchIndependentlyAndOnlyWithNewDecodeEvidence() {
         var probe = new InputFeedbackProbe();
         probe.flushed(InputKind.KEY, 1, 1, true, 10 * MS);
         probe.flushed(InputKind.WHEEL, 1, 1, true, 20 * MS);
-        probe.post(1, 1, 19 * MS, 22 * MS, 100);
+        probe.post(1, 1, 19 * MS, 22 * MS, 100); // KEY eligible; WHEEL not yet eligible
         probe.post(1, 1, 25 * MS, 30 * MS, 0);
         probe.post(1, 1, 25 * MS, 30 * MS, 100);
         probe.post(1, 1, 35 * MS, 40 * MS, 100);
         String result = probe.summary(40 * MS);
-        assertTrue(result.contains("inputProxyMatched=1"));
-        assertTrue(result.contains("inputProxyReplaced=1"));
-        assertTrue(result.contains("inputProxyKEYPostSamples=0 inputProxyKEYPostP95Ms=-1"));
+        assertTrue(result.contains("inputProxyMatched=2"));
+        assertTrue(result.contains("inputProxyReplaced=0"));
+        assertTrue(result.contains("inputProxyKEYPostSamples=1 inputProxyKEYPostP95Ms=15"));
         assertTrue(result.contains("inputProxyWHEELDecodeSamples=1 inputProxyWHEELDecodeP95Ms=5"));
         assertTrue(result.contains("inputProxyWHEELPostSamples=1 inputProxyWHEELPostP95Ms=10"));
         assertTrue(result.contains("inputFeedbackCausality=unproven"));
@@ -39,6 +39,38 @@ public class InputFeedbackProbeTest {
         assertTrue(probe.summary(3000 * MS).contains("inputProxyExpired=1"));
         probe.post(1, 1, 3001 * MS, 3002 * MS, 100);
         assertTrue(probe.summary(3002 * MS).contains("inputProxyMatched=2"));
+    }
+
+    @Test public void sameKindBurstRetainsFirstAndLatestWithoutCrossKindReplacement() {
+        var probe = new InputFeedbackProbe();
+        probe.flushed(InputKind.KEY, 1, 1, true, 10 * MS);
+        probe.flushed(InputKind.WHEEL, 1, 1, true, 20 * MS);
+        probe.flushed(InputKind.WHEEL, 1, 1, true, 100 * MS);
+        probe.post(1, 1, 110 * MS, 120 * MS, 100);
+        String result = probe.summary(120 * MS);
+        assertTrue(result.contains("inputFeedbackSchema=2"));
+        assertTrue(result.contains("inputProxyMatched=2"));
+        assertTrue(result.contains("inputProxyReplaced=1"));
+        assertTrue(result.contains("inputProxyPending=0"));
+        assertTrue(result.contains("inputProxyWHEELFlushSerial=2 inputProxyWHEELReplaced=1"));
+        assertTrue(result.contains("inputProxyWHEELPostSamples=1 inputProxyWHEELPostP95Ms=20"));
+        assertTrue(result.contains("inputProxyWHEELFirstPostSamples=1 inputProxyWHEELFirstPostP95Ms=100"));
+        assertTrue(result.contains("physicalInputToDisplay=unavailable"));
+    }
+
+    @Test public void boundedBurstAndGenerationFencePreserveAccounting() {
+        var probe = new InputFeedbackProbe();
+        probe.flushed(InputKind.KEY, 1, 1, true, MS);
+        probe.flushed(InputKind.KEY, 1, 1, true, 1500 * MS);
+        probe.flushed(InputKind.KEY, 1, 1, true, 2002 * MS);
+        probe.flushed(InputKind.CLICK, 1, 1, true, 2003 * MS);
+        assertTrue(probe.summary(2003 * MS).contains("inputProxyPending=2"));
+        probe.flushed(InputKind.DRAG, 2, 1, true, 2004 * MS);
+        probe.post(1, 1, 2005 * MS, 2006 * MS, 100);
+        String result = probe.summary(2006 * MS);
+        assertTrue(result.contains("inputProxyFlushSerial=5 inputProxyMatched=0 inputProxyReplaced=2"));
+        assertTrue(result.contains("inputProxyExpired=0 inputProxyInvalidated=3 inputProxyPending=0"));
+        assertTrue(result.contains("inputProxyFirstTruncated=1"));
     }
 
     @Test public void expiryOutputReplacementAndHiddenOutputDoNotMatch() {

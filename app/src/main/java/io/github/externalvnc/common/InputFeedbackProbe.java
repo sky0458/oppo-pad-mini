@@ -3,9 +3,9 @@ package io.github.externalvnc.common;
 import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import java.util.concurrent.TimeUnit;
 
-/** Non-causal proxy: one latest successfully flushed meaningful input and the next
- * accepted positive ordinary Native Post whose decoded evidence is no earlier.
- * Fixed histograms and a single pending marker; never stores key values or coordinates. */
+/** Non-causal proxy: bounded latest/first flush markers per input kind.
+ * A positive ordinary Native Post may correlate with multiple kinds, never
+ * proves which input caused the frame, and never stores key values or coordinates. */
 final class InputFeedbackProbe {
     private static final long MAX_AGE_NS = TimeUnit.SECONDS.toNanos(2);
     private static final int[] LIMIT_MS = {1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 40, 50, 75, 80, 100, 120,
@@ -13,47 +13,77 @@ final class InputFeedbackProbe {
     private static final InputKind[] KINDS = InputKind.values();
     private final long[][] decode = new long[KINDS.length][LIMIT_MS.length];
     private final long[][] post = new long[KINDS.length][LIMIT_MS.length];
-    private long serial, replaced, expired, invalidated, matched;
-    private long flushedAt, generation, revision;
-    private InputKind kind = InputKind.NONE;
+    private final long[][] firstPost = new long[KINDS.length][LIMIT_MS.length];
+    private final long[] first = new long[KINDS.length], latest = new long[KINDS.length];
+    private final long[] kindFlushes = new long[KINDS.length], kindReplaced = new long[KINDS.length];
+    private long serial, replaced, expired, invalidated, matched, dropped, truncated;
+    private long generation, revision;
 
     synchronized void flushed(InputKind next, long gen, long output, boolean visible, long now) {
+        if (next == null || next == InputKind.NONE) return;
         serial++;
+        int k = next.ordinal();
+        kindFlushes[k]++;
         if (!visible || gen <= 0 || output <= 0 || now <= 0) {
+            dropped++;
             invalidate();
             return;
         }
-        if (kind != InputKind.NONE) {
-            if (now - flushedAt > MAX_AGE_NS) expired++;
-            else replaced++;
-        }
-        kind = next;
+        if (generation != gen || revision != output) invalidate();
         generation = gen;
         revision = output;
-        flushedAt = now;
+        expire(k, now);
+        if (latest[k] != 0) {
+            replaced++;
+            kindReplaced[k]++;
+            if (now - first[k] > MAX_AGE_NS) {
+                truncated++;
+                first[k] = now;
+            }
+        } else first[k] = now;
+        latest[k] = now;
     }
 
     synchronized void post(long gen, long output, long decodedAt, long returnedAt, long bytes) {
-        if (kind == InputKind.NONE || bytes <= 0) return;
+        if (bytes <= 0) return;
         if (generation != gen || revision != output) {
             invalidate();
             return;
         }
-        if (returnedAt - flushedAt > MAX_AGE_NS) {
-            expired++;
-            kind = InputKind.NONE;
-            return;
-        }
-        if (decodedAt < flushedAt || returnedAt < decodedAt) return;
-        decode[kind.ordinal()][bucket(decodedAt - flushedAt)]++;
-        post[kind.ordinal()][bucket(returnedAt - flushedAt)]++;
+        if (returnedAt < decodedAt) return;
+        for (int k = 1; k < KINDS.length; k++) match(k, decodedAt, returnedAt);
+    }
+
+    private void match(int k, long decodedAt, long returnedAt) {
+        expire(k, returnedAt);
+        long flush = latest[k];
+        if (flush == 0 || decodedAt < flush) return;
+        decode[k][bucket(decodedAt - flush)]++;
+        post[k][bucket(returnedAt - flush)]++;
+        if (returnedAt - first[k] <= MAX_AGE_NS) {
+            firstPost[k][bucket(returnedAt - first[k])]++;
+        } else truncated++;
         matched++;
-        kind = InputKind.NONE;
+        clear(k);
+    }
+
+    private void expire(int k, long now) {
+        if (latest[k] != 0 && now - latest[k] > MAX_AGE_NS) {
+            expired++;
+            clear(k);
+        }
+    }
+
+    private void clear(int k) {
+        latest[k] = 0;
+        first[k] = 0;
     }
 
     synchronized void invalidate() {
-        if (kind != InputKind.NONE) invalidated++;
-        kind = InputKind.NONE;
+        for (int k = 1; k < KINDS.length; k++) {
+            if (latest[k] != 0) invalidated++;
+            clear(k);
+        }
     }
 
     private static int bucket(long nanos) {
@@ -63,17 +93,18 @@ final class InputFeedbackProbe {
         return LIMIT_MS.length - 1;
     }
 
-    private record Sample(long serial, long replaced, long expired, long invalidated, long matched,
-                          boolean pending, long[][] decode, long[][] post) { }
+    private record Sample(long[] totals, long[][] decode, long[][] post, long[][] firstPost,
+                          long[] kindFlushes, long[] kindReplaced) { }
 
     private synchronized Sample snapshot(long now) {
         // No later input or post is required to retire a marker on a static desktop.
-        if (kind != InputKind.NONE && now - flushedAt > MAX_AGE_NS) {
-            expired++;
-            kind = InputKind.NONE;
+        long pending = 0;
+        for (int k = 1; k < KINDS.length; k++) {
+            expire(k, now);
+            if (latest[k] != 0) pending++;
         }
-        return new Sample(serial, replaced, expired, invalidated, matched, kind != InputKind.NONE,
-                copy(decode), copy(post));
+        return new Sample(new long[]{serial, matched, replaced, expired, invalidated, pending, dropped, truncated},
+                copy(decode), copy(post), copy(firstPost), kindFlushes.clone(), kindReplaced.clone());
     }
 
     private static long[][] copy(long[][] source) {
@@ -85,14 +116,22 @@ final class InputFeedbackProbe {
     String summary(long now) {
         Sample s = snapshot(now);
         var line = new StringBuilder("inputFeedbackScope=transport inputFeedbackCausality=unproven"
-                + " inputFeedbackStage=meaningfulFlushToAcceptedOrdinaryPostReturn inputFeedbackQuantile=histogramUpperBoundMs")
-                .append(" inputProxyFlushSerial=").append(s.serial()).append(" inputProxyMatched=").append(s.matched())
-                .append(" inputProxyReplaced=").append(s.replaced()).append(" inputProxyExpired=").append(s.expired())
-                .append(" inputProxyInvalidated=").append(s.invalidated()).append(" inputProxyPending=").append(s.pending() ? 1 : 0);
+                + " inputFeedbackStage=meaningfulFlushToAcceptedOrdinaryPostReturn inputFeedbackQuantile=histogramUpperBoundMs"
+                + " inputFeedbackSchema=2 inputFeedbackPolicy=latestPerKind"
+                + " inputFeedbackFirstPostPolicy=firstFlushToLatestEligiblePost inputFeedbackMultiMatch=true");
+        String[] names = {"FlushSerial", "Matched", "Replaced", "Expired", "Invalidated", "Pending",
+                "Dropped", "FirstTruncated"};
+        for (int i = 0; i < names.length; i++) {
+            line.append(" inputProxy").append(names[i]).append('=').append(s.totals()[i]);
+        }
         for (InputKind k : KINDS) {
             if (k == InputKind.NONE) continue;
-            append(line, k.name() + "Decode", s.decode()[k.ordinal()]);
-            append(line, k.name() + "Post", s.post()[k.ordinal()]);
+            int i = k.ordinal();
+            line.append(" inputProxy").append(k.name()).append("FlushSerial=").append(s.kindFlushes()[i])
+                    .append(" inputProxy").append(k.name()).append("Replaced=").append(s.kindReplaced()[i]);
+            append(line, k.name() + "Decode", s.decode()[i]);
+            append(line, k.name() + "Post", s.post()[i]);
+            append(line, k.name() + "FirstPost", s.firstPost()[i]);
         }
         return line.append(" physicalInputToDisplay=unavailable").toString();
     }

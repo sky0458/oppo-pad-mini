@@ -48,10 +48,14 @@ INPUT_STAGES = ("CAPTURE_AGE", "CONVERSION", "ADMISSION", "WRITER_WAIT", "WRITE"
 INPUT_FIELDS = tuple(stage + suffix for stage in INPUT_STAGES
                      for suffix in ("P95Ms", "Samples", "Overflow")) + ("WRITER_WAITP99Ms",)
 PROXY_FIELDS = ("inputProxyFlushSerial", "inputProxyMatched", "inputProxyReplaced", "inputProxyExpired",
-                "inputProxyInvalidated", "inputProxyPending") + tuple(
+                "inputProxyInvalidated", "inputProxyPending", "inputProxyDropped",
+                "inputProxyFirstTruncated", "inputFeedbackSchema") + tuple(
     "inputProxy" + kind + stage + suffix
     for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG", "TOUCHPAD_WHEEL")
-    for stage in ("Decode", "Post") for suffix in ("Samples", "P95Ms", "P99Ms"))
+    for stage in ("Decode", "Post", "FirstPost") for suffix in ("Samples", "P95Ms", "P99Ms")) + tuple(
+    "inputProxy" + kind + suffix
+    for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG", "TOUCHPAD_WHEEL")
+    for suffix in ("FlushSerial", "Replaced"))
 NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + (
     "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs", "deviceSampleNs",
     "capturedSamples", "WHEEL_QUEUED", "WHEEL_SENT", "WHEEL_CANCELLED", "WHEEL_EXPIRED",
