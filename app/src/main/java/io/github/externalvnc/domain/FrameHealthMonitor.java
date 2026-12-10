@@ -1,6 +1,7 @@
 package io.github.externalvnc.domain;
 
 import io.github.externalvnc.common.FrameHealthReason;
+import io.github.externalvnc.common.BoundedMessageProgress;
 import io.github.externalvnc.common.FrameHealthState;
 import io.github.externalvnc.common.FramePipelineProgress;
 import java.util.concurrent.TimeUnit;
@@ -193,10 +194,9 @@ public final class FrameHealthMonitor {
     }
 
     private boolean isLargeMessageActivelyReading(long nowNs, FramePipelineProgress.Snapshot p) {
-        if (p.currentMsgStartNs() <= 0L) return false;
-        if (p.readBlockedSinceNs() <= 0L) return true; // Actively decoding buffered data.
-        long latestProgress = Math.max(p.lastNetReadNs(), p.readBlockedSinceNs());
-        return nowNs - latestProgress < config.networkStallTimeoutNs();
+        return BoundedMessageProgress.hasRecentProgress(nowNs, p.currentMsgStartNs(), p.lastNetReadNs(),
+                p.readBlockedSinceNs(), p.rectangle(), config.networkStallTimeoutNs(),
+                BoundedMessageProgress.MIN_BYTES_PER_SEC);
     }
 
     private static boolean hasRecentNonPixelTraffic(FramePipelineProgress.Snapshot p, long sinceNs) {

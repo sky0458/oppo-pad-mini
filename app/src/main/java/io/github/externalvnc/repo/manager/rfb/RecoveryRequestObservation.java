@@ -9,7 +9,7 @@ import io.github.externalvnc.repo.manager.rfb.FramebufferRequestCoordinator.Requ
 import java.util.Collection;
 import java.util.concurrent.TimeUnit;
 
-/** Immutable watchdog evidence, never used for request admission or recovery decisions. */
+/** Immutable watchdog evidence. Observations never admit or reorder requests. */
 record RecoveryRequestObservation(Intent intent, String stage, long observedAtNs, long batch,
                                   long reservedAtNs, long claimAtNs, long flushedAtNs,
                                   boolean readerBoundary, boolean otherReservation,
@@ -47,6 +47,17 @@ record RecoveryRequestObservation(Intent intent, String stage, long observedAtNs
             }
         }
         return result;
+    }
+
+    /** Conservative: only the newest retained owner with an actual current-geometry flush
+     * can lend its response window to the passive transport probe. Pending or terminal owners
+     * deliberately yield no grace. The watchdog independently enforces its absolute deadline. */
+    static long logAndOwnedFlush(DesktopEvents listener, RecoveryRequestObservation o, long generation) {
+        logWait(listener, o);
+        return o != null && "WAITING_RESPONSE".equals(o.stage())
+                && o.intent().generation() == generation
+                && o.intent().owner().operationType() == OperationIdentity.OperationType.FRAME_RECOVERY_L3
+                ? o.flushedAtNs() : 0L;
     }
 
     static void logWait(DesktopEvents listener, RecoveryRequestObservation o) {

@@ -703,7 +703,6 @@ public final class RfbClient implements RemoteConnection {
                 progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
         TransportProgress ages = snapshot.ages(now, lastPixel, progress.lastWrite);
         listener.onTransportProgress(ages);
-        RecoveryRequestObservation.logWait(listener, requests.recoveryObservation(now));
         boolean activeLargeMessage = BoundedMessageProgress.allowsTransportExtension(now, messageSince,
                 progress.lastRead, progress.readingSince, pipeline.rectangleProgress());
         var expired = requests.expire(pipeline.nowNs(), activeLargeMessage);
@@ -717,7 +716,8 @@ public final class RfbClient implements RemoteConnection {
         checkApplePushDeadline(now);
         if (!ready.get()) return;
         checkEncodingSwitchTimeout(now);
-        TransportHealthWatchdog.Decision next = health.check(now, snapshot);
+        TransportHealthWatchdog.Decision next = health.check(now, snapshot,
+                RecoveryRequestObservation.logAndOwnedFlush(listener, requests.recoveryObservation(now), framebuffer.generation()));
         if (next.requestProbe()) requests.offer(RefreshReason.HEALTH_PROBE, framebuffer.generation());
         else requests.clearHealthIntent();
         if (healthState != next.health()) {

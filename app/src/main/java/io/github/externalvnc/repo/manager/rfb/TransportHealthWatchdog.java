@@ -44,13 +44,12 @@ final class TransportHealthWatchdog {
         probed = true;
     }
 
-    synchronized Decision check(long now, Progress progress) {
+    Decision check(long now, Progress progress) { return check(now, progress, 0L); }
+
+    synchronized Decision check(long now, Progress progress, long ownedFlushNs) {
         long inbound = progress.inbound();
         if (pendingProbe && inbound > evidenceAt) pendingProbe = false;
-        if (expired(now, progress.writingSince(), STALL_NS)
-                || (progress.messageSince() != 0 && progress.readingSince() != 0
-                    && expired(now, Math.max(progress.read(), progress.readingSince()), STALL_NS))
-                || (pendingProbe && progress.messageSince() == 0 && expired(now, sentAt, STALL_NS)))
+        if (hardStall(now, progress) || probeTimedOut(now, progress, ownedFlushNs))
             return new Decision(STALLED, false);
         if (expired(now, progress.messageSince(), SLOW_NS))
             return new Decision(SLOW, false);
@@ -62,6 +61,25 @@ final class TransportHealthWatchdog {
             return new Decision(due ? SUSPECTED : IDLE, due);
         }
         return new Decision(expired(now, inbound, IDLE_NS) ? IDLE : HEALTHY, false);
+    }
+
+    private static boolean hardStall(long now, Progress progress) {
+        return expired(now, progress.writingSince(), STALL_NS)
+                || (progress.messageSince() != 0 && progress.readingSince() != 0
+                    && expired(now, Math.max(progress.read(), progress.readingSince()), STALL_NS));
+    }
+
+    private boolean probeTimedOut(long now, Progress progress, long ownedFlushNs) {
+        if (!pendingProbe || progress.messageSince() != 0 || !expired(now, sentAt, STALL_NS)) return false;
+        // A later, actually flushed L3 can finish its existing response window.
+        // Bound the extension by the original probe, not a rolling sequence of retries.
+        return !ownedResponseWindow(now, ownedFlushNs);
+    }
+
+    private boolean ownedResponseWindow(long now, long flush) {
+        long response = FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS;
+        return flush > sentAt && flush <= now && now - flush < response
+                && now - sentAt < STALL_NS + response;
     }
 
     private static boolean expired(long now, long since, long threshold) {

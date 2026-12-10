@@ -278,6 +278,30 @@ public class FramebufferRequestCoordinatorTest {
         }
     }
 
+    @Test public void onlyCurrentFlushedRecoveryOwnerCanDeferPassiveWatchdog() throws Exception {
+        var listener = (io.github.externalvnc.common.DesktopEvents) java.lang.reflect.Proxy.newProxyInstance(
+                io.github.externalvnc.common.DesktopEvents.class.getClassLoader(),
+                new Class<?>[]{io.github.externalvnc.common.DesktopEvents.class}, (proxy, method, args) -> null);
+        try (var f = new OwnedRequests()) {
+            var owner = f.owner(1);
+            f.requests.beginMessage(false, f.time.get());
+            assertTrue(f.requests.offer(RENDER_RECOVERY, 1, owner));
+            assertEquals(0L, RecoveryRequestObservation.logAndOwnedFlush(listener,
+                    f.requests.recoveryObservation(f.time.get()), 1));
+            f.requests.endMessage(false, false);
+            var claimed = f.requests.begin(f.queued(), 1);
+            assertEquals(0L, RecoveryRequestObservation.logAndOwnedFlush(listener,
+                    f.requests.recoveryObservation(f.time.get()), 1));
+            f.requests.sent(claimed, f.time.get());
+            var waiting = f.requests.recoveryObservation(f.time.get());
+            assertEquals(f.time.get(), RecoveryRequestObservation.logAndOwnedFlush(listener, waiting, 1));
+            assertEquals(0L, RecoveryRequestObservation.logAndOwnedFlush(listener, waiting, 2));
+            f.requests.cancel(owner);
+            assertEquals(0L, RecoveryRequestObservation.logAndOwnedFlush(listener,
+                    f.requests.recoveryObservation(f.time.get()), 1));
+        }
+    }
+
     @Test public void recoveryObservationShowsFullFenceAndNeverResurrectsCancelledOwner() throws Exception {
         try (var f = new OwnedRequests()) {
             var first = f.owner(1);

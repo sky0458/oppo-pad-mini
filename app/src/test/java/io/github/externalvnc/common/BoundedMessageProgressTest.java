@@ -33,13 +33,26 @@ public class BoundedMessageProgressTest {
         assertFalse(BoundedMessageProgress.allowsTransportExtension(61 * S, S, 2 * S, 0, rect));
     }
 
+    @Test public void recentProgressIsSeparateFromAbsoluteResponseDeadline() {
+        var rect = new RectangleProgress();
+        rect.start(6, 3840, 2160, 8_388_608L, S);
+        rect.payloadConsumed(1_000_000, 60 * S);
+        assertTrue(BoundedMessageProgress.hasRecentProgress(61 * S, S, 60 * S, 60 * S,
+                rect.snapshot(61 * S), 15 * S, 512));
+        assertFalse(BoundedMessageProgress.allowsTransportExtension(61 * S, S, 60 * S, 60 * S, rect));
+        assertFalse(BoundedMessageProgress.hasRecentProgress(75 * S, S, 74 * S, 0,
+                rect.snapshot(75 * S), 15 * S, 512));
+    }
+
     @Test public void idleAndProtocolHeaderFallbackAreBoundedWithoutRectangleEvidence() {
         var rect = new RectangleProgress();
         assertFalse(BoundedMessageProgress.allowsTransportExtension(10 * S, 0, 9 * S, 0, rect));
         assertFalse(BoundedMessageProgress.allowsTransportExtension(10 * S, 11 * S, 9 * S, 0, rect));
         assertTrue(BoundedMessageProgress.allowsTransportExtension(15 * S, S, S, S, rect));
         assertFalse(BoundedMessageProgress.allowsTransportExtension(16 * S, S, S, S, rect));
-        assertTrue(BoundedMessageProgress.allowsTransportExtension(60 * S, S, S, 0, rect));
+        assertFalse("unblocked reader alone is not evidence of progress",
+                BoundedMessageProgress.allowsTransportExtension(60 * S, S, S, 0, rect));
+        assertTrue(BoundedMessageProgress.allowsTransportExtension(60 * S, S, 59 * S, 0, rect));
         assertFalse(BoundedMessageProgress.allowsTransportExtension(61 * S, S, S, 0, rect));
         assertFalse("earlier recovery start cannot be extended by a new message",
                 BoundedMessageProgress.allowsExtension(61 * S, 60 * S, S, 60 * S, 0,

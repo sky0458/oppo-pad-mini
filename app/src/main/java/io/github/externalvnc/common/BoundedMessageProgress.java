@@ -27,10 +27,22 @@ public final class BoundedMessageProgress {
                                           long stallTimeout, long maxExtension, long minBytesPerSec) {
         long waitStarted = Math.min(recoveryStart, messageStart);
         if (messageStart <= 0L || now < messageStart || now - waitStarted >= maxExtension) return false;
+        return hasRecentProgress(now, messageStart, lastRead, readBlockedSince, rectangle,
+                stallTimeout, minBytesPerSec);
+    }
+
+    /** Recent progress and the absolute response-extension ceiling are separate facts.
+     * A long but advancing message can be reported as slow without extending recovery forever. */
+    public static boolean hasRecentProgress(long now, long messageStart, long lastRead,
+                                            long readBlockedSince, RectangleProgress.Snapshot rectangle,
+                                            long stallTimeout, long minBytesPerSec) {
+        if (messageStart <= 0L || now < messageStart) return false;
         if (rectangle != null && rectangle.active()) {
-            return !rectangle.isBoundedStalled(stallTimeout, maxExtension, minBytesPerSec);
+            return !rectangle.isBoundedStalled(stallTimeout, Long.MAX_VALUE, minBytesPerSec);
         }
-        if (readBlockedSince <= 0L) return true; // buffered decode or non-rectangle protocol work
-        return now - Math.max(lastRead, readBlockedSince) < stallTimeout;
+        // No rectangle evidence yet: a fresh message/read is enough for a bounded
+        // header or buffered-decode grace; absence of a blocked read is not progress.
+        long latest = Math.max(messageStart, Math.max(lastRead, readBlockedSince));
+        return now - latest < stallTimeout;
     }
 }

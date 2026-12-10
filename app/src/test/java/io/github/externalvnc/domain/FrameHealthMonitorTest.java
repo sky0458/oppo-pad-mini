@@ -239,6 +239,20 @@ public class FrameHealthMonitorTest {
         assertEquals(FrameHealthReason.LARGE_MESSAGE_READING, slow.reason());
     }
 
+    @Test public void unblockedReaderWithoutProgressCannotHideOverduePresentation() {
+        var pipeline = syncedPipeline(new AtomicLong(SEC));
+        var monitor = new FrameHealthMonitor();
+        pipeline.recordTrustedFrameDecoded(1, 2, true, 8 * SEC);
+        pipeline.recordPendingPixels(1, 512, 8 * SEC);
+        pipeline.recordPresentationDue(9 * SEC);
+        pipeline.recordMessageStarted(10 * SEC);
+        pipeline.recordSocketState(10 * SEC, 0, 0, 0);
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED,
+                monitor.evaluate(24 * SEC, baseObs(pipeline.snapshot(24 * SEC))).state());
+        assertEquals(FrameHealthState.PUBLISH_STALLED,
+                monitor.evaluate(25 * SEC, baseObs(pipeline.snapshot(25 * SEC))).state());
+    }
+
     @Test public void ut09BackgroundedOutputSuspendsDrawStallDetection() {
         AtomicLong clock = new AtomicLong(1 * SEC);
         FramePipelineProgress p = syncedPipeline(clock);
