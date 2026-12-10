@@ -266,8 +266,10 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         }
         self.last=idx;
         let generation=quant.generation();
-        let line=if MODE==DIRECT {
-            let line=idx&(RENDER_SLOTS-1);
+        // HASHED is also a one-way cache; avoid the generic set scan
+        // and replacement RNG for the production single-line policy.
+        let line=if MODE==DIRECT || MODE==HASHED {
+            let line=Self::set(idx);
             if let Some(hit)=self.render.get(line){
                 if hit.slot==idx as u32&&hit.generation==generation{
                     self.hits+=1;return Ok(Some(line));

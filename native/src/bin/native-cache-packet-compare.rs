@@ -75,6 +75,18 @@ struct Frame{r:Rect,p:Vec<u8>}
 fn trace(scene:&str)->Vec<Frame>{
     let mut seed=0x93d76521u32;
     (0..WARM+PACKETS).map(|n|{
+        if scene=="match" {
+            let r=Rect{x:(n%15)*256,y:(n/15%16)*128,w:256,h:128};
+            let mut head=Bits::new();let mut body=Bits::new();
+            head.put(0,1);head.put(4,3);head.put(0,1);
+            body.put(0,1);body.put(0,1);
+            body.put(if (n/240)%2==0 {32}else{224},8);body.put(32,6);body.put(32,6);
+            for _ in 1..r.w*r.h/64 {head.put(1,3);head.put(0,1);}
+            let head=head.marker(b"m");let body=body.marker(b"m");
+            let off=6+head.len();let mut p=vec![0,15,6,(off>>16)as u8,(off>>8)as u8,off as u8];
+            p.extend(head);p.extend(body);
+            return Frame{r,p};
+        }
         if scene=="dct-short"||scene=="dct-long"{
             let i=n/2;let r=Rect{x:(i%15)*256,y:(i/15%16)*128,w:256,h:128};
             return Frame{r,p:dct_packet(n%2==0,scene=="dct-long",i,r.w*r.h/64)};
@@ -165,6 +177,15 @@ fn dispatch(mode:u8,borrow:bool,frames:&[Frame])->Row{
 fn q(v:&[u128],p:usize)->u128{let mut s=v.to_vec();s.sort_unstable();s[(s.len()*p).div_ceil(100)-1]}
 fn main(){
     let args:Vec<_>=std::env::args().collect();
+    if args.get(1).is_some_and(|s|s=="--release-pair"){
+        // Production TUNED_HASHED policy, same driver against each release.
+        let scene=args.get(2).expect("scene");
+        let frames=trace(scene);
+        let x=run::<HASHED,true,true,true,true>(&frames);
+        println!("{},{},{},{},{:016x},{},{},{},{},{}",x.cpu,x.wall,
+            q(&x.tails,95),q(&x.tails,99),x.crc,x.hits,x.misses,PACKETS,x.decoded,x.traffic.written_bytes);
+        return;
+    }
     if args.get(1).is_some_and(|s|s=="--verify"){
         let frames=trace("mixed");
         verify::<DIRECT,true,false,false,false>(&frames);verify::<HASHED,false,false,false,false>(&frames);verify::<HASHED,true,false,false,false>(&frames);

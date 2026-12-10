@@ -18,6 +18,7 @@ final class InputFeedbackProbe {
     private final long[] kindFlushes = new long[KINDS.length], kindReplaced = new long[KINDS.length];
     private long serial, replaced, expired, invalidated, matched, dropped, truncated;
     private long generation, revision;
+    private int pendingMask;
 
     synchronized void flushed(InputKind next, long gen, long output, boolean visible, long now) {
         if (next == null || next == InputKind.NONE) return;
@@ -42,16 +43,19 @@ final class InputFeedbackProbe {
             }
         } else first[k] = now;
         latest[k] = now;
+        pendingMask |= 1 << k;
     }
 
     synchronized void post(long gen, long output, long decodedAt, long returnedAt, long bytes) {
-        if (bytes <= 0) return;
+        if (bytes <= 0 || pendingMask == 0) return;
         if (generation != gen || revision != output) {
             invalidate();
             return;
         }
         if (returnedAt < decodedAt) return;
-        for (int k = 1; k < KINDS.length; k++) match(k, decodedAt, returnedAt);
+        for (int bits = pendingMask; bits != 0; bits &= bits - 1) {
+            match(Integer.numberOfTrailingZeros(bits), decodedAt, returnedAt);
+        }
     }
 
     private void match(int k, long decodedAt, long returnedAt) {
@@ -77,12 +81,13 @@ final class InputFeedbackProbe {
     private void clear(int k) {
         latest[k] = 0;
         first[k] = 0;
+        pendingMask &= ~(1 << k);
     }
 
     synchronized void invalidate() {
-        for (int k = 1; k < KINDS.length; k++) {
-            if (latest[k] != 0) invalidated++;
-            clear(k);
+        for (int bits = pendingMask; bits != 0; bits &= bits - 1) {
+            invalidated++;
+            clear(Integer.numberOfTrailingZeros(bits));
         }
     }
 
@@ -98,11 +103,10 @@ final class InputFeedbackProbe {
 
     private synchronized Sample snapshot(long now) {
         // No later input or post is required to retire a marker on a static desktop.
-        long pending = 0;
-        for (int k = 1; k < KINDS.length; k++) {
-            expire(k, now);
-            if (latest[k] != 0) pending++;
+        for (int bits = pendingMask; bits != 0; bits &= bits - 1) {
+            expire(Integer.numberOfTrailingZeros(bits), now);
         }
+        long pending = Integer.bitCount(pendingMask);
         return new Sample(new long[]{serial, matched, replaced, expired, invalidated, pending, dropped, truncated},
                 copy(decode), copy(post), copy(firstPost), kindFlushes.clone(), kindReplaced.clone());
     }

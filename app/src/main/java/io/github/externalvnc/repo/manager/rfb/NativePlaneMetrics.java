@@ -32,7 +32,7 @@ final class NativePlaneMetrics {
     private final NativeLatencySamples workerQueue = new NativeLatencySamples();
     private final AtomicLong workerRoutes = new AtomicLong(), uiRoutes = new AtomicLong(), ordinaryUiRoutes = new AtomicLong();
     private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
-    private long lastRateReport, lastReportedPosts, lastReportedApplied;
+    private long lastRateReport, lastReportedPosts, lastReportedApplied, lastReportedCommits, lastReportedUnchanged;
     private final AtomicLong windowOpenFailed = new AtomicLong();
     private long lastPostNs;
     private volatile long lastPostOutput;
@@ -134,14 +134,19 @@ final class NativePlaneMetrics {
     }
 
     private String rateReport(long now) {
-        long posts = surfacePosts.get(), acknowledgements = applied.get();
+        long posts = surfacePosts.get(), acknowledgements = applied.get(), unchanged = surfaceUnchanged.get();
         long elapsed = lastRateReport == 0 ? 0 : now - lastRateReport;
         double postFps = lastRateReport == 0 || elapsed <= 0 ? -1 : (posts - lastReportedPosts) * 1e9 / elapsed;
         double ackFps = lastRateReport == 0 || elapsed <= 0 ? -1 : (acknowledgements - lastReportedApplied) * 1e9 / elapsed;
+        double commitRate = elapsed <= 0 ? -1 : (commits - lastReportedCommits) * 1e9 / elapsed;
+        double unchangedRate = elapsed <= 0 ? -1 : (unchanged - lastReportedUnchanged) * 1e9 / elapsed;
         lastRateReport = now;
+        lastReportedCommits = commits;
+        lastReportedUnchanged = unchanged;
         lastReportedPosts = posts;
         lastReportedApplied = acknowledgements;
         return " rateWindowNs=" + elapsed + " surfacePostFps=" + postFps + " logicalAckFps=" + ackFps
+                + " nativeCommitRate=" + commitRate + " nativeUnchangedRate=" + unchangedRate
                 + " visibleChangeFps=unavailable systemBufferTotalBytes=unavailable";
     }
 
@@ -175,6 +180,21 @@ final class NativePlaneMetrics {
                 + " surfaceExpandedDamagePixels=" + expanded;
     }
 
+    private static String pipelineEvidence(FramebufferState geometry, FramePipelineProgress pipeline, long now) {
+        var p = pipeline.snapshot(now);
+        if (p.generation() != geometry.generation()) return " pipelineSample=stale";
+        return " pipelineSample=current outputRevision=" + p.outputGeneration()
+                + " pixelCommitSequence=" + p.nativePixelCommitSourceSequence()
+                + " pixelCommitFrameSequence=" + p.nativePixelCommitFrameSequence()
+                + " pixelCommitDecodedAtNs=" + p.nativePixelCommitDecodedNs()
+                + " pixelCommitAtNs=" + p.nativePixelCommitNs()
+                + " lastPixelDecodeAgeMs=" + p.ageMs(p.lastValidPixelDecodeNs())
+                + " pixelCommitAgeMs=" + p.ageMs(p.nativePixelCommitNs())
+                + " logicalDrawAgeMs=" + p.ageMs(p.lastDrawnNs())
+                + " pendingPixelAgeMs=" + p.ageMs(p.pendingPixelsSinceNs())
+                + " pendingPixelCount=" + p.pendingDirtyPixels();
+    }
+
     void legacyCapture() { legacyCapture.incrementAndGet(); }
 
     void report(DesktopEvents listener, FramebufferState geometry, FramePipelineProgress pipeline, long epoch, boolean finalReport) {
@@ -199,7 +219,7 @@ final class NativePlaneMetrics {
                 + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
                 + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport()
-                + lifecycleReport() + rateReport(now));
+                + lifecycleReport() + rateReport(now) + pipelineEvidence(geometry, pipeline, now));
         listener.onDiagnostic(LogLevel.INFO, "INPUT_FEEDBACK", "schemaVersion=1 transportEpoch=" + epoch
                 + " frameGeneration=" + geometry.generation() + " sampledAtNs=" + now + " " + pipeline.inputFeedbackSummary());
     }

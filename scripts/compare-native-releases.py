@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Same-runner, same-driver direct Native production-policy comparisons.
+
+Synthetic 4K decoder + begin/commit workloads, not physical FPS or ARM64.
+No source modifications to the frozen releases except the benchmark driver.
+"""
+import csv
+import pathlib
+import statistics
+import subprocess
+import sys
+import tempfile
+
+BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
+         "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb"}
+SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
+FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
+          "hits", "misses", "packets", "decoded", "written_bytes")
+LIMITS = {"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}
+
+def build(root, revision, driver):
+    root.mkdir()
+    archive = subprocess.check_output(["git", "archive", revision, "native"])
+    subprocess.run(["tar", "-xf", "-", "-C", str(root)], input=archive, check=True)
+    (root / "native/src/bin/native-cache-packet-compare.rs").write_bytes(driver)
+    target = root / "target"
+    subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path",
+                    str(root / "native/Cargo.toml"), "--target-dir", str(target),
+                    "--bin", "native-cache-packet-compare"], check=True)
+    return target / "release/native-cache-packet-compare"
+
+def sample(binary, scene):
+    values = subprocess.check_output([str(binary), "--release-pair", scene], text=True).strip().split(",")
+    if len(values) != len(FIELDS):
+        raise ValueError(f"Malformed sample {values}")
+    row = dict(zip(FIELDS, values))
+    for field in FIELDS:
+        if field != "crc":
+            row[field] = int(row[field])
+    if min(row[k] for k in LIMITS) <= 0 or row["packets"] != 1024:
+        raise ValueError(f"Invalid sample {row}")
+    return row
+
+def compare(pairs):
+    if len(pairs) != 5:
+        raise ValueError("Exactly five paired observations required")
+    failures = []
+    for metric, limit in LIMITS.items():
+        ratios = [candidate[metric] / baseline[metric] for baseline, candidate in pairs]
+        median = statistics.median(ratios)
+        outside = sum(ratio > limit for ratio in ratios)
+        status = "PASS" if median <= limit else "FAIL" if outside >= 4 else "INCONCLUSIVE"
+        if status != "PASS":
+            failures.append(metric)
+        print(f"{metric} median_ratio={median:.4f} min={min(ratios):.4f} max={max(ratios):.4f} "
+              f"outside={outside}/{len(ratios)} limit={limit:.4f} {status}", flush=True)
+    return failures
+
+def loopback(paths):
+    failed = []
+    for path in paths:
+        with open(path, newline="") as source:
+            rows = list(csv.DictReader(source))
+        pairs = {}
+        for row in rows:
+            if row["correct"] != "PASS" or row["version"] not in ("D", "E"):
+                raise ValueError(f"Invalid loopback row: {row}")
+            key = (row["trial"], row["scene"])
+            group = pairs.setdefault(key, {})
+            if row["version"] in group:
+                raise ValueError(f"Duplicate loopback version: {key}")
+            group[row["version"]] = row
+        if len(pairs) != 5:
+            raise ValueError(f"Expected five pairs: {path}")
+        ratios = []
+        for pair in pairs.values():
+            a, b = pair["D"], pair["E"]
+            if a["revision"] != BASES["0190"] or a["crc32"] != b["crc32"]:
+                raise ValueError("Wrong reference or different final pixels")
+            before, after = float(a["active_fps"]), float(b["active_fps"])
+            if not 0 < before < float("inf") or not 0 < after < float("inf"):
+                raise ValueError("Invalid loopback throughput")
+            ratios.append(after / before)
+        med = statistics.median(ratios)
+        status = "PASS" if med >= 0.98 else "FAIL" if sum(x < 0.98 for x in ratios) >= 4 else "INCONCLUSIVE"
+        print(f"{path} active_fps_ratio={med:.4f} {status}")
+        if status != "PASS":
+            failed.append(path)
+    if failed:
+        raise SystemExit("Loopback gate not passed: " + ", ".join(failed))
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--loopback":
+        if len(sys.argv) != 5:
+            raise SystemExit("Expected three loopback CSV files")
+        loopback(sys.argv[2:])
+        return
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="evnc-release-") as tmp, open(sys.argv[1], "w", newline="") as out:
+        root = pathlib.Path(tmp)
+        revisions = {**BASES, "candidate": head}
+        binaries = {name: build(root / name, sha, driver) for name, sha in revisions.items()}
+        writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
+        writer.writeheader()
+        for scene in SCENES:
+            for baseline in BASES:
+                pairs = []
+                for trial in range(1, 6):
+                    order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
+                    results = {}
+                    for name in order:
+                        row = sample(binaries[name], scene)
+                        results[name] = row
+                        writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
+                                         "version": name, "revision": revisions[name], **row})
+                        out.flush()
+                    a, b = results[baseline], results["candidate"]
+                    for key in ("crc", "hits", "misses", "packets", "decoded", "written_bytes"):
+                        if a[key] != b[key]:
+                            raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
+                    pairs.append((a, b))
+                print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
+                failures.extend(f"{baseline}:{scene}:{metric}" for metric in compare(pairs))
+    if failures:
+        raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
+    print("PASS direct native release comparison (synthetic host only)")
+
+if __name__ == "__main__":
+    main()

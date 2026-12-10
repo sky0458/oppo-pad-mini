@@ -14,6 +14,28 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 public class PresentationSchedulerTest {
+    @Test public void unchangedNativeAckDoesNotSpendNextPhysicalSlot() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.scheduler.limit(60);
+        h.offer(1, false);
+        h.drain();
+        h.target.noPost = 2;
+        h.advanceTo(18);
+        h.offer(2, false);
+        h.drain();
+        h.offer(3, false);
+        h.drain();
+        assertEquals(List.of(1, 2, 3), h.target.frames);
+        assertEquals(List.of(1L, 18L, 18L), h.target.starts);
+        assertEquals(3, h.target.released);
+        h.offer(4, false);
+        h.drain();
+        assertEquals(3, h.target.frames.size());
+        h.advanceTo(35);
+        assertEquals(List.of(1, 2, 3, 4), h.target.frames);
+    }
+
     @Test public void eightMillisecondCaptureFitsWithinTheThirtyFpsPeriod() {
         Harness h = new Harness();
         h.captureMs = 8;
@@ -745,7 +767,7 @@ public class PresentationSchedulerTest {
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
         boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct, rejectAck;
-        int latest, lastCaptured, captures, released, failures;
+        int latest, lastCaptured, captures, released, failures, noPost;
         long due, retryDelay;
         Runnable duringRelease = () -> { };
         Runnable duringApply = () -> { };
@@ -790,6 +812,7 @@ public class PresentationSchedulerTest {
         @Override public boolean workerReady() { return direct; }
         @Override public boolean workerEligible(Integer batch) { return direct; }
         @Override public boolean applyWorker(Integer batch) { return apply(batch); }
+        @Override public boolean countsForPacing(Integer batch) { return batch != noPost; }
         @Override public boolean workerRelease(Integer batch) { return async; }
         @Override public void release(Integer batch, boolean applied) {
             lastAccepted = applied;

@@ -112,6 +112,10 @@ impl Block {
         };
         self.bands.copy_from_slice(&source.bands);
         let Some(r) = damage else { return 0; };
+        // Fully stale slot: prefer one contiguous copy over narrow strips.
+        // Full overwrite needs no preceding pixels.
+        if write == tile { return 0; }
+        if r == tile { return self.copy_region(source,tile,tile); }
         // The caller immediately overwrites every pixel of write before any
         // subsequent read, commit or publication. Copy only its complement.
         let x=r.x.max(write.x);
@@ -179,6 +183,7 @@ fn reusable_slot(slots: &[Option<Arc<Block>>; SLOTS], current: Option<u64>,
         if Arc::strong_count(block)!=1 {continue;}
         if overwrite {return Some(i);}
         let valid=block.committed_sequence.filter(|&seq| current.is_some_and(|c|seq<=c));
+        if valid.is_some() && valid == current { return Some(i); }
         if best.is_none() || valid>newest {
             best=Some(i);
             newest=valid;
@@ -333,6 +338,16 @@ impl Geometry {
         let x = tile % self.cols * self.tw;
         let y = tile / self.cols * self.th;
         Rect { x, y, w: self.tw.min(self.width - x), h: self.th.min(self.height - y) }
+    }
+
+    // Caller validated the complete, aligned 8x8 rectangle. Power-of-two
+    // tile dimensions guarantee that it lies within one storage block.
+    #[inline]
+    fn mvs_span(self,r:Rect)->(usize,Rect,usize) {
+        let tx=r.x/self.tw; let ty=r.y/self.th;
+        let x=tx*self.tw; let y=ty*self.th;
+        let b=Rect{x,y,w:self.tw.min(self.width-x),h:self.th.min(self.height-y)};
+        (ty*self.cols+tx,b,(r.y-y)*b.w+r.x-x)
     }
 
     fn check(self, r: Rect) -> Result<(), Error> {
@@ -652,20 +667,19 @@ impl Store {
         let src = src.get(..64).ok_or(Error::Bounds)?;
         // Geometry guarantees power-of-two block dimensions >=8. An aligned
         // complete 8x8 rectangle is wholly within a single (possibly edge) block.
-        let g = self.g;
-        let tx = r.x / g.tw;
-        let ty = r.y / g.th;
-        let tile = ty * g.cols + tx;
-        let b = Rect { x: tx*g.tw, y: ty*g.th,
-            w: g.tw.min(g.width-tx*g.tw), h: g.th.min(g.height-ty*g.th) };
-        let d0 = (r.y-b.y)*b.w + r.x-b.x;
+        let (tile,b,d0)=self.g.mvs_span(r);
         let i = self.working.ok_or(Error::NoTransaction)?;
         let old = &self.versions[i].entries[tile].block.pixels;
         if old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
             .all(|(row, pixels)| &row[..8] == pixels) {
             return Ok(());
         }
-        let sequence = self.versions[i].sequence;
+        let sequence=self.versions[i].sequence;
+        self.write_changed_mvs(tile,b,r,d0,src,sequence)
+    }
+
+    #[inline]
+    fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32],sequence:u64)->Result<(),Error> {
         let block = self.writable(tile, b, r)?;
         // Aligned 8x8 changes exactly one column and one row damage band.
         block.bands[(r.x-b.x)/8] = sequence;
@@ -767,12 +781,38 @@ impl Store {
         true
     }
 
+    /// Compare aligned match tiles directly before creating a temporary
+    /// snapshot. On a difference, snapshot once before mutation (including
+    /// same-block copies) and write without repeating the comparison.
+    #[inline]
+    fn copy_aligned_mvs(&mut self,source:Rect,dst:Rect)->Result<(),Error> {
+        let (st,sb,s0)=self.g.mvs_span(source);
+        let (dt,db,d0)=self.g.mvs_span(dst);
+        let i=self.working.ok_or(Error::NoTransaction)?;
+        let v=&self.versions[i];
+        let src=&v.entries[st].block.pixels;
+        let old=&v.entries[dt].block.pixels;
+        if (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8]) {
+            return Ok(());
+        }
+        let mut pixels=[0u32;64];
+        for (y,row) in pixels.chunks_exact_mut(8).enumerate() {
+            row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
+        }
+        let sequence=v.sequence;
+        self.write_changed_mvs(dt,db,dst,d0,&pixels,sequence)
+    }
+
     fn copy_inner(&mut self, src_x: usize, src_y: usize, dst: Rect, mvs: bool) -> Result<(), Error> {
         self.g.check(dst)?;
         let source = Rect { x: src_x, y: src_y, w: dst.w, h: dst.h };
         self.g.check(source)?;
         self.trust.check_source(source)?;
         if self.working.is_none() { return Err(Error::NoTransaction); }
+        if source==dst { return Ok(()); }
+        if mvs && dst.w==8 && dst.h==8 && (src_x|src_y|dst.x|dst.y)&7==0 {
+            return self.copy_aligned_mvs(source,dst);
+        }
         // MVS match tiles are at most 8x8. Snapshot the complete small source
         // before mutation, so overlap is safe and one rectangle write replaces
         // up to eight repeated tile comparisons/COW lookups.
@@ -1484,11 +1524,10 @@ mod tests {
             target.pixels.fill(99);
             target.committed_sequence=None;
             let bytes=target.reconcile(&source,tile,write);
-            assert_eq!(bytes,((tile.w*tile.h-write.w*write.h)*4) as u64);
+            assert_eq!(bytes,if write==tile {0} else {(tile.w*tile.h*4) as u64});
             for y in 0..tile.h {
                 for x in 0..tile.w {
-                    let inside=x>=write.x&&x<write.x+write.w&&y>=write.y&&y<write.y+write.h;
-                    assert_eq!(target.pixels[y*tile.w+x],if inside {99}else{7});
+                    assert_eq!(target.pixels[y*tile.w+x],if write==tile {99}else{7});
                 }
             }
             assert_eq!(target.bands,source.bands);
@@ -1513,6 +1552,37 @@ mod tests {
                 assert_eq!(output[y*64+x],if (8..16).contains(&x)&&(8..16).contains(&y){3}else{1});
             }}
         }
+    }
+
+    #[test]
+    fn mvs_aligned_match_avoids_unchanged_writes_and_preserves_old_lease() {
+        let (w,h)=(128,32);
+        let mut s=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        let mut expected=vec![0;w*h];
+        for y in 0..8 {for x in 0..8 {expected[y*w+x]=(y*8+x+1) as u32;}}
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,w,h),&expected,w).unwrap();
+        s.commit(true).unwrap();
+        let old=s.reader().acquire().unwrap();
+        let before=s.traffic().written_bytes;
+        s.begin().unwrap();
+        s.copy_mvs_tile(0,0,rect(64,0,8,8)).unwrap();
+        assert_eq!(s.traffic().written_bytes-before,256);
+        s.copy_mvs_tile(0,0,rect(64,0,8,8)).unwrap();
+        s.copy_mvs_tile(0,0,rect(0,0,8,8)).unwrap();
+        assert_eq!(s.traffic().written_bytes-before,256);
+        s.copy_mvs_tile(64,0,rect(72,0,8,8)).unwrap();
+        assert_eq!(s.traffic().written_bytes-before,512);
+        s.commit(true).unwrap();
+        let mut actual=vec![0;w*h];
+        snapshot(&old,&mut actual,None,1);
+        assert_eq!(actual,expected);
+        drop(old);
+        for y in 0..8 {
+            for x in 0..8 {let p=expected[y*w+x]; expected[y*w+64+x]=p;expected[y*w+72+x]=p;}
+        }
+        snapshot(&s.reader().acquire().unwrap(),&mut actual,None,1);
+        assert_eq!(actual,expected);
     }
 
     #[test]
