@@ -242,7 +242,7 @@ jobs:
           set -o pipefail
           bash scripts/benchmark-encodings.sh --zlib-compare 0f40170f4409434bc3be606f33d545022bcd3d09 3 \
             | tee "$RUNNER_TEMP/zlib-damage-compare.csv"
-      # Only the explicitly authorized v0.19.0 release is eligible for automatic publication.
+      # Only the explicitly authorized v0.19.1 release is eligible for automatic publication.
       - name: Select authorized release version
         id: release_version
         if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -251,11 +251,11 @@ jobs:
           set -euo pipefail
           # AGP output-metadata schema v3 nests versions under elements.
           version=$(jq -er '.elements | if length == 1 then .[0].versionName | select(type == "string" and length > 0) else error("Expected one APK output") end' app/build/outputs/apk/debug/output-metadata.json)
-          if [[ "$version" == '0.19.0' ]]; then
+          if [[ "$version" == '0.19.1' ]]; then
             echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
       - name: Assemble and verify unsigned Native Release APK
-        if: steps.release_version.outputs.version == '0.19.0'
+        if: steps.release_version.outputs.version == '0.19.1'
         shell: bash
         run: |
           set -euo pipefail
@@ -270,12 +270,12 @@ jobs:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
           assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.0" and identity["versionCode"] == 31, identity
+          assert identity["versionName"] == "0.19.1" and identity["versionCode"] == 32, identity
           assert identity["buildType"] == "release", identity
           print("Release APK provenance verified:", identity)
           PY
       - name: Upload unsigned Release APK for fixed-certificate signing
-        if: steps.release_version.outputs.version == '0.19.0'
+        if: steps.release_version.outputs.version == '0.19.1'
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-release-unsigned
@@ -392,31 +392,31 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/download-artifact@v4
-        if: needs.build.outputs.release_version == '0.19.0'
+        if: needs.build.outputs.release_version == '0.19.1'
         with:
           name: external-vnc-release-unsigned
           path: build/release-input
-      - name: Sign and verify v0.19.0 Release APK with existing certificate
-        if: needs.build.outputs.release_version == '0.19.0'
+      - name: Sign and verify v0.19.1 Release APK with existing certificate
+        if: needs.build.outputs.release_version == '0.19.1'
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
           EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          apk=build/release/external-vnc-v0.19.0.apk
+          apk=build/release/external-vnc-v0.19.1.apk
           bash scripts/sign-test-apk.sh build/release-input/app-release-unsigned.apk "$apk"
           python3 scripts/verify-native-apk.py "$apk"
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='31' versionName='0.19.0'"
-          (cd build/release && sha256sum external-vnc-v0.19.0.apk > SHA256SUMS.txt)
+          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='32' versionName='0.19.1'"
+          (cd build/release && sha256sum external-vnc-v0.19.1.apk > SHA256SUMS.txt)
       - name: Upload signed Release APK and checksum
-        if: needs.build.outputs.release_version == '0.19.0'
+        if: needs.build.outputs.release_version == '0.19.1'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-release-v0.19.0
+          name: external-vnc-release-v0.19.1
           path: |
-            build/release/external-vnc-v0.19.0.apk
+            build/release/external-vnc-v0.19.1.apk
             build/release/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -426,10 +426,10 @@ jobs:
       github.repository == 'sky0458/oppo-pad-mini' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      needs.build.outputs.release_version == '0.19.0'
+      needs.build.outputs.release_version == '0.19.1'
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-v0.19.0
+      group: publish-v0.19.1
       cancel-in-progress: false
     permissions:
       contents: write
@@ -439,15 +439,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: external-vnc-release-v0.19.0
+          name: external-vnc-release-v0.19.1
           path: build/release
-      - name: Publish immutable v0.19.0 release
+      - name: Publish immutable v0.19.1 release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          tag=v0.19.0
+          tag=v0.19.1
           (cd build/release && sha256sum -c SHA256SUMS.txt)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::notice::Release $tag already exists; will not replace assets or move its tag."
@@ -459,6 +459,6 @@ jobs:
             target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
             [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
           fi
-          gh release create "$tag" build/release/external-vnc-v0.19.0.apk build/release/SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.0" \
-            --notes-file docs/releases/v0.19.0.md
+          gh release create "$tag" build/release/external-vnc-v0.19.1.apk build/release/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.1" \
+            --notes-file docs/releases/v0.19.1.md
