@@ -140,7 +140,15 @@ def main():
                     statistics.median(a["cow_bytes"] for a, _ in pairs),
                     statistics.median(b["cow_bytes"] for _, b in pairs),
                     statistics.median(b["changed_blocks"] for _, b in pairs)), flush=True)
-                failures.extend(f"{baseline}:{scene}:{metric}" for metric in compare(pairs))
+                missed = compare(pairs)
+                failures.extend(f"{baseline}:{scene}:{metric}" for metric in missed)
+                if missed:
+                    # Diagnostic run, never an additional gate sample. It
+                    # includes timing overhead and cannot rescue a failure.
+                    for name in (baseline, "candidate"):
+                        phases = subprocess.check_output(
+                            [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
+                        print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")

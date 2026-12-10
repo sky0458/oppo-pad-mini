@@ -177,6 +177,23 @@ fn dispatch(mode:u8,borrow:bool,frames:&[Frame])->Row{
 fn q(v:&[u128],p:usize)->u128{let mut s=v.to_vec();s.sort_unstable();s[(s.len()*p).div_ceil(100)-1]}
 fn main(){
     let args:Vec<_>=std::env::args().collect();
+    if args.get(1).is_some_and(|s|s=="--release-breakdown"){
+        // Diagnostic-only timing. The three extra clock boundaries per
+        // packet are never used for the release gate itself.
+        let frames=trace(args.get(2).expect("scene"));
+        let (mut d,mut s)=init::<HASHED,true,true,true,true>(true);
+        for f in &frames[..WARM]{update(&mut d,&mut s,f);}
+        let mut begin=0;let mut decode=0;let mut commit=0;
+        for f in &frames[WARM..]{
+            let a=cpu_ns();s.begin().unwrap();
+            let b=cpu_ns();d.decode(&f.p,f.r,&mut s).unwrap();
+            let c=cpu_ns();s.commit(true).unwrap();
+            let e=cpu_ns();
+            begin+=b-a;decode+=c-b;commit+=e-c;
+        }
+        println!("packets={} begin_cpu_ns={} decode_cpu_ns={} commit_cpu_ns={}",PACKETS,begin,decode,commit);
+        return;
+    }
     if args.get(1).is_some_and(|s|s=="--release-pair"){
         // Production TUNED_HASHED policy, same driver against each release.
         let scene=args.get(2).expect("scene");

@@ -83,6 +83,7 @@ impl Slab {
         Ok(Self{px,py,cols,rows,descriptors:allocate(cols*rows,Descriptor::default())?})
     }
     pub fn bytes(&self)->usize{self.descriptors.capacity()*size_of::<Descriptor>()}
+    pub(crate) fn row_stride(&self)->usize{self.cols}
     #[inline]
     pub fn slot(&self,x:usize,y:usize)->Option<usize>{
         let col=x.checked_sub(self.px)?/8;let row=y.checked_sub(self.py)?/8;
@@ -264,9 +265,10 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
             None=>Ok(scratch),
         }
     }
-    // Candidate preserves the frozen value-returning reference for paired tests.
-    // Consolidate the two implementations only after the winner is selected.
-    #[inline]
+    // Keep the much larger validated allocation/miss path out of the
+    // borrowed single-way hit path. Dense misses are not assumed cold.
+    // The value-returning reference remains available for differential tests.
+    #[inline(never)]
     fn resolve(&mut self,idx:usize,quant:&Quant,optimized:bool,budget:usize,scratch:&mut [u32;64])->Result<Option<usize>,Error>{
         if idx==0||idx>=SLOTS||idx>self.populated()||self.coeff.is_empty(){
             self.invalid_refs+=1;return Err(Error::Invalid);

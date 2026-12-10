@@ -172,6 +172,10 @@ fn clipped_copy(target:&mut impl Surface,x:usize,y:usize,dst:Rect,w:usize,h:usiz
 }
 fn run_length(bs:&mut Bits<'_>)->Result<usize,Error>{
     if bs.bit()?==0{return Ok(1);}
+    extended_run_length(bs)
+}
+#[inline]
+fn extended_run_length(bs:&mut Bits<'_>)->Result<usize,Error>{
     let v=bs.read(4)? as usize;
     if v<15{return Ok(v+2);}
     let a=bs.read(8)? as usize;
@@ -180,6 +184,67 @@ fn run_length(bs:&mut Bits<'_>)->Result<usize,Error>{
     if b&128==0{return Ok(((b<<7)|(a&127))+17);}
     let c=bs.read(8)? as usize;
     Ok(((c<<14)|((b&127)<<7)|(a&127))+17)
+}
+/// Full run header: common singleton encodes kind and length in four
+/// bits. On a truncated header the reference still consumes the valid
+/// kind bits before returning its original error.
+#[inline]
+fn full_run(bs:&mut Bits<'_>)->Result<(usize,usize),Error>{
+    if let Ok(prefix)=bs.peek(4){
+        bs.consume_buffered(4)?;
+        let count=if prefix&1==0{1}else{extended_run_length(bs)?};
+        return Ok(((prefix>>1) as usize,count));
+    }
+    let kind=bs.read(3)? as usize;
+    Ok((kind,run_length(bs)?))
+}
+
+/// Partial cache index includes a one-bit next-slot flag. Absolute
+/// references can be consumed in one checked read; preserve short-tail
+/// and relative reference semantics.
+#[inline]
+fn partial_cache_index(bs:&mut Bits<'_>,next:impl FnOnce()->usize)->Result<usize,Error>{
+    if let Ok(prefix)=bs.peek(17){
+        if prefix&0x10000==0{
+            bs.consume_buffered(17)?;
+            return Ok(prefix as usize);
+        }
+        bs.consume_buffered(1)?;
+        return Ok(next());
+    }
+    if bs.bit()?!=0{Ok(next())}else{Ok(bs.read(16)? as usize)}
+}
+
+/// A checked Full rectangle lies entirely in its matching phase slab.
+/// Walk its tiles and descriptor slots by row, without per-tile division
+/// or a second geometry lookup. Only the caller's validated tile count
+/// may be consumed; clipped right/bottom tiles remain exact.
+struct FullTiles {
+    x:usize,y:usize,left:usize,right:usize,bottom:usize,
+    slot:usize,row_slot:usize,stride:usize,
+}
+impl FullTiles {
+    fn new(r:Rect,slab:&Slab)->Result<Self,Error>{
+        let slot=slab.slot(r.x,r.y).ok_or(Error::Bounds)?;
+        // Check the opposite corner's phase-aligned descriptor as well.
+        let last_x=r.x+(r.w-1)/8*8;
+        let last_y=r.y+(r.h-1)/8*8;
+        slab.slot(last_x,last_y).ok_or(Error::Bounds)?;
+        Ok(Self{x:r.x,y:r.y,left:r.x,right:r.x+r.w,bottom:r.y+r.h,
+            slot,row_slot:slot,stride:slab.row_stride()})
+    }
+    #[inline]
+    fn next(&mut self)->(Rect,usize){
+        let tile=Rect{x:self.x,y:self.y,w:8.min(self.right-self.x),
+            h:8.min(self.bottom-self.y)};
+        let slot=self.slot;
+        self.x+=8;
+        if self.x>=self.right{
+            self.x=self.left;self.y+=8;
+            self.row_slot+=self.stride;self.slot=self.row_slot;
+        }else{self.slot+=1;}
+        (tile,slot)
+    }
 }
 fn color20(bs:&mut Bits<'_>)->Result<u32,Error>{
     let y=bs.read(8)? as i32;let cb=(bs.read(6)?<<2) as i32;let cr=(bs.read(6)?<<2) as i32;
@@ -221,38 +286,42 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
     head.bit()?;
     let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
+    let mut tiles=FullTiles::new(r,slab)?;
     let mut at=0;let mut previous:Option<(Rect,usize)>=None;
     let mut prev_dct:Option<usize>=None;let mut dpcm=[0i16;192];
     let mut last_dct_pixels=[0u32;64];
     let mut cache_scratch=[0u32;64];
     let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
     while at<total{
-        let kind=head.read(3)? as usize;
-        let count=run_length(&mut head)?;
+        let (kind,count)=full_run(&mut head)?;
         if count>total-at{return Err(Error::Invalid);}
         o.full_types[kind]+=count as u64;
         for _ in 0..count{
             let sampled=SAMPLED&&profile.tile(at);
-            let d=tile(r,cols,at);let slot=slab.slot(d.x,d.y).ok_or(Error::Bounds)?;
+            let (d,slot)=tiles.next();
             slab.descriptors[slot].begin_full(frame,layout);
-            let pixels=match kind{
-                0=>Some([0xffffffff;64]),
+            match kind{
+                0=>profile.measure(sampled,Stage::StoreWrite,||target.write(d,&[0xffffffff;64],8))?,
                 1=>{
                     let (src,ref_slot)=previous.ok_or(Error::Invalid)?;
                     slab.descriptors[slot].record_match(Some(ref_slot),src.x,src.y);
-                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,src.x,src.y,d,w,h))?;None
+                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,src.x,src.y,d,w,h))?;
                 }
                 2=>{
                     let sy=d.y.checked_sub(8).ok_or(Error::Invalid)?;
                     let ref_slot=slab.slot(d.x,sy);
                     slab.descriptors[slot].record_match(ref_slot,d.x,sy);
-                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,d.x,sy,d,w,h))?;None
+                    profile.measure(sampled,Stage::StoreCopy,||clipped_copy(target,d.x,sy,d,w,h))?;
                 }
-                3=>Some(bitmap(&mut body,0xffffffff,0xff000000)?),
+                3=>{
+                    let pixels=bitmap(&mut body,0xffffffff,0xff000000)?;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
+                }
                 4=>{
                     let two=body.bit()?!=0;let reuse=body.bit()?!=0;
-                    if !two{if !reuse{solid=color20(&mut body)?;}Some([solid;64])}
-                    else{if !reuse{a=color20(&mut body)?;b=color20(&mut body)?;}Some(bitmap(&mut body,a,b)?)}
+                    let pixels=if !two{if !reuse{solid=color20(&mut body)?;}[solid;64]}
+                    else{if !reuse{a=color20(&mut body)?;b=color20(&mut body)?;}bitmap(&mut body,a,b)?};
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
                 }
                 5=>{
                     if body.bit()?!=0{
@@ -270,7 +339,6 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                     // 256-byte array into the general optional pixel path.
                     prev_dct=Some(slot);o.dct+=1;
                     profile.measure(sampled,Stage::StoreWrite,||target.write(d,&last_dct_pixels,8))?;
-                    None
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
@@ -279,14 +347,14 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                             let scratch=&mut cache_scratch;let cache=&mut *cache;
                             move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
                         })?;
-                        profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;None
+                        profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;
                     }else{
-                        Some(profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?)
+                        let pixels=profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?;
+                        profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
                     }
                 }
                 _=>return Err(Error::Invalid),
-            };
-            if let Some(pixels)=pixels{profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;}
+            }
             previous=Some((d,slot));at+=1;
         }
     }
@@ -367,7 +435,7 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 }else{false}
             }
             3=>{
-                let idx=if bs.bit()?!=0{cache.next()}else{bs.read(16)? as usize};
+                let idx=partial_cache_index(&mut bs,||cache.next())?;
                 if BORROW{
                                         let pixels=profile.measure(sampled,Stage::CacheLoad,{
                         let scratch=&mut cache_scratch;let cache=&mut *cache;
@@ -434,6 +502,50 @@ mod cache_policy_tests{
                    candidate.decode(&[1,0,0,255,255,255],rect,&mut b));
         assert!(candidate.retired());assert!(reference.retired());
     }
+    #[test]
+    fn full_tile_cursor_matches_reference_for_all_phases_and_edges(){
+        let (w,h)=(67,39);
+        for px in 0..8 {
+            for py in 0..8 {
+                let slab=Slab::new(px,py,w,h).unwrap();
+                for x in (px..w).step_by(8){
+                    for y in (py..h).step_by(8){
+                        for (rw,rh) in [(1,1),(9,13),(w-x,h-y)]{
+                            let r=Rect{x,y,w:rw.min(w-x),h:rh.min(h-y)};
+                            let mut cursor=FullTiles::new(r,&slab).unwrap();
+                            let cols=r.w.div_ceil(8);
+                            for i in 0..cols*r.h.div_ceil(8){
+                                let expected=tile(r,cols,i);
+                                assert_eq!(cursor.next(),(expected,slab.slot(expected.x,expected.y).unwrap()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_headers_preserve_reference_bits_and_errors(){
+        for word in 0..=255u8{
+            let bytes=[word,0xa5,0x01,0x7e,0x55];
+            for len in 0..=bytes.len(){
+                for offset in 0..=(len*8).min(7){
+                    let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
+                    a.read(offset as u32).unwrap();b.read(offset as u32).unwrap();
+                    let expected=a.read(3).and_then(|kind|run_length(&mut a).map(|n|(kind as usize,n)));
+                    assert_eq!(full_run(&mut b),expected);
+                    assert_eq!(a.remaining(),b.remaining());
+                    let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
+                    a.read(offset as u32).unwrap();b.read(offset as u32).unwrap();
+                    let expected=a.bit().and_then(|flag|if flag!=0{Ok(37)}else{a.read(16).map(|n|n as usize)});
+                    assert_eq!(partial_cache_index(&mut b,||37),expected);
+                    assert_eq!(a.remaining(),b.remaining());
+                }
+            }
+        }
+    }
+
     #[test]
     fn cache_policy_packet_reference_pixels_and_retirement(){
         compare::<DIRECT,false,false,false,false>();compare::<HASHED,false,false,false,false>();compare::<TWO_WAY,false,false,false,false>();compare::<FOUR_WAY,false,false,false,false>();compare::<UNCACHED,false,false,false,false>();
