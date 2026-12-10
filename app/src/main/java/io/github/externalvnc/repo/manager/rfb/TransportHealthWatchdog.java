@@ -54,6 +54,11 @@ final class TransportHealthWatchdog {
         if (expired(now, progress.messageSince(), SLOW_NS))
             return new Decision(SLOW, false);
         if (pendingProbe) return new Decision(PROBING, false);
+        return idleDecision(now, progress, inbound);
+    }
+
+    /** Passive probe admission only, after stall and in-flight probe decisions under the same monitor. */
+    private Decision idleDecision(long now, Progress progress, long inbound) {
         boolean unansweredInput = progress.interaction() > inbound && expired(now, progress.interaction(), IDLE_NS);
         boolean incompleteSeed = expired(now, progress.waitingForSeedSince(), IDLE_NS);
         if (progress.messageSince() == 0 && (unansweredInput || incompleteSeed)) {
