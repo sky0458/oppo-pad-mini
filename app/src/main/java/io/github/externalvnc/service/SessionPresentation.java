@@ -38,7 +38,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
     }
 
-    record Trace(BooleanSupplier enabled, ObjLongConsumer<String> log) { }
+    record Trace(BooleanSupplier enabled, ObjLongConsumer<String> log, PresenterCpuSampler cpu) {
+        Trace(BooleanSupplier enabled, ObjLongConsumer<String> log) {
+            this(enabled, log, new PresenterCpuSampler(() -> -1, (message, generation) -> { }));
+        }
+    }
 
     private final PresentationScheduler<Batch> scheduler;
     private final LongSupplier clock;
@@ -233,9 +237,12 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (!valid(batch)) return false;
         batch.capture.recordPresentationRoute(true, true);
         long started = clock.getAsLong();
+        long cpuStart = trace.cpu().begin(started);
         batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
         batch.workerPostReturnedAt = clock.getAsLong();
         batch.workerDuration = batch.workerPostReturnedAt - started;
+        trace.cpu().end(cpuStart, batch.workerPostReturnedAt, batch.workerDuration, batch.workerBytes,
+                batch.frame.generation, batch.output.revision());
         return batch.workerBytes >= 0 && valid(batch);
     }
 

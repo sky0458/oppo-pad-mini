@@ -144,6 +144,22 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertNotIn("sampledEffectivePresentationLimitFps", group["lastReport"])
         self.assertEqual("UNKNOWN", analysis.report([row])["actualPresentedFps"])
 
+    def test_presenter_cpu_requires_complete_consistent_sample(self):
+        prefix = ("2026-12-08T12:00:00.000Z [DEBUG] [PRESENTER_CPU] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | ")
+        row = analysis.parse_line(prefix + "sampledAtNs=10 sampledPostCpuNs=3 "
+                                  "sampledPostWallNs=8 sampledPostOffCpuNs=5")
+        self.assertIsNotNone(row)
+        self.assertEqual(row, analysis.parse_line(json.dumps(row)))
+        evidence = analysis.report([row])["groups"][0]["sampledPostCpuEvidence"]
+        self.assertEqual(3, evidence["medianCpuNs"])
+        self.assertEqual(5, evidence["medianOffCpuNs"])
+        self.assertIsNone(analysis.parse_line(prefix + "sampledPostCpuNs=9 "
+                                             "sampledPostWallNs=8 sampledPostOffCpuNs=0"))
+        self.assertIsNone(analysis.parse_line(prefix + "sampledPostCpuNs=3"))
+        self.assertIsNone(analysis.parse_line(prefix + "sampledPostCpuNs=0 "
+                                             "sampledPostWallNs=0 sampledPostOffCpuNs=0"))
+
     def test_device_telemetry_fields_are_whitelisted(self):
         row = analysis.parse_line("2026-12-08T12:00:00.000Z [DEBUG] [FRAME_PERFORMANCE] @v1 "
                                   "buildSha=abc runId=r session=1 epoch=2 generation=1 | "

@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCHEMA = 1
-CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK", "FRAME_PERFORMANCE"}
+CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK", "FRAME_PERFORMANCE", "PRESENTER_CPU"}
 IDENTITY = ("buildSha", "runId", "session", "epoch", "generation")
 ENVELOPE = re.compile(r"^(?:\[LEGACY\] )?(\S+) \[(?:DEBUG|INFO|WARN|ERROR)\] \[([A-Z_]+)\] (.*)$")
 KV = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
@@ -40,6 +40,7 @@ GAUGES = (
     "thermalStatus", "processCpuMs", "liveHeapBytes", "heapBudgetBytes", "mvsDecoderEstimatedBytes",
     "configuredPresentationFixedFps", "configuredPresentationMaximumFps", "configuredPresentationAutoCapFps",
     "presentationTargetFps", "sampledEffectivePresentationLimitFps",
+    "sampledPostCpuNs", "sampledPostWallNs", "sampledPostOffCpuNs",
 )
 TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",
@@ -115,6 +116,11 @@ def normalize(category, identity, metrics):
                        if (q := quantile_tuple(v)) is not None})
     # A terminal report may race final lease retirement. Keep the evidence,
     # but never promote an outstanding lease alone to a proved leak.
+    if category == "PRESENTER_CPU":
+        cpu, wall, off = (normalized.get(k) for k in
+                          ("sampledPostCpuNs", "sampledPostWallNs", "sampledPostOffCpuNs"))
+        if cpu is None or wall is None or off is None or wall <= 0 or cpu + off != wall:
+            return None
     normalized["finalReport"] = str(metrics.get("finalReport", "")).lower() == "true"
     if not any(k != "finalReport" for k in normalized):
         return None
@@ -283,6 +289,14 @@ def summarize_group(records, sparse=False):
             result["sampledSoakPhases"] = {"status": "INELIGIBLE_IDENTITY_OR_RESET", "phases": {}}
         else:
             result["sampledSoakPhases"] = sampled_soak_phases(records)
+    if result["category"] == "PRESENTER_CPU":
+        result["sampledPostCpuEvidence"] = {
+            "reports": len(records),
+            "medianCpuNs": statistics.median(r["metrics"]["sampledPostCpuNs"] for r in records),
+            "medianWallNs": statistics.median(r["metrics"]["sampledPostWallNs"] for r in records),
+            "medianOffCpuNs": statistics.median(r["metrics"]["sampledPostOffCpuNs"] for r in records),
+            "scope": "sampled positive ordinary post call; not worker utilization or lock wait",
+        }
     if result["category"] == "INPUT_FEEDBACK":
         result["inputFeedbackSchema"] = records[0]["metrics"].get("inputFeedbackSchema", "UNKNOWN")
     return result
@@ -420,6 +434,9 @@ def markdown(summary, out):
         if "sampledSoakPhases" in group:
             print("- Sparse phase evidence (not continuous or paired): " +
                   json.dumps(group["sampledSoakPhases"], sort_keys=True), file=out)
+        if "sampledPostCpuEvidence" in group:
+            print("- Sampled Post CPU evidence: " +
+                  json.dumps(group["sampledPostCpuEvidence"], sort_keys=True), file=out)
         if "inputFeedbackSchema" in group:
             print(f"- Input feedback schema: {group['inputFeedbackSchema']}", file=out)
         for name, q in group["reportedWindowP99"].items():

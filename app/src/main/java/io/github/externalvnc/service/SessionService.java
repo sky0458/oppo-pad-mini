@@ -132,6 +132,7 @@ public final class SessionService {
         void accept(LogLevel level, String category, String message);
 
         default boolean frameTraceEnabled() { return false; }
+        default long presenterThreadCpuNs() { return -1; }
         default boolean includes(LogLevel level) { return true; }
 
         default void accept(LogLevel level, String category, DiagnosticContext context,
@@ -1169,7 +1170,9 @@ public final class SessionService {
                                     new BusinessException(Code.RENDER_FAILED, problem))),
                     new SessionPresentation.Trace(log::frameTraceEnabled, (message, frameGeneration) ->
                             log.accept(LogLevel.DEBUG, "FRAME_TRACE", new DiagnosticContext(id, epoch, frameGeneration),
-                                    false, message)));
+                                    false, message), new PresenterCpuSampler(log::presenterThreadCpuNs,
+                            (message, frameGeneration) -> log.accept(LogLevel.DEBUG, "PRESENTER_CPU",
+                                    new DiagnosticContext(id, epoch, frameGeneration), false, message))));
             presentation.limit(presentationLimit());
         }
 

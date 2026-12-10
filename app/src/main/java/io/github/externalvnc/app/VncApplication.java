@@ -62,6 +62,10 @@ public final class VncApplication extends Application {
 
                     @Override public boolean includes(LogLevel level) { return diagnostics.level().includes(level); }
 
+                    @Override public long presenterThreadCpuNs() {
+                        return diagnostics.level().includes(LogLevel.DEBUG) ? android.os.Debug.threadCpuTimeNanos() : -1;
+                    }
+
                     @Override public boolean frameTraceEnabled() {
                         return BuildConfig.RESOLUTION_DIAGNOSTIC && diagnostics.level() == LogLevel.DEBUG;
                     }
