@@ -433,6 +433,63 @@ public class FramebufferRequestCoordinatorTest {
         }
     }
 
+    @Test public void appleFallbackLateFlushHasOnlyRemainingResponseWindow() throws Exception {
+        try (var f = new Fixture()) {
+            var q = f.requests;
+            long start = f.clock.get();
+            long timeout = FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS;
+            q.start(true);
+            f.send(INITIAL_SYNC);
+            f.update();
+            q.updateApplePush(pushStatus(2, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH), start);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.REQUEST_FULL, q.checkAppleFallback(start + timeout));
+            f.clock.set(start + 2 * timeout - 1);
+            assertTrue(q.offer(SUBSCRIPTION_REBIND, 1));
+            var claimed = q.take();
+            assertNotNull(claimed);
+            // A claimed request alone is not proof of successful wire transmission.
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.EXPIRED, q.checkAppleFallback(start + 2 * timeout));
+            long flush = f.clock.get();
+            q.sent(claimed, flush);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, q.checkAppleFallback(start + 2 * timeout));
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, q.checkAppleFallback(flush + timeout - 1));
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.EXPIRED, q.checkAppleFallback(flush + timeout));
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.EXPIRED, q.checkAppleFallback(start + 3 * timeout));
+            q.onTrustedAppleFallbackFrame(flush + timeout);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, q.checkAppleFallback(start + 3 * timeout));
+        }
+    }
+
+    @Test public void appleFallbackEpisodeDoesNotReusePreviousFullOrReopenConfirmedEpisode() throws Exception {
+        try (var f = new Fixture()) {
+            var q = f.requests;
+            long start = f.clock.get();
+            long timeout = FramebufferRequestCoordinator.FULL_RESPONSE_TIMEOUT_NS;
+            q.start(true);
+            f.send(INITIAL_SYNC);
+            f.update();
+            q.updateApplePush(pushStatus(2, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH), start);
+            f.clock.set(start + timeout);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.REQUEST_FULL, q.checkAppleFallback(f.clock.get()));
+            q.offer(SUBSCRIPTION_REBIND, 1);
+            f.send(SUBSCRIPTION_REBIND);
+            f.clock.incrementAndGet();
+            q.onTrustedAppleFallbackFrame(f.clock.get());
+            f.update();
+            q.updateApplePush(pushStatus(3, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH), start);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, q.checkAppleFallback(start + 3 * timeout));
+            long next = start + 4 * timeout;
+            f.clock.set(next);
+            q.updateApplePush(pushStatus(4, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH), next);
+            // An old/stale revision and an unchanged episode timestamp must not move this deadline.
+            q.updateApplePush(pushStatus(3, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH), next + timeout);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.REQUEST_FULL, q.checkAppleFallback(next + timeout));
+            q.updateApplePush(pushStatus(5, VerificationPhase.ROLLBACK_UNCONFIRMED, PushMode.DEFAULT_PUSH), next);
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.NONE, q.checkAppleFallback(next + timeout + 1));
+            assertEquals(FramebufferRequestCoordinator.AppleFallback.EXPIRED, q.checkAppleFallback(next + 2 * timeout));
+        }
+    }
+
     @Test public void newGeometryCanClaimFallbackFullBeforeWatchdogAndProgressCannotExtendFullWaitForever() throws Exception {
         try (var schedule = new Fixture()) {
             var requests = schedule.requests;

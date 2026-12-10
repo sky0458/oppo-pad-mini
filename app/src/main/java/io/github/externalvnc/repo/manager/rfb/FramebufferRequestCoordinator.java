@@ -114,7 +114,7 @@ final class FramebufferRequestCoordinator {
     }
 
     synchronized AppleFallback checkAppleFallback(long now) {
-        return stopped ? AppleFallback.NONE : appleFallback.check(now);
+        return stopped ? AppleFallback.NONE : appleFallback.check(now, fullState, fullFlushedAt);
     }
 
     synchronized void onTrustedAppleFallbackFrame(long now) {
@@ -129,8 +129,7 @@ final class FramebufferRequestCoordinator {
             if (status.revision() <= revision) return false;
             revision = status.revision();
             if (status.phase() == VerificationPhase.ROLLBACK_UNCONFIRMED) {
-                started = unconfirmedAt;
-                waiting = lastTrustedFrame < started;
+                beginEpisode(unconfirmedAt);
                 push = false;
             } else {
                 push = status.mode() != PushMode.REQUEST_PACED;
@@ -138,15 +137,35 @@ final class FramebufferRequestCoordinator {
             return true;
         }
 
-        AppleFallback check(long now) {
+        private void beginEpisode(long unconfirmedAt) {
+            if (unconfirmedAt > started) {
+                offeredFull = false;
+                claimedFull = false;
+            }
+            started = Math.max(started, unconfirmedAt);
+            waiting = lastTrustedFrame < started;
+        }
+
+        AppleFallback check(long now, IntentState state, long flush) {
             if (!waiting) return AppleFallback.NONE;
             long elapsed = now - started;
-            if (elapsed >= 2 * FULL_RESPONSE_TIMEOUT_NS) return AppleFallback.EXPIRED;
+            if (elapsed >= 2 * FULL_RESPONSE_TIMEOUT_NS) {
+                return responseWindow(now, elapsed, state, flush) ? AppleFallback.NONE : AppleFallback.EXPIRED;
+            }
             if (elapsed >= FULL_RESPONSE_TIMEOUT_NS && !offeredFull && !claimedFull) {
                 offeredFull = true;
                 return AppleFallback.REQUEST_FULL;
             }
             return AppleFallback.NONE;
+        }
+
+        /** Only the full request claimed during this episode can defer its terminal deadline.
+         * No grace for queued, stale, future or terminal requests; original episode anchors cap. */
+        private boolean responseWindow(long now, long elapsed, IntentState state, long flush) {
+            return claimedFull && state == IntentState.WAITING_RESPONSE
+                    && flush >= started && flush > 0 && flush <= now
+                    && now - flush < FULL_RESPONSE_TIMEOUT_NS
+                    && elapsed < 3 * FULL_RESPONSE_TIMEOUT_NS;
         }
 
         boolean observeTrustedPixels(long now) {
