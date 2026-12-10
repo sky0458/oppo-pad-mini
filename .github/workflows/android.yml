@@ -29,6 +29,9 @@ jobs:
           set -o pipefail
           rustup toolchain install 1.85.1 --profile minimal
           {
+            # Run every release-mode library test before the expensive Android build.
+            # Explicit debug filters below retain their original coverage too.
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --release --locked --lib --manifest-path native/Cargo.toml
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs_fast_path_

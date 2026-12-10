@@ -976,9 +976,11 @@ mod tests {
     fn rect(x: usize, y: usize, w: usize, h: usize) -> Rect { Rect { x, y, w, h } }
     fn store() -> Store { Store::new(id(), 67, 39, 32, 16, PIXEL_BUDGET).unwrap() }
     fn snapshot(lease: &Lease, output: &mut [u32], previous: Option<Applied>, generation: u64) -> Applied {
+        let geometry = lease.owner.geometry;
+        assert_eq!(output.len(), geometry.width * geometry.height, "snapshot framebuffer size");
         lease.apply(previous, generation, |r, pixels| {
             for y in 0..r.h {
-                let dst = (r.y + y)*67 + r.x;
+                let dst = (r.y + y)*geometry.width + r.x;
                 output[dst..dst+r.w].copy_from_slice(&pixels[y*r.w..(y+1)*r.w]);
             }
             Ok::<_, ()>(())
