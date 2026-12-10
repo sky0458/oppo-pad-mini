@@ -134,10 +134,33 @@ impl<'a> Bits<'a> {
     }
 
     pub fn marker(&mut self,expected:&[u8])->Result<(),Error>{
+        // Partial packets end in a three-byte marker. A complete marker
+        // can be consumed in one bounded read; on truncation the original
+        // bytewise path consumes exactly the available whole bytes.
+        if let [a,b,c]=expected{
+            if let Ok(value)=self.read(24){
+                if value!=(u32::from(*a)<<16|u32::from(*b)<<8|u32::from(*c)){
+                    return Err(Error::Marker);
+                }
+                return self.marker_padding();
+            }
+        }
         let mut matched=true;
         for &v in expected{matched &= self.read(8)?==u32::from(v);}
         if !matched{return Err(Error::Marker);}
-        let pad=(self.remaining()%8) as u32;
+        self.marker_padding()
+    }
+
+    #[inline]
+    fn marker_padding(&mut self)->Result<(),Error>{
+        let remaining=self.remaining();
+        // Legal tails consist of 0..7 alignment bits and at most three
+        // zero bytes. Consume a validated all-zero tail in one operation.
+        // On malformed padding, retain the original error and bit position.
+        if remaining<=31 && self.peek(remaining as u32)?==0{
+            return self.consume_buffered(remaining as u32);
+        }
+        let pad=(remaining%8) as u32;
         if self.read(pad)?!=0{return Err(Error::Padding);}
         if self.remaining()>24{return Err(Error::Padding);}
         while self.remaining()!=0{
@@ -217,6 +240,53 @@ mod tests{
                         while a.remaining()>0{
                             let width=a.remaining().min(31) as u32;
                             assert_eq!(a.read(width),b.read(width));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marker_bulk_path_matches_bytewise_errors_and_consumption(){
+        fn reference(b:&mut Bits<'_>,expected:&[u8])->Result<(),Error>{
+            let mut matched=true;
+            for &v in expected{matched &= b.read(8)?==u32::from(v);}
+            if !matched{return Err(Error::Marker);}
+            let pad=(b.remaining()%8) as u32;
+            if b.read(pad)?!=0{return Err(Error::Padding);}
+            if b.remaining()>24{return Err(Error::Padding);}
+            while b.remaining()!=0{
+                if b.read(8)?!=0{return Err(Error::Padding);}
+            }
+            Ok(())
+        }
+        for offset in 0..8usize{
+            for expected in [&b"m"[..],&b"mvs"[..],&b""[..],&b"abcd"[..]]{
+                for tail in 0..=40usize{
+                    let count=offset+expected.len()*8+tail;
+                    // A whole-byte reservoir, with explicit prefix alignment.
+                    if count%8!=0{continue;}
+                    let mut valid=vec![0u8;count/8];
+                    for (j,&v) in expected.iter().enumerate(){
+                        for k in 0..8{
+                            let pos=offset+j*8+k;
+                            valid[pos/8]|=((v>>(7-k))&1)<<(7-pos%8);
+                        }
+                    }
+                    for len in 0..=valid.len(){
+                        for flip in 0..=len*8{
+                            let mut data=valid[..len].to_vec();
+                            if flip<len*8{data[flip/8]^=1<<(7-flip%8);}
+                            if offset>data.len()*8{continue;}
+                            let mut a=Bits::new(&data);let mut b=Bits::new(&data);
+                            a.read(offset as u32).unwrap();b.read(offset as u32).unwrap();
+                            assert_eq!(b.marker(expected),reference(&mut a,expected));
+                            assert_eq!(a.remaining(),b.remaining());
+                            while a.remaining()>0{
+                                let n=a.remaining().min(31) as u32;
+                                assert_eq!(a.read(n),b.read(n));
+                            }
                         }
                     }
                 }

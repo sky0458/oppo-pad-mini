@@ -209,7 +209,7 @@ impl Version {
         self.sequence = source.sequence;
     }
 
-    fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats) {
+    fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats, cols:usize) {
         if self.entries.is_empty() || pending.full {
             if pending.full {stats.dense_fallbacks+=1;}
             self.refresh_from(source,stats);
@@ -224,7 +224,18 @@ impl Version {
                     stats.replaced_entries+=1;
                 }
             }
-            self.refresh_rows(source);
+            // The pending index contains every changed tile since this
+            // retired version. Row maxima can change only in those rows.
+            // No-op commits need no row copy. For larger batches retain the
+            // contiguous copy instead of paying division for every tile.
+            if pending.indices.len()<=4{
+                for &i in &pending.indices{
+                    let row=i/cols;
+                    self.row_versions[row]=source.row_versions[row];
+                }
+            }else{
+                self.refresh_rows(source);
+            }
             self.sequence=source.sequence;
         }
         pending.clear();
@@ -526,7 +537,7 @@ impl Store {
             };
             if let Some(table) = Arc::get_mut(dst) {
                 if let Some(pending)=self.pending_refresh.as_mut(){
-                    table.refresh_pending(src,&mut pending[i],&mut self.version_stats);
+                    table.refresh_pending(src,&mut pending[i],&mut self.version_stats,self.g.cols);
                 }else{
                     table.refresh_from(src, &mut self.version_stats);
                 }
@@ -1364,6 +1375,33 @@ mod tests {
             }
         }
         assert_eq!(latest.damage_bounds(Some(token),1,rect(66,38,2,1)),Err(Error::Bounds));
+    }
+
+    #[test]
+    fn incremental_refresh_sparse_rows_match_full_table_oracle(){
+        let (w,h)=(257,129);
+        let mut s=Store::new_with_refresh(id(),w,h,32,32,PIXEL_BUDGET,true).unwrap();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,w,h),&vec![1;w*h],w).unwrap();
+        s.commit(true).unwrap();
+        let reader=s.reader();
+        for n in 0..80usize{
+            let held=if n%4==0{reader.acquire()}else{None};
+            for step in 0..3usize{
+                s.begin().unwrap();
+                for j in 0..(n+step)%8{
+                    let x=((n*13+j*37+step*7)%w).min(w-1);
+                    let y=((n*23+j*31+step*3)%h).min(h-1);
+                    s.write_rect(rect(x,y,1,1),&[(2+n*3+step) as u32],1).unwrap();
+                }
+                if (n+step)%7==0{s.abort().unwrap();}else{s.commit(true).unwrap();}
+                let v=&s.versions[s.current];
+                for (row,entries) in v.entries.chunks(s.g.cols).enumerate(){
+                    assert_eq!(v.row_versions[row],entries.iter().map(|e|e.version).max().unwrap());
+                }
+            }
+            drop(held);
+        }
     }
 
     #[test]

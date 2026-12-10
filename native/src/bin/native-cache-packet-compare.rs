@@ -184,14 +184,29 @@ fn main(){
         let (mut d,mut s)=init::<HASHED,true,true,true,true>(true);
         for f in &frames[..WARM]{update(&mut d,&mut s,f);}
         let mut begin=0;let mut decode=0;let mut commit=0;
+        let mut kind_cpu=[Vec::with_capacity(PACKETS),Vec::with_capacity(PACKETS)];
+        let mut kind_wall=[Vec::with_capacity(PACKETS),Vec::with_capacity(PACKETS)];
         for f in &frames[WARM..]{
+            let start=Instant::now();
             let a=cpu_ns();s.begin().unwrap();
             let b=cpu_ns();d.decode(&f.p,f.r,&mut s).unwrap();
             let c=cpu_ns();s.commit(true).unwrap();
             let e=cpu_ns();
+            let wall=start.elapsed().as_nanos();
             begin+=b-a;decode+=c-b;commit+=e-c;
+            // All release traces contain only Full (0) or Partial (1).
+            let kind=usize::from(f.p[0]);
+            kind_cpu[kind].push(e-a);kind_wall[kind].push(wall);
         }
-        println!("packets={} begin_cpu_ns={} decode_cpu_ns={} commit_cpu_ns={}",PACKETS,begin,decode,commit);
+        print!("packets={} begin_cpu_ns={} decode_cpu_ns={} commit_cpu_ns={}",PACKETS,begin,decode,commit);
+        for (kind,label) in ["full","partial"].iter().enumerate(){
+            let c=&kind_cpu[kind];let w=&kind_wall[kind];
+            if !c.is_empty(){
+                print!(" {}_n={} {}_cpu_p95_ns={} {}_cpu_p99_ns={} {}_wall_p95_ns={} {}_wall_p99_ns={}",
+                    label,c.len(),label,q(c,95),label,q(c,99),label,q(w,95),label,q(w,99));
+            }
+        }
+        println!();
         return;
     }
     if args.get(1).is_some_and(|s|s=="--release-pair"){
