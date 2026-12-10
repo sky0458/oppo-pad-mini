@@ -85,6 +85,36 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual(4000, g["reportedWindowP99"]["nativePresentation"]["maxReportedUs"])
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(summary, summary, "A", "A")["status"])
 
+    def test_soak_phase_windows_are_relative_sparse_and_require_three_reports(self):
+        minute = 60_000_000_000
+        rows = [analysis.parse_line(line(i * 100, (m + 100) * minute,
+                extra=f"surfacePostFps={fps} rateWindowNs=2000000000 lastPostOutputRevision={revision}"))
+                for i, (m, fps, revision) in enumerate(
+                    [(0, 99, 1), (2, 55, 1), (4, 57, 1), (6, 56, 1),
+                     (25, 99, 1), (27, 51, 1), (29, 49, 1), (31, 50, 2),
+                     (57, 40, 2), (59, 42, 2)])]
+        phase = analysis.report(rows, capture={"mode": "SOAK"})["groups"][0]["sampledSoakPhases"]
+        self.assertEqual("firstRetainedMonotonicSample", phase["origin"])
+        self.assertEqual(56, phase["phases"]["early"]["medianPostFps"])
+        self.assertEqual(50, phase["phases"]["minute30"]["medianPostFps"])
+        self.assertIsNone(phase["phases"]["minute30"]["outputRevision"])
+        self.assertIsNone(phase["phases"]["minute60"]["medianPostFps"])
+        self.assertEqual(0, phase["phases"]["minute120"]["reports"])
+        reset = rows + [analysis.parse_line(line(0, 200 * minute))]
+        self.assertEqual("INELIGIBLE_IDENTITY_OR_RESET",
+                         analysis.report(reset, capture={"mode": "SOAK"})["groups"][0]["sampledSoakPhases"]["status"])
+
+    def test_feedback_schema_groups_never_pool_legacy_and_per_kind(self):
+        prefix = ("2026-12-08T12:00:00.000Z [INFO] [INPUT_FEEDBACK] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | ")
+        rows = [analysis.parse_line(prefix + "inputProxyKEYPostP95Ms=90"),
+                analysis.parse_line(prefix + "inputFeedbackSchema=2 inputProxyKEYPostP95Ms=20")]
+        result = analysis.report(rows)
+        self.assertIn("MIXED_INPUT_FEEDBACK_SCHEMAS", result["flags"])
+        groups = {g["inputFeedbackSchema"]: g for g in result["groups"]}
+        self.assertEqual(90, groups["UNKNOWN"]["reportedWindowQuantiles"]["inputProxyKEYPostP95Ms"]["medianReportedValue"])
+        self.assertEqual(20, groups[2]["reportedWindowQuantiles"]["inputProxyKEYPostP95Ms"]["medianReportedValue"])
+
     def test_budget_flags_and_partial_capture_are_explicit(self):
         rows = [analysis.parse_line(line(1, 1, extra="nativePeakBytes=167772161 peakCodecStateBytes=67108865 "
                                                    "ordinaryUiNativePreparationCalls=1")),

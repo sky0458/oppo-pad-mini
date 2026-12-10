@@ -153,6 +153,46 @@ def parse_line(line):
     return normalize(category, identity, fields)
 
 
+# Relative to the first retained monotonic sample in this identity, not capture start.
+# Half-open windows avoid overlapping evidence. These are sampled summaries, not
+# continuous workload measurements or pooled frame percentiles.
+SOAK_PHASES = (("early", 0, 10), ("minute30", 25, 35),
+               ("minute60", 55, 65), ("minute120", 110, 121))
+
+
+def sampled_soak_phases(records):
+    points = []
+    origin = None
+    previous = None
+    for record in records:
+        values = record["metrics"]
+        now = values.get("sampledAtNs")
+        if now is None:
+            continue
+        if origin is None:
+            origin = now
+        if previous is not None and now <= previous:
+            return {"status": "NON_MONOTONIC", "phases": {}}
+        previous = now
+        elapsed = values.get("rateWindowNs", 0)
+        if 0 < elapsed <= MAX_GAP_NS and "surfacePostFps" in values and now - elapsed >= origin:
+            points.append((now - origin, elapsed, values["surfacePostFps"],
+                           values.get("lastPostOutputRevision")))
+    phases = {}
+    for name, start, end in SOAK_PHASES:
+        lower, upper = start * 60_000_000_000, end * 60_000_000_000
+        # Require the complete reported rate window to lie inside its phase.
+        selected = [p for p in points if p[0] - p[1] >= lower and p[0] < upper]
+        revisions = {p[3] for p in selected}
+        phases[name] = {
+            "reports": len(selected),
+            "medianPostFps": statistics.median(p[2] for p in selected) if len(selected) >= 3 else None,
+            "outputRevision": next(iter(revisions)) if len(revisions) == 1 and None not in revisions else None,
+        }
+    return {"status": "DESCRIPTIVE_ONLY", "origin": "firstRetainedMonotonicSample",
+            "phases": phases}
+
+
 def summarize_group(records, sparse=False):
     flags = set()
     identity = records[0]["identity"]
@@ -221,7 +261,7 @@ def summarize_group(records, sparse=False):
         flags.add("ORDINARY_UI_PREPARATION_OBSERVED_REQUIRES_CONTEXT")
     def median_or_none(items):
         return statistics.median(items) if items else None
-    return {
+    result = {
         "category": records[0]["category"], "identity": identity,
         "reports": len(records), "counterResets": reset_count, "sampleGaps": gap_count,
         "surfacePostFpsMedian": median_or_none(fps), "surfacePostRateWindows": len(fps),
@@ -236,13 +276,25 @@ def summarize_group(records, sparse=False):
             for name, items in sorted(per_window.items())},
         "peakObservedGauges": peaks, "lastReport": latest, "flags": sorted(flags),
     }
+    if sparse and result["category"] == "NATIVE_PLANE":
+        if flags & {"COUNTER_RESET", "UNKNOWN_IDENTITY"}:
+            result["sampledSoakPhases"] = {"status": "INELIGIBLE_IDENTITY_OR_RESET", "phases": {}}
+        else:
+            result["sampledSoakPhases"] = sampled_soak_phases(records)
+    if result["category"] == "INPUT_FEEDBACK":
+        result["inputFeedbackSchema"] = records[0]["metrics"].get("inputFeedbackSchema", "UNKNOWN")
+    return result
 
 
 def report(records, rotated=False, capture=None):
     grouped = defaultdict(list)
     for record in records:
         identity = record["identity"]
-        grouped[(record["category"], *(identity[k] for k in IDENTITY))].append(record)
+        # Legacy and per-kind markers have different semantics, including
+        # replacement and pending counts. Never aggregate across schemas.
+        feedback_schema = (str(record["metrics"].get("inputFeedbackSchema", "UNKNOWN"))
+                           if record["category"] == "INPUT_FEEDBACK" else "")
+        grouped[(record["category"], *(identity[k] for k in IDENTITY), feedback_schema)].append(record)
     flags = []
     if not records:
         flags.append("INSUFFICIENT_EVIDENCE")
@@ -259,6 +311,9 @@ def report(records, rotated=False, capture=None):
         flags.append("CAPTURE_INCOMPLETE")
     if capture.get("eventOmittedRecords", 0):
         flags.append("SOAK_EVENT_OMISSIONS")
+    if len({r["metrics"].get("inputFeedbackSchema", "UNKNOWN")
+            for r in records if r["category"] == "INPUT_FEEDBACK"}) > 1:
+        flags.append("MIXED_INPUT_FEEDBACK_SCHEMAS")
     return {
         "schemaVersion": SCHEMA, "reports": len(records), "flags": flags,
         "actualPresentedFps": "UNKNOWN", "causalInputToDisplay": "UNKNOWN",
@@ -352,6 +407,11 @@ def markdown(summary, out):
         if group["sampledPostRateReports"]:
             print(f"- Sampled reported Post rate median: {group['sampledPostFpsMedian']:.2f} FPS "
                   f"({group['sampledPostRateReports']} reports; not continuous active-workload FPS)", file=out)
+        if "sampledSoakPhases" in group:
+            print("- Sparse phase evidence (not continuous or paired): " +
+                  json.dumps(group["sampledSoakPhases"], sort_keys=True), file=out)
+        if "inputFeedbackSchema" in group:
+            print(f"- Input feedback schema: {group['inputFeedbackSchema']}", file=out)
         for name, q in group["reportedWindowP99"].items():
             print(f"- {name} P99: median reported {q['medianReportedUs']} us, "
                   f"max reported {q['maxReportedUs']} us ({q['reports']} reports)", file=out)
