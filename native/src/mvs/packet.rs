@@ -161,9 +161,35 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
     }
 }
 #[inline]
+#[cfg(test)]
 fn tile(r:Rect,cols:usize,index:usize)->Rect{
     let x=r.x+(index%cols)*8;let y=r.y+(index/cols)*8;
     Rect{x,y,w:8.min(r.x+r.w-x),h:8.min(r.y+r.h-y)}
+}
+/// Row-major Partial cursor. Dense updates advance by addition; only a
+/// skipped zero run needs to jump using the validated logical tile index.
+struct PartialTiles {
+    left:usize,right:usize,bottom:usize,x:usize,y:usize,
+}
+impl PartialTiles {
+    fn new(r:Rect)->Self{
+        Self{left:r.x,right:r.x+r.w,bottom:r.y+r.h,x:r.x,y:r.y}
+    }
+
+    #[inline]
+    fn next(&mut self,r:Rect,cols:usize,at:usize,skipped:usize)->Rect{
+        if skipped!=0{
+            self.x=r.x+(at%cols)*8;
+            self.y=r.y+(at/cols)*8;
+        }
+        let d=Rect{x:self.x,y:self.y,w:8.min(self.right-self.x),h:8.min(self.bottom-self.y)};
+        self.x+=8;
+        if self.x>=self.right{
+            self.x=self.left;
+            self.y+=8;
+        }
+        d
+    }
 }
 fn clipped_copy(target:&mut impl Surface,x:usize,y:usize,dst:Rect,w:usize,h:usize)->Result<(),Error>{
     if x>=w||y>=h{return Err(Error::Invalid);}
@@ -407,14 +433,15 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
     let mut bs=Bits::new(&data[3..]);let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut o=Outcome{decoded:total,..Outcome::default()};
     let mut cache_scratch=[0u32;64];
+    let mut tiles=PartialTiles::new(r);
     let mut at=0;
     while at<total{
-        let skipped=bs.zero_tiles(total-at);
+        let (skipped,kind)=bs.partial_type(total-at)?;
         at+=skipped;o.partial_types[0]+=skipped as u64;
         if at==total{break;}
-        let kind=bs.read(2)? as usize;o.partial_types[kind]+=1;
+        let kind=kind as usize;o.partial_types[kind]+=1;
         let sampled=SAMPLED&&profile.tile(at);
-        let d=tile(r,cols,at);at+=1;
+        let d=tiles.next(r,cols,at,skipped);at+=1;
         let changed=match kind{
             0=>false,
             1=>{
@@ -518,6 +545,32 @@ mod cache_policy_tests{
                                 let expected=tile(r,cols,i);
                                 assert_eq!(cursor.next(),(expected,slab.slot(expected.x,expected.y).unwrap()));
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_tile_cursor_matches_reference_with_skipped_runs(){
+        for x in 0..8{
+            for y in 0..8{
+                for (w,h) in [(1,1),(8,8),(9,13),(64,32),(67,39),(256,128)]{
+                    let r=Rect{x,y,w,h};
+                    let cols=r.w.div_ceil(8);
+                    let total=cols*r.h.div_ceil(8);
+                    for pattern in 0..5{
+                        let mut cursor=PartialTiles::new(r);
+                        let mut at=0;
+                        while at<total{
+                            let skipped=match pattern{
+                                0=>0,1=>at%3,2=>cols,3=>1,_=>(at*17+3)%23,
+                            }.min(total-at);
+                            at+=skipped;
+                            if at==total{break;}
+                            assert_eq!(cursor.next(r,cols,at,skipped),tile(r,cols,at));
+                            at+=1;
                         }
                     }
                 }

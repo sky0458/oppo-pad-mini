@@ -96,6 +96,24 @@ impl<'a> Bits<'a> {
         }
     }
 
+    /// Return the zero-tile count and following type (0 when the requested
+    /// count is exhausted). The common nonzero buffered type needs neither
+    /// a leading-zero scan nor a second reservoir read.
+    #[inline]
+    pub(crate) fn partial_type(&mut self,max:usize)->Result<(usize,u32),Error>{
+        if max==0{return Ok((0,0));}
+        if self.available>=2{
+            let kind=(self.word>>62) as u32;
+            if kind!=0{
+                self.word<<=2;
+                self.available-=2;
+                return Ok((0,kind));
+            }
+        }
+        let skipped=self.zero_tiles(max);
+        if skipped==max{Ok((skipped,0))}else{Ok((skipped,self.read(2)?))}
+    }
+
     /// Consume only a validated run of zero two-bit tile types; stop before a nonzero type.
     pub fn zero_tiles(&mut self,max:usize)->usize{
         let mut skipped=0;
@@ -174,6 +192,36 @@ mod tests{
         assert_eq!(b.consume_buffered(1),Err(Error::Truncated));
         assert_eq!(b.consume_buffered(32),Err(Error::Width));
         assert_eq!(b.remaining(),48);
+    }
+
+    #[test]
+    fn partial_type_matches_zero_scan_and_read(){
+        // Cover common nonzero types, runs spanning refill boundaries,
+        // exhaustion at a caller's tile limit, and truncated final types.
+        for first in 0..=255u8{
+            let data=[first,0,0,0,0,0x03,0xc9,0,0x6d,0x76,0x73];
+            for len in 0..=data.len(){
+                for offset in 0..=(len*8).min(39){
+                    for max in [0usize,1,2,3,7,16,17,32,64]{
+                        let mut a=Bits::new(&data[..len]);let mut b=Bits::new(&data[..len]);
+                        // Recreate each offset without a per-bit setup loop.
+                        let first=offset.min(31) as u32;
+                        let rest=offset as u32-first;
+                        a.read(first).unwrap();b.read(first).unwrap();
+                        a.read(rest).unwrap();b.read(rest).unwrap();
+                        let skipped=a.zero_tiles(max);
+                        let expected=if skipped==max{Ok((skipped,0))}
+                            else{a.read(2).map(|kind|(skipped,kind))};
+                        assert_eq!(b.partial_type(max),expected);
+                        assert_eq!(a.remaining(),b.remaining());
+                        while a.remaining()>0{
+                            let width=a.remaining().min(31) as u32;
+                            assert_eq!(a.read(width),b.read(width));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
