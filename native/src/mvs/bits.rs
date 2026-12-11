@@ -114,6 +114,23 @@ impl<'a> Bits<'a> {
         if skipped==max{Ok((skipped,0))}else{Ok((skipped,self.read(2)?))}
     }
 
+    /// A buffered absolute Partial cache reference consists of type 11,
+    /// selector 0 and a 16-bit index. Consume its complete 19-bit header
+    /// without another reservoir lookup. All other forms, including a
+    /// reference crossing a refill boundary, retain the original path.
+    /// The caller must still validate the index against the cache state.
+    #[inline]
+    pub(crate) fn partial_header(&mut self,max:usize)->Result<(usize,u32,Option<u16>),Error>{
+        if max!=0 && self.available>=19 && self.word>>61==0b110{
+            let index=(self.word>>45) as u16;
+            self.word<<=19;
+            self.available-=19;
+            return Ok((0,3,Some(index)));
+        }
+        let (skipped,kind)=self.partial_type(max)?;
+        Ok((skipped,kind,None))
+    }
+
     /// Consume only a validated run of zero two-bit tile types; stop before a nonzero type.
     pub fn zero_tiles(&mut self,max:usize)->usize{
         let mut skipped=0;

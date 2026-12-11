@@ -436,7 +436,7 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
     let mut tiles=PartialTiles::new(r);
     let mut at=0;
     while at<total{
-        let (skipped,kind)=bs.partial_type(total-at)?;
+        let (skipped,kind,absolute)=bs.partial_header(total-at)?;
         at+=skipped;o.partial_types[0]+=skipped as u64;
         if at==total{break;}
         let kind=kind as usize;o.partial_types[kind]+=1;
@@ -462,7 +462,10 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 }else{false}
             }
             3=>{
-                let idx=partial_cache_index(&mut bs,||cache.next())?;
+                let idx=match absolute{
+                    Some(index)=>usize::from(index),
+                    None=>partial_cache_index(&mut bs,||cache.next())?,
+                };
                 if BORROW{
                                         let pixels=profile.measure(sampled,Stage::CacheLoad,{
                         let scratch=&mut cache_scratch;let cache=&mut *cache;
@@ -571,6 +574,62 @@ mod cache_policy_tests{
                             if at==total{break;}
                             assert_eq!(cursor.next(r,cols,at,skipped),tile(r,cols,at));
                             at+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_partial_header_matches_reference_and_preserves_remaining_bits(){
+        // Exercise the fast path explicitly, including an index that must
+        // later fail cache validation rather than being silently clamped.
+        let mut fast=Bits::new(&[0xdf,0xff,0xe0,0]);
+        fast.peek(19).unwrap();
+        assert_eq!(fast.partial_header(1),Ok((0,3,Some(u16::MAX))));
+        assert_eq!(fast.remaining(),13);
+        for first in 0..=255u8{
+            let bytes=[first,0xa5,0x01,0x7e,0x55,0,0,0xff];
+            for len in 0..=bytes.len(){
+                for offset in 0..=(len*8).min(23){
+                    for max in [0usize,1,2,7,32]{
+                        for prefill in [false,true]{
+                            let mut a=Bits::new(&bytes[..len]);
+                            let mut b=Bits::new(&bytes[..len]);
+                            a.read(offset as u32).unwrap();
+                            b.read(offset as u32).unwrap();
+                            if prefill{
+                                assert_eq!(a.peek(31),b.peek(31));
+                            }
+                            let expected=(||->Result<(usize,u32,Option<usize>),Error>{
+                                let skipped=a.zero_tiles(max);
+                                if skipped==max{return Ok((skipped,0,None));}
+                                let kind=a.read(2)?;
+                                let index=if kind==3{
+                                    Some(if a.bit()?!=0{37}else{a.read(16)? as usize})
+                                }else{None};
+                                Ok((skipped,kind,index))
+                            })();
+                            let actual=(||->Result<(usize,u32,Option<usize>),Error>{
+                                let (skipped,kind,absolute)=b.partial_header(max)?;
+                                let index=if kind==3{
+                                    Some(match absolute{
+                                        Some(index)=>usize::from(index),
+                                        None=>partial_cache_index(&mut b,||37)?,
+                                    })
+                                }else{
+                                    assert!(absolute.is_none());
+                                    None
+                                };
+                                Ok((skipped,kind,index))
+                            })();
+                            assert_eq!(actual,expected);
+                            assert_eq!(a.remaining(),b.remaining());
+                            while a.remaining()>0{
+                                let n=a.remaining().min(31) as u32;
+                                assert_eq!(a.read(n),b.read(n));
+                            }
                         }
                     }
                 }
