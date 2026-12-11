@@ -13,7 +13,6 @@
 
 pub mod pixels;
 pub mod pixel_store;
-pub mod vulkan_budget;
 pub mod mvs;
 mod frame_ffi;
 #[cfg(target_arch = "aarch64")]
