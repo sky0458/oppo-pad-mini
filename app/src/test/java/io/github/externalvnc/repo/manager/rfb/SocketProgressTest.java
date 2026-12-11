@@ -4,6 +4,8 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicLong;
 import io.github.externalvnc.common.SessionMetrics;
 import org.junit.Test;
@@ -30,5 +32,31 @@ public class SocketProgressTest {
         assertArrayEquals(new byte[]{4, 5}, wire.toByteArray());
         assertEquals(0, progress.readingSince);
         assertEquals(0, progress.writingSince);
+    }
+    @Test public void directReadPublishesBusyTimeAndCountsOnlySuccessfulBytes() throws Exception {
+        AtomicLong now = new AtomicLong(10);
+        SessionMetrics metrics = new SessionMetrics(now::get);
+        SocketProgress progress = new SocketProgress(metrics, now::get);
+        ByteBuffer target = ByteBuffer.allocateDirect(8);
+        now.set(20);
+        assertEquals(2, progress.readDirect(buffer -> {
+            assertEquals(20, progress.readingSince);
+            buffer.put((byte) 1).put((byte) 2);
+            now.set(30);
+            return 2;
+        }, target));
+        assertEquals(30, progress.lastRead);
+        assertEquals(2, metrics.snapshot(false).rxBytes());
+        assertEquals(0, progress.readingSince);
+        assertEquals(-1, progress.readDirect(buffer -> -1, target));
+        now.set(40);
+        IOException expected = new IOException("fixture");
+        assertSame(expected, assertThrows(IOException.class, () -> progress.readDirect(buffer -> {
+            assertEquals(40, progress.readingSince);
+            throw expected;
+        }, target)));
+        assertEquals(0, progress.readingSince);
+        assertEquals(30, progress.lastRead);
+        assertEquals(2, metrics.snapshot(false).rxBytes());
     }
 }

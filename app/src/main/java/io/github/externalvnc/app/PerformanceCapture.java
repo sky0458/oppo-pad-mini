@@ -14,7 +14,7 @@ final class PerformanceCapture {
     static final int MAX_BYTES = 512 * 1024;
     private static final Set<String> CATEGORIES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "FRAME_PERFORMANCE",
             "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "QUALITY", "TRAFFIC", "TRAFFIC_PRESSURE",
-            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK", "PRESENTER_CPU", "NATIVE_SOAK");
+            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK", "PRESENTER_CPU", "NATIVE_SOAK", "NETWORK_RECEIVE");
     private static final int SOAK_SECONDS = 7200;
     private static final int ANOMALY_BYTES = 128 * 1024;
     // 240 ordinary 30s summaries (~840 bytes each in real 0194 logs),
@@ -22,7 +22,7 @@ final class PerformanceCapture {
     private static final int SOAK_SUMMARY_BYTES = 224 * 1024;
     private static final long SOAK_INTERVAL_NS = TimeUnit.SECONDS.toNanos(120);
     private static final Set<String> SOAK_SAMPLES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE",
-            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH", "PRESENTER_CPU");
+            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH", "PRESENTER_CPU", "NETWORK_RECEIVE");
     private static final Set<String> SOAK_EVENTS = Set.of("CONNECT", "FRAME_RECOVERY", "FRAME_RECOVERY_TIMING",
             "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION");
     private final LongSupplier clock;

@@ -18,7 +18,8 @@ import tempfile
 BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
          "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb",
          "0192": "5ada6773e508d7055f05465fc2d9645267bd7f91",
-         "0193": "1e505fd1d354537443871ebb01238e25db4c04f3"}
+         "0193": "1e505fd1d354537443871ebb01238e25db4c04f3",
+         "0194": "4a123f120360db02a096afc533f502d33512a641"}
 SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
 FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
           "hits", "misses", "packets", "decoded", "written_bytes", "cow_bytes", "changed_blocks")
@@ -165,10 +166,10 @@ def loopback(paths, baseline=BASES["0190"]):
         raise SystemExit("Loopback gate not passed: " + ", ".join(failed))
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("--loopback", "--loopback-0192", "--loopback-0193"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--loopback", "--loopback-0192", "--loopback-0193", "--loopback-0194"):
         if len(sys.argv) != 5:
             raise SystemExit("Expected three loopback CSV files")
-        baseline = {"--loopback": "0190", "--loopback-0192": "0192", "--loopback-0193": "0193"}[sys.argv[1]]
+        baseline = {"--loopback": "0190", "--loopback-0192": "0192", "--loopback-0193": "0193", "--loopback-0194": "0194"}[sys.argv[1]]
         loopback(sys.argv[2:], BASES[baseline])
         return
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

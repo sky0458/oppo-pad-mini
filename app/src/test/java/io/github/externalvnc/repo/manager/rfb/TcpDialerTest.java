@@ -5,6 +5,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.fixture.LoopbackDesktop;
 
 import java.io.IOException;
@@ -41,6 +42,79 @@ public class TcpDialerTest {
 
     @After public void stopReader() {
         reader.shutdownNow();
+    }
+
+    @Test public void javaOnlyDeliveryUsesOrdinarySocketEvenInNioMode() throws Exception {
+        String previous = System.getProperty("externalvnc.receive");
+        System.setProperty("externalvnc.receive", "NIO");
+        try (var server = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var dialer = new TcpDialer(null)) {
+            try (Socket connection = dialer.connect(server.getInetAddress().getHostAddress(), server.getLocalPort(), false);
+                 Socket peer = server.accept()) {
+                assertNull(connection.getChannel());
+                peer.getOutputStream().write(42);
+                assertEquals(42, connection.getInputStream().read());
+            }
+        } finally {
+            if (previous == null) System.clearProperty("externalvnc.receive");
+            else System.setProperty("externalvnc.receive", previous);
+        }
+    }
+
+    @Test public void nativeDeliveryRetainsNioChannel() throws Exception {
+        String previous = System.getProperty("externalvnc.receive");
+        System.setProperty("externalvnc.receive", "NIO");
+        try (var server = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var dialer = new TcpDialer(null)) {
+            try (Socket connection = dialer.connect(server.getInetAddress().getHostAddress(), server.getLocalPort(), true);
+                 Socket peer = server.accept()) {
+                assertNotNull(connection.getChannel());
+                peer.getOutputStream().write(43);
+                assertEquals(43, connection.getInputStream().read());
+            }
+        } finally {
+            if (previous == null) System.clearProperty("externalvnc.receive");
+            else System.setProperty("externalvnc.receive", previous);
+        }
+    }
+
+    @Test public void channelWriterProgressesWhileReaderHoldsBlockingModeMonitor() throws Exception {
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        try (var server = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var channel = java.nio.channels.SocketChannel.open(server.getLocalSocketAddress());
+             var peer = server.accept()) {
+            Socket connection = channel.socket();
+            var progress = new SocketProgress(new SessionMetrics(System::nanoTime), System::nanoTime);
+            var output = progress.output(connection);
+            CountDownLatch waiting = new CountDownLatch(1);
+            peer.setSoTimeout(3000);
+            Future<Integer> response = reader.submit(() -> {
+                // Model Android's blocking stream read, including the monitor
+                // which the legacy channel-backed output adapter also needs.
+                synchronized (channel.blockingLock()) {
+                    waiting.countDown();
+                    return connection.getInputStream().read();
+                }
+            });
+            assertTrue(waiting.await(3, TimeUnit.SECONDS));
+            Future<?> sent = writer.submit(() -> {
+                output.write(new byte[]{9, 42, 43, 8}, 1, 2);
+                output.write(44);
+                output.flush();
+                return null;
+            });
+            // The peer deliberately sends no response until all request bytes
+            // arrive, reproducing the RFB idle-reader / refresh-writer cycle.
+            assertArrayEquals(new byte[]{42, 43, 44}, peer.getInputStream().readNBytes(3));
+            sent.get(3, TimeUnit.SECONDS);
+            assertFalse(response.isDone());
+            peer.getOutputStream().write(45);
+            assertEquals(45, response.get(3, TimeUnit.SECONDS).intValue());
+            assertEquals(0L, progress.writingSince);
+            assertTrue(progress.lastWrite > 0);
+        } finally {
+            writer.shutdownNow();
+        }
     }
 
     @Test public void prefersIpv6WhenDnsReturnsIpv4First() throws Exception {
