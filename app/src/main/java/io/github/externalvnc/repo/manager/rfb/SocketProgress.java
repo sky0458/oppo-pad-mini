@@ -3,6 +3,8 @@ package io.github.externalvnc.repo.manager.rfb;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.util.function.LongSupplier;
 import io.github.externalvnc.common.SessionMetrics;
 
@@ -42,6 +44,18 @@ final class SocketProgress {
                 }
             }
         };
+    }
+
+    int read(SocketChannel channel, ByteBuffer target) throws IOException {
+        readingSince = clock.getAsLong();
+        try {
+            int n = channel.read(target);
+            if (n > 0) {
+                lastRead = clock.getAsLong();
+                metrics.read(n);
+            }
+            return n;
+        } finally { readingSince = 0; }
     }
 
     OutputStream output(OutputStream socket) {

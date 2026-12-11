@@ -1,7 +1,7 @@
 name: Android Debug APK
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0, feat/performance-v0.19.1, feat/sustained-performance-v0.19.4]
+    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0, feat/performance-v0.19.1, feat/sustained-performance-v0.19.4, feat/native-network-rfb-v0.19.5]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -12,13 +12,13 @@ on:
 # Native memory experiments must retain their own performance artifacts even if
 # the next candidate is pushed. Scope this branch by commit, leaving other refs unchanged.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') && format('{0}-{1}', github.ref, github.sha) || (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id) }}
-  cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4')) }}
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) && format('{0}-{1}', github.ref, github.sha) || (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id) }}
+  cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'))) }}
 jobs:
   # Keep the fast host correctness gate independent of Android SDK installation,
   # PMD, and performance benchmarks; all existing full-build gates still run.
   native-correctness-preflight:
-    if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') || github.ref == 'refs/heads/main')
+    if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -96,7 +96,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && !(github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && !(github.repository == 'sky0458/oppo-pad-mini' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
       - name: Install Android SDK platform
         shell: bash
         run: |
@@ -127,7 +127,7 @@ jobs:
           set -o pipefail
           native_args=()
           cache_args=()
-          if [[ "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 && "$GITHUB_EVENT_NAME" != pull_request && "${{ inputs.full_rebuild == true }}" != true ]]; then cache_args=(--build-cache); fi
+          if [[ ( "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/feat/native-network-rfb-v0.19.5 ) && "$GITHUB_EVENT_NAME" != pull_request && "${{ inputs.full_rebuild == true }}" != true ]]; then cache_args=(--build-cache); fi
           if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
           for attempt in 1 2 3; do
             if gradle --no-daemon "${cache_args[@]}" --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"; then
@@ -221,7 +221,7 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-core.log"
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets.log"
       - name: Compare bounded Native ownership candidates (host only)
-        if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') || github.ref == 'refs/heads/main')
+        if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main')
         uses: ./.github/actions/ci-stage
         with:
           stage: native-ownership
@@ -328,7 +328,7 @@ jobs:
             ?native-codec-wire-compare.csv
           command: |
             set -o pipefail
-            if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' || "$GITHUB_REF" == 'refs/heads/feat/performance-v0.19.1' || "$GITHUB_REF" == 'refs/heads/feat/sustained-performance-v0.19.4' || "$GITHUB_REF" == 'refs/heads/main' ]]; then
+            if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' || "$GITHUB_REF" == 'refs/heads/feat/performance-v0.19.1' || ( "$GITHUB_REF" == 'refs/heads/feat/sustained-performance-v0.19.4' || "$GITHUB_REF" == 'refs/heads/feat/native-network-rfb-v0.19.5' ) || "$GITHUB_REF" == 'refs/heads/main' ]]; then
               export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
               export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
               export NATIVE_READER_TIMING_CSV="$RUNNER_TEMP/native-reader-timing.csv"
@@ -341,7 +341,7 @@ jobs:
               done
             fi
       - name: Compare frozen baseline and candidate under paired 4K workloads
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') || github.ref == 'refs/heads/main'))
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main'))
         uses: ./.github/actions/ci-stage
         with:
           stage: frozen-loopback
@@ -361,7 +361,7 @@ jobs:
           command: |
             set -o pipefail
             for scene in sparse fragmented dense; do
-              if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/main ]]; then
+              if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || ( "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/feat/native-network-rfb-v0.19.5 ) || "$GITHUB_REF" == refs/heads/main ]]; then
                 bash scripts/benchmark-rfb-loopback.sh --mvs-de \
                   02b6dcca48e349b1682f73124348abc09679bb70 3840 2160 60 180 60 "$scene" 5 \
                   | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
@@ -372,10 +372,10 @@ jobs:
               fi
             done
             input_base=be6779f821b87874f670ac3d488734d03d8dcec2
-            if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/main ]]; then input_base=02b6dcca48e349b1682f73124348abc09679bb70; fi
+            if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || ( "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/feat/native-network-rfb-v0.19.5 ) || "$GITHUB_REF" == refs/heads/main ]]; then input_base=02b6dcca48e349b1682f73124348abc09679bb70; fi
             bash scripts/benchmark-rfb-loopback.sh --input-compare "$input_base" | tee "$RUNNER_TEMP/input-compare.csv"
       - name: Verify large Zlib rectangles and compare reported damage
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') || github.ref == 'refs/heads/main'))
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main'))
         uses: ./.github/actions/ci-stage
         with:
           stage: zlib-damage
@@ -395,7 +395,7 @@ jobs:
               | tee "$RUNNER_TEMP/zlib-damage-compare.csv"
       - name: Direct previous Release Native MVS performance gate
         id: native_release_gate
-        if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4'
+        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')
         uses: ./.github/actions/ci-stage
         with:
           stage: native-release
@@ -413,7 +413,7 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
       - name: Direct v0.19.0 previous Release 4K loopback gate
         id: release_loopback_0190
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure') && steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' }}
+        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure') && steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') }}
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0190
@@ -440,7 +440,7 @@ jobs:
             python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv
       - name: Direct v0.19.2 previous Release 4K loopback gate
         id: release_loopback_0192
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure') && steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' }}
+        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure') && steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') }}
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0192
@@ -467,7 +467,7 @@ jobs:
             python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv
       - name: Direct v0.19.3 previous Release 4K loopback gate
         id: release_loopback_0193
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure' || steps.release_loopback_0192.outcome == 'failure') && steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' }}
+        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure' || steps.release_loopback_0192.outcome == 'failure') && steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') }}
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0193
@@ -492,6 +492,33 @@ jobs:
                 | tee "$RUNNER_TEMP/0193-release-$scene.csv"
             done
             python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv
+      - name: Direct v0.19.4 previous Release 4K loopback gate
+        id: release_loopback_0194
+        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure' || steps.release_loopback_0192.outcome == 'failure' || steps.release_loopback_0193.outcome == 'failure') && steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
+        uses: ./.github/actions/ci-stage
+        with:
+          stage: release-loopback-0194
+          force: ${{ inputs.full_rebuild == true }}
+          paths: |
+            app/src/main/java/io/github/externalvnc/common
+            app/src/main/java/io/github/externalvnc/repo
+            app/src/main/java/io/github/externalvnc/domain
+            app/src/main/java/io/github/externalvnc/service
+            scripts/benchmark-rfb-loopback.sh
+            scripts/benchmark
+            scripts/compare-native-releases.py
+            scripts/test_compare_native_releases.py
+          reports: |
+            0194-release-sparse.csv
+            0194-release-fragmented.csv
+            0194-release-dense.csv
+          command: |
+            set -o pipefail
+            for scene in sparse fragmented dense; do
+              bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
+                | tee "$RUNNER_TEMP/0194-release-$scene.csv"
+            done
+            python3 scripts/compare-native-releases.py --loopback-0194 "$RUNNER_TEMP"/0194-release-*.csv
       # Only the explicitly authorized v0.19.1 release is eligible for automatic publication.
       - name: Select authorized release version
         id: release_version
@@ -531,8 +558,8 @@ jobs:
           name: external-vnc-release-unsigned
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
-      - name: Assemble and verify v0.19.4 unsigned candidate APK
-        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      - name: Assemble and verify v0.19.5 unsigned candidate APK
+        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         shell: bash
         run: |
           set -euo pipefail
@@ -547,14 +574,14 @@ jobs:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
           assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.4" and identity["versionCode"] == 35, identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
           assert identity["buildType"] == "release", identity
           PY
       - name: Upload unsigned candidate for existing fixed-certificate signing
-        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-0194-unsigned
+          name: external-vnc-0195-unsigned
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
       - name: Upload quality and test reports
@@ -595,6 +622,7 @@ jobs:
             ${{ runner.temp }}/previous-release-*.csv
             ${{ runner.temp }}/0192-release-*.csv
             ${{ runner.temp }}/0193-release-*.csv
+            ${{ runner.temp }}/0194-release-*.csv
             ${{ runner.temp }}/native-codec-wire-compare.csv
             ${{ runner.temp }}/native-cache-compare.csv
             ${{ runner.temp }}/native-cache-packet-compare.csv
@@ -628,7 +656,7 @@ jobs:
     needs: [native-correctness-preflight, build]
     if: >-
       github.repository == 'sky0458/oppo-pad-mini' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') &&
+      (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: android-test-signing
@@ -704,31 +732,31 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/download-artifact@v4
-        if: github.ref == 'refs/heads/feat/sustained-performance-v0.19.4'
+        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         with:
-          name: external-vnc-0194-unsigned
+          name: external-vnc-0195-unsigned
           path: build/candidate-input
-      - name: Sign and verify v0.19.4 test candidate with existing certificate
-        if: github.ref == 'refs/heads/feat/sustained-performance-v0.19.4'
+      - name: Sign and verify v0.19.5 test candidate with existing certificate
+        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
           EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          apk=build/candidate/external-vnc-v0.19.4.apk
+          apk=build/candidate/external-vnc-v0.19.5.apk
           bash scripts/sign-test-apk.sh build/candidate-input/app-release-unsigned.apk "$apk"
           python3 scripts/verify-native-apk.py "$apk"
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='35' versionName='0.19.4'"
-          (cd build/candidate && sha256sum external-vnc-v0.19.4.apk > SHA256SUMS.txt)
+          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='36' versionName='0.19.5'"
+          (cd build/candidate && sha256sum external-vnc-v0.19.5.apk > SHA256SUMS.txt)
       - name: Upload signed candidate APK and checksum
-        if: github.ref == 'refs/heads/feat/sustained-performance-v0.19.4'
+        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-test-v0.19.4
+          name: external-vnc-test-v0.19.5
           path: |
-            build/candidate/external-vnc-v0.19.4.apk
+            build/candidate/external-vnc-v0.19.5.apk
             build/candidate/SHA256SUMS.txt
           if-no-files-found: error
 

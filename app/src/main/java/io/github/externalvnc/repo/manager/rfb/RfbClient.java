@@ -41,9 +41,9 @@ import io.github.externalvnc.repo.manager.rfb.codec.DecodeResult;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingId;
 import io.github.externalvnc.repo.manager.rfb.codec.EncodingRegistry;
 import io.github.externalvnc.repo.manager.rfb.codec.PixelFormat;
+import io.github.externalvnc.repo.manager.rfb.codec.WireInput;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingNegotiator;
 import io.github.externalvnc.repo.manager.rfb.quality.EncodingSwitchCoordinator;
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -116,6 +116,9 @@ public final class RfbClient implements RemoteConnection {
     private volatile BusinessException failure;
     private volatile TransportCloseReason closeRequested = TransportCloseReason.UNKNOWN;
     private volatile DataOutputStream output;
+    private volatile WireInput receive;
+    private volatile BoundedReceiveInput prefetch;
+    private long lastReceiveReport;
     private volatile int width, height, cursorX, cursorY;
     private volatile FrameSize frameSize;
     private volatile PointerBounds pointerBounds = PointerBounds.FULL;
@@ -225,7 +228,7 @@ public final class RfbClient implements RemoteConnection {
             connection.setTcpNoDelay(true);
             connection.setKeepAlive(true);
             connection.setSoTimeout(15000); // Avoid hanging forever during authentication.
-            DataInputStream in = new DataInputStream(new BufferedInputStream(progress.input(connection.getInputStream()), 65536));
+            WireInput in = openReceive(connection);
             output = new DataOutputStream(new BufferedOutputStream(progress.output(connection.getOutputStream()), 65536));
             synchronized (terminationLock) {
                 if (closed.get()) return;
@@ -239,10 +242,11 @@ public final class RfbClient implements RemoteConnection {
             authDeadline.cancel(false);
             if (!ready.get()) return;
             connection.setSoTimeout(0);
+            activateReceive(in);
             lastProtocol = System.nanoTime();
             pipeline.setServerPush(appleServer);
             pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
-                    progress.readingSince, progress.writingSince);
+                    readerWaitingSince(), progress.writingSince);
             pipeline.recordProtocolMessageCompleted(lastProtocol, false);
             requests.start(appleServer);
             synchronized (terminationLock) {
@@ -257,6 +261,7 @@ public final class RfbClient implements RemoteConnection {
                 long decodeStart = System.nanoTime();
                 messageSince = decodeStart;
                 long firstByteNs = requests.beginMessage(kind == 0, progress.lastRead);
+                if (prefetch != null) firstByteNs = -1; // read-ahead obscures response attribution
                 boolean hadPixels = false;
                 switch (kind) {
                     case 0:
@@ -304,7 +309,7 @@ public final class RfbClient implements RemoteConnection {
                 lastProtocol = System.nanoTime();
                 messageSince = 0;
                 pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
-                        progress.readingSince, progress.writingSince);
+                        readerWaitingSince(), progress.writingSince);
                 pipeline.recordProtocolMessageCompleted(pipeline.nowNs(), kind == 0);
                 requests.endMessage(kind == 0, hadPixels);
                 synchronized (messageBoundaryLock) {
@@ -320,11 +325,45 @@ public final class RfbClient implements RemoteConnection {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
             close();
+            if (prefetch != null) prefetch.close();
             encodings.closeAndRelease(pixelPlane::readerStopped);
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
             listener.onDisconnected();
         }
+    }
+
+    private WireInput openReceive(Socket connection) throws IOException {
+        var source = progress.input(connection.getInputStream());
+        var channel = connection.getChannel();
+        if ("PREFETCH".equals(System.getProperty("externalvnc.receive", "NIO"))) {
+            prefetch = new BoundedReceiveInput(source);
+            source = prefetch;
+        }
+        var input = new WireInput(source, channel == null || prefetch != null
+                ? null : target -> progress.read(channel, target));
+        receive = input;
+        return input;
+    }
+
+    private void activateReceive(WireInput input) {
+        if (prefetch != null) prefetch.start();
+        else input.activateDirect();
+        listener.onDiagnostic(LogLevel.DEBUG, "NETWORK_RECEIVE",
+                input.receiveSummary() + " prefetch=" + (prefetch != null));
+    }
+
+    private long readerWaitingSince() {
+        var ring = prefetch;
+        return ring == null ? progress.readingSince : ring.waitingSince();
+    }
+
+    private void reportReceive(long now) {
+        if (receive == null || now - lastReceiveReport < TimeUnit.SECONDS.toNanos(30)) return;
+        lastReceiveReport = now;
+        var ring = prefetch;
+        listener.onDiagnostic(LogLevel.DEBUG, "NETWORK_RECEIVE",
+                receive.receiveSummary() + (ring == null ? "" : ring.summary()));
     }
 
     private void negotiate(DataInputStream in) throws Exception {
@@ -698,16 +737,17 @@ public final class RfbClient implements RemoteConnection {
     private void checkHealth() {
         if (!ready.get() || closing) return;
         long now = System.nanoTime();
+        reportReceive(now);
         checkResolutionTimeout(now);
         if (!ready.get()) return;
         pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
-                progress.readingSince, progress.writingSince);
+                readerWaitingSince(), progress.writingSince);
         var snapshot = new TransportHealthWatchdog.Progress(progress.lastRead, lastProtocol,
-                progress.readingSince, progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
+                readerWaitingSince(), progress.writingSince, messageSince, lastInteraction, waitingForSeedSince);
         TransportProgress ages = snapshot.ages(now, lastPixel, progress.lastWrite);
         listener.onTransportProgress(ages);
         boolean activeLargeMessage = BoundedMessageProgress.allowsTransportExtension(now, messageSince,
-                progress.lastRead, progress.readingSince, pipeline.rectangleProgress());
+                progress.lastRead, readerWaitingSince(), pipeline.rectangleProgress());
         var expired = requests.expire(pipeline.nowNs(), activeLargeMessage);
         if (expired != null) {
             var request = expired.request();
@@ -1018,8 +1058,9 @@ public final class RfbClient implements RemoteConnection {
             boolean pixelMessageStarted = false;
             for (int i = 0; i < count; i++) {
                 pixelPlane.rectangle(i);
-                int x = in.readUnsignedShort(), y = in.readUnsignedShort();
-                int w = in.readUnsignedShort(), h = in.readUnsignedShort();
+                long geometry = in.readLong();
+                int x = (int) (geometry >>> 48), y = (int) (geometry >>> 32) & 0xffff;
+                int w = (int) (geometry >>> 16) & 0xffff, h = (int) geometry & 0xffff;
                 int encoding = in.readInt();
                 var metadata = readRectangleMetadata(in, encoding, x, y, w, h);
                 if (metadata != RectangleMetadata.PIXELS) {

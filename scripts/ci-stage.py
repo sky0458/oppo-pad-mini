@@ -85,7 +85,7 @@ def host_identity():
 
 def eligible(env):
     return (env.get("GITHUB_REPOSITORY") == "sky0458/oppo-pad-mini"
-            and env.get("GITHUB_REF") == TRUSTED_REF
+            and env.get("GITHUB_REF") in (TRUSTED_REF, "refs/heads/feat/native-network-rfb-v0.19.5")
             and env.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch")
             and env.get("CI_FORCE") != "true")
 

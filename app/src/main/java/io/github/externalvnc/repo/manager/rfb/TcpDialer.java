@@ -12,6 +12,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -162,7 +163,7 @@ final class TcpDialer implements AutoCloseable {
         workers.execute(() -> {
             Socket socket = null;
             try {
-                socket = track(network == null ? new Socket() : network.openSocket(address));
+                socket = track(network == null ? openDirectSocket() : network.openSocket(address));
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) throw new SocketTimeoutException("TCP dial timed out");
                 int timeout = Math.max(1, (int) TimeUnit.NANOSECONDS.toMillis(remaining));
@@ -177,6 +178,14 @@ final class TcpDialer implements AutoCloseable {
                 }
             }
         });
+    }
+
+    private static Socket openDirectSocket() {
+        // No hidden FD reflection or duplicate owner. A bound VPN factory remains
+        // authoritative for Tailnet sockets; never substitute an unbound channel.
+        if (!"NIO".equals(System.getProperty("externalvnc.receive", "NIO"))) return new Socket();
+        try { return SocketChannel.open().socket(); }
+        catch (IOException | UnsupportedOperationException unavailable) { return new Socket(); }
     }
 
     private synchronized Socket track(Socket socket) throws SocketException {
