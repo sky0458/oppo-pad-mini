@@ -1,0 +1,108 @@
+name: v0.19.5 Fast Debug APK (test only)
+on:
+  push:
+    branches: [test/0195-fast-apk-1af80be]
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: 1af80be929bb5d195fd4891880564e60a77009a8
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1af80be929bb5d195fd4891880564e60a77009a8
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: true
+      - name: Install pinned Android and Rust toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          test -n "$sdkmanager"
+          "$sdkmanager" --sdk_root="$sdk_root" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          rustup toolchain install 1.85.1 --profile minimal
+          rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: Compile exact fix commit (no full quality or performance gates)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          env GITHUB_SHA="$SOURCE_SHA" gradle --no-daemon --build-cache --console=plain -PnativeCandidate=true :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          python3 scripts/verify-native-apk.py "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          python3 - "$apk" <<'PY'
+          import json, os, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["buildType"] == "debug", identity
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fast-debug-build-not-fixed-signed
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Note limited validation
+        run: echo 'Fast test APK only. Full validation remains in Action #198.' >> "$GITHUB_STEP_SUMMARY"
+  sign-test-apk:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: android-test-signing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1af80be929bb5d195fd4891880564e60a77009a8
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -x "$sdk_root/build-tools/35.0.0/apksigner" || ! -x "$sdk_root/build-tools/35.0.0/aapt" ]]; then
+            sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
+            test -n "$sdkmanager"
+            "$sdkmanager" --sdk_root="$sdk_root" "build-tools;35.0.0"
+          fi
+          printf 'ANDROID_HOME=%s\n' "$sdk_root" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: fast-debug-build-not-fixed-signed
+          path: build/test-apk-input
+      - name: Sign and verify with existing test certificate
+        env:
+          EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
+          EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=build/test-apk/external-vnc-v0.19.5-fast-1af80be.apk
+          bash scripts/sign-test-apk.sh build/test-apk-input/app-debug.apk "$apk"
+          python3 scripts/verify-native-apk.py "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='36' versionName='0.19.5'"
+          (cd build/test-apk && sha256sum external-vnc-v0.19.5-fast-1af80be.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: external-vnc-v0.19.5-fast-1af80be-signed
+          path: |
+            build/test-apk/external-vnc-v0.19.5-fast-1af80be.apk
+            build/test-apk/SHA256SUMS.txt
+          if-no-files-found: error
