@@ -30,6 +30,14 @@ final class RfbReceiveSession {
         this.active = active;
     }
 
+    Socket connect(String host, int port) throws IOException {
+        // A Java-only sink cannot consume direct payloads. Keep its established
+        // byte-array socket path instead of paying the channel adapter overhead.
+        boolean direct = listener.usesNativeFrameDelivery()
+                && !"JAVA_REFERENCE".equals(System.getProperty("externalvnc.pixelBackend", "AUTO"));
+        return dialer.connect(host, port, direct);
+    }
+
     WireInput open(Socket connection) throws IOException {
         receiveSocket = connection;
         var source = progress.input(connection.getInputStream());

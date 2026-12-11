@@ -217,7 +217,7 @@ public final class RfbClient implements RemoteConnection {
         if (closed.get()) { active.set(false); return; }
         try {
             long started = System.nanoTime();
-            Socket connection = dialer.connect(host, port);
+            Socket connection = receive.connect(host, port);
             if (closed.get()) return;
             EndpointFamily family = connection.getInetAddress() instanceof Inet6Address
                     ? EndpointFamily.IPV6 : EndpointFamily.IPV4;

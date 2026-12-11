@@ -43,6 +43,40 @@ public class TcpDialerTest {
         reader.shutdownNow();
     }
 
+    @Test public void javaOnlyDeliveryUsesOrdinarySocketEvenInNioMode() throws Exception {
+        String previous = System.getProperty("externalvnc.receive");
+        System.setProperty("externalvnc.receive", "NIO");
+        try (var server = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var dialer = new TcpDialer(null)) {
+            try (Socket connection = dialer.connect(server.getInetAddress().getHostAddress(), server.getLocalPort(), false);
+                 Socket peer = server.accept()) {
+                assertNull(connection.getChannel());
+                peer.getOutputStream().write(42);
+                assertEquals(42, connection.getInputStream().read());
+            }
+        } finally {
+            if (previous == null) System.clearProperty("externalvnc.receive");
+            else System.setProperty("externalvnc.receive", previous);
+        }
+    }
+
+    @Test public void nativeDeliveryRetainsNioChannel() throws Exception {
+        String previous = System.getProperty("externalvnc.receive");
+        System.setProperty("externalvnc.receive", "NIO");
+        try (var server = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var dialer = new TcpDialer(null)) {
+            try (Socket connection = dialer.connect(server.getInetAddress().getHostAddress(), server.getLocalPort(), true);
+                 Socket peer = server.accept()) {
+                assertNotNull(connection.getChannel());
+                peer.getOutputStream().write(43);
+                assertEquals(43, connection.getInputStream().read());
+            }
+        } finally {
+            if (previous == null) System.clearProperty("externalvnc.receive");
+            else System.setProperty("externalvnc.receive", previous);
+        }
+    }
+
     @Test public void prefersIpv6WhenDnsReturnsIpv4First() throws Exception {
         List<InetAddress> attempts = new CopyOnWriteArrayList<>();
         Socket first = new Socket() {

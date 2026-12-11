@@ -68,6 +68,8 @@ final class TcpDialer implements AutoCloseable {
     private final BlockingQueue<Result> results = new LinkedBlockingQueue<>();
     private Future<InetAddress[]> resolver;
     private boolean stopped;
+    // Set once before submitting any dial workers; the connection is single-use.
+    private boolean directPayload = true;
 
     private record Result(Socket socket, Exception failure) { }
 
@@ -92,6 +94,11 @@ final class TcpDialer implements AutoCloseable {
     }
 
     Socket connect(String host, int port) throws IOException {
+        return connect(host, port, true);
+    }
+
+    Socket connect(String host, int port, boolean direct) throws IOException {
+        directPayload = direct;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
         Socket winner = null;
         try {
@@ -203,7 +210,8 @@ final class TcpDialer implements AutoCloseable {
         });
     }
 
-    private static Socket openDirectSocket() {
+    private Socket openDirectSocket() {
+        if (!directPayload) return new Socket();
         // No hidden FD reflection or duplicate owner. A bound VPN factory remains
         // authoritative for Tailnet sockets; never substitute an unbound channel.
         if (!"NIO".equals(System.getProperty("externalvnc.receive", "NIO"))) return new Socket();
