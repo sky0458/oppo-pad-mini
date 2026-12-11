@@ -41,7 +41,7 @@ jobs:
           import json, os, re
           from pathlib import Path
           full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
-          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic"])
+          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe"])
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
           if ref == "refs/heads/ci/selective-validation":
@@ -60,6 +60,8 @@ jobs:
               sha, tasks = os.environ["GITHUB_SHA"], full
               if Path("native/src/vulkan_budget.rs").is_file():
                   tasks = full + ["vulkan-budget"]
+              if Path("native/vulkan/probe.c").is_file():
+                  tasks += ["vulkan-host-probe", "vulkan-android-probe"]
               mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
@@ -401,6 +403,34 @@ jobs:
           set -euo pipefail
           python3 scripts/diagnose-vulkan-foundation.py "$RUNNER_TEMP/vulkan-foundation-pairs.csv" | tee "$RUNNER_TEMP/vulkan-foundation-diagnostic.log"
           test -s "$RUNNER_TEMP/vulkan-foundation-pairs.csv"
+      - name: Install software Vulkan and validation layers
+        if: matrix.task == 'vulkan-host-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+      - name: Gate / vulkan-host-probe
+        if: matrix.task == 'vulkan-host-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-probe.sh | tee "$RUNNER_TEMP/vulkan-host-probe.log"
+      - name: Install NDK for Vulkan ABI probe
+        if: matrix.task == 'vulkan-android-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
+      - name: Gate / vulkan-android-probe
+        if: matrix.task == 'vulkan-android-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-probe-abi.sh | tee "$RUNNER_TEMP/vulkan-android-probe.log"
       - name: Gate / vulkan-budget
         if: matrix.task == 'vulkan-budget'
         shell: bash

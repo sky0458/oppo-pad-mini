@@ -1,10 +1,10 @@
 {
-  "source_sha": "c8641d109bcdb5906fc6c4b5fbdaca06ba3877b0",
+  "source_sha": "92c47011ac864764f2fd17daf93f0a069f43e0cf",
   "tasks": [
-    "vulkan-budget",
-    "native-release",
-    "native-release-diagnostic"
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a0-205-scoped-repair"
+  "request_id": "0200-a1a-vulkan-probe"
 }
