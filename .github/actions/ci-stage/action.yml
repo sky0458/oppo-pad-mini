@@ -1,0 +1,63 @@
+name: Exact-input stage checkpoint
+description: Run a host gate or reuse its verified successful reports on the trusted development branch
+inputs:
+  stage:
+    required: true
+    description: Stable stage ID
+  paths:
+    required: true
+    description: Newline-separated tracked dependency paths
+  command:
+    required: true
+    description: Existing gate shell commands
+  reports:
+    required: true
+    description: Required runner-temp report globs; ? prefix marks optional reports
+  force:
+    required: false
+    default: 'false'
+    description: Force execution instead of reuse
+  environment:
+    required: false
+    default: host
+    description: Host fingerprint variant
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint stage inputs
+      id: prepare
+      shell: bash
+      env:
+        CI_STAGE: ${{ inputs.stage }}
+        CI_PATHS: ${{ inputs.paths }}
+        CI_COMMAND: ${{ inputs.command }}
+        CI_REPORTS: ${{ inputs.reports }}
+        CI_FORCE: ${{ inputs.force }}
+        CI_ENVIRONMENT: ${{ inputs.environment }}
+      run: python3 scripts/ci-stage.py prepare
+    - name: Restore exact successful stage
+      id: restore
+      if: steps.prepare.outputs.enabled == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.prepare.outputs.path }}
+        key: ${{ steps.prepare.outputs.key }}
+    - name: Verify receipt or execute gate
+      id: execute
+      shell: bash
+      env:
+        CI_STAGE: ${{ inputs.stage }}
+        CI_PATHS: ${{ inputs.paths }}
+        CI_COMMAND: ${{ inputs.command }}
+        CI_REPORTS: ${{ inputs.reports }}
+        CI_KEY: ${{ steps.prepare.outputs.key }}
+        CI_CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: python3 scripts/ci-stage.py execute
+    - name: Save successful stage immediately
+      if: steps.prepare.outputs.enabled == 'true' && steps.execute.outputs.executed == 'true' && steps.restore.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.prepare.outputs.path }}
+        key: ${{ steps.prepare.outputs.key }}
