@@ -6,7 +6,10 @@ import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.SessionMetrics;
 import java.util.ArrayDeque;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -69,6 +72,45 @@ public class CaptureRetryTest {
         available.set(false);
         tasks.remove().run();
         assertEquals(0, wakes.get());
+    }
+
+    @Test public void denseDecodeKeepsCaptureQueuedBeyondTheOldFortyMillisecondDeadline() throws Exception {
+        var metrics = new SessionMetrics(System::nanoTime);
+        var timings = metrics.timings();
+        var tasks = new ArrayDeque<Runnable>();
+        var retry = new CaptureRetry(tasks::add, () -> true, System::nanoTime, timings, () -> { });
+        var framebuffer = new FramebufferState();
+        var started = new CountDownLatch(1);
+        var result = new FutureTask<>(() -> {
+            try (var capture = new FramebufferCaptureLock(framebuffer, retry, timings)) {
+                started.countDown();
+                return capture.acquire();
+            }
+        });
+        var worker = new Thread(result, "dense-capture-test");
+        framebuffer.lock();
+        try {
+            worker.start();
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            // Keep the reader's lock beyond the previous timeout. A capture
+            // should stay queued, not time out and schedule another attempt.
+            try {
+                result.get(60, TimeUnit.MILLISECONDS);
+                throw new AssertionError("Capture left its fair queue before the decode boundary");
+            } catch (TimeoutException expected) {
+                assertFalse(result.isDone());
+            }
+        } finally {
+            framebuffer.unlock();
+        }
+        try {
+            assertTrue(result.get(2, TimeUnit.SECONDS));
+            assertTrue(tasks.isEmpty());
+            assertEquals(0, timings.snapshot(false).pixels().lockMisses());
+        } finally {
+            worker.interrupt();
+            worker.join(2000);
+        }
     }
 
     @Test public void budgetDeferralLeavesOneWakeAndSeparatesItFromLockMisses() {

@@ -2,8 +2,14 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.SessionMetrics;
 
-/** Reports one capture's total wait and hold times across its short lock acquisitions. */
+/** Reports one Java fallback capture's total wait and hold times. */
 final class FramebufferCaptureLock implements AutoCloseable {
+    // The fair framebuffer lock is also held during dense Java decoding.
+    // A 40ms timeout repeatedly loses queue position when a rectangle takes
+    // 80-120ms. Wait for the next committed boundary on the capture worker,
+    // while retaining interruptibility and a finite timeout. Native delivery
+    // does not use this lock.
+    static final long WAIT_MS = 120;
     private final FramebufferState framebuffer;
     private final CaptureRetry retry;
     private final SessionMetrics.FrameTimings timings;
@@ -20,7 +26,7 @@ final class FramebufferCaptureLock implements AutoCloseable {
         long started = System.nanoTime();
         retry.waiting();
         try {
-            locked = framebuffer.tryLock(40);
+            locked = framebuffer.tryLock(WAIT_MS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return false;
