@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -41,7 +41,7 @@ jobs:
           import json, os, re
           from pathlib import Path
           full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
-          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk"])
+          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic"])
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
           if ref == "refs/heads/ci/selective-validation":
@@ -58,6 +58,8 @@ jobs:
                   raise SystemExit("Release APK build requires full authorized CI")
           else:
               sha, tasks = os.environ["GITHUB_SHA"], full
+              if Path("native/src/vulkan_budget.rs").is_file():
+                  tasks = full + ["vulkan-budget"]
               mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
@@ -392,6 +394,21 @@ jobs:
           python3 -m unittest discover -s scripts -p test_ci_stage.py
           python3 -m unittest discover -s scripts -p test_verify_quality_reports.py
           python3 -m unittest discover -s scripts -p test_analyze_performance.py
+      - name: Diagnostic / same-runner released 0195 and prior A0
+        if: matrix.task == 'native-release-diagnostic'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/diagnose-vulkan-foundation.py "$RUNNER_TEMP/vulkan-foundation-pairs.csv" | tee "$RUNNER_TEMP/vulkan-foundation-diagnostic.log"
+          test -s "$RUNNER_TEMP/vulkan-foundation-pairs.csv"
+      - name: Gate / vulkan-budget
+        if: matrix.task == 'vulkan-budget'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s native/src/vulkan_budget.rs
+          cargo test --locked --release --manifest-path native/Cargo.toml --test vulkan_budget
+          cargo test --locked --manifest-path native/Cargo.toml --test vulkan_budget
       - name: Gate / rust-tests
         if: matrix.task == 'rust-tests'
         shell: bash
@@ -514,6 +531,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-0195-unsigned
+          overwrite: true
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
       - name: Selective debug APK
@@ -545,6 +563,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.task == 'android-quality' && 'external-vnc-dev-debug-apk' || 'selective-debug-not-fixed-signed' }}
+          overwrite: true
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Upload resolution diagnostic APK
@@ -552,6 +571,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-resolution-diagnostic
+          overwrite: true
           path: app/build/outputs/apk/resolutionDiagnostic/app-resolutionDiagnostic.apk
           if-no-files-found: error
       - name: Upload per-task evidence
@@ -599,6 +619,19 @@ jobs:
         with:
           name: external-vnc-dev-debug-apk
           path: build/test-apk-input
+      - name: Verify debug APK provenance before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/test-apk-input/app-debug.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["buildType"] == "debug", identity
+          PY
       - name: Sign and verify test APK
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
@@ -611,6 +644,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-test-apk
+          overwrite: true
           path: build/test-apk/external-vnc-test.apk
           if-no-files-found: error
 
@@ -619,6 +653,19 @@ jobs:
         with:
           name: external-vnc-0195-unsigned
           path: build/candidate-input
+      - name: Verify unsigned Release provenance before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/candidate-input/app-release-unsigned.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["buildType"] == "release", identity
+          PY
       - name: Sign and verify v0.19.5 test candidate with existing certificate
         if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         env:
@@ -638,6 +685,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-test-v0.19.5
+          overwrite: true
           path: |
             build/candidate/external-vnc-v0.19.5.apk
             build/candidate/SHA256SUMS.txt

@@ -1,6 +1,10 @@
 {
-  "source_sha": "35ef4dd30eb227e2b75da9d0a0fc608d34aeb9e4",
-  "tasks": [],
-  "cleanup_obsolete": true,
-  "request_id": "obsolete-cleanup-only-002"
+  "source_sha": "c8641d109bcdb5906fc6c4b5fbdaca06ba3877b0",
+  "tasks": [
+    "vulkan-budget",
+    "native-release",
+    "native-release-diagnostic"
+  ],
+  "cleanup_obsolete": false,
+  "request_id": "0200-a0-205-scoped-repair"
 }
