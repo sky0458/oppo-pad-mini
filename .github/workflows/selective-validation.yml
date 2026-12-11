@@ -1,0 +1,236 @@
+name: Selective Validation
+run-name: Selective validation / ${{ github.event.head_commit.message || 'manual request' }}
+on:
+  push:
+    branches: [ci/selective-validation]
+    paths:
+      - '.github/workflows/selective-validation.yml'
+      - '.github/selective-validation.json'
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character source commit SHA
+        required: true
+        type: string
+      tasks:
+        description: Comma-separated task IDs
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: selective-validation-${{ github.sha }}-${{ github.run_id }}
+  cancel-in-progress: false
+env:
+  RUSTUP_TOOLCHAIN: '1.85.1'
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/ci/selective-validation'
+    runs-on: ubuntu-latest
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      tasks: ${{ steps.plan.outputs.tasks }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate immutable source and task selection
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_TASKS: ${{ inputs.tasks }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          allowed = {"benchmark-harness", "rust-tests", "host-jni", "native-release",
+                     "arm64-idct", "arm64-core", "arm64-packets", "arm64-tests",
+                     "native-jni-performance", "presentation-smoke", "android-quality",
+                     "debug-apk", "loopback-0190", "loopback-0192", "loopback-0193", "loopback-0194"}
+          if os.environ["EVENT"] == "workflow_dispatch":
+              request = {"source_sha": os.environ["INPUT_SHA"],
+                         "tasks": [x.strip() for x in os.environ["INPUT_TASKS"].split(",") if x.strip()]}
+          else:
+              request = json.loads(Path(".github/selective-validation.json").read_text())
+          sha, tasks = request["source_sha"], request["tasks"]
+          if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("source_sha must be a full lowercase 40-character SHA")
+          if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks):
+              raise SystemExit("Unknown task: use documented task IDs")
+          if len(tasks) != len(set(tasks)):
+              raise SystemExit("Duplicate task IDs")
+          if not tasks and request.get("plan_only") is not True:
+              raise SystemExit("Empty task selection requires explicit plan_only=true")
+          if tasks and request.get("plan_only") is True:
+              raise SystemExit("plan_only cannot select tasks")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"source={sha}", file=out)
+              print("tasks=" + json.dumps(tasks, separators=(",", ":")), file=out)
+              print(f"count={len(tasks)}", file=out)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"Source: `{sha}`", file=out)
+              print("Selected tasks: " + (", ".join(tasks) or "plan-only; no tests executed"), file=out)
+              print("Selective evidence only; not full CI or release authorization.", file=out)
+          PY
+  selected:
+    name: ${{ matrix.task }}
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+      SOURCE_SHA: ${{ needs.plan.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source and prepare reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p "$RUNNER_TEMP/selective"
+          printf 'source=%s\ncontrol=%s\ntask=%s\n' "$SOURCE_SHA" "$GITHUB_SHA" "$TASK" > "$RUNNER_TEMP/selective/identity.txt"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned Rust
+        if: matrix.task != 'benchmark-harness' && matrix.task != 'presentation-smoke' && !startsWith(matrix.task, 'loopback-')
+        shell: bash
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Install ARM64 toolchain
+        if: startsWith(matrix.task, 'arm64-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
+          echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu' >> "$GITHUB_ENV"
+          echo 'NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu' >> "$GITHUB_ENV"
+      - uses: gradle/actions/setup-gradle@v4
+        if: matrix.task == 'android-quality' || matrix.task == 'debug-apk'
+        with:
+          gradle-version: '8.9'
+          cache-read-only: true
+      - name: Install Android SDK and four ABI toolchain
+        if: matrix.task == 'android-quality' || matrix.task == 'debug-apk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          test -n "$sdkmanager"
+          yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
+          "$sdkmanager" --sdk_root="$sdk_root" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: Execute selected task (unchanged gate commands)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/selective"
+          frozen=02b6dcca48e349b1682f73124348abc09679bb70
+          case "$TASK" in
+            benchmark-harness)
+              python3 -m unittest discover -s scripts -p test_compare_native_releases.py
+              python3 -m unittest discover -s scripts -p test_ci_stage.py
+              ;;
+            rust-tests)
+              cargo test --release --locked --lib --manifest-path native/Cargo.toml
+              cargo test --locked --manifest-path native/Cargo.toml
+              cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
+              ;;
+            host-jni)
+              bash scripts/check-native-jni.sh --correctness-only
+              ;;
+            native-release)
+              python3 -m unittest discover -s scripts -p test_compare_native_releases.py
+              python3 scripts/compare-native-releases.py "$out/native-release-pairs.csv" | tee "$out/native-release-gate.log"
+              ;;
+            arm64-idct)
+              bash scripts/check-native-idct.sh
+              ;;
+            arm64-core|arm64-packets)
+              git cat-file -e "$frozen^{commit}"
+              git cat-file -e "$frozen:app/src/main/java/io/github/externalvnc"
+              if [[ "$TASK" == arm64-core ]]; then
+                bash scripts/check-native-mvs-core.sh
+              else
+                bash scripts/check-native-mvs-packets.sh
+              fi
+              ;;
+            arm64-tests)
+              cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml
+              ;;
+            native-jni-performance)
+              export NATIVE_MVS_JNI_CSV="$out/native-mvs-jni.csv"
+              export NATIVE_MVS_PROFILE_CSV="$out/native-mvs-profile.csv"
+              export NATIVE_READER_TIMING_CSV="$out/native-reader-timing.csv"
+              export NATIVE_CODEC_WIRE_CSV="$out/native-codec-wire-compare.csv"
+              bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$out/native-jni-zlib.csv"
+              for report in "$NATIVE_MVS_JNI_CSV" "$NATIVE_MVS_PROFILE_CSV" "$NATIVE_READER_TIMING_CSV" "$NATIVE_CODEC_WIRE_CSV"; do test -s "$report"; done
+              ;;
+            presentation-smoke)
+              bash scripts/benchmark-rfb-loopback.sh --presentation-smoke | tee "$out/apple-presentation.csv"
+              bash scripts/benchmark-rfb-loopback.sh --paced-smoke | tee "$out/standard-presentation.log"
+              bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 90 60 sparse 1 | tee "$out/mvs-presentation.csv"
+              bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 120 60 fragmented 1 | tee "$out/mvs-fragmented-presentation.csv"
+              ;;
+            loopback-0190|loopback-0192|loopback-0193|loopback-0194)
+              case "$TASK" in
+                loopback-0190) baseline=722961a968720f4885f125cd29777a560e0b0d9d; flag=--loopback;;
+                loopback-0192) baseline=5ada6773e508d7055f05465fc2d9645267bd7f91; flag=--loopback-0192;;
+                loopback-0193) baseline=1e505fd1d354537443871ebb01238e25db4c04f3; flag=--loopback-0193;;
+                loopback-0194) baseline=4a123f120360db02a096afc533f502d33512a641; flag=--loopback-0194;;
+              esac
+              git cat-file -e "$baseline^{commit}"
+              for scene in sparse fragmented dense; do
+                bash scripts/benchmark-rfb-loopback.sh --mvs-de "$baseline" 3840 2160 60 180 60 "$scene" 5 | tee "$out/release-$scene.csv"
+              done
+              python3 scripts/compare-native-releases.py "$flag" "$out"/release-*.csv
+              ;;
+            android-quality)
+              GITHUB_SHA="$SOURCE_SHA" gradle --no-daemon --continue --console=plain -PnativeCandidate=true :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic
+              ;;
+            debug-apk)
+              GITHUB_SHA="$SOURCE_SHA" gradle --no-daemon --console=plain -PnativeCandidate=true :app:assembleDebug
+              apk=app/build/outputs/apk/debug/app-debug.apk
+              test -s "$apk"
+              python3 scripts/verify-native-apk.py "$apk"
+              "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+              python3 - "$apk" <<'PY'
+          import json, os, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["buildType"] == "debug", identity
+          PY
+              cp "$apk" "$out/debug-not-fixed-signed.apk"
+              (cd "$out" && sha256sum debug-not-fixed-signed.apk > SHA256SUMS.txt)
+              ;;
+            *) exit 2;;
+          esac
+      - name: Upload source-bound task reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selective-${{ matrix.task }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/selective/
+            app/build/reports/
+            app/build/test-results/
+          if-no-files-found: warn
