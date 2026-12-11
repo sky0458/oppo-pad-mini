@@ -63,7 +63,7 @@ final class BoundedReceiveInput extends InputStream {
         }
     }
 
-    @Override public int read() throws IOException {
+    @Override public synchronized int read() throws IOException {
         return read(single, 0, 1) < 0 ? -1 : single[0] & 255;
     }
 
@@ -72,15 +72,21 @@ final class BoundedReceiveInput extends InputStream {
             throw new IndexOutOfBoundsException("Invalid receive range");
         if (length == 0) return 0;
         if (producer == null) return input.read(dst, offset, length);
+        awaitReadable();
+        if (used == 0) return -1;
+        return copyOut(dst, offset, length);
+    }
+
+    private void awaitReadable() throws IOException {
         if (used == 0) waitingSince = System.nanoTime();
         try {
             while (used == 0 && !stopped && !eof && failure == null) awaitChange();
         } finally { waitingSince = 0; }
         if (stopped) throw new IOException("Receive stopped");
-        if (used == 0) {
-            if (failure != null) throw failure;
-            return -1;
-        }
+        if (used == 0 && failure != null) throw failure;
+    }
+
+    private int copyOut(byte[] dst, int offset, int length) {
         int n = Math.min(length, used);
         int first = Math.min(n, CAPACITY - head);
         System.arraycopy(ring, head, dst, offset, first);

@@ -140,6 +140,39 @@ jobs:
             echo "::warning::Dependency server rate limited Gradle; retrying the unchanged full quality gate."
             sleep "$((attempt * 30))"
           done
+      - name: Print concrete static analysis failures
+        if: failure() && steps.quality.outcome == 'failure'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          root = pathlib.Path("app/build/reports")
+          for filename in ("pmd/main.xml", "spotbugs/debug.xml"):
+              path = root / filename
+              if not path.is_file():
+                  continue
+              print("Static analysis report:", filename)
+              try:
+                  report = ET.parse(path).getroot()
+              except ET.ParseError as error:
+                  print("Report unavailable:", error)
+                  continue
+              count = 0
+              for node in report.iter():
+                  tag = node.tag.rsplit("}", 1)[-1]
+                  if tag == "file":
+                      for violation in node:
+                          if violation.tag.rsplit("}", 1)[-1] == "violation":
+                              print(node.get("name"), violation.get("beginline"), violation.get("rule"), (violation.text or "").strip())
+                              count += 1
+                  elif tag == "BugInstance":
+                      location = next((n.attrib for n in node.iter("SourceLine") if n.get("start")), {})
+                      print(node.get("type"), location, node.findtext("LongMessage", ""))
+                      count += 1
+                  if count >= 100:
+                      break
+          PY
       - name: Publish quality summary
         if: always()
         run: |

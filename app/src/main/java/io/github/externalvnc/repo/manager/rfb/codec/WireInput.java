@@ -17,38 +17,39 @@ public final class WireInput extends DataInputStream {
     }
 
     private final Buffered source;
-    private volatile boolean direct;
+    private final DirectReader configuredReader;
+    private volatile DirectReader activeReader;
     private volatile long directBytes, bufferedBytes, directReads;
 
     public WireInput(InputStream input, DirectReader reader) {
-        this(new Buffered(input, reader));
+        this(new Buffered(input), reader);
     }
 
-    private WireInput(Buffered source) {
+    private WireInput(Buffered source, DirectReader reader) {
         super(source);
         this.source = source;
+        this.configuredReader = reader;
     }
 
     /** Reader-only; authentication retains Socket InputStream timeout semantics. */
-    public void activateDirect() { direct = source.reader != null; }
-    public boolean directEnabled() { return direct; }
+    public void activateDirect() { activeReader = configuredReader; }
+    public boolean directEnabled() { return activeReader != null; }
 
     /** Install a reader-owned platform backend before the first payload. */
     public void activateDirect(DirectReader reader) {
-        if (direct || reader == null) throw new IllegalStateException("Invalid direct receiver");
-        source.reader = reader;
-        direct = true;
+        if (activeReader != null || reader == null) throw new IllegalStateException("Invalid direct receiver");
+        activeReader = reader;
     }
 
     public String receiveSummary() {
-        return "wireReceiveV=1 direct=" + direct + " directBytes=" + directBytes
+        return "wireReceiveV=1 direct=" + directEnabled() + " directBytes=" + directBytes
                 + " bufferedBytes=" + bufferedBytes + " directReads=" + directReads;
     }
 
     /** Read exactly bytes, consuming buffered prefix before touching the socket.
      * Caller must not retry on another backend after partial consumption. */
     boolean readDirect(ByteBuffer target, int bytes, DecodeContext context) throws IOException {
-        if (!direct || !target.isDirect()) return false;
+        if (!directEnabled() || !target.isDirect()) return false;
         if (bytes < 0 || bytes > target.capacity() || target.isReadOnly())
             throw new IOException("Invalid direct receive bounds");
         target.clear();
@@ -70,7 +71,7 @@ public final class WireInput extends DataInputStream {
     }
 
     private void readChunk(ByteBuffer target) throws IOException {
-        int count = source.reader.read(target);
+        int count = activeReader.read(target);
         if (count < 0) throw new EOFException("Truncated direct payload");
         if (count == 0) throw new IOException("Blocking direct receive made no progress");
         directReads++;
@@ -83,10 +84,8 @@ public final class WireInput extends DataInputStream {
     }
 
     private static final class Buffered extends BufferedInputStream {
-        private DirectReader reader;
-        Buffered(InputStream input, DirectReader reader) {
+        Buffered(InputStream input) {
             super(Objects.requireNonNull(input), BUFFER_BYTES);
-            this.reader = reader;
         }
 
         /** No mark/reset is used by the RFB protocol. Drain only bytes actually

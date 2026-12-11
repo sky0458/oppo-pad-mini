@@ -4,6 +4,12 @@ import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.channels.SocketChannel;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.Arrays;
 import org.junit.Test;
 import static org.junit.Assert.*;
@@ -34,6 +40,36 @@ public class WireInputTest {
         assertArrayEquals(Arrays.copyOfRange(bytes, 1, 150001), actual);
         assertEquals(bytes[150001] & 255, input.readUnsignedByte());
         assertTrue(input.receiveSummary().contains("bufferedBytes=65535"));
+    }
+
+    @Test(timeout = 10000) public void realSocketChannelConsumesLargePayloadThenReturnsToProtocolHeaders() throws Exception {
+        byte[] bytes = new byte[262144 + 2];
+        for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) (i * 13);
+        var workers = Executors.newSingleThreadExecutor();
+        try (var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             var channel = SocketChannel.open()) {
+            var sent = workers.submit(() -> {
+                try (var peer = server.accept()) {
+                    peer.getOutputStream().write(bytes);
+                }
+                return null;
+            });
+            channel.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), server.getLocalPort()));
+            var input = new WireInput(channel.socket().getInputStream(), channel::read);
+            assertEquals(bytes[0] & 255, input.readUnsignedByte());
+            input.activateDirect();
+            var dest = ByteBuffer.allocateDirect(262144);
+            assertTrue(input.readDirect(dest, 262144, null));
+            byte[] actual = new byte[262144];
+            dest.flip();
+            dest.get(actual);
+            assertArrayEquals(Arrays.copyOfRange(bytes, 1, 262145), actual);
+            assertEquals(bytes[262145] & 255, input.readUnsignedByte());
+            assertFalse(input.receiveSummary().contains("directBytes=0 "));
+            sent.get(5, TimeUnit.SECONDS);
+        } finally {
+            workers.shutdownNow();
+        }
     }
 
     @Test public void fallbackAndFailureDoNotConsumeAnotherStream() throws IOException {
