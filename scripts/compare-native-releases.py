@@ -23,6 +23,9 @@ SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
 FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
           "hits", "misses", "packets", "decoded", "written_bytes", "cow_bytes", "changed_blocks")
 LIMITS = {"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}
+PAIRS = 20
+AA_PAIRS = 10
+EXACT_FIELDS = ("crc", "hits", "misses", "packets", "decoded", "written_bytes", "changed_blocks")
 
 def build(root, revision, driver):
     root.mkdir()
@@ -73,8 +76,8 @@ def sample(binary, scene):
     return row
 
 def compare(pairs):
-    if len(pairs) not in (5, 10):
-        raise ValueError("Five initial or ten combined paired observations required")
+    if len(pairs) not in (5, 10, PAIRS):
+        raise ValueError("Expected five, ten or the fixed release pair count")
     failures = []
     for metric, limit in LIMITS.items():
         ratios = [candidate[metric] / baseline[metric] for baseline, candidate in pairs]
@@ -86,6 +89,47 @@ def compare(pairs):
         print(f"{metric} median_ratio={median:.4f} min={min(ratios):.4f} max={max(ratios):.4f} "
               f"outside={outside}/{len(ratios)} limit={limit:.4f} {status}", flush=True)
     return failures
+
+def collect_pairs(binaries, revisions, baseline, scene, writer, out):
+    pairs = []
+    # Uniform fixed sample size, equal AB/BA order, no outcome-dependent
+    # continuation or early stopping. Every observation is retained.
+    for trial in range(1, PAIRS + 1):
+        order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
+        results = {}
+        for name in order:
+            row = sample(binaries[name], scene)
+            results[name] = row
+            writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
+                             "version": name, "revision": revisions[name], **row})
+            out.flush()
+        a, b = results[baseline], results["candidate"]
+        for key in EXACT_FIELDS:
+            if a[key] != b[key]:
+                raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
+        pairs.append((a, b))
+    if len(pairs) != PAIRS:
+        raise ValueError("Incomplete fixed release sample")
+    return pairs
+
+
+def diagnose_aa(binary, scene):
+    # Separate noise control: never included in A/B observations and never
+    # overrides a failed or inconclusive gate. Record both raw observations.
+    pairs = []
+    for trial in range(1, AA_PAIRS + 1):
+        a, b = sample(binary, scene), sample(binary, scene)
+        for key in EXACT_FIELDS:
+            if a[key] != b[key]:
+                raise ValueError(f"A/A {scene} trial={trial}: {key} differs")
+        print(f"aa_sample scene={scene} trial={trial} first={a} second={b}", flush=True)
+        pairs.append((a, b))
+    print(f"aa_diagnostic scene={scene} pairs={len(pairs)} (same candidate binary; not a release gate)", flush=True)
+    for metric in LIMITS:
+        ratios = [b[metric] / a[metric] for a, b in pairs]
+        print(f"aa_metric scene={scene} {metric} median_ratio={statistics.median(ratios):.4f} "
+              f"min={min(ratios):.4f} max={max(ratios):.4f}", flush=True)
+
 
 def loopback(paths, baseline=BASES["0190"]):
     failed = []
@@ -142,36 +186,9 @@ def main():
             writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
             writer.writeheader()
             for scene in SCENES:
+                scene_failed = False
                 for baseline in BASES:
-                    pairs = []
-                    # First five observations are always retained. Only borderline
-                    # failures may get one additional predeclared batch, with all
-                    # ten pairs included in the final median. Clear failures stop.
-                    for trial in range(1, 11):
-                        order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
-                        results = {}
-                        for name in order:
-                            row = sample(binaries[name], scene)
-                            results[name] = row
-                            writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
-                                             "version": name, "revision": revisions[name], **row})
-                            out.flush()
-                        a, b = results[baseline], results["candidate"]
-                        for key in ("crc", "hits", "misses", "packets", "decoded", "written_bytes", "changed_blocks"):
-                            if a[key] != b[key]:
-                                raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
-                        pairs.append((a, b))
-                        if trial == 5:
-                            print(f"baseline={baseline} scene={scene} initial_pairs=5", flush=True)
-                            initial = compare(pairs)
-                            # Only inconclusive metrics justify more evidence; a
-                            # repeatable regression cannot be rescued by resampling.
-                            clear_failure = any(
-                                sum(b[metric] / a[metric] > LIMITS[metric] for a, b in pairs) >= 4
-                                for metric in initial)
-                            if not initial or clear_failure:
-                                break
-                            print("INCONCLUSIVE: collecting five more pairs; no samples discarded", flush=True)
+                    pairs = collect_pairs(binaries, revisions, baseline, scene, writer, out)
                     print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
                     print("cow_bytes_median baseline={} candidate={} changed_blocks_median={}".format(
                         statistics.median(a["cow_bytes"] for a, _ in pairs),
@@ -180,12 +197,15 @@ def main():
                     missed = compare(pairs)
                     failures.extend(f"{baseline}:{scene}:{metric}" for metric in missed)
                     if missed:
+                        scene_failed = True
                         # Diagnostic run, never an additional gate sample. It
                         # includes timing overhead and cannot rescue a failure.
                         for name in (baseline, "candidate"):
                             phases = subprocess.check_output(
                                 [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
                             print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
+                if scene_failed:
+                    diagnose_aa(binaries["candidate"], scene)
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")

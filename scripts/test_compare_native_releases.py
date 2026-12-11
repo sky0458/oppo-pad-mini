@@ -90,5 +90,52 @@ class BenchmarkIsolationTest(unittest.TestCase):
                     gate.build(parent / "0193", "a", b"driver")
             self.assertFalse((parent / "build").exists())
 
+class FixedReleaseSamplingTest(unittest.TestCase):
+    def test_fixed_count_balanced_order_and_all_rows_retained(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        row["packets"] = 1024
+        writer = unittest.mock.Mock()
+        out = StringIO()
+        with patch.object(gate, "sample", return_value=row) as sample:
+            pairs = gate.collect_pairs({"0192": "A", "candidate": "B"},
+                                       {"0192": "old", "candidate": "new"},
+                                       "0192", "mixed", writer, out)
+        self.assertEqual(len(pairs), gate.PAIRS)
+        self.assertEqual(writer.writerow.call_count, gate.PAIRS * 2)
+        self.assertEqual([c.args[0] for c in sample.call_args_list],
+                         ["A", "B", "B", "A"] * (gate.PAIRS // 2))
+        self.assertEqual([c.args[0]["trial"] for c in writer.writerow.call_args_list],
+                         [n for n in range(1, gate.PAIRS + 1) for _ in range(2)])
+
+    def test_correctness_mismatch_cannot_be_sampled_away(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
+            with self.assertRaisesRegex(ValueError, "crc differs"):
+                gate.collect_pairs({"0192": "A", "candidate": "B"},
+                                   {"0192": "old", "candidate": "new"},
+                                   "0192", "mixed", unittest.mock.Mock(), StringIO())
+
+    def test_twenty_pairs_still_reject_regression(self):
+        a = dict.fromkeys(gate.LIMITS, 1000)
+        b = dict(a, p99_ns=1051)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(["p99_ns"], gate.compare([(a, b)] * gate.PAIRS))
+            self.assertEqual(["p99_ns"], gate.compare(
+                [(a, b)] * 11 + [(a, a)] * 9))
+        with self.assertRaises(ValueError):
+            gate.compare([(a, b)] * (gate.PAIRS - 1))
+
+    def test_aa_is_separate_and_checks_exact_fields(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        with patch.object(gate, "sample", return_value=row) as sample:
+            with redirect_stdout(StringIO()) as output:
+                gate.diagnose_aa("B", "mixed")
+        self.assertEqual(sample.call_count, gate.AA_PAIRS * 2)
+        self.assertIn("not a release gate", output.getvalue())
+        with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
+            with self.assertRaisesRegex(ValueError, "A/A mixed"):
+                gate.diagnose_aa("B", "mixed")
+
+
 if __name__ == "__main__":
     unittest.main()
