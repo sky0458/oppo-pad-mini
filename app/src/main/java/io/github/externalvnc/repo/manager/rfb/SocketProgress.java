@@ -4,7 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
-import java.nio.channels.SocketChannel;
+import io.github.externalvnc.repo.manager.rfb.codec.WireInput;
 import java.util.function.LongSupplier;
 import io.github.externalvnc.common.SessionMetrics;
 
@@ -46,10 +46,10 @@ final class SocketProgress {
         };
     }
 
-    int read(SocketChannel channel, ByteBuffer target) throws IOException {
+    int readDirect(WireInput.DirectReader reader, ByteBuffer target) throws IOException {
         readingSince = clock.getAsLong();
         try {
-            int n = channel.read(target);
+            int n = reader.read(target);
             if (n > 0) {
                 lastRead = clock.getAsLong();
                 metrics.read(n);

@@ -68,10 +68,11 @@ final class BoundedReceiveInput extends InputStream {
     }
 
     @Override public synchronized int read(byte[] dst, int offset, int length) throws IOException {
-        Objects.checkFromIndexSize(offset, length, dst.length);
+        if (offset < 0 || length < 0 || offset > dst.length - length)
+            throw new IndexOutOfBoundsException("Invalid receive range");
         if (length == 0) return 0;
         if (producer == null) return input.read(dst, offset, length);
-        waitingSince = System.nanoTime();
+        if (used == 0) waitingSince = System.nanoTime();
         try {
             while (used == 0 && !stopped && !eof && failure == null) awaitChange();
         } finally { waitingSince = 0; }
@@ -105,6 +106,15 @@ final class BoundedReceiveInput extends InputStream {
     @Override public synchronized void close() {
         stopped = true;
         notifyAll();
+    }
+
+    boolean awaitStopped() {
+        Thread thread;
+        synchronized (this) { thread = producer; }
+        if (thread == null) return true;
+        try { thread.join(1000); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        return !thread.isAlive();
     }
 
     private void awaitChange() throws InterruptedIOException {

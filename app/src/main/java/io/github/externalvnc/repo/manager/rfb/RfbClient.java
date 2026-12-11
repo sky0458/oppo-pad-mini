@@ -117,6 +117,8 @@ public final class RfbClient implements RemoteConnection {
     private volatile TransportCloseReason closeRequested = TransportCloseReason.UNKNOWN;
     private volatile DataOutputStream output;
     private volatile WireInput receive;
+    private volatile Socket receiveSocket;
+    private TcpDialer.DirectReceive nativeReceive; // reader-owned
     private volatile BoundedReceiveInput prefetch;
     private long lastReceiveReport;
     private volatile int width, height, cursorX, cursorY;
@@ -242,7 +244,7 @@ public final class RfbClient implements RemoteConnection {
             authDeadline.cancel(false);
             if (!ready.get()) return;
             connection.setSoTimeout(0);
-            activateReceive(in);
+            activateReceive(in, connection);
             lastProtocol = System.nanoTime();
             pipeline.setServerPush(appleServer);
             pipeline.recordSocketState(progress.lastRead, progress.lastWrite,
@@ -325,7 +327,7 @@ public final class RfbClient implements RemoteConnection {
             finish(new BusinessException(Code.INTERNAL_ERROR, error));
         } finally {
             close();
-            if (prefetch != null) prefetch.close();
+            retireReceive();
             encodings.closeAndRelease(pixelPlane::readerStopped);
             if (failure != null) listener.onError(failure);
             listener.onHealthChanged(ConnectionHealth.DISCONNECTED);
@@ -334,23 +336,44 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private WireInput openReceive(Socket connection) throws IOException {
+        receiveSocket = connection;
         var source = progress.input(connection.getInputStream());
         var channel = connection.getChannel();
         if ("PREFETCH".equals(System.getProperty("externalvnc.receive", "NIO"))) {
             prefetch = new BoundedReceiveInput(source);
             source = prefetch;
         }
-        var input = new WireInput(source, channel == null || prefetch != null
-                ? null : target -> progress.read(channel, target));
+        WireInput.DirectReader direct = channel == null || prefetch != null ? null : channel::read;
+        var input = new WireInput(source, direct == null ? null : target -> progress.readDirect(direct, target));
         receive = input;
         return input;
     }
 
-    private void activateReceive(WireInput input) {
+    private void activateReceive(WireInput input, Socket connection) {
         if (prefetch != null) prefetch.start();
-        else input.activateDirect();
+        else if ("NATIVE".equals(System.getProperty("externalvnc.receive", "NIO"))) {
+            nativeReceive = dialer.nativeReceive(connection, active::get);
+            if (nativeReceive != null) {
+                var reader = nativeReceive;
+                input.activateDirect(target -> progress.readDirect(reader, target));
+            } else input.activateDirect();
+        } else input.activateDirect();
         listener.onDiagnostic(LogLevel.DEBUG, "NETWORK_RECEIVE",
-                input.receiveSummary() + " prefetch=" + (prefetch != null));
+                input.receiveSummary() + " native=" + (nativeReceive != null) + " prefetch=" + (prefetch != null));
+    }
+
+    private void retireReceive() {
+        var ring = prefetch;
+        if (ring != null) {
+            ring.close();
+            if (!ring.awaitStopped())
+                listener.onDiagnostic(LogLevel.WARN, "NETWORK_RECEIVE", "Receive producer drain exceeded 1000ms");
+        }
+        if (nativeReceive != null) {
+            nativeReceive.close();
+            nativeReceive = null;
+        }
+        receiveSocket = null;
     }
 
     private long readerWaitingSince() {
@@ -363,7 +386,8 @@ public final class RfbClient implements RemoteConnection {
         lastReceiveReport = now;
         var ring = prefetch;
         listener.onDiagnostic(LogLevel.DEBUG, "NETWORK_RECEIVE",
-                receive.receiveSummary() + (ring == null ? "" : ring.summary()));
+                receive.receiveSummary() + (ring == null ? "" : ring.summary())
+                        + " " + dialer.socketDiagnostics(receiveSocket));
     }
 
     private void negotiate(DataInputStream in) throws Exception {

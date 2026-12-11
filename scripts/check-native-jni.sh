@@ -18,7 +18,8 @@ build_jni() {
     cargo build --locked --release --lib --manifest-path "$source/Cargo.toml"
     local frame=()
     if [[ -f "$source/jni/frame_session.c" ]]; then frame=("$source/jni/frame_session.c"); fi
-    cc -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror -I"$java_home/include" -I"$java_home/include/linux" \
+    if [[ -f "$source/jni/socket_receive.c" ]]; then frame+=("$source/jni/socket_receive.c"); fi
+    cc -D_DEFAULT_SOURCE -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror -I"$java_home/include" -I"$java_home/include/linux" \
         "$source/jni/pixel_bridge.c" "$source/jni/zlib_stream.c" "${frame[@]}" "$source/target/release/libmvs_idct_prototype.a" \
         -Wl,--no-undefined -Wl,--exclude-libs,ALL -ldl -lpthread -lm -lrt -lutil -lz \
         -o "$output/libexternal_vnc_core.so"
@@ -47,7 +48,14 @@ mapfile -t rfb_parts < <(find "$rfb" -maxdepth 1 -name '*.java' ! -name RfbConne
 mapfile -t quality_parts < <(find "$rfb/quality" -name '*.java' | sort)
 javac -d "$scratch/production" "$root"/common/*.java "$root/repo/RemoteConnection.java" \
     "${rfb_parts[@]}" "${codecs[@]}" "${quality_parts[@]}" scripts/benchmark/NativeProductionLoopback.java
-java -Xmx256m -Xcheck:jni -Djava.library.path="$scratch" -cp "$scratch/production" NativeProductionLoopback
+for receive in NIO STREAM PREFETCH; do
+    printf 'Production receive mode=%s\n' "$receive" >&2
+    java -Xmx256m -Xcheck:jni -Dexternalvnc.receive="$receive" -Djava.library.path="$scratch" -cp "$scratch/production" NativeProductionLoopback
+done
+cc -D_DEFAULT_SOURCE -std=c11 -O2 -Wall -Wextra -Werror -I"$java_home/include" -I"$java_home/include/linux" \
+    scripts/benchmark/native-socket-check.c -o "$scratch/native-socket-check"
+"$scratch/native-socket-check"
+echo "PASS bounded native poll/receive, guard bytes, EOF and invalid FD"
 if [[ "$correctness_only" == true ]]; then
     echo "PASS Native JNI correctness preflight"
     exit 0

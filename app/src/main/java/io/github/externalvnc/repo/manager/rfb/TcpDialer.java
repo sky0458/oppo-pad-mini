@@ -13,6 +13,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.channels.SocketChannel;
+import java.util.function.BooleanSupplier;
+import io.github.externalvnc.repo.manager.rfb.codec.WireInput;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -38,6 +40,15 @@ final class TcpDialer implements AutoCloseable {
         Socket openSocket(InetAddress address) throws IOException;
     }
 
+    /** Platform adapter may borrow a duplicated descriptor, never replace VPN routing. */
+    interface DirectReceive extends WireInput.DirectReader, AutoCloseable {
+        @Override void close();
+    }
+    interface SocketAccess {
+        DirectReceive open(Socket socket, BooleanSupplier active);
+        String diagnostics(Socket socket);
+    }
+
     private static final int TIMEOUT_MS = 8000;
     private static final int MAX_PARALLEL = 4;
     private static final long STAGGER_NS = TimeUnit.MILLISECONDS.toNanos(250);
@@ -51,6 +62,7 @@ final class TcpDialer implements AutoCloseable {
     static { DNS.allowCoreThreadTimeOut(true); }
     private static final Result CANCELLED = new Result(null, null);
     private final NetworkAccess network;
+    private final SocketAccess socketAccess;
     private final Set<Socket> sockets = new HashSet<>();
     private final ExecutorService workers;
     private final BlockingQueue<Result> results = new LinkedBlockingQueue<>();
@@ -59,13 +71,24 @@ final class TcpDialer implements AutoCloseable {
 
     private record Result(Socket socket, Exception failure) { }
 
-    TcpDialer(NetworkAccess network) {
+    TcpDialer(NetworkAccess network) { this(network, null); }
+
+    TcpDialer(NetworkAccess network, SocketAccess socketAccess) {
         this.network = network;
+        this.socketAccess = socketAccess;
         workers = Executors.newFixedThreadPool(MAX_PARALLEL, task -> {
             Thread thread = new Thread(task, "vnc-dial");
             thread.setDaemon(true);
             return thread;
         });
+    }
+
+    DirectReceive nativeReceive(Socket socket, BooleanSupplier active) {
+        return socketAccess == null ? null : socketAccess.open(socket, active);
+    }
+
+    String socketDiagnostics(Socket socket) {
+        return socketAccess == null || socket == null ? "tcpInfo=unavailable" : socketAccess.diagnostics(socket);
     }
 
     Socket connect(String host, int port) throws IOException {

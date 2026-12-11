@@ -33,6 +33,13 @@ public final class WireInput extends DataInputStream {
     public void activateDirect() { direct = source.reader != null; }
     public boolean directEnabled() { return direct; }
 
+    /** Install a reader-owned platform backend before the first payload. */
+    public void activateDirect(DirectReader reader) {
+        if (direct || reader == null) throw new IllegalStateException("Invalid direct receiver");
+        source.reader = reader;
+        direct = true;
+    }
+
     public String receiveSummary() {
         return "wireReceiveV=1 direct=" + direct + " directBytes=" + directBytes
                 + " bufferedBytes=" + bufferedBytes + " directReads=" + directReads;
@@ -50,21 +57,24 @@ public final class WireInput extends DataInputStream {
             int prefix = source.drain(target);
             bufferedBytes += prefix;
             report(context, prefix);
-            while (target.hasRemaining()) {
-                int end = Math.min(bytes, target.position() + BUFFER_BYTES);
+            while (target.position() < bytes) {
+                int end = target.position() + Math.min(bytes - target.position(), BUFFER_BYTES);
                 target.limit(end);
-                int count = source.reader.read(target);
-                if (count < 0) throw new EOFException("Truncated direct payload");
-                if (count == 0) throw new IOException("Blocking direct receive made no progress");
-                directReads++;
-                directBytes += count;
-                if (target.position() == end) report(context, end);
-                target.limit(bytes);
+                while (target.hasRemaining()) readChunk(target);
+                report(context, end);
             }
             return true;
         } finally {
             target.limit(target.capacity());
         }
+    }
+
+    private void readChunk(ByteBuffer target) throws IOException {
+        int count = source.reader.read(target);
+        if (count < 0) throw new EOFException("Truncated direct payload");
+        if (count == 0) throw new IOException("Blocking direct receive made no progress");
+        directReads++;
+        directBytes += count;
     }
 
     private static void report(DecodeContext context, int consumed) {
@@ -73,7 +83,7 @@ public final class WireInput extends DataInputStream {
     }
 
     private static final class Buffered extends BufferedInputStream {
-        private final DirectReader reader;
+        private DirectReader reader;
         Buffered(InputStream input, DirectReader reader) {
             super(Objects.requireNonNull(input), BUFFER_BYTES);
             this.reader = reader;
