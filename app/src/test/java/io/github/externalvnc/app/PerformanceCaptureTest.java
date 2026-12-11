@@ -102,6 +102,26 @@ public class PerformanceCaptureTest {
         assertEquals("state=EMPTY", capture.status(false, 0));
     }
 
+    @Test public void soakRetainsTwoHoursOfOrdinarySummariesDespiteEventAndDetailFlood() throws Exception {
+        var clock = new AtomicLong(1);
+        var capture = new PerformanceCapture(clock::get);
+        capture.start(7200, 1, "", Instant.EPOCH, 0);
+        for (int i = 0; i < 240; i++) {
+            clock.set(2 + i * 30_000_000_000L);
+            capture.record("NATIVE_SOAK", SESSION, bytes("soak-" + i + ":" + "x".repeat(840) + "\n"));
+            capture.record("FRAME_RECOVERY_TIMING", SESSION, bytes("event-" + i + ":" + "x".repeat(4096) + "\n"));
+            capture.record("NATIVE_MVS", SESSION, bytes("sample-" + i + ":" + "x".repeat(4096) + "\n"));
+        }
+        String report = capture.export(true, 0);
+        assertTrue(report.contains("summaryRecords=240"));
+        assertTrue(report.contains("summaryOmittedRecords=0"));
+        assertEquals(240L, report.lines().filter(line -> line.startsWith("soak-")).count());
+        assertTrue(report.contains("soak-120:"));
+        var match = java.util.regex.Pattern.compile("totalOccupiedBytes=(\\d+)").matcher(report);
+        assertTrue(match.find());
+        assertTrue(Integer.parseInt(match.group(1)) <= PerformanceCapture.MAX_BYTES);
+    }
+
     @Test public void fixedBudgetOmissionsStopReplaceAndClearAreExplicit() throws Exception {
         var clock = new AtomicLong(1);
         var capture = new PerformanceCapture(clock::get);

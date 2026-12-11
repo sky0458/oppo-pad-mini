@@ -154,7 +154,12 @@ final class OnScreenKeyboardView extends View {
     private void repeatPressedKey() {
         if (!repeatedPress || pressed == null || !isAttachedToWindow() || !isShown()) return;
         sendTap(pressed.key);
-        postDelayed(repeatKey, android.view.ViewConfiguration.getKeyRepeatDelay());
+        postDelayed(repeatKey, Math.max(20, android.view.ViewConfiguration.getKeyRepeatDelay()));
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus && repeatKey != null) releaseModifiers();
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -234,7 +239,7 @@ final class OnScreenKeyboardView extends View {
                 repeatedPress = pressed != null && repeatable(pressed.key);
                 if (repeatedPress) {
                     sendTap(pressed.key);
-                    postDelayed(repeatKey, android.view.ViewConfiguration.getKeyRepeatTimeout());
+                    postDelayed(repeatKey, Math.max(100, android.view.ViewConfiguration.getKeyRepeatTimeout()));
                 }
                 invalidate();
                 return true;

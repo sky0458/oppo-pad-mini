@@ -17,6 +17,16 @@ public class AppleWakeRearmTest {
         assertFalse(wake.shouldRearm(101*S, 60*S, S, 2, true));
     }
 
+    @Test public void loginSubmitGetsOneBoundedRearmEvenAfterEarlierQuietKey() {
+        var wake = new AppleWakeRearm();
+        assertTrue(wake.shouldRearm(3*S, 2*S, S, 2, true));
+        assertTrue(wake.shouldRearmAfterLoginSubmit(4*S, S, 2));
+        assertFalse(wake.shouldRearmAfterLoginSubmit(5*S, S, 2));
+        assertFalse(wake.shouldRearmAfterLoginSubmit(100*S, S, 3));
+        assertTrue(wake.shouldRearmAfterLoginSubmit(101*S, 100*S, 3));
+        assertFalse(wake.shouldRearmAfterLoginSubmit(102*S, 100*S, 3));
+    }
+
     @Test public void normalTrafficMissingSeedAndInvalidClockNeverRearm() {
         var wake = new AppleWakeRearm();
         assertFalse(wake.shouldRearm(100*S, 100*S, S, 2, true));

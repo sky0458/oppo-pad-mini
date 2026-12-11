@@ -105,7 +105,8 @@ public final class RfbClient implements RemoteConnection {
     private boolean inMessage;
     private volatile boolean closing, writingInput;
     private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince, lastPixel;
-    private volatile long lastTrustedSeedNs;
+    private record TrustedSeed(long generation, long atNs) { }
+    private volatile TrustedSeed lastTrustedSeed;
     private final AppleWakeRearm wakeRearm = new AppleWakeRearm(); // outbound writer only
     private final TransportHealthWatchdog health = new TransportHealthWatchdog();
     private volatile ConnectionHealth healthState = ConnectionHealth.HEALTHY;
@@ -1086,7 +1087,7 @@ public final class RfbClient implements RemoteConnection {
     private void beforePixelPublication(FrameMetadata metadata) {
         long now = System.nanoTime();
         if (waitingForSeedSince != 0 && metadata.framebufferCompleteTrusted())
-            lastTrustedSeedNs = now;
+            lastTrustedSeed = new TrustedSeed(metadata.frameGeneration(), now);
         waitingForSeedSince = 0;
         if (metadata.pixelUpdateObserved()) onTrustedPixels(now);
         if (metadata.encodingObservationGeneration() > 0)
@@ -1198,11 +1199,7 @@ public final class RfbClient implements RemoteConnection {
                     lastInteraction = sentAt;
                     // Only a newly unanswered burst may re-arm. No periodic full
                     // refresh, extra socket writer, or synthetic user input.
-                    if (appleServer && waitingForSeedSince == 0
-                            && wakeRearm.shouldRearm(sentAt, readBefore, lastTrustedSeedNs,
-                            framebuffer.generation(), work.inputKind == InputKind.KEY)) {
-                        requests.offer(RefreshReason.APPLE_REARM, framebuffer.generation());
-                    }
+                    offerAppleWakeRearm(sentAt, readBefore, work.inputKind == InputKind.KEY);
                 }
             }
         } catch (IOException error) {
@@ -1307,11 +1304,34 @@ public final class RfbClient implements RemoteConnection {
                 merged -> inputWire.pulses(atX, atY, previous, wheel, merged)), false);
     }
 
+    private void offerAppleWakeRearm(long now, long inbound, boolean key) {
+        if (!appleServer || waitingForSeedSince != 0) return;
+        TrustedSeed seed = lastTrustedSeed;
+        long generation = framebuffer.generation();
+        if (seed != null && seed.generation() == generation
+                && wakeRearm.shouldRearm(now, inbound, seed.atNs(), generation, key))
+            requests.offer(RefreshReason.APPLE_REARM, generation);
+    }
+
+    /** Enter release during initial trusted geometry is a bounded login hint,
+     * not a claim that a password was entered or that macOS has unlocked. */
+    private void offerAppleLoginSubmitRearm() {
+        if (!appleServer || waitingForSeedSince != 0) return;
+        TrustedSeed seed = lastTrustedSeed;
+        long generation = framebuffer.generation();
+        if (seed != null && seed.generation() == generation
+                && wakeRearm.shouldRearmAfterLoginSubmit(System.nanoTime(), seed.atNs(), generation))
+            requests.offer(RefreshReason.APPLE_REARM, generation);
+    }
+
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
         boolean pulse = appleServer && pressed && keysDown.repeatPulse(keysym);
         return keysDown.send(keysym, pressed, (wire, down) -> submit(
                 new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
-                        ignored -> inputWire.key(wire, down, pulse)), !down));
+                        ignored -> {
+                            inputWire.key(wire, down, pulse);
+                            if (!down && wire == 0xff0d) offerAppleLoginSubmitRearm();
+                        }), !down));
     }
 
     @Override public synchronized void releaseInput() {
