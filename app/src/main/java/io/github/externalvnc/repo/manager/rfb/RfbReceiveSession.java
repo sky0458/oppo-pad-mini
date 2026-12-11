@@ -64,11 +64,20 @@ final class RfbReceiveSession {
             if (!ring.awaitStopped())
                 listener.onDiagnostic(LogLevel.WARN, "NETWORK_RECEIVE", "Receive producer drain exceeded 1000ms");
         }
-        if (nativeReceive != null) {
-            nativeReceive.close();
-            nativeReceive = null;
-        }
+        closeNativeReceive();
         receiveSocket = null;
+    }
+
+    private void closeNativeReceive() {
+        var reader = nativeReceive;
+        nativeReceive = null;
+        if (reader == null) return;
+        try { reader.close(); }
+        catch (IOException failure) {
+            // A duplicate must never be retried after close: its FD may be reused.
+            listener.onDiagnostic(LogLevel.WARN, "NETWORK_RECEIVE",
+                    "Native receive close failed type=" + failure.getClass().getSimpleName());
+        }
     }
 
     long readerWaitingSince() {

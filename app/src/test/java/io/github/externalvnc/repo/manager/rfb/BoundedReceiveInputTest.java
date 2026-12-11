@@ -2,6 +2,12 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.Arrays;
 import org.junit.Test;
 import static org.junit.Assert.*;
@@ -23,7 +29,43 @@ public class BoundedReceiveInputTest {
     @Test(timeout = 5000) public void closeWakesFullProducerAndRejectsFurtherReads() throws Exception {
         var input = new BoundedReceiveInput(new ByteArrayInputStream(new byte[BoundedReceiveInput.CAPACITY * 3]));
         input.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (input.available() < BoundedReceiveInput.CAPACITY && System.nanoTime() < deadline)
+            Thread.sleep(1);
+        assertEquals(BoundedReceiveInput.CAPACITY, input.available());
         input.close();
+        assertTrue(input.awaitStopped());
         assertThrows(IOException.class, input::read);
+    }
+
+    @Test(timeout = 5000) public void interruptWakesEmptyConsumerAndClearsWaitTimestamp() throws Exception {
+        try (var source = new PipedInputStream(); var sink = new PipedOutputStream(source);
+             var input = new BoundedReceiveInput(source)) {
+            input.start();
+            var result = new AtomicReference<Throwable>();
+            var finished = new CountDownLatch(1);
+            var reader = new Thread(() -> {
+                try { input.read(); }
+                catch (Throwable error) {
+                    result.set(error);
+                    if (!Thread.currentThread().isInterrupted()) result.set(new AssertionError("interrupt lost"));
+                } finally { finished.countDown(); }
+            });
+            reader.setDaemon(true);
+            reader.start();
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (input.waitingSince() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
+                assertTrue(input.waitingSince() != 0);
+                reader.interrupt();
+                assertTrue(finished.await(1, TimeUnit.SECONDS));
+                assertTrue(result.get() instanceof InterruptedIOException);
+                assertEquals(0, input.waitingSince());
+                sink.write(37);
+                assertEquals(37, input.read());
+            } finally {
+                reader.interrupt();
+            }
+        }
     }
 }

@@ -42,7 +42,7 @@ final class TcpDialer implements AutoCloseable {
 
     /** Platform adapter may borrow a duplicated descriptor, never replace VPN routing. */
     interface DirectReceive extends WireInput.DirectReader, AutoCloseable {
-        @Override void close();
+        @Override void close() throws IOException;
     }
     interface SocketAccess {
         DirectReceive open(Socket socket, BooleanSupplier active);

@@ -31,31 +31,34 @@ final class SocketProgress {
             }
 
             @Override public int read(byte[] bytes, int offset, int length) throws IOException {
-                readingSince = clock.getAsLong();
+                beginRead();
                 try {
                     int count = socket.read(bytes, offset, length);
-                    if (count > 0) {
-                        lastRead = clock.getAsLong();
-                        metrics.read(count);
-                    }
+                    recordRead(count);
                     return count;
-                } finally {
-                    readingSince = 0;
-                }
+                } finally { endRead(); }
             }
         };
     }
 
+    // The watchdog observes these volatile timestamps during the blocking call.
+    private void beginRead() { readingSince = clock.getAsLong(); }
+    private void endRead() { readingSince = 0; }
+
+    private void recordRead(int count) {
+        if (count > 0) {
+            lastRead = clock.getAsLong();
+            metrics.read(count);
+        }
+    }
+
     int readDirect(WireInput.DirectReader reader, ByteBuffer target) throws IOException {
-        readingSince = clock.getAsLong();
+        beginRead();
         try {
             int n = reader.read(target);
-            if (n > 0) {
-                lastRead = clock.getAsLong();
-                metrics.read(n);
-            }
+            recordRead(n);
             return n;
-        } finally { readingSince = 0; }
+        } finally { endRead(); }
     }
 
     OutputStream output(OutputStream socket) {

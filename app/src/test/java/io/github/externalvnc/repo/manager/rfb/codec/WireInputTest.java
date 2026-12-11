@@ -82,4 +82,21 @@ public class WireInputTest {
         assertThrows(EOFException.class, () -> broken.readDirect(ByteBuffer.allocateDirect(4), 1, null));
         assertThrows(IOException.class, () -> broken.readDirect(ByteBuffer.allocateDirect(4), 5, null));
     }
+    @Test public void partialFailurePublishesConsumedBytesWithoutRetry() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var input = new WireInput(new ByteArrayInputStream(new byte[0]), target -> {
+            if (calls.getAndIncrement() == 0) {
+                target.put((byte) 42);
+                return 1;
+            }
+            throw new IOException("fixture");
+        });
+        input.activateDirect();
+        ByteBuffer target = ByteBuffer.allocateDirect(8);
+        assertThrows(IOException.class, () -> input.readDirect(target, 5, null));
+        assertEquals(1, target.position());
+        assertEquals(8, target.limit());
+        assertEquals(2, calls.get());
+        assertTrue(input.receiveSummary().contains("directBytes=1 bufferedBytes=0 directReads=1"));
+    }
 }

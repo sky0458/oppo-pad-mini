@@ -19,7 +19,10 @@ public final class WireInput extends DataInputStream {
     private final Buffered source;
     private final DirectReader configuredReader;
     private volatile DirectReader activeReader;
-    private volatile long directBytes, bufferedBytes, directReads;
+    // Sole reader owns the counters; watchdog reads published totals. Publish
+    // once per payload, not on every fragmented socket read.
+    private long directBytes, bufferedBytes, directReads;
+    private volatile long publishedDirectBytes, publishedBufferedBytes, publishedDirectReads;
 
     public WireInput(InputStream input, DirectReader reader) {
         this(new Buffered(input), reader);
@@ -42,8 +45,8 @@ public final class WireInput extends DataInputStream {
     }
 
     public String receiveSummary() {
-        return "wireReceiveV=1 direct=" + directEnabled() + " directBytes=" + directBytes
-                + " bufferedBytes=" + bufferedBytes + " directReads=" + directReads;
+        return "wireReceiveV=1 direct=" + directEnabled() + " directBytes=" + publishedDirectBytes
+                + " bufferedBytes=" + publishedBufferedBytes + " directReads=" + publishedDirectReads;
     }
 
     /** Read exactly bytes, consuming buffered prefix before touching the socket.
@@ -67,6 +70,9 @@ public final class WireInput extends DataInputStream {
             return true;
         } finally {
             target.limit(target.capacity());
+            publishedDirectBytes = directBytes;
+            publishedBufferedBytes = bufferedBytes;
+            publishedDirectReads = directReads;
         }
     }
 

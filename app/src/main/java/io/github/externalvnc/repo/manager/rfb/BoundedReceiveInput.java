@@ -41,10 +41,12 @@ final class BoundedReceiveInput extends InputStream {
     private boolean produceOnce() throws IOException {
         int offset, size;
         synchronized (this) {
-            while (used == CAPACITY && !stopped) {
-                fullWaits++;
-                awaitChange();
-            }
+            try {
+                while (used == CAPACITY && !stopped) {
+                    fullWaits++;
+                    wait();
+                }
+            } catch (InterruptedException e) { throw interruptedReceive(e); }
             if (stopped) return false;
             offset = tail;
             size = Math.min(CAPACITY - used, CAPACITY - tail);
@@ -80,7 +82,9 @@ final class BoundedReceiveInput extends InputStream {
     private void awaitReadable() throws IOException {
         if (used == 0) waitingSince = System.nanoTime();
         try {
-            while (used == 0 && !stopped && !eof && failure == null) awaitChange();
+            while (used == 0 && !stopped && !eof && failure == null) wait();
+        } catch (InterruptedException e) {
+            throw interruptedReceive(e);
         } finally { waitingSince = 0; }
         if (stopped) throw new IOException("Receive stopped");
         if (used == 0 && failure != null) throw failure;
@@ -123,13 +127,10 @@ final class BoundedReceiveInput extends InputStream {
         return !thread.isAlive();
     }
 
-    private void awaitChange() throws InterruptedIOException {
-        try { wait(); }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            var failure = new InterruptedIOException("Receive interrupted");
-            failure.initCause(e);
-            throw failure;
-        }
+    private static InterruptedIOException interruptedReceive(InterruptedException cause) {
+        Thread.currentThread().interrupt();
+        var error = new InterruptedIOException("Receive interrupted");
+        error.initCause(cause);
+        return error;
     }
 }
