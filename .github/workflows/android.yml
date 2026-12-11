@@ -245,31 +245,37 @@ jobs:
           bash scripts/benchmark-encodings.sh --zlib-compare 0f40170f4409434bc3be606f33d545022bcd3d09 3 \
             | tee "$RUNNER_TEMP/zlib-damage-compare.csv"
       - name: Direct previous Release Native MVS performance gate
+        id: native_release_gate
         if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4'
         shell: bash
         run: |
           set -o pipefail
+          python3 -m unittest discover -s scripts -p test_compare_native_releases.py
           RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
       - name: Direct previous Release 4K loopback throughput gate
-        if: steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4'
+        # Collect independent evidence after a Native gate failure, without
+        # changing the failed job status or allowing signing/publication.
+        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure') && steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' }}
         shell: bash
         run: |
           set -o pipefail
+          failed=0
           for scene in sparse fragmented dense; do
             bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/previous-release-$scene.csv"
           done
-          python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv
+          python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv || failed=1
           for scene in sparse fragmented dense; do
             bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0192-release-$scene.csv"
           done
-          python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv
+          python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv || failed=1
           for scene in sparse fragmented dense; do
             bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0193-release-$scene.csv"
           done
-          python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv
+          python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv || failed=1
+          exit "$failed"
       # Only the explicitly authorized v0.19.1 release is eligible for automatic publication.
       - name: Select authorized release version
         id: release_version

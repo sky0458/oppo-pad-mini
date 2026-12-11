@@ -4,8 +4,12 @@
 Synthetic 4K decoder + begin/commit workloads, not physical FPS or ARM64.
 No source modifications to the frozen releases except the benchmark driver.
 """
+import contextlib
 import csv
+import hashlib
+import os
 import pathlib
+import shutil
 import statistics
 import subprocess
 import sys
@@ -22,14 +26,39 @@ LIMITS = {"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}
 
 def build(root, revision, driver):
     root.mkdir()
-    archive = subprocess.check_output(["git", "archive", revision, "native"])
-    subprocess.run(["tar", "-xf", "-", "-C", str(root)], input=archive, check=True)
-    (root / "native/src/bin/native-cache-packet-compare.rs").write_bytes(driver)
-    target = root / "target"
-    subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path",
-                    str(root / "native/Cargo.toml"), "--target-dir", str(target),
-                    "--bin", "native-cache-packet-compare"], check=True)
-    return target / "release/native-cache-packet-compare"
+    # Build every revision from the same absolute source and target paths,
+    # with a fresh target directory. Preserve each executable separately.
+    work = root.parent / "build"
+    work.mkdir()
+    try:
+        archive = subprocess.check_output(["git", "archive", revision, "native"])
+        subprocess.run(["tar", "-xf", "-", "-C", str(work)], input=archive, check=True)
+        (work / "native/src/bin/native-cache-packet-compare.rs").write_bytes(driver)
+        target = work / "target"
+        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path",
+                        str(work / "native/Cargo.toml"), "--target-dir", str(target),
+                        "--bin", "native-cache-packet-compare"], check=True)
+        binary = root / "native-cache-packet-compare"
+        shutil.copy2(target / "release/native-cache-packet-compare", binary)
+        return binary
+    finally:
+        shutil.rmtree(work)
+
+
+@contextlib.contextmanager
+def pinned_cpu():
+    # Linux host benchmark only. Fix the logical CPU before sampling, not
+    # based on results. This does not reserve a physical core or remove
+    # hypervisor interference. All child measurements inherit the mask.
+    allowed = os.sched_getaffinity(0)
+    cpu = max(allowed)
+    os.sched_setaffinity(0, {cpu})
+    try:
+        print(f"benchmark_cpu={cpu} allowed_cpus={sorted(allowed)}", flush=True)
+        yield
+    finally:
+        os.sched_setaffinity(0, allowed)
+
 
 def sample(binary, scene):
     values = subprocess.check_output([str(binary), "--release-pair", scene], text=True).strip().split(",")
@@ -105,53 +134,58 @@ def main():
         root = pathlib.Path(tmp)
         revisions = {**BASES, "candidate": head}
         binaries = {name: build(root / name, sha, driver) for name, sha in revisions.items()}
-        writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
-        writer.writeheader()
-        for scene in SCENES:
-            for baseline in BASES:
-                pairs = []
-                # First five observations are always retained. Only borderline
-                # failures may get one additional predeclared batch, with all
-                # ten pairs included in the final median. Clear failures stop.
-                for trial in range(1, 11):
-                    order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
-                    results = {}
-                    for name in order:
-                        row = sample(binaries[name], scene)
-                        results[name] = row
-                        writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
-                                         "version": name, "revision": revisions[name], **row})
-                        out.flush()
-                    a, b = results[baseline], results["candidate"]
-                    for key in ("crc", "hits", "misses", "packets", "decoded", "written_bytes", "changed_blocks"):
-                        if a[key] != b[key]:
-                            raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
-                    pairs.append((a, b))
-                    if trial == 5:
-                        print(f"baseline={baseline} scene={scene} initial_pairs=5", flush=True)
-                        initial = compare(pairs)
-                        # Only inconclusive metrics justify more evidence; a
-                        # repeatable regression cannot be rescued by resampling.
-                        clear_failure = any(
-                            sum(b[metric] / a[metric] > LIMITS[metric] for a, b in pairs) >= 4
-                            for metric in initial)
-                        if not initial or clear_failure:
-                            break
-                        print("INCONCLUSIVE: collecting five more pairs; no samples discarded", flush=True)
-                print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
-                print("cow_bytes_median baseline={} candidate={} changed_blocks_median={}".format(
-                    statistics.median(a["cow_bytes"] for a, _ in pairs),
-                    statistics.median(b["cow_bytes"] for _, b in pairs),
-                    statistics.median(b["changed_blocks"] for _, b in pairs)), flush=True)
-                missed = compare(pairs)
-                failures.extend(f"{baseline}:{scene}:{metric}" for metric in missed)
-                if missed:
-                    # Diagnostic run, never an additional gate sample. It
-                    # includes timing overhead and cannot rescue a failure.
-                    for name in (baseline, "candidate"):
-                        phases = subprocess.check_output(
-                            [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
-                        print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
+        for name, sha in revisions.items():
+            tree = subprocess.check_output(["git", "rev-parse", f"{sha}:native"], text=True).strip()
+            digest = hashlib.sha256(binaries[name].read_bytes()).hexdigest()
+            print(f"benchmark_binary version={name} revision={sha} native_tree={tree} sha256={digest}", flush=True)
+        with pinned_cpu():
+            writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
+            writer.writeheader()
+            for scene in SCENES:
+                for baseline in BASES:
+                    pairs = []
+                    # First five observations are always retained. Only borderline
+                    # failures may get one additional predeclared batch, with all
+                    # ten pairs included in the final median. Clear failures stop.
+                    for trial in range(1, 11):
+                        order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
+                        results = {}
+                        for name in order:
+                            row = sample(binaries[name], scene)
+                            results[name] = row
+                            writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
+                                             "version": name, "revision": revisions[name], **row})
+                            out.flush()
+                        a, b = results[baseline], results["candidate"]
+                        for key in ("crc", "hits", "misses", "packets", "decoded", "written_bytes", "changed_blocks"):
+                            if a[key] != b[key]:
+                                raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
+                        pairs.append((a, b))
+                        if trial == 5:
+                            print(f"baseline={baseline} scene={scene} initial_pairs=5", flush=True)
+                            initial = compare(pairs)
+                            # Only inconclusive metrics justify more evidence; a
+                            # repeatable regression cannot be rescued by resampling.
+                            clear_failure = any(
+                                sum(b[metric] / a[metric] > LIMITS[metric] for a, b in pairs) >= 4
+                                for metric in initial)
+                            if not initial or clear_failure:
+                                break
+                            print("INCONCLUSIVE: collecting five more pairs; no samples discarded", flush=True)
+                    print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
+                    print("cow_bytes_median baseline={} candidate={} changed_blocks_median={}".format(
+                        statistics.median(a["cow_bytes"] for a, _ in pairs),
+                        statistics.median(b["cow_bytes"] for _, b in pairs),
+                        statistics.median(b["changed_blocks"] for _, b in pairs)), flush=True)
+                    missed = compare(pairs)
+                    failures.extend(f"{baseline}:{scene}:{metric}" for metric in missed)
+                    if missed:
+                        # Diagnostic run, never an additional gate sample. It
+                        # includes timing overhead and cannot rescue a failure.
+                        for name in (baseline, "candidate"):
+                            phases = subprocess.check_output(
+                                [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
+                            print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")
