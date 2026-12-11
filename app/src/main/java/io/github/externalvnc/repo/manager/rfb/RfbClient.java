@@ -994,8 +994,10 @@ public final class RfbClient implements RemoteConnection {
 
     private void afterFramebufferUpdate(UpdateOutcome outcome) {
         if (outcome.needsResizeRefresh()) requests.offer(RefreshReason.DESKTOP_RESIZE, framebuffer.generation());
+        // A confirmed new geometry needs a single full refresh + stable
+        // subscription rebind, not merely a tickle. First is per geometry.
         else if (appleServer && outcome.first() && outcome.generation() > 1)
-            requests.offer(RefreshReason.APPLE_REARM, outcome.generation());
+            requests.offer(RefreshReason.SUBSCRIPTION_REBIND, outcome.generation());
         pixelPlane.updateFinished(outcome.generation(), outcome.first());
         updateStats.finish(listener, outcome.rectangles(), width, height);
     }
@@ -1061,8 +1063,8 @@ public final class RfbClient implements RemoteConnection {
             pixelsSincePushSwitch.set(true);
             if (applePush.isOutsideRestrictedRegion(x, y, w, h)) rectOutsideRegionSincePushSwitch.set(true);
             long decodedAt = pipeline.nowNs();
-            pipeline.recordValidPixelDecoded(decodedAt, true, encoding == EncodingId.ARD_MVS);
-            evidence.observe(framebuffer.generation(), result.pixelCount(), decodedAt, verified);
+            pipeline.recordValidPixelDecoded(decodedAt, !pixelPlane.commitDamageKnown(), encoding == EncodingId.ARD_MVS);
+            evidence.observe(framebuffer.generation(), result.pixelCount(), decodedAt, verified, encoding == EncodingId.ARD_MVS);
             pixelPlane.mark(result, evidence.snapshot(framebuffer.generation()));
         }
     }

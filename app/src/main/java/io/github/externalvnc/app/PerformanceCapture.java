@@ -14,14 +14,14 @@ final class PerformanceCapture {
     static final int MAX_BYTES = 512 * 1024;
     private static final Set<String> CATEGORIES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "FRAME_PERFORMANCE",
             "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "QUALITY", "TRAFFIC", "TRAFFIC_PRESSURE",
-            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK", "PRESENTER_CPU");
+            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK", "PRESENTER_CPU", "NATIVE_SOAK");
     private static final int SOAK_SECONDS = 7200;
     private static final int ANOMALY_BYTES = 128 * 1024;
     private static final long SOAK_INTERVAL_NS = TimeUnit.SECONDS.toNanos(120);
     private static final Set<String> SOAK_SAMPLES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE",
             "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH", "PRESENTER_CPU");
     private static final Set<String> SOAK_EVENTS = Set.of("CONNECT", "FRAME_RECOVERY", "FRAME_RECOVERY_TIMING",
-            "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION");
+            "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION", "NATIVE_SOAK");
     private final LongSupplier clock;
     private CaptureBuffer data, events;
     private final java.util.Map<String, Long> lastSample = new java.util.HashMap<>();

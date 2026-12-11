@@ -127,7 +127,7 @@ public final class AppLog {
     private static boolean sessionEvent(LogLevel level, String category) {
         if (level == LogLevel.DEBUG) return false;
         return switch (category) {
-            case "CONNECT", "DISPLAY", "DISPLAY_SCOPE", "FRAME_RECOVERY", "TRANSPORT_LIVENESS",
+            case "CONNECT", "DISPLAY", "DISPLAY_SCOPE", "FRAME_RECOVERY", "TRANSPORT_LIVENESS", "NATIVE_SOAK",
                     "CRASH", "SESSION_VISIBILITY", "RESOLUTION", "CODEC", "MVS" -> true;
             case "RFB", "INPUT_QUEUE" -> LogLevel.WARN.includes(level);
             default -> false;

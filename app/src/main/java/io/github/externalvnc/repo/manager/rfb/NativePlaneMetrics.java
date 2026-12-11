@@ -33,6 +33,7 @@ final class NativePlaneMetrics {
     private final AtomicLong workerRoutes = new AtomicLong(), uiRoutes = new AtomicLong(), ordinaryUiRoutes = new AtomicLong();
     private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
     private long lastRateReport, lastReportedPosts, lastReportedApplied, lastReportedCommits, lastReportedUnchanged;
+    private final NativeSoakSummary soak = new NativeSoakSummary();
     private final AtomicLong windowOpenFailed = new AtomicLong();
     private long lastPostNs;
     private volatile long lastPostOutput;
@@ -222,6 +223,9 @@ final class NativePlaneMetrics {
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
                 + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport()
                 + lifecycleReport() + rateReport(now) + pipelineEvidence(geometry, pipeline, now));
+        soak.report(listener, pipeline.snapshot(now), now, finalReport, surfacePosts.get(), commits,
+                noDamageSkipped, surfaceBytes.get(), surfaceFailures.get(), peakReserved, peakOutstanding.get(),
+                recent[6], recent[8]);
         listener.onDiagnostic(LogLevel.INFO, "INPUT_FEEDBACK", "schemaVersion=1 transportEpoch=" + epoch
                 + " frameGeneration=" + geometry.generation() + " sampledAtNs=" + now + " " + pipeline.inputFeedbackSummary());
     }

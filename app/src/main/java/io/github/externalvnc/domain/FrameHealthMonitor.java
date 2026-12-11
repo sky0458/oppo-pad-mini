@@ -153,14 +153,8 @@ public final class FrameHealthMonitor {
         if (probe != null) return probe;
 
         // Meaningful input unanswered -> SUSPECTED with at most one bounded probe per input burst (UT-02, UT-03, UT-06, UT-07).
-        long inputSent = p.lastMeaningfulInputSentNs();
-        if (inputSent > 0L
-                && inputSent > p.lastActualPixelChangeNs()
-                && inputSent > obs.lastProbedInputSentNs()
-                && expired(nowNs, inputSent, config.meaningfulInputWindowNs())) {
-            return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.UNANSWERED_MEANINGFUL_INPUT,
-                    true, durationMs(nowNs, inputSent));
-        }
+        Assessment input = assessInput(nowNs, obs);
+        if (input != null) return input;
 
         // Fresh pixel change vs normal static desktop (UT-01).
         if (p.lastActualPixelChangeNs() > 0L
@@ -169,6 +163,26 @@ public final class FrameHealthMonitor {
             return new Assessment(FrameHealthState.CURRENT, FrameHealthReason.NONE, false, 0L);
         }
         return new Assessment(FrameHealthState.IDLE, FrameHealthReason.STATIC_DESKTOP, false, 0L);
+    }
+
+    private Assessment assessInput(long nowNs, Observation obs) {
+        FramePipelineProgress.Snapshot p = obs.progress();
+        long oldest = p.oldestUnansweredInputNs();
+        if (oldest <= obs.lastProbedInputSentNs()) return null;
+        if (!expired(nowNs, oldest, inputWindow(p, oldest))) return null;
+        return new Assessment(FrameHealthState.SUSPECTED, FrameHealthReason.UNANSWERED_MEANINGFUL_INPUT,
+                true, durationMs(nowNs, oldest));
+    }
+
+    private long inputWindow(FramePipelineProgress.Snapshot p, long oldest) {
+        // The first minute after a trusted Apple seed (including display
+        // selection) is the login-sensitive window. One probe per burst;
+        // steady state retains the normal configured observation interval.
+        long seed = p.lastCompleteSeedNs();
+        boolean startup = p.serverPush() && seed > 0 && oldest >= seed
+                && oldest - seed < TimeUnit.SECONDS.toNanos(60);
+        return startup ? Math.min(config.meaningfulInputWindowNs(), TimeUnit.SECONDS.toNanos(1))
+                : config.meaningfulInputWindowNs();
     }
 
     private Assessment assessRemoteProbe(long nowNs, Observation obs) {
@@ -186,7 +200,11 @@ public final class FrameHealthMonitor {
     }
 
     private Assessment assessPresentation(long nowNs, FramePipelineProgress.Snapshot p) {
-        if (p.latestValidFrameSequence() <= p.publishedSequence()
+        // The Native trusted sequence also advances on no-damage commits.
+        // Only the separate pixel-bearing delivery watermark requires a Post.
+        long expected = p.nativePixelCommitSourceSequence() > 0
+                ? p.nativePixelCommitFrameSequence() : p.latestValidFrameSequence();
+        if (expected <= p.publishedSequence()
                 || !expired(nowNs, p.presentationDueNs(), config.localStallWindowNs())) return null;
         if (isLargeMessageActivelyReading(nowNs, p)) return null;
         return new Assessment(FrameHealthState.PUBLISH_STALLED, FrameHealthReason.PUBLISH_LAG,

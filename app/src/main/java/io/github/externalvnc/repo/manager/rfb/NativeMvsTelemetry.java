@@ -19,6 +19,7 @@ final class NativeMvsTelemetry {
     private final NativeMvsProfileTelemetry profile;
     private final long[] snapshot = new long[FIELDS.length];
     private final NativeLatencySamples read = new NativeLatencySamples(), decode = new NativeLatencySamples();
+    private final RectangleLatencyBuckets buckets = new RectangleLatencyBuckets();
     private long nextReport, completedWireBytes;
 
     NativeMvsTelemetry(long epoch) { this.epoch = epoch; profile = new NativeMvsProfileTelemetry(epoch); }
@@ -28,6 +29,7 @@ final class NativeMvsTelemetry {
         completedWireBytes += result.payloadBytes();
         read.record(result.readNs());
         decode.record(result.decodeNs());
+        buckets.record(result);
     }
 
     void report(DesktopEvents listener, NativeWireSession wire, long generation, boolean terminal) {
@@ -36,7 +38,7 @@ final class NativeMvsTelemetry {
         nextReport = now + TimeUnit.SECONDS.toNanos(2);
         boolean available = wire.mvsStats(snapshot);
         listener.onDiagnostic(LogLevel.INFO, "NATIVE_MVS", format(available, generation, now, terminal)
-                + wire.readerTimingSummary());
+                + wire.readerTimingSummary() + buckets.summary());
         profile.report(listener, wire, generation, now, terminal);
     }
 

@@ -20,6 +20,39 @@ import static io.github.externalvnc.common.RefreshReason.*;
 import static org.junit.Assert.*;
 
 public class FramebufferRequestCoordinatorTest {
+    @Test public void displaySelectionDoesNotConsumePendingRearm() throws Exception {
+        try (var f = new Fixture()) {
+            var q = f.requests;
+            q.start(true);
+            f.send(INITIAL_SYNC);
+            f.update();
+            q.beginMessage(false, f.clock.get());
+            q.offer(DISPLAY_SELECTION, 1);
+            q.offer(APPLE_REARM, 1);
+            q.endMessage(false, false);
+            f.send(DISPLAY_SELECTION);
+            f.update();
+            f.send(APPLE_REARM);
+            assertNull(q.take());
+        }
+    }
+
+    @Test public void rearmFromRetiredGeometryCannotReachWriter() throws Exception {
+        try (var f = new Fixture()) {
+            var q = f.requests;
+            q.start(true);
+            f.send(INITIAL_SYNC);
+            f.update();
+            q.beginMessage(false, f.clock.get());
+            q.offer(APPLE_REARM, 1);
+            q.offer(DESKTOP_RESIZE, 2);
+            q.endMessage(false, false);
+            f.send(DESKTOP_RESIZE);
+            f.update();
+            assertNull(q.take());
+        }
+    }
+
     @Test public void rateChangeReplacesPendingWakeAndDoesNotBurst() throws Exception {
         try (var schedule = new Fixture()) {
             var requests = schedule.requests;

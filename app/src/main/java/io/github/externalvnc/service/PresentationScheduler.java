@@ -460,8 +460,11 @@ final class PresentationScheduler<T> {
             if (flight.directWorker) {
                 // Include timer dispatch and worker queue, not only capture service time.
                 // Bounded lead retains strict apply spacing and exactly one lease.
-                workerLeadNs = Math.max(0L, Math.min(MAX_WORKER_LEAD_NS,
+                long observed = Math.max(0L, Math.min(MAX_WORKER_LEAD_NS,
                         flight.capturedAt - flight.slot.captureDue() - 250_000L));
+                // Fast attack, slow decay avoids oscillating after a single
+                // fast capture between two delayed dispatches.
+                workerLeadNs = Math.max(observed, (3 * workerLeadNs + observed) / 4);
             }
         }
         if (!applied && retryDelay > 0 && !flight.retired && !closed && !suspended) {

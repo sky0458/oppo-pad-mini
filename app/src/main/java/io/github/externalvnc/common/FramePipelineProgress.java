@@ -77,7 +77,8 @@ public final class FramePipelineProgress {
             long nativePixelCommitSourceSequence,
             long nativePixelCommitFrameSequence,
             long nativePixelCommitDecodedNs,
-            long nativePixelCommitNs) {
+            long nativePixelCommitNs,
+            long oldestUnansweredInputNs) {
 
         public long ageMs(long timestampNs) {
             return timestampNs <= 0 || capturedAtNs < timestampNs
@@ -97,6 +98,27 @@ public final class FramePipelineProgress {
     private final LongSupplier clock;
     private final RectangleProgress rectangleProgress = new RectangleProgress();
     private final InputFeedbackProbe inputFeedback = new InputFeedbackProbe();
+    private final InputBurst inputBurst = new InputBurst();
+
+    /** Monitor-owned bounded evidence, not a claim of remote input causality.
+     * Repeated writes in a burst must not postpone the observation deadline. */
+    private static final class InputBurst {
+        private static final long QUIET_NS = TimeUnit.SECONDS.toNanos(5);
+        private long since;
+
+        void sent(long now, long previous, long lastPixel, boolean visible, boolean switching) {
+            if (!visible || switching) { clear(); return; }
+            if (now < previous) return;
+            if (since == 0 || lastPixel >= since || now - previous >= QUIET_NS) since = now;
+        }
+
+        long oldest(long lastPixel, long latest) {
+            if (since == 0 || latest <= lastPixel) return 0;
+            return since > lastPixel ? since : latest;
+        }
+
+        void clear() { since = 0; }
+    }
 
     private long generation;
     private boolean serverPush;
@@ -231,6 +253,7 @@ public final class FramePipelineProgress {
         if (nextGeneration == this.generation && nextGeneration != 0) return;
         this.generation = nextGeneration;
         inputFeedback.invalidate();
+        inputBurst.clear();
         this.framebufferComplete = false;
         this.lastCompleteSeedNs = 0L;
         this.latestValidFrameSequence = 0L;
@@ -402,6 +425,7 @@ public final class FramePipelineProgress {
 
     public synchronized void resetOutputSequences(long nowNs) {
         inputFeedback.invalidate();
+        inputBurst.clear();
         this.enqueuedSequence = 0L;
         this.lastEnqueuedNs = 0L;
         this.applyLagSinceNs = 0L;
@@ -427,6 +451,7 @@ public final class FramePipelineProgress {
         this.outputSwitching = switching;
         if (changed) {
             inputFeedback.invalidate();
+            inputBurst.clear();
             this.outputChangedNs = nowNs;
             if (visible && this.lastDrawnNs == 0L) {
                 this.lastDrawnNs = nowNs;
@@ -437,6 +462,7 @@ public final class FramePipelineProgress {
     public synchronized void recordOutputVisible(boolean visible, long nowNs) {
         if (this.outputVisible != visible) {
             inputFeedback.invalidate();
+            inputBurst.clear();
             this.outputVisible = visible;
             this.outputChangedNs = nowNs;
         }
@@ -453,6 +479,7 @@ public final class FramePipelineProgress {
     public synchronized void recordMeaningfulInputSent(InputKind kind, long nowNs) {
         if (kind == null || kind == InputKind.NONE) return;
         this.lastMeaningfulInputKind = kind;
+        inputBurst.sent(nowNs, lastMeaningfulInputSentNs, lastActualPixelChangeNs, outputVisible, outputSwitching);
         this.lastMeaningfulInputSentNs = Math.max(this.lastMeaningfulInputSentNs, nowNs);
         this.lastNetWriteNs = Math.max(this.lastNetWriteNs, nowNs);
         inputFeedback.flushed(kind, generation, outputGeneration, outputVisible && !outputSwitching, nowNs);
@@ -524,7 +551,8 @@ public final class FramePipelineProgress {
                 nativeCommit.sourceSequence,
                 nativeCommit.frameSequence,
                 nativeCommit.decodedNs,
-                nativeCommit.committedNs);
+                nativeCommit.committedNs,
+                inputBurst.oldest(lastActualPixelChangeNs, lastMeaningfulInputSentNs));
     }
 
     public RectangleProgress rectangleProgress() {

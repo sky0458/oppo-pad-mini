@@ -168,4 +168,27 @@ public class FramePipelineProgressTest {
         assertFalse(p.maySkipNativeNoDamage());
     }
 
+
+    @Test public void unansweredBurstSurvivesRepeatedInputButNotOutputRetirement() {
+        var p = new FramePipelineProgress(7, () -> 10000 * MS);
+        p.recordGenerationChanged(1, MS);
+        p.recordOutputState(FramePipelineProgress.OutputType.HDMI, 3, true, false, 2 * MS);
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 100 * MS);
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 300 * MS);
+        p.recordValidPixelDecoded(350 * MS, false, true);
+        assertEquals(100 * MS, p.snapshot().oldestUnansweredInputNs());
+        p.recordValidPixelDecoded(400 * MS, true, true);
+        assertEquals(0L, p.snapshot().oldestUnansweredInputNs());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 500 * MS);
+        assertEquals(500 * MS, p.snapshot().oldestUnansweredInputNs());
+        p.recordOutputVisible(false, 600 * MS);
+        assertEquals(0L, p.snapshot().oldestUnansweredInputNs());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 700 * MS);
+        p.recordOutputVisible(true, 800 * MS);
+        assertEquals(0L, p.snapshot().oldestUnansweredInputNs());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 900 * MS);
+        p.recordGenerationChanged(2, 1000 * MS);
+        assertEquals(0L, p.snapshot().oldestUnansweredInputNs());
+    }
+
 }

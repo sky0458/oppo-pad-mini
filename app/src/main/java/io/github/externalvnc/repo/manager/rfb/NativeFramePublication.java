@@ -28,7 +28,37 @@ final class NativeFramePublication {
     private long pixelSequence, pixelAt, encodingSequence, encodingObservation;
     private long appliedSequence, appliedOutput, outputToken;
     private long sourceSequence, logicalSequence, lastDeliverySequence;
-    private int pendingPixels;
+    private final PendingDamage pending = new PendingDamage();
+
+    /** Reader commits and worker acknowledgements share the publication fence.
+     * Keep the oldest remaining work, not the newest commit timestamp. Counts
+     * remain capped affected-pixel estimates (not unique dirty pixels). */
+    private static final class PendingDamage {
+        private int pixels, followingPixels;
+        private long oldest, followingOldest;
+
+        void add(long affected, long capacity, long decodedAt, boolean captured) {
+            if (pixels == 0) oldest = decodedAt;
+            pixels = (int) Math.min(capacity, pixels + affected);
+            if (captured) {
+                if (followingPixels == 0) followingOldest = decodedAt;
+                followingPixels = (int) Math.min(capacity, followingPixels + affected);
+            }
+        }
+
+        void captured() {
+            followingPixels = 0;
+            followingOldest = 0;
+        }
+
+        void acknowledge(boolean covered) {
+            pixels = covered ? 0 : followingPixels;
+            oldest = covered ? 0 : followingOldest;
+            captured();
+        }
+
+        void clear() { pixels = 0; oldest = 0; captured(); }
+    }
     private boolean closed, readerStopped, geometryChanging;
 
     NativeFramePublication(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
@@ -71,6 +101,7 @@ final class NativeFramePublication {
         long now = pipeline.nowNs();
         var meta = FrameMetadata.trusted(epoch, evidence.generation(), sequence, evidence.decodedAtNs(), now,
                 true, false, evidence.hasPixels(), evidence.encodingObservation());
+        pipeline.recordValidPixelDecoded(evidence.decodedAtNs(), outcome.hasDamage(), evidence.mvs());
         beforePublish.accept(meta);
         latest = meta;
         boolean deliverPixels = needsPixelDelivery(evidence, outcome, first);
@@ -78,15 +109,15 @@ final class NativeFramePublication {
         if (deliverPixels) {
             pixelSequence = sequence;
             pixelAt = evidence.decodedAtNs();
-            pendingPixels = (int) Math.min((long) geometry.width() * geometry.height(),
-                    pendingPixels + evidence.pixels());
+            pending.add(evidence.pixels(), (long) geometry.width() * geometry.height(),
+                    pixelAt, inFlight != null);
         }
         if (evidence.encodingObservation() > 0) {
             encodingSequence = sequence;
             encodingObservation = evidence.encodingObservation();
         }
         pipeline.recordNativeFrameCommitted(meta, outcome.sequence(), deliverPixels);
-        pipeline.recordPendingPixels(meta.frameGeneration(), pendingPixels, pixelAt);
+        pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
         metrics.timings().frameCommitted();
         boolean notify = first || deliverPixels;
         return new PixelDataPlane.Commit(notify, first, notify ? meta.frameGeneration() : 0);
@@ -153,6 +184,7 @@ final class NativeFramePublication {
             pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
             metrics.timings().framePublished();
             inFlightSnapshot = snapshot;
+            pending.captured();
             inFlight = delivery;
             transferred = true;
             return delivery;
@@ -203,9 +235,9 @@ final class NativeFramePublication {
         var meta = delivery.metadata();
         appliedSequence = delivery.commitSequence();
         appliedOutput = delivery.output();
-        if (pixelSequence <= appliedSequence) pendingPixels = 0;
+        pending.acknowledge(pixelSequence <= appliedSequence);
         if (snapshot == inFlightSnapshot) snapshot = null;
-        pipeline.recordPendingPixels(meta.frameGeneration(), pendingPixels, pendingPixels == 0 ? 0 : pixelAt);
+        pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
     }
 
     boolean requestSnapshot(long generation, OperationIdentity identity) {
@@ -235,7 +267,7 @@ final class NativeFramePublication {
         latest = null;
         snapshot = null;
         pixelSequence = pixelAt = encodingSequence = encodingObservation = appliedSequence = appliedOutput = 0;
-        pendingPixels = 0;
+        pending.clear();
         sourceSequence = logicalSequence = lastDeliverySequence = 0;
     }
 

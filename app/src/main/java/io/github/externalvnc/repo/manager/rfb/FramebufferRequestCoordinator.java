@@ -337,7 +337,7 @@ final class FramebufferRequestCoordinator {
             reserved = null;
             List<Intent> eligible = new ArrayList<>();
             for (Intent intent : candidate.intents()) {
-                if (intent.owner() != null && intent.generation() != frameGeneration) stale.add(intent);
+                if (isStale(intent, frameGeneration)) stale.add(intent);
                 else eligible.add(intent);
             }
             result = claim(candidate, eligible, stale);
@@ -345,6 +345,11 @@ final class FramebufferRequestCoordinator {
         }
         publish(stale, Phase.CANCELLED, 0, false);
         return result;
+    }
+
+    private static boolean isStale(Intent intent, long frameGeneration) {
+        return (intent.owner() != null || intent.reason() == RefreshReason.APPLE_REARM)
+                && intent.generation() != frameGeneration;
     }
 
     private Request claim(Request candidate, List<Intent> intents, List<Intent> retired) {
@@ -437,10 +442,13 @@ final class FramebufferRequestCoordinator {
         if (isFull(reason)) {
             for (Intent intent : pending.values()) if (isFull(intent.reason())) intents.add(intent);
             pending.values().removeAll(intents);
-            pending.remove(RefreshReason.APPLE_REARM);
+            // A display selection intentionally suppresses the default
+            // subscription write. Do not consume a pending rearm as though
+            // that selected full request had transmitted it.
+            if (reason != RefreshReason.DISPLAY_SELECTION) pending.remove(RefreshReason.APPLE_REARM);
         } else {
-            pending.remove(reason);
-            intents.add(new Intent(reason, latestGeneration, null));
+            Intent intent = pending.remove(reason);
+            intents.add(intent == null ? new Intent(reason, latestGeneration, null) : intent);
         }
         // Send the selected priority first. Other reasons retain their owners for result delivery.
         intents.sort((left, right) -> Boolean.compare(right.reason() == reason, left.reason() == reason));
