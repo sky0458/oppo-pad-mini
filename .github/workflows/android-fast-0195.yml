@@ -57,7 +57,9 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Note limited validation
-        run: echo 'Fast test APK only. Full validation remains in Action #198.' >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        run: |
+          printf '%s\n' 'Fast test APK only. Full validation remains in Action 198.' >> "$GITHUB_STEP_SUMMARY"
   sign-test-apk:
     needs: build
     runs-on: ubuntu-latest
