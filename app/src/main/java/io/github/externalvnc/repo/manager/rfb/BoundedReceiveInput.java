@@ -80,15 +80,28 @@ final class BoundedReceiveInput extends InputStream {
     }
 
     private void awaitReadable() throws IOException {
-        if (used == 0) waitingSince = System.nanoTime();
-        try {
-            while (used == 0 && !stopped && !eof && failure == null) wait();
-        } catch (InterruptedException e) {
-            throw interruptedReceive(e);
-        } finally { waitingSince = 0; }
+        if (awaitingData()) waitForData();
         if (stopped) throw new IOException("Receive stopped");
         if (used == 0 && failure != null) throw failure;
     }
+
+    private boolean awaitingData() {
+        return used == 0 && !stopped && !eof && failure == null;
+    }
+
+    private void waitForData() throws IOException {
+        beginConsumerWait();
+        try {
+            while (awaitingData()) wait();
+        } catch (InterruptedException e) {
+            throw interruptedReceive(e);
+        } finally { endConsumerWait(); }
+    }
+
+    // The watchdog observes the interval without acquiring the ring monitor.
+    // Ready data and terminal states never publish a synthetic wait interval.
+    private void beginConsumerWait() { waitingSince = System.nanoTime(); }
+    private void endConsumerWait() { waitingSince = 0; }
 
     private int copyOut(byte[] dst, int offset, int length) {
         int n = Math.min(length, used);
