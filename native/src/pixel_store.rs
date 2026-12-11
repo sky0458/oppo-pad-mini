@@ -106,35 +106,6 @@ impl Block {
         self.bands[cols+y/DAMAGE_BAND..=cols+(y+r.h-1)/DAMAGE_BAND].fill(sequence);
     }
 
-    /// Reconcile a reusable physical block with the latest committed contents.
-    /// An exact older committed version makes the newer damage bands a
-    /// conservative bound on every pixel that can differ. Aborted contents
-    /// have no provenance and must still be copied in full.
-    fn reconcile(&mut self, previous: &Self, tile: Rect, version: u64) -> usize {
-        let changed = self.committed_version
-            .filter(|&old| old < version)
-            .and_then(|old| previous.damage(tile, old));
-        let copied = match changed {
-            Some(r) if r != tile => {
-                let x = r.x - tile.x;
-                let y = r.y - tile.y;
-                for row in y..y+r.h {
-                    let start = row*tile.w+x;
-                    let end = start+r.w;
-                    self.pixels[start..end].copy_from_slice(&previous.pixels[start..end]);
-                }
-                r.w*r.h
-            }
-            _ => {
-                self.pixels.copy_from_slice(&previous.pixels);
-                self.pixels.len()
-            }
-        };
-        // Preserve the complete history, including bands outside the copy.
-        self.bands.copy_from_slice(&previous.bands);
-        copied * size_of::<u32>()
-    }
-
     fn damage(&self, tile: Rect, since: u64) -> Option<Rect> {
         let cols = tile.w.div_ceil(DAMAGE_BAND);
         let (xs, ys) = self.bands.split_at(cols);
@@ -582,7 +553,7 @@ impl Store {
         Ok(())
     }
 
-    fn writable(&mut self, tile: usize, bounds: Rect, overwrite: bool) -> Result<&mut Block, Error> {
+    fn writable(&mut self, tile: usize, overwrite: bool) -> Result<&mut Block, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
         let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
         let entry = &mut v.entries[tile];
@@ -606,7 +577,9 @@ impl Store {
         self.traffic.changed_tiles += 1;
         let next = Arc::get_mut(&mut entry.block).expect("exclusive free block");
         if !overwrite && next.committed_version != Some(previous.version) {
-            self.traffic.cow_bytes += next.reconcile(&previous.block, bounds, previous.version) as u64;
+            next.pixels.copy_from_slice(&previous.block.pixels);
+            next.bands.copy_from_slice(&previous.block.bands);
+            self.traffic.cow_bytes += (next.pixels.len() * size_of::<u32>()) as u64;
         }
         next.committed_version = None;
         Ok(next)
@@ -683,7 +656,7 @@ impl Store {
 
     #[inline]
     fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32;64],sequence:u64)->Result<(),Error> {
-        let block = self.writable(tile, b, b == r)?;
+        let block = self.writable(tile, b == r)?;
         // Aligned 8x8 changes exactly one column and one row damage band.
         block.bands[(r.x-b.x)/8] = sequence;
         block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
@@ -718,7 +691,7 @@ impl Store {
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
                 let sequence = self.versions[i].sequence;
                 let write = Rect { x, y, w, h };
-                let block = self.writable(tile, b, b == write)?;
+                let block = self.writable(tile, b == write)?;
                 // Full overwrite marks every band; partial COW preserves the
                 // preceding versions for bands outside the actual write span.
                 block.mark(b, write, sequence);
@@ -1504,8 +1477,7 @@ mod tests {
             s.begin().unwrap();
             s.write_mvs_tile(rect(8,0,8,8),&[3;64],8).unwrap();
             s.commit(true).unwrap();
-            // The free slot is the version preceding the first 8x8 change.
-            assert_eq!(s.traffic().cow_bytes-start,256);
+            assert_eq!(s.traffic().cow_bytes-start,(w*h*4) as u64);
             for y in 0..8 {expected[y*w+8..y*w+16].fill(3);}
             let old=reader.acquire().unwrap();
             let old_expected=expected.clone();
@@ -1541,38 +1513,6 @@ mod tests {
             s.commit(true).unwrap();
             assert_eq!(s.traffic().cow_bytes,before);
         }
-    }
-
-    #[test]
-    fn sparse_cow_reconciles_clipped_bands_and_aborted_provenance() {
-        let tile=rect(64,32,11,13);
-        let mut latest=Block::new(tile).unwrap();
-        let mut reusable=Block::new(tile).unwrap();
-        latest.pixels.fill(7);
-        reusable.pixels.fill(7);
-        latest.mark(tile,tile,1);
-        reusable.mark(tile,tile,1);
-        reusable.committed_version=Some(1);
-        // A later update crosses a band boundary on a clipped edge.
-        let change=rect(71,39,4,6);
-        latest.mark(tile,change,2);
-        for y in 7..13 {latest.pixels[y*11+7..y*11+11].fill(9);}
-        // Both x and y band sets are touched, so the conservative region
-        // covers this entire small block.
-        assert_eq!(reusable.reconcile(&latest,tile,2),11*13*4);
-        assert_eq!(reusable.pixels,latest.pixels);
-        assert_eq!(reusable.bands,latest.bands);
-        reusable.committed_version=Some(2);
-        latest.mark(tile,rect(72,40,3,5),3);
-        for y in 8..13 {latest.pixels[y*11+8..y*11+11].fill(11);}
-        assert_eq!(reusable.reconcile(&latest,tile,3),3*5*4);
-        assert_eq!(reusable.pixels,latest.pixels);
-        assert_eq!(reusable.bands,latest.bands);
-        reusable.committed_version=None;
-        reusable.pixels.fill(99);
-        assert_eq!(reusable.reconcile(&latest,tile,3),11*13*4);
-        assert_eq!(reusable.pixels,latest.pixels);
-        assert_eq!(reusable.bands,latest.bands);
     }
 
     #[test]

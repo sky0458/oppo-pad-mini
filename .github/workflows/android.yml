@@ -37,7 +37,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: native-preflight
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             native
             app/src/main/java/io/github/externalvnc/common
@@ -127,7 +127,7 @@ jobs:
           set -o pipefail
           native_args=()
           cache_args=()
-          if [[ ( "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/feat/native-network-rfb-v0.19.5 ) && "$GITHUB_EVENT_NAME" != pull_request && "${{ inputs.full_rebuild == true }}" != true ]]; then cache_args=(--build-cache); fi
+          if [[ "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 && "$GITHUB_EVENT_NAME" != pull_request && "${{ inputs.full_rebuild == true }}" != true ]]; then cache_args=(--build-cache); fi
           if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
           for attempt in 1 2 3; do
             if gradle --no-daemon "${cache_args[@]}" --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"; then
@@ -206,7 +206,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: presentation-smoke
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common
             app/src/main/java/io/github/externalvnc/repo
@@ -232,7 +232,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: native-differential
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             native
             app/src/main/java/io/github/externalvnc/common/FrameRegion.java
@@ -258,7 +258,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: native-ownership
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             native
             scripts/benchmark-native-store.sh
@@ -304,7 +304,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: native-qemu
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           environment: qemu
           paths: |
             native
@@ -345,7 +345,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: native-jni
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             native
             app/src/main/java/io/github/externalvnc/common
@@ -378,7 +378,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: frozen-loopback
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common
             app/src/main/java/io/github/externalvnc/repo
@@ -412,7 +412,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: zlib-damage
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common/FrameRegion.java
             app/src/main/java/io/github/externalvnc/repo/manager/rfb/FrameCoverage.java
@@ -432,7 +432,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: native-release
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             native
             scripts/compare-native-releases.py
@@ -450,7 +450,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0190
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common
             app/src/main/java/io/github/externalvnc/repo
@@ -477,7 +477,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0192
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common
             app/src/main/java/io/github/externalvnc/repo
@@ -504,7 +504,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0193
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common
             app/src/main/java/io/github/externalvnc/repo
@@ -531,7 +531,7 @@ jobs:
         uses: ./.github/actions/ci-stage
         with:
           stage: release-loopback-0194
-          force: ${{ inputs.full_rebuild == true }}
+          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
           paths: |
             app/src/main/java/io/github/externalvnc/common
             app/src/main/java/io/github/externalvnc/repo
@@ -835,3 +835,62 @@ jobs:
           gh release create "$tag" build/release/external-vnc-v0.19.1.apk build/release/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.1" \
             --notes-file docs/releases/v0.19.1.md
+
+  # Explicitly authorized final 0195 publication from its development ref.
+  # Never use a selective workflow or an artifact from a different run.
+  publish-release-0195:
+    needs: [native-correctness-preflight, build, sign-test-apk]
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.native-correctness-preflight.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.sign-test-apk.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-v0.19.5
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: external-vnc-test-v0.19.5
+          path: build/release-0195
+      - name: Publish immutable v0.19.5 signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.19.5
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          (cd build/release-0195 && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/release-0195/external-vnc-v0.19.5.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["buildType"] == "release", identity
+          PY
+          # Never publish a stale branch run or change an existing tag.
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feat/native-network-rfb-v0.19.5" --jq .object.sha)
+          [[ "$current" == "$GITHUB_SHA" ]] || { echo "::error::Branch HEAD changed; refusing stale publication"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" build/release-0195/external-vnc-v0.19.5.apk build/release-0195/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.5" \
+            --notes-file docs/releases/v0.19.5.md

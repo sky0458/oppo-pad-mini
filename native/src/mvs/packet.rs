@@ -436,7 +436,7 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
     let mut tiles=PartialTiles::new(r);
     let mut at=0;
     while at<total{
-        let (skipped,kind,absolute)=bs.partial_header(total-at)?;
+        let (skipped,kind)=bs.partial_type(total-at)?;
         at+=skipped;o.partial_types[0]+=skipped as u64;
         if at==total{break;}
         let kind=kind as usize;o.partial_types[kind]+=1;
@@ -462,10 +462,7 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 }else{false}
             }
             3=>{
-                let idx=match absolute{
-                    Some(index)=>usize::from(index),
-                    None=>partial_cache_index(&mut bs,||cache.next())?,
-                };
+                let idx=partial_cache_index(&mut bs,||cache.next())?;
                 if BORROW{
                                         let pixels=profile.measure(sampled,Stage::CacheLoad,{
                         let scratch=&mut cache_scratch;let cache=&mut *cache;
@@ -582,12 +579,12 @@ mod cache_policy_tests{
     }
 
     #[test]
-    fn fused_partial_header_matches_reference_and_preserves_remaining_bits(){
-        // Exercise the fast path explicitly, including an index that must
-        // later fail cache validation rather than being silently clamped.
+    fn partial_header_and_index_match_reference_and_preserve_remaining_bits(){
+        // Exercise a buffered absolute index that still requires cache validation.
         let mut fast=Bits::new(&[0xdf,0xff,0xe0,0]);
         fast.peek(19).unwrap();
-        assert_eq!(fast.partial_header(1),Ok((0,3,Some(u16::MAX))));
+        assert_eq!(fast.partial_type(1),Ok((0,3)));
+        assert_eq!(partial_cache_index(&mut fast,||37),Ok(u16::MAX as usize));
         assert_eq!(fast.remaining(),13);
         for first in 0..=255u8{
             let bytes=[first,0xa5,0x01,0x7e,0x55,0,0,0xff];
@@ -612,16 +609,10 @@ mod cache_policy_tests{
                                 Ok((skipped,kind,index))
                             })();
                             let actual=(||->Result<(usize,u32,Option<usize>),Error>{
-                                let (skipped,kind,absolute)=b.partial_header(max)?;
+                                let (skipped,kind)=b.partial_type(max)?;
                                 let index=if kind==3{
-                                    Some(match absolute{
-                                        Some(index)=>usize::from(index),
-                                        None=>partial_cache_index(&mut b,||37)?,
-                                    })
-                                }else{
-                                    assert!(absolute.is_none());
-                                    None
-                                };
+                                    Some(partial_cache_index(&mut b,||37)?)
+                                }else{None};
                                 Ok((skipped,kind,index))
                             })();
                             assert_eq!(actual,expected);
