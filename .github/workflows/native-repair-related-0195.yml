@@ -1,4 +1,4 @@
-name: v0.19.5 repair ARM64 and JNI related verification
+name: v0.19.5 repair ARM64 remaining MVS differential
 on:
   push:
     branches: [test/0195-native-repair-arm64-3cc1b97]
@@ -8,39 +8,6 @@ env:
   RUSTUP_TOOLCHAIN: '1.85.1'
   SOURCE_SHA: 3cc1b9701d7f8e34402d0d79ec84a8f13bd421e6
 jobs:
-  host-jni:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 3cc1b9701d7f8e34402d0d79ec84a8f13bd421e6
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install pinned Rust and verify source
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          rustup toolchain install 1.85.1 --profile minimal
-      - name: Release-mode Native and real production Socket JNI correctness
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --release --locked --lib --manifest-path native/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/native-release-tests.log"
-          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify 2>&1 | tee "$RUNNER_TEMP/native-store-verify.log"
-          bash scripts/check-native-jni.sh --correctness-only 2>&1 | tee "$RUNNER_TEMP/native-jni-correctness.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-repair-host-jni
-          path: |
-            ${{ runner.temp }}/native-release-tests.log
-            ${{ runner.temp }}/native-store-verify.log
-            ${{ runner.temp }}/native-jni-correctness.log
   arm64:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -48,6 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 3cc1b9701d7f8e34402d0d79ec84a8f13bd421e6
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -58,11 +26,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git cat-file -e "02b6dcca48e349b1682f73124348abc09679bb70^{commit}"
+          git cat-file -e "02b6dcca48e349b1682f73124348abc09679bb70:app/src/main/java/io/github/externalvnc"
           rustup toolchain install 1.85.1 --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
           rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
-      - name: ARM64 Native MVS differential and pixel correctness
+      - name: Remaining ARM64 Native MVS core and packet differential
         shell: bash
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -70,16 +40,14 @@ jobs:
           NATIVE_TEST_TARGET: aarch64-unknown-linux-gnu
         run: |
           set -euo pipefail
-          bash scripts/check-native-idct.sh 2>&1 | tee "$RUNNER_TEMP/native-neon-qemu.log"
           bash scripts/check-native-mvs-core.sh 2>&1 | tee "$RUNNER_TEMP/native-mvs-qemu.log"
           bash scripts/check-native-mvs-packets.sh 2>&1 | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/native-arm64-tests.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-repair-arm64
+          name: native-repair-arm64-remaining
           path: |
-            ${{ runner.temp }}/native-neon-qemu.log
             ${{ runner.temp }}/native-mvs-qemu.log
             ${{ runner.temp }}/native-mvs-packets-qemu.log
             ${{ runner.temp }}/native-arm64-tests.log
