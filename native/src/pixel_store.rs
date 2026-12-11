@@ -209,42 +209,10 @@ impl Version {
         self.sequence = source.sequence;
     }
 
-    /// A retired table and the current committed table are in the same
-    /// monotonically versioned lineage. A row whose maximum version is
-    /// <= the retired table's sequence cannot contain a newer entry.
-    /// Empty/aborted tables must still be seeded by the reference path.
-    fn refresh_dense_rows(&mut self, source: &Self, stats: &mut VersionStats, cols:usize) {
-        debug_assert!(!self.entries.is_empty());
-        debug_assert_eq!(self.entries.len(),source.entries.len());
-        debug_assert_eq!(self.sequence<=source.sequence,true);
-        stats.refreshes+=1;
-        stats.full_refreshes+=1;
-        let mut scanned=0u64;
-        let mut replaced=0u64;
-        for (row,(entries,latest)) in self.entries.chunks_mut(cols)
-            .zip(source.entries.chunks(cols)).enumerate(){
-            if source.row_versions[row]<=self.sequence{continue;}
-            scanned+=entries.len() as u64;
-            for (entry,next) in entries.iter_mut().zip(latest){
-                if entry.version!=next.version{
-                    *entry=next.clone();
-                    replaced+=1;
-                }
-            }
-        }
-        stats.scanned_entries+=scanned;
-        stats.replaced_entries+=replaced;
-        self.refresh_rows(source);
-        self.sequence=source.sequence;
-    }
-
     fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats, cols:usize) {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() || pending.full {
             if pending.full {stats.dense_fallbacks+=1;}
             self.refresh_from(source,stats);
-        } else if pending.full {
-            stats.dense_fallbacks+=1;
-            self.refresh_dense_rows(source,stats,cols);
         } else {
             stats.refreshes+=1;
             stats.incremental_refreshes+=1;
@@ -1407,32 +1375,6 @@ mod tests {
             }
         }
         assert_eq!(latest.damage_bounds(Some(token),1,rect(66,38,2,1)),Err(Error::Bounds));
-    }
-
-    #[test]
-    fn dense_fallback_skips_provably_unchanged_rows(){
-        let (w,h)=(64,64);
-        let mut s=Store::new_with_refresh(id(),w,h,8,8,PIXEL_BUDGET,true).unwrap();
-        s.begin().unwrap();
-        s.write_rect(rect(0,0,w,h),&vec![1;w*h],w).unwrap();
-        s.commit(true).unwrap();
-        s.begin().unwrap();
-        s.write_rect(rect(0,0,w,24),&vec![2;w*24],w).unwrap();
-        s.commit(true).unwrap();
-        let before=s.version_stats();
-        s.begin().unwrap();
-        let delta=s.version_stats().since(before);
-        assert_eq!(delta.dense_fallbacks,2);
-        assert_eq!(delta.scanned_entries,48);
-        assert_eq!(delta.replaced_entries,48);
-        let v=&s.versions[s.working.unwrap()];
-        for (row,entries) in v.entries.chunks(s.g.cols).enumerate(){
-            assert_eq!(v.row_versions[row],entries.iter().map(|e|e.version).max().unwrap());
-            for e in entries{
-                assert!(e.block.pixels.iter().all(|&x|x==if row<3{2}else{1}));
-            }
-        }
-        s.abort().unwrap();
     }
 
     #[test]
