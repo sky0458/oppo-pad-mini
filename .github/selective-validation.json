@@ -1,9 +1,6 @@
 {
   "source_sha": "35ef4dd30eb227e2b75da9d0a0fc608d34aeb9e4",
-  "tasks": [
-    "benchmark-harness",
-    "rust-tests"
-  ],
+  "tasks": [],
   "cleanup_obsolete": true,
-  "request_id": "unified-ci-parallel-smoke-cleanup-001"
+  "request_id": "obsolete-cleanup-only-002"
 }

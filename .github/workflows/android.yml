@@ -61,7 +61,7 @@ jobs:
               mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
-          if not isinstance(tasks, list) or not tasks or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)):
+          if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)) or (not tasks and not cleanup):
               raise SystemExit("Invalid or empty task set")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"source={sha}", file=out)
@@ -75,6 +75,7 @@ jobs:
   selected:
     name: ${{ matrix.task }}
     needs: plan
+    if: needs.plan.outputs.tasks != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
@@ -700,7 +701,7 @@ jobs:
 
   cleanup-obsolete:
     needs: [plan, selected]
-    if: needs.plan.outputs.cleanup == 'true' && needs.plan.outputs.mode == 'selective' && needs.selected.result == 'success' && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/ci/selective-validation' && github.event_name == 'push'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cleanup == 'true' && needs.plan.outputs.mode == 'selective' && (needs.selected.result == 'success' || (needs.selected.result == 'skipped' && needs.plan.outputs.tasks == '[]')) && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/ci/selective-validation' && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -713,24 +714,44 @@ jobs:
         run: |
           set -euo pipefail
           # No checkout or arbitrary source code with the write token.
-          # Keep Android canonical workflow 418378780, its history, releases and tags.
+          # List repository runs independently of a workflow resource: GitHub may
+          # remove an obsolete workflow after deletion of its last run (404).
+          snapshot_runs() {
+            local id="$1" target="$2"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
+              --jq ".workflow_runs[] | select(.workflow_id == $id) | [.id,.status,.path] | @tsv" > "$target"
+          }
           while read -r id path; do
-            actual=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id" --jq .path)
-            [[ "$actual" == "$path" && "$id" != 418378780 ]] || { echo "::error::Workflow identity mismatch"; exit 1; }
-            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$id/runs?per_page=100" --jq '.workflow_runs[] | [.id,.status] | @tsv' > "$RUNNER_TEMP/obsolete-$id.tsv"
-            if grep -v $'\tcompleted$' "$RUNNER_TEMP/obsolete-$id.tsv" | grep -q .; then
-              echo "::error::Obsolete workflow $id still has active runs; refusing cleanup"
+            [[ "$id" =~ ^[0-9]+$ && "$id" != 418378780 ]] || exit 1
+            runs="$RUNNER_TEMP/obsolete-$id.tsv"
+            err="$RUNNER_TEMP/obsolete-$id.err"
+            snapshot_runs "$id" "$runs"
+            if metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id" 2>"$err"); then
+              [[ "$(jq -er .path <<< "$metadata")" == "$path" ]] || { echo "::error::Workflow identity mismatch"; exit 1; }
+              state=$(jq -er .state <<< "$metadata")
+              if [[ "$state" != disabled_manually && "$state" != disabled_inactivity && "$state" != deleted ]]; then
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
+              fi
+            elif grep -Fq 'HTTP 404' "$err" && [[ ! -s "$runs" ]]; then
+              echo "Already absent and no runs remain: $id $path"
+              continue
+            else
+              cat "$err" >&2
               exit 1
             fi
-            gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
-            while IFS=$'\t' read -r run status; do
+            # Re-list after disabling so new runs cannot slip into the snapshot.
+            snapshot_runs "$id" "$runs"
+            while IFS=$'\t' read -r run status actual_path; do
               [[ -n "$run" ]] || continue
-              [[ "$status" == completed ]] || exit 1
+              [[ "$run" =~ ^[0-9]+$ && "$status" == completed && "$actual_path" == "$path" && "$run" != "$GITHUB_RUN_ID" && "$run" != 48887608011 ]] || { echo "::error::Active or mismatched run $run; refusing deletion"; exit 1; }
+            done < "$runs"
+            while IFS=$'\t' read -r run status actual_path; do
+              [[ -n "$run" ]] || continue
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$run"
               echo "Deleted completed obsolete run $run ($path)"
-            done < "$RUNNER_TEMP/obsolete-$id.tsv"
-            remaining=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id/runs?per_page=1" --jq .total_count)
-            [[ "$remaining" == 0 ]] || { echo "::error::Remaining old runs: $remaining"; exit 1; }
+            done < "$runs"
+            snapshot_runs "$id" "$runs"
+            [[ ! -s "$runs" ]] || { echo "::error::Old runs remain for $id"; exit 1; }
             echo "Disabled and cleared $id $path"
           done <<'WORKFLOWS'
           450432012 .github/workflows/selective-validation.yml
