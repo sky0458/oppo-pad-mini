@@ -77,7 +77,8 @@ public final class FramePipelineProgress {
             long nativePixelCommitSourceSequence,
             long nativePixelCommitFrameSequence,
             long nativePixelCommitDecodedNs,
-            long nativePixelCommitNs) {
+            long nativePixelCommitNs,
+            long oldestUnansweredInputNs) {
 
         public long ageMs(long timestampNs) {
             return timestampNs <= 0 || capturedAtNs < timestampNs
@@ -97,6 +98,27 @@ public final class FramePipelineProgress {
     private final LongSupplier clock;
     private final RectangleProgress rectangleProgress = new RectangleProgress();
     private final InputFeedbackProbe inputFeedback = new InputFeedbackProbe();
+    private final InputBurst inputBurst = new InputBurst();
+
+    /** Monitor-owned bounded evidence, not a claim of remote input causality.
+     * Repeated writes in a burst must not postpone the observation deadline. */
+    private static final class InputBurst {
+        private static final long QUIET_NS = TimeUnit.SECONDS.toNanos(5);
+        private long since;
+
+        void sent(long now, long previous, long lastPixel, boolean visible, boolean switching) {
+            if (!visible || switching) { clear(); return; }
+            if (now < previous) return;
+            if (since == 0 || lastPixel >= since || now - previous >= QUIET_NS) since = now;
+        }
+
+        long oldest(long lastPixel, long latest) {
+            if (since == 0 || latest <= lastPixel) return 0;
+            return since > lastPixel ? since : latest;
+        }
+
+        void clear() { since = 0; }
+    }
 
     private long generation;
     private boolean serverPush;
@@ -120,8 +142,33 @@ public final class FramePipelineProgress {
     private int pendingDirtyPixels;
     private long lastCompleteSeedNs;
     // Historical pixel-bearing Native commit evidence, not a publication or output sequence.
-    private long nativePixelCommitSourceSequence, nativePixelCommitFrameSequence;
-    private long nativePixelCommitDecodedNs, nativePixelCommitNs;
+    private final NativeCommitEvidence nativeCommit = new NativeCommitEvidence();
+
+    /** All access is protected by the owning progress monitor. */
+    private static final class NativeCommitEvidence {
+        private long sourceSequence, frameSequence, decodedNs, committedNs;
+
+        void clear() {
+            sourceSequence = frameSequence = decodedNs = committedNs = 0L;
+        }
+
+        void record(FrameMetadata metadata, long source, boolean pixelDelivery) {
+            if (!pixelDelivery || source <= sourceSequence) return;
+            sourceSequence = source;
+            frameSequence = metadata.frameSequence();
+            decodedNs = metadata.decodedAtNs();
+            committedNs = metadata.publishedAtNs();
+        }
+
+        boolean maySkip(boolean push, boolean visible, boolean switching, boolean complete,
+                        long refreshNs, long drawnNs, long drawnSequence) {
+            // A Post that started before the refresh must not clear the
+            // recovery exclusion merely by returning after the refresh.
+            return push && visible && !switching && complete
+                    && (refreshNs == 0L || (refreshNs <= drawnNs && refreshNs <= decodedNs
+                    && frameSequence <= drawnSequence));
+        }
+    }
     private boolean framebufferComplete;
     private long lastMvsStateUpdateNs;
     private long lastMvsPixelUpdateNs;
@@ -206,11 +253,11 @@ public final class FramePipelineProgress {
         if (nextGeneration == this.generation && nextGeneration != 0) return;
         this.generation = nextGeneration;
         inputFeedback.invalidate();
+        inputBurst.clear();
         this.framebufferComplete = false;
         this.lastCompleteSeedNs = 0L;
         this.latestValidFrameSequence = 0L;
-        nativePixelCommitSourceSequence = nativePixelCommitFrameSequence = 0L;
-        nativePixelCommitDecodedNs = nativePixelCommitNs = 0L;
+        nativeCommit.clear();
         this.publishedSequence = 0L;
         this.lastPublishedNs = 0L;
         this.publishLagSinceNs = 0L;
@@ -256,14 +303,13 @@ public final class FramePipelineProgress {
 
     /** Called only after a validated Native transaction finishes, before any presentation delivery. */
     public synchronized void recordNativeFrameCommitted(FrameMetadata metadata, long sourceSequence) {
+        recordNativeFrameCommitted(metadata, sourceSequence, metadata.pixelUpdateObserved());
+    }
+
+    public synchronized void recordNativeFrameCommitted(FrameMetadata metadata, long sourceSequence, boolean pixelDelivery) {
         if (metadata.transportEpoch() != epoch || metadata.frameGeneration() != generation) return;
         recordTrustedFrameLocked(metadata.frameSequence(), metadata.framebufferCompleteTrusted(), metadata.publishedAtNs());
-        if (metadata.pixelUpdateObserved() && sourceSequence > nativePixelCommitSourceSequence) {
-            nativePixelCommitSourceSequence = sourceSequence;
-            nativePixelCommitFrameSequence = metadata.frameSequence();
-            nativePixelCommitDecodedNs = metadata.decodedAtNs();
-            nativePixelCommitNs = metadata.publishedAtNs();
-        }
+        nativeCommit.record(metadata, sourceSequence, pixelDelivery);
     }
 
     private void recordTrustedFrameLocked(long sequence, boolean complete, long nowNs) {
@@ -285,6 +331,13 @@ public final class FramePipelineProgress {
             this.publishedSequence = sequence;
             this.lastPublishedNs = nowNs;
         }
+    }
+
+    /** Suppress only ordinary Apple push no-damage updates. Recovery, pull
+     * requests and output transitions keep the conservative delivery path. */
+    public synchronized boolean maySkipNativeNoDamage() {
+        return nativeCommit.maySkip(serverPush, outputVisible, outputSwitching, framebufferComplete,
+                lastRefreshSentNs, lastDrawnNs, drawnSequence);
     }
 
     public synchronized void recordPresentationDue(long dueNs) { presentationDueNs = dueNs; }
@@ -372,6 +425,7 @@ public final class FramePipelineProgress {
 
     public synchronized void resetOutputSequences(long nowNs) {
         inputFeedback.invalidate();
+        inputBurst.clear();
         this.enqueuedSequence = 0L;
         this.lastEnqueuedNs = 0L;
         this.applyLagSinceNs = 0L;
@@ -397,6 +451,7 @@ public final class FramePipelineProgress {
         this.outputSwitching = switching;
         if (changed) {
             inputFeedback.invalidate();
+            inputBurst.clear();
             this.outputChangedNs = nowNs;
             if (visible && this.lastDrawnNs == 0L) {
                 this.lastDrawnNs = nowNs;
@@ -407,6 +462,7 @@ public final class FramePipelineProgress {
     public synchronized void recordOutputVisible(boolean visible, long nowNs) {
         if (this.outputVisible != visible) {
             inputFeedback.invalidate();
+            inputBurst.clear();
             this.outputVisible = visible;
             this.outputChangedNs = nowNs;
         }
@@ -423,6 +479,7 @@ public final class FramePipelineProgress {
     public synchronized void recordMeaningfulInputSent(InputKind kind, long nowNs) {
         if (kind == null || kind == InputKind.NONE) return;
         this.lastMeaningfulInputKind = kind;
+        inputBurst.sent(nowNs, lastMeaningfulInputSentNs, lastActualPixelChangeNs, outputVisible, outputSwitching);
         this.lastMeaningfulInputSentNs = Math.max(this.lastMeaningfulInputSentNs, nowNs);
         this.lastNetWriteNs = Math.max(this.lastNetWriteNs, nowNs);
         inputFeedback.flushed(kind, generation, outputGeneration, outputVisible && !outputSwitching, nowNs);
@@ -491,10 +548,11 @@ public final class FramePipelineProgress {
                 presentationDueNs,
                 pendingPixelsSinceNs,
                 pendingDirtyPixels,
-                nativePixelCommitSourceSequence,
-                nativePixelCommitFrameSequence,
-                nativePixelCommitDecodedNs,
-                nativePixelCommitNs);
+                nativeCommit.sourceSequence,
+                nativeCommit.frameSequence,
+                nativeCommit.decodedNs,
+                nativeCommit.committedNs,
+                inputBurst.oldest(lastActualPixelChangeNs, lastMeaningfulInputSentNs));
     }
 
     public RectangleProgress rectangleProgress() {

@@ -14,16 +14,19 @@ final class PerformanceCapture {
     static final int MAX_BYTES = 512 * 1024;
     private static final Set<String> CATEGORIES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "FRAME_PERFORMANCE",
             "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "QUALITY", "TRAFFIC", "TRAFFIC_PRESSURE",
-            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK", "PRESENTER_CPU");
+            "FRAME_RECOVERY", "FRAME_SYNC", "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_FEEDBACK", "PRESENTER_CPU", "NATIVE_SOAK", "NETWORK_RECEIVE");
     private static final int SOAK_SECONDS = 7200;
     private static final int ANOMALY_BYTES = 128 * 1024;
+    // 240 ordinary 30s summaries (~840 bytes each in real 0194 logs),
+    // independent of verbose anomaly and sampled-detail retention.
+    private static final int SOAK_SUMMARY_BYTES = 224 * 1024;
     private static final long SOAK_INTERVAL_NS = TimeUnit.SECONDS.toNanos(120);
     private static final Set<String> SOAK_SAMPLES = Set.of("NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE",
-            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH", "PRESENTER_CPU");
+            "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH", "PRESENTER_CPU", "NETWORK_RECEIVE");
     private static final Set<String> SOAK_EVENTS = Set.of("CONNECT", "FRAME_RECOVERY", "FRAME_RECOVERY_TIMING",
             "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION");
     private final LongSupplier clock;
-    private CaptureBuffer data, events;
+    private CaptureBuffer data, events, summaries;
     private final java.util.Map<String, Long> lastSample = new java.util.HashMap<>();
     private long filteredRecords;
     private long session, startNs, durationNs, elapsedNs, droppedBefore;
@@ -39,8 +42,9 @@ final class PerformanceCapture {
             throw new IOException("Unsupported capture duration");
         NativeProfilingControl.stop(session);
         boolean soak = seconds == SOAK_SECONDS;
-        data = new CaptureBuffer(soak ? MAX_BYTES - ANOMALY_BYTES : MAX_BYTES);
+        data = new CaptureBuffer(soak ? MAX_BYTES - ANOMALY_BYTES - SOAK_SUMMARY_BYTES : MAX_BYTES);
         events = soak ? new CaptureBuffer(ANOMALY_BYTES) : null;
+        summaries = soak ? new CaptureBuffer(SOAK_SUMMARY_BYTES) : null;
         lastSample.clear();
         filteredRecords = 0;
         session = sessionId;
@@ -65,7 +69,9 @@ final class PerformanceCapture {
 
     /** Existing diagnostic writer only; fixed categories, no high-detail profiling request. */
     private void recordSoak(String category, byte[] encoded) {
-        if (SOAK_EVENTS.contains(category)) {
+        if ("NATIVE_SOAK".equals(category)) {
+            summaries.append(encoded, elapsedNs);
+        } else if (SOAK_EVENTS.contains(category)) {
             events.append(encoded, elapsedNs);
         } else if (SOAK_SAMPLES.contains(category)) {
             long bucket = elapsedNs / SOAK_INTERVAL_NS;
@@ -106,7 +112,12 @@ final class PerformanceCapture {
                 + " eventRecords=" + events.records() + " eventOccupiedBytes=" + events.occupied()
                 + " eventOmittedRecords=" + events.omitted() + " eventFirstMs=" + millis(events.firstNs())
                 + " eventLastMs=" + millis(events.lastNs())
-                + " totalOccupiedBytes=" + (data.occupied() + events.occupied());
+                + " summaryRecords=" + summaries.records()
+                + " summaryOccupiedBytes=" + summaries.occupied()
+                + " summaryOmittedRecords=" + summaries.omitted()
+                + " summaryFirstMs=" + millis(summaries.firstNs())
+                + " summaryLastMs=" + millis(summaries.lastNs())
+                + " totalOccupiedBytes=" + (data.occupied() + events.occupied() + summaries.occupied());
     }
 
     private static long millis(long ns) { return ns < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(ns); }
@@ -118,12 +129,13 @@ final class PerformanceCapture {
                 + "\nCapture Start: " + started + "\nCapture End (monotonic estimate): " + started.plusNanos(elapsedNs)
                 + "\nCapture Environment: " + environment + "\nCapture Status: " + state
                 + "\nCapture clock: ordered diagnostic writer observation time; immutable prefix and rolling tail; gaps possible\n"
-                + data.text() + (events == null ? "" : "\nSoak events (separate retained chronology):\n" + events.text());
+                + data.text() + (events == null ? "" : "\nSoak events (separate retained chronology):\n" + events.text()
+                        + "\nSoak summaries (separate retained chronology):\n" + summaries.text());
     }
 
     synchronized void clear() {
         NativeProfilingControl.stop(session);
-        data = events = null;
+        data = events = summaries = null;
         lastSample.clear();
         active = false;
         environment = null;

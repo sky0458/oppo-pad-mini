@@ -84,9 +84,9 @@ const DAMAGE_BAND: usize = 8;
 struct Block {
     pixels: Box<[u32]>,
     bands: Box<[u64]>,
-    // Exact provenance of this physical slot's pixels. None after any
-    // uncommitted mutation; only the transaction commit establishes it.
-    committed_sequence: Option<u64>,
+    // Exact committed provenance only; never infer equality from historical
+    // damage. None fences aborted and in-progress physical contents.
+    committed_version: Option<u64>,
 }
 
 impl Block {
@@ -95,57 +95,7 @@ impl Block {
         let mut bands = capacity(n)?;
         bands.resize(n, 0);
         Ok(Self { pixels: zero_pixels(r.w*r.h)?, bands: bands.into_boxed_slice(),
-            committed_sequence: Some(0) })
-    }
-
-    /// Reconcile a reusable physical slot against the current committed tile.
-    /// Both belong to this tile in the same geometry; committed sequences
-    /// cannot alias aborted writes. Bands conservatively cover all pixels
-    /// changed since the slot's last valid contents.
-    fn reconcile(&mut self, source: &Self, tile: Rect, write: Rect) -> u64 {
-        let old = self.committed_sequence;
-        let current = source.committed_sequence;
-        let damage = match (old, current) {
-            (Some(a), Some(b)) if a == b => None,
-            (Some(a), Some(b)) if a < b => Some(source.damage(tile, a).unwrap_or(tile)),
-            _ => Some(tile),
-        };
-        self.bands.copy_from_slice(&source.bands);
-        let Some(r) = damage else { return 0; };
-        // The caller immediately overwrites every pixel of write before any
-        // subsequent read, commit or publication. Copy only its complement.
-        let x=r.x.max(write.x);
-        let y=r.y.max(write.y);
-        let right=(r.x+r.w).min(write.x+write.w);
-        let bottom=(r.y+r.h).min(write.y+write.h);
-        if x>=right || y>=bottom {
-            return self.copy_region(source,tile,r);
-        }
-        let mut bytes=0;
-        for strip in [
-            Rect{x:r.x,y:r.y,w:r.w,h:y-r.y},
-            Rect{x:r.x,y:bottom,w:r.w,h:r.y+r.h-bottom},
-            Rect{x:r.x,y,w:x-r.x,h:bottom-y},
-            Rect{x:right,y,w:r.x+r.w-right,h:bottom-y},
-        ] {
-            if strip.w!=0 && strip.h!=0 {bytes+=self.copy_region(source,tile,strip);}
-        }
-        bytes
-    }
-
-    #[inline]
-    fn copy_region(&mut self, source: &Self, tile: Rect, r: Rect) -> u64 {
-        let first = (r.y-tile.y)*tile.w+r.x-tile.x;
-        if r.w == tile.w {
-            let end = first+r.w*r.h;
-            self.pixels[first..end].copy_from_slice(&source.pixels[first..end]);
-        } else {
-            for y in 0..r.h {
-                let at=first+y*tile.w;
-                self.pixels[at..at+r.w].copy_from_slice(&source.pixels[at..at+r.w]);
-            }
-        }
-        (r.w*r.h*size_of::<u32>()) as u64
+            committed_version: Some(0) })
     }
 
     fn mark(&mut self, tile: Rect, r: Rect, sequence: u64) {
@@ -165,26 +115,6 @@ impl Block {
         let y1 = ((ys.iter().rposition(|&v| v>since)?+1)*DAMAGE_BAND).min(tile.h);
         Some(Rect { x: tile.x+x0, y: tile.y+y0, w: x1-x0, h: y1-y0 })
     }
-}
-
-// Only pool-owned, exclusive blocks can be mutated. The latest valid
-// sequence minimizes the conservative history bound (monotonic bands).
-// For full replacement all free slots cost zero; keep the first one.
-fn reusable_slot(slots: &[Option<Arc<Block>>; SLOTS], current: Option<u64>,
-                 overwrite: bool) -> Option<usize> {
-    let mut best = None;
-    let mut newest = None;
-    for (i,slot) in slots.iter().enumerate() {
-        let Some(block)=slot else {continue;};
-        if Arc::strong_count(block)!=1 {continue;}
-        if overwrite {return Some(i);}
-        let valid=block.committed_sequence.filter(|&seq| current.is_some_and(|c|seq<=c));
-        if best.is_none() || valid>newest {
-            best=Some(i);
-            newest=valid;
-        }
-    }
-    best
 }
 
 #[derive(Clone)]
@@ -279,7 +209,7 @@ impl Version {
         self.sequence = source.sequence;
     }
 
-    fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats) {
+    fn refresh_pending(&mut self, source: &Self, pending: &mut PendingRefresh, stats: &mut VersionStats, cols:usize) {
         if self.entries.is_empty() || pending.full {
             if pending.full {stats.dense_fallbacks+=1;}
             self.refresh_from(source,stats);
@@ -294,7 +224,18 @@ impl Version {
                     stats.replaced_entries+=1;
                 }
             }
-            self.refresh_rows(source);
+            // The pending index contains every changed tile since this
+            // retired version. Row maxima can change only in those rows.
+            // No-op commits need no row copy. For larger batches retain the
+            // contiguous copy instead of paying division for every tile.
+            if pending.indices.len()<=4{
+                for &i in &pending.indices{
+                    let row=i/cols;
+                    self.row_versions[row]=source.row_versions[row];
+                }
+            }else{
+                self.refresh_rows(source);
+            }
             self.sequence=source.sequence;
         }
         pending.clear();
@@ -316,6 +257,8 @@ struct Geometry {
     th: usize,
     cols: usize,
     rows: usize,
+    tw_shift: u32,
+    th_shift: u32,
 }
 
 impl Geometry {
@@ -326,13 +269,24 @@ impl Geometry {
             || !tw.is_power_of_two() || !th.is_power_of_two() {
             return Err(Error::Geometry);
         }
-        Ok(Self { width, height, tw, th, cols: width.div_ceil(tw), rows: height.div_ceil(th) })
+        Ok(Self { width, height, tw, th, cols: width.div_ceil(tw), rows: height.div_ceil(th),
+            tw_shift: tw.trailing_zeros(), th_shift: th.trailing_zeros() })
     }
 
     fn rect(self, tile: usize) -> Rect {
         let x = tile % self.cols * self.tw;
         let y = tile / self.cols * self.th;
         Rect { x, y, w: self.tw.min(self.width - x), h: self.th.min(self.height - y) }
+    }
+
+    // Caller validated the complete, aligned 8x8 rectangle. Power-of-two
+    // tile dimensions guarantee that it lies within one storage block.
+    #[inline]
+    fn mvs_span(self,r:Rect)->(usize,Rect,usize) {
+        let tx=r.x>>self.tw_shift; let ty=r.y>>self.th_shift;
+        let x=r.x&!(self.tw-1); let y=r.y&!(self.th-1);
+        let b=Rect{x,y,w:self.tw.min(self.width-x),h:self.th.min(self.height-y)};
+        (ty*self.cols+tx,b,(r.y-y)*b.w+r.x-x)
     }
 
     fn check(self, r: Rect) -> Result<(), Error> {
@@ -583,7 +537,7 @@ impl Store {
             };
             if let Some(table) = Arc::get_mut(dst) {
                 if let Some(pending)=self.pending_refresh.as_mut(){
-                    table.refresh_pending(src,&mut pending[i],&mut self.version_stats);
+                    table.refresh_pending(src,&mut pending[i],&mut self.version_stats,self.g.cols);
                 }else{
                     table.refresh_from(src, &mut self.version_stats);
                 }
@@ -599,29 +553,36 @@ impl Store {
         Ok(())
     }
 
-    fn writable(&mut self, tile: usize, bounds: Rect, write: Rect) -> Result<&mut Block, Error> {
+    fn writable(&mut self, tile: usize, overwrite: bool) -> Result<&mut Block, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
         let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
         let entry = &mut v.entries[tile];
-        let slots = &mut self.pool[tile];
-        if slots[entry.slot].is_some() {
-            let overwrite = bounds == write;
-            let slot = reusable_slot(slots, entry.block.committed_sequence, overwrite)
-                .ok_or(Error::Busy)?;
-            let mut block = slots[slot].take().expect("free slot");
-            let next = Arc::get_mut(&mut block).expect("exclusive free block");
-            if !overwrite {
-                self.traffic.cow_bytes += next.reconcile(&entry.block, bounds, write);
-            }
-            // Invalidate before any mutation, including complete overwrites.
-            // Aborted/poisoned transactions must never certify this slot.
-            next.committed_sequence = None;
-            *entry = Entry { slot, version: v.sequence, block };
-            v.row_versions[tile / self.g.cols] = v.sequence;
-            self.dirty.push(tile);
-            self.traffic.changed_tiles += 1;
+        // begin() assigns current+1 after refreshing every retired table.
+        // Only a first write assigns that sequence to an entry; abort clears
+        // the table. Therefore a matching sequence proves writer ownership.
+        if entry.version == v.sequence {
+            debug_assert!(self.pool[tile][entry.slot].is_none());
+            return Ok(Arc::get_mut(&mut entry.block).expect("exclusive working block"));
         }
-        Ok(Arc::get_mut(&mut entry.block).expect("working block cannot be published"))
+        let slots = &mut self.pool[tile];
+        debug_assert!(slots[entry.slot].is_some());
+        let slot = slots.iter().position(|s| s.as_ref().is_some_and(|b| Arc::strong_count(b) == 1))
+            .ok_or(Error::Busy)?;
+        let block = slots[slot].take().expect("free slot");
+        // Move the previous Arc into a local rather than cloning it. Install
+        // the selected block first, then acquire its mutable reference once.
+        let previous = std::mem::replace(entry, Entry { slot, version: v.sequence, block });
+        v.row_versions[tile / self.g.cols] = v.sequence;
+        self.dirty.push(tile);
+        self.traffic.changed_tiles += 1;
+        let next = Arc::get_mut(&mut entry.block).expect("exclusive free block");
+        if !overwrite && next.committed_version != Some(previous.version) {
+            next.pixels.copy_from_slice(&previous.block.pixels);
+            next.bands.copy_from_slice(&previous.block.bands);
+            self.traffic.cow_bytes += (next.pixels.len() * size_of::<u32>()) as u64;
+        }
+        next.committed_version = None;
+        Ok(next)
     }
 
     /// A validated source rectangle; src stride counts u32 pixels. Bounds are checked
@@ -636,6 +597,7 @@ impl Store {
 
     /// MVS aligned 8x8 write, preserving the same trust/poisoning contract
     /// as write_rect. Other rectangles use the generic reference path.
+    #[inline]
     pub fn write_mvs_tile(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         if self.working.is_none() { return Err(Error::NoTransaction); }
         self.trust.usable()?;
@@ -649,29 +611,61 @@ impl Store {
             return self.write_inner(r, src, stride);
         }
         self.g.check(r)?;
-        let src = src.get(..64).ok_or(Error::Bounds)?;
+        let src: &[u32;64] = src.get(..64).ok_or(Error::Bounds)?
+            .try_into().expect("checked complete tile");
         // Geometry guarantees power-of-two block dimensions >=8. An aligned
         // complete 8x8 rectangle is wholly within a single (possibly edge) block.
-        let g = self.g;
-        let tx = r.x / g.tw;
-        let ty = r.y / g.th;
-        let tile = ty * g.cols + tx;
-        let b = Rect { x: tx*g.tw, y: ty*g.th,
-            w: g.tw.min(g.width-tx*g.tw), h: g.th.min(g.height-ty*g.th) };
-        let d0 = (r.y-b.y)*b.w + r.x-b.x;
+        let (tile,b,d0)=self.g.mvs_span(r);
         let i = self.working.ok_or(Error::NoTransaction)?;
         let old = &self.versions[i].entries[tile].block.pixels;
-        if old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
-            .all(|(row, pixels)| &row[..8] == pixels) {
+        // Fixed eight-row loop; no variable-width chunks iterator or
+        // division in the unchanged-tile path.
+        let unchanged = if b.w == 64 {
+            Self::matches_mvs_64(old,d0,src)
+        } else {
+            old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+                .all(|(row,pixels)| &row[..8]==pixels)
+        };
+        if unchanged {
             return Ok(());
         }
-        let sequence = self.versions[i].sequence;
-        let block = self.writable(tile, b, r)?;
+        let sequence=self.versions[i].sequence;
+        self.write_changed_mvs(tile,b,r,d0,src,sequence)
+    }
+
+    // Production 64-wide storage blocks dominate aligned MVS writes.
+    // A fixed-size checked span allows constant row offsets and eliminates
+    // repeated variable-stride bounds arithmetic. No read past the final row.
+    const MVS_64_SPAN: usize = 7*64+8;
+
+    #[inline]
+    fn matches_mvs_64(old:&[u32],start:usize,src:&[u32;64])->bool {
+        let span:&[u32;Self::MVS_64_SPAN]=old[start..start+Self::MVS_64_SPAN]
+            .try_into().expect("validated aligned tile span");
+        (0..8).all(|y|span[y*64..y*64+8]==src[y*8..y*8+8])
+    }
+
+    #[inline]
+    fn copy_mvs_64(dst:&mut[u32],start:usize,src:&[u32;64]) {
+        let span:&mut[u32;Self::MVS_64_SPAN]=(&mut dst[start..start+Self::MVS_64_SPAN])
+            .try_into().expect("validated aligned tile span");
+        for y in 0..8 {
+            span[y*64..y*64+8].copy_from_slice(&src[y*8..y*8+8]);
+        }
+    }
+
+    #[inline]
+    fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32;64],sequence:u64)->Result<(),Error> {
+        let block = self.writable(tile, b == r)?;
         // Aligned 8x8 changes exactly one column and one row damage band.
         block.bands[(r.x-b.x)/8] = sequence;
         block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
-        for (row, pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)) {
-            row[..8].copy_from_slice(pixels);
+        if b.w==64 {
+            Self::copy_mvs_64(&mut block.pixels,d0,src);
+        }else{
+            for (row,pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)){
+                row[..8].copy_from_slice(pixels);
+            }
         }
         self.traffic.written_bytes += 256;
         Ok(())
@@ -697,7 +691,7 @@ impl Store {
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
                 let sequence = self.versions[i].sequence;
                 let write = Rect { x, y, w, h };
-                let block = self.writable(tile, b, write)?;
+                let block = self.writable(tile, b == write)?;
                 // Full overwrite marks every band; partial COW preserves the
                 // preceding versions for bands outside the actual write span.
                 block.mark(b, write, sequence);
@@ -767,12 +761,38 @@ impl Store {
         true
     }
 
+    /// Compare aligned match tiles directly before creating a temporary
+    /// snapshot. On a difference, snapshot once before mutation (including
+    /// same-block copies) and write without repeating the comparison.
+    #[inline]
+    fn copy_aligned_mvs(&mut self,source:Rect,dst:Rect)->Result<(),Error> {
+        let (st,sb,s0)=self.g.mvs_span(source);
+        let (dt,db,d0)=self.g.mvs_span(dst);
+        let i=self.working.ok_or(Error::NoTransaction)?;
+        let v=&self.versions[i];
+        let src=&v.entries[st].block.pixels;
+        let old=&v.entries[dt].block.pixels;
+        if (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8]) {
+            return Ok(());
+        }
+        let mut pixels=[0u32;64];
+        for (y,row) in pixels.chunks_exact_mut(8).enumerate() {
+            row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
+        }
+        let sequence=v.sequence;
+        self.write_changed_mvs(dt,db,dst,d0,&pixels,sequence)
+    }
+
     fn copy_inner(&mut self, src_x: usize, src_y: usize, dst: Rect, mvs: bool) -> Result<(), Error> {
         self.g.check(dst)?;
         let source = Rect { x: src_x, y: src_y, w: dst.w, h: dst.h };
         self.g.check(source)?;
         self.trust.check_source(source)?;
         if self.working.is_none() { return Err(Error::NoTransaction); }
+        if source==dst { return Ok(()); }
+        if mvs && dst.w==8 && dst.h==8 && (src_x|src_y|dst.x|dst.y)&7==0 {
+            return self.copy_aligned_mvs(source,dst);
+        }
         // MVS match tiles are at most 8x8. Snapshot the complete small source
         // before mutation, so overlap is safe and one rectangle write replaces
         // up to eight repeated tile comparisons/COW lookups.
@@ -805,7 +825,7 @@ impl Store {
             let e = &mut v.entries[tile];
             if committed {
                 Arc::get_mut(&mut e.block).expect("exclusive committed block")
-                    .committed_sequence = Some(v.sequence);
+                    .committed_version = Some(e.version);
             }
             self.pool[tile][e.slot] = Some(e.block.clone());
         }
@@ -816,6 +836,10 @@ impl Store {
     /// Once trusted, an invalid update must be aborted and the codec state retired.
     /// Commit a complete wire update. Initial private commits may accumulate coverage;
     /// return zero until the store itself proves a complete baseline.
+    // Conservative: any block written during the transaction may need
+    // presentation, even if a later write restores its old pixels.
+    pub(crate) fn has_working_damage(&self) -> bool { !self.dirty.is_empty() }
+
     pub fn commit_auto(&mut self) -> Result<u64, Error> {
         let complete = self.trust.complete || self.trust.working.missing == 0;
         let sequence = self.commit(complete)?;
@@ -993,10 +1017,17 @@ impl Lease {
         let g = self.owner.geometry;
         g.check(region)?;
         let v = self.version.as_ref().unwrap();
+        let left=region.x/g.tw;
+        let right=(region.x+region.w-1)/g.tw;
         for ty in region.y/g.th..=(region.y+region.h-1)/g.th {
-            for tx in region.x/g.tw..=(region.x+region.w-1)/g.tw {
-                let tile = ty*g.cols+tx;
-                visit(g.rect(tile), &v.entries[tile].block.pixels);
+            let y=ty*g.th;
+            let h=g.th.min(g.height-y);
+            let first=ty*g.cols+left;
+            let mut x=left*g.tw;
+            for entry in &v.entries[first..first+right-left+1] {
+                let w=g.tw.min(g.width-x);
+                visit(Rect{x,y,w,h}, &entry.block.pixels);
+                x+=g.tw;
             }
         }
         Ok(Applied { identity: self.owner.identity, output, sequence: v.sequence })
@@ -1347,6 +1378,33 @@ mod tests {
     }
 
     #[test]
+    fn incremental_refresh_sparse_rows_match_full_table_oracle(){
+        let (w,h)=(257,129);
+        let mut s=Store::new_with_refresh(id(),w,h,32,32,PIXEL_BUDGET,true).unwrap();
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,w,h),&vec![1;w*h],w).unwrap();
+        s.commit(true).unwrap();
+        let reader=s.reader();
+        for n in 0..80usize{
+            let held=if n%4==0{reader.acquire()}else{None};
+            for step in 0..3usize{
+                s.begin().unwrap();
+                for j in 0..(n+step)%8{
+                    let x=((n*13+j*37+step*7)%w).min(w-1);
+                    let y=((n*23+j*31+step*3)%h).min(h-1);
+                    s.write_rect(rect(x,y,1,1),&[(2+n*3+step) as u32],1).unwrap();
+                }
+                if (n+step)%7==0{s.abort().unwrap();}else{s.commit(true).unwrap();}
+                let v=&s.versions[s.current];
+                for (row,entries) in v.entries.chunks(s.g.cols).enumerate(){
+                    assert_eq!(v.row_versions[row],entries.iter().map(|e|e.version).max().unwrap());
+                }
+            }
+            drop(held);
+        }
+    }
+
+    #[test]
     fn damage_row_index_preserves_skipped_versions_abort_and_retained_lease() {
         for incremental in [false, true] {
             let (w,h,tw,th)=(257,129,32,32);
@@ -1400,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_cow_reconciles_only_committed_damage_and_invalidates_aborts() {
+    fn cow_reconciles_committed_pixels_and_invalidates_aborts() {
         for incremental in [false,true] {
             let (w,h)=(64,32);
             let whole=rect(0,0,w,h);
@@ -1410,7 +1468,7 @@ mod tests {
             s.begin().unwrap();
             s.write_rect(whole,&expected,w).unwrap();
             s.commit(true).unwrap();
-            // Warm both physical slots; the first update may require a full reconcile.
+            // Warm the physical slots before exercising partial COW.
             s.begin().unwrap();
             s.write_mvs_tile(rect(0,0,8,8),&[2;64],8).unwrap();
             s.commit(true).unwrap();
@@ -1419,7 +1477,7 @@ mod tests {
             s.begin().unwrap();
             s.write_mvs_tile(rect(8,0,8,8),&[3;64],8).unwrap();
             s.commit(true).unwrap();
-            assert_eq!(s.traffic().cow_bytes-start,256);
+            assert_eq!(s.traffic().cow_bytes-start,(w*h*4) as u64);
             for y in 0..8 {expected[y*w+8..y*w+16].fill(3);}
             let old=reader.acquire().unwrap();
             let old_expected=expected.clone();
@@ -1458,61 +1516,93 @@ mod tests {
     }
 
     #[test]
-    fn sparse_cow_selects_latest_exclusive_slot_and_skips_overwritten_pixels() {
-        let tile=rect(0,0,64,32);
-        let make=|seq| {
-            let mut b=Block::new(tile).unwrap();
-            b.committed_sequence=seq;
-            Some(Arc::new(b))
-        };
-        let slots=[make(None),make(Some(5)),make(Some(9))];
-        assert_eq!(reusable_slot(&slots,Some(10),false),Some(2));
-        assert_eq!(reusable_slot(&slots,Some(10),true),Some(0));
-        assert_eq!(reusable_slot(&slots,Some(6),false),Some(1));
-        let held=slots[2].as_ref().unwrap().clone();
-        assert_eq!(reusable_slot(&slots,Some(10),false),Some(1));
-        drop(held);
-        let mut source=Block::new(tile).unwrap();
-        source.pixels.fill(7);
-        source.mark(tile,tile,1);
-        source.committed_sequence=Some(1);
-        // Check every pixel independently across contained, overlapping,
-        // disjoint, edge and full-coverage writes; aborted slots may contain
-        // arbitrary pixels and must recover the complete complement.
-        for write in [rect(0,0,8,8),rect(5,7,31,11),rect(56,24,8,8),tile] {
-            let mut target=Block::new(tile).unwrap();
-            target.pixels.fill(99);
-            target.committed_sequence=None;
-            let bytes=target.reconcile(&source,tile,write);
-            assert_eq!(bytes,((tile.w*tile.h-write.w*write.h)*4) as u64);
-            for y in 0..tile.h {
-                for x in 0..tile.w {
-                    let inside=x>=write.x&&x<write.x+write.w&&y>=write.y&&y<write.y+write.h;
-                    assert_eq!(target.pixels[y*tile.w+x],if inside {99}else{7});
-                }
-            }
-            assert_eq!(target.bands,source.bands);
-        }
+    fn exact_slot_reuse_skips_pristine_copy_but_never_reuses_aborted_contents() {
         for incremental in [false,true] {
-            let mut s=Store::new_with_refresh(id(),64,32,64,32,PIXEL_BUDGET,incremental).unwrap();
-            let r=rect(8,8,8,8);
+            let (w,h)=(64,32);
+            let tile=rect(0,0,w,h);
+            let mut s=Store::new_with_refresh(id(),w,h,w,h,PIXEL_BUDGET,incremental).unwrap();
             s.begin().unwrap();
-            s.write_rect(tile,&[1;64*32],64).unwrap();
+            s.write_rect(tile,&[0;64*32],w).unwrap();
             s.commit(true).unwrap();
+            // All physical slots still have initial version 0, even though
+            // trusted framebuffer sequence has advanced to 1.
+            let old=s.reader().acquire().unwrap();
             s.begin().unwrap();
-            s.write_mvs_tile(r,&[2;64],8).unwrap();
-            s.commit(true).unwrap();
-            let before=s.traffic().cow_bytes;
+            s.write_mvs_tile(rect(0,0,8,8),&[99;64],8).unwrap();
+            assert_eq!(s.traffic().cow_bytes,0);
+            s.abort().unwrap();
+            drop(old);
             s.begin().unwrap();
-            s.write_mvs_tile(r,&[3;64],8).unwrap();
+            s.write_mvs_tile(rect(8,0,8,8),&[7;64],8).unwrap();
+            // The first eligible slot was polluted by the aborted write.
+            assert_eq!(s.traffic().cow_bytes,(w*h*4) as u64);
             s.commit(true).unwrap();
-            assert_eq!(s.traffic().cow_bytes-before,0);
-            let mut output=vec![0;64*32];
+            let mut output=vec![0;w*h];
             snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
-            for y in 0..32 {for x in 0..64 {
-                assert_eq!(output[y*64+x],if (8..16).contains(&x)&&(8..16).contains(&y){3}else{1});
+            for y in 0..h {for x in 0..w {
+                assert_eq!(output[y*w+x],if y<8&&(8..16).contains(&x){7}else{0});
             }}
         }
+    }
+
+    #[test]
+    fn contiguous_cow_preserves_every_pixel_and_never_mutates_held_slot() {
+        let (w,h)=(64,32);
+        let tile=rect(0,0,w,h);
+        for incremental in [false,true] {
+            for write in [rect(0,0,8,8),rect(5,7,31,11),rect(56,24,8,8),tile] {
+                let mut s=Store::new_with_refresh(id(),w,h,w,h,PIXEL_BUDGET,incremental).unwrap();
+                s.begin().unwrap();
+                s.write_rect(tile,&[7;64*32],w).unwrap();
+                s.commit(true).unwrap();
+                let old=s.reader().acquire().unwrap();
+                let before=s.traffic().cow_bytes;
+                s.begin().unwrap();
+                s.write_rect(write,&vec![99;write.w*write.h],write.w).unwrap();
+                s.commit(true).unwrap();
+                assert_eq!(s.traffic().cow_bytes-before,if write==tile {0} else {(w*h*4) as u64});
+                let mut output=vec![0;w*h];
+                snapshot(&old,&mut output,None,1);
+                assert!(output.iter().all(|&p|p==7));
+                drop(old);
+                snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
+                for y in 0..h {for x in 0..w {
+                    let inside=x>=write.x&&x<write.x+write.w&&y>=write.y&&y<write.y+write.h;
+                    assert_eq!(output[y*w+x],if inside {99}else{7});
+                }}
+            }
+        }
+    }
+
+    #[test]
+    fn mvs_aligned_match_avoids_unchanged_writes_and_preserves_old_lease() {
+        let (w,h)=(128,32);
+        let mut s=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        let mut expected=vec![0;w*h];
+        for y in 0..8 {for x in 0..8 {expected[y*w+x]=(y*8+x+1) as u32;}}
+        s.begin().unwrap();
+        s.write_rect(rect(0,0,w,h),&expected,w).unwrap();
+        s.commit(true).unwrap();
+        let old=s.reader().acquire().unwrap();
+        let before=s.traffic().written_bytes;
+        s.begin().unwrap();
+        s.copy_mvs_tile(0,0,rect(64,0,8,8)).unwrap();
+        assert_eq!(s.traffic().written_bytes-before,256);
+        s.copy_mvs_tile(0,0,rect(64,0,8,8)).unwrap();
+        s.copy_mvs_tile(0,0,rect(0,0,8,8)).unwrap();
+        assert_eq!(s.traffic().written_bytes-before,256);
+        s.copy_mvs_tile(64,0,rect(72,0,8,8)).unwrap();
+        assert_eq!(s.traffic().written_bytes-before,512);
+        s.commit(true).unwrap();
+        let mut actual=vec![0;w*h];
+        snapshot(&old,&mut actual,None,1);
+        assert_eq!(actual,expected);
+        drop(old);
+        for y in 0..8 {
+            for x in 0..8 {let p=expected[y*w+x]; expected[y*w+64+x]=p;expected[y*w+72+x]=p;}
+        }
+        snapshot(&s.reader().acquire().unwrap(),&mut actual,None,1);
+        assert_eq!(actual,expected);
     }
 
     #[test]
@@ -1537,7 +1627,7 @@ mod tests {
 
     #[test]
     fn mvs_fast_path_matches_generic_pixels_damage_traffic_and_held_lease() {
-        for (tw,th) in [(8,8),(16,16),(16,32),(32,64),(64,64),(128,128)] {
+        for (tw,th) in [(8,8),(16,16),(16,32),(32,64),(64,32),(64,64),(128,128)] {
             let mut fast=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
             let mut slow=Store::new(id(),67,39,tw,th,PIXEL_BUDGET).unwrap();
             let initial:Vec<u32>=(0..67*39).collect();
@@ -1581,6 +1671,35 @@ mod tests {
             assert_eq!(da,db);
             snapshot(&fa,&mut a,Some(ta),1);snapshot(&fb,&mut b,Some(tb),1);
             assert_eq!(a,b);
+        }
+    }
+
+    #[test]
+    fn mvs_fixed_stride_matches_and_copies_all_legal_tile_positions() {
+        for height in [8,16,24,32,64,128] {
+            let initial:Vec<u32>=(0..64*height).map(|n|(n as u32).wrapping_mul(7919)).collect();
+            for y in (0..height).step_by(8) {
+                for x in (0..64).step_by(8) {
+                    let start=y*64+x;
+                    let original:[u32;64]=std::array::from_fn(|i|initial[start+i/8*64+i%8]);
+                    assert!(Store::matches_mvs_64(&initial,start,&original));
+                    let mut changed=original;
+                    for i in [0,7,56,63] {
+                        changed[i]^=0xffffffff;
+                        assert!(!Store::matches_mvs_64(&initial,start,&changed));
+                        let mut dst=initial.clone();
+                        Store::copy_mvs_64(&mut dst,start,&changed);
+                        assert!(Store::matches_mvs_64(&dst,start,&changed));
+                        for (i,&pixel) in dst.iter().enumerate() {
+                            let (px,py)=(i%64,i/64);
+                            let expected=if (x..x+8).contains(&px)&&(y..y+8).contains(&py){
+                                changed[(py-y)*8+px-x]
+                            }else{initial[i]};
+                            assert_eq!(pixel,expected);
+                        }
+                    }
+                }
+            }
         }
     }
 

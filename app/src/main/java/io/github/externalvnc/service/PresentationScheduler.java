@@ -50,6 +50,8 @@ final class PresentationScheduler<T> {
             }
             retire.run();
         }
+        // A logical no-op ACK releases ownership but does not spend a physical Post slot.
+        default boolean countsForPacing(T batch) { return true; }
         default long retryDelayNs(T batch) { return 0; }
         void due(long atNs);
         void failed(RuntimeException error);
@@ -446,19 +448,23 @@ final class PresentationScheduler<T> {
     }
 
     private void observeCompletion(Flight<T> flight, T batch, boolean acknowledged) {
-        long next = complete(flight, acknowledged, batch == null ? 0 : target.retryDelayNs(batch));
+        boolean paced = acknowledged && batch != null && target.countsForPacing(batch);
+        long next = complete(flight, acknowledged, paced, batch == null ? 0 : target.retryDelayNs(batch));
         target.observed(batch, flight.timing(acknowledged, next));
     }
 
-    private synchronized long complete(Flight<T> flight, boolean applied, long retryDelay) {
+    private synchronized long complete(Flight<T> flight, boolean applied, boolean paced, long retryDelay) {
         if (active != flight) return UNSET;
         if (applied && !flight.resetPacing) {
-            lastApplied = flight.appliedFrom;
+            if (paced) lastApplied = flight.appliedFrom;
             if (flight.directWorker) {
-                // Conservative last-capture lead: avoid systematic capture cost in the FPS
-                // period, never start the actual post before the previous apply + interval.
-                workerLeadNs = Math.max(0L, Math.min(MAX_WORKER_LEAD_NS,
-                        flight.capturedAt - flight.capturedFrom - 250_000L));
+                // Include timer dispatch and worker queue, not only capture service time.
+                // Bounded lead retains strict apply spacing and exactly one lease.
+                long observed = Math.max(0L, Math.min(MAX_WORKER_LEAD_NS,
+                        flight.capturedAt - flight.slot.captureDue() - 250_000L));
+                // Fast attack, slow decay avoids oscillating after a single
+                // fast capture between two delayed dispatches.
+                workerLeadNs = Math.max(observed, (3 * workerLeadNs + observed) / 4);
             }
         }
         if (!applied && retryDelay > 0 && !flight.retired && !closed && !suspended) {

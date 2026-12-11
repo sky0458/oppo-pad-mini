@@ -21,12 +21,17 @@ final class PresenterCpuSampler {
         return cpuTime();
     }
 
-    void end(long cpuStart, long returnedAt, long wall, long bytes, long generation, long revision) {
-        if (cpuStart < 0 || bytes <= 0 || wall <= 0) return;
+    long measure(long cpuStart, long wall, long bytes) {
+        if (cpuStart < 0 || bytes <= 0 || wall <= 0) return -1;
         long cpuEnd = cpuTime();
-        if (cpuEnd < cpuStart) return;
+        if (cpuEnd < cpuStart) return -1;
         long cpu = cpuEnd - cpuStart;
-        if (cpu > wall) return;
+        return cpu <= wall ? cpu : -1;
+    }
+
+    // Keep string construction and diagnostic admission outside ownership.
+    void publish(long cpu, long returnedAt, long wall, long generation, long revision) {
+        if (cpu < 0) return;
         try {
             report.accept("schemaVersion=1 sampledAtNs=" + returnedAt + " sampledPostCpuNs=" + cpu
                     + " sampledPostWallNs=" + wall + " sampledPostOffCpuNs=" + (wall - cpu)

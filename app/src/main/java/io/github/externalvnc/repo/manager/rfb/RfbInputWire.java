@@ -77,20 +77,32 @@ final class RfbInputWire {
     }
 
     void key(int keysym, boolean pressed) throws IOException {
+        key(keysym, pressed, false);
+    }
+
+    /** Apple servers may treat duplicate downs as held state, not auto-repeat.
+     * A real repeated down becomes one ordered up/down pair; never release modifiers. */
+    void key(int keysym, boolean pressed, boolean repeatPulse) throws IOException {
         DataOutputStream out = stream.get();
-        packet[0] = 4;
-        packet[1] = (byte) (pressed ? 1 : 0);
-        packet[2] = 0;
-        packet[3] = 0;
-        packet[4] = (byte) (keysym >>> 24);
-        packet[5] = (byte) (keysym >>> 16);
-        packet[6] = (byte) (keysym >>> 8);
-        packet[7] = (byte) keysym;
-        out.write(packet, 0, 8);
+        boolean pulse = repeatPulse && pressed && keys.contains(keysym);
+        if (pulse) keyPacket(0, keysym, false);
+        keyPacket(pulse ? 8 : 0, keysym, pressed);
+        out.write(packet, 0, pulse ? 16 : 8);
         flush(out);
         if (pressed) keys.add(keysym);
         else keys.remove(keysym);
         updateHeld();
+    }
+
+    private void keyPacket(int at, int keysym, boolean pressed) {
+        packet[at] = 4;
+        packet[at + 1] = (byte) (pressed ? 1 : 0);
+        packet[at + 2] = 0;
+        packet[at + 3] = 0;
+        packet[at + 4] = (byte) (keysym >>> 24);
+        packet[at + 5] = (byte) (keysym >>> 16);
+        packet[at + 6] = (byte) (keysym >>> 8);
+        packet[at + 7] = (byte) keysym;
     }
 
     private void updateHeld() { held = buttons != 0 || !keys.isEmpty(); }

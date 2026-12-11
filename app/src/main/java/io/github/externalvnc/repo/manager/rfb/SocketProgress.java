@@ -3,6 +3,9 @@ package io.github.externalvnc.repo.manager.rfb;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import io.github.externalvnc.repo.manager.rfb.codec.WireInput;
 import java.util.function.LongSupplier;
 import io.github.externalvnc.common.SessionMetrics;
 
@@ -29,19 +32,61 @@ final class SocketProgress {
             }
 
             @Override public int read(byte[] bytes, int offset, int length) throws IOException {
-                readingSince = clock.getAsLong();
+                beginRead();
                 try {
                     int count = socket.read(bytes, offset, length);
-                    if (count > 0) {
-                        lastRead = clock.getAsLong();
-                        metrics.read(count);
-                    }
+                    recordRead(count);
                     return count;
-                } finally {
-                    readingSince = 0;
-                }
+                } finally { endRead(); }
             }
         };
+    }
+
+    // The watchdog observes these volatile timestamps during the blocking call.
+    private void beginRead() { readingSince = clock.getAsLong(); }
+    private void endRead() { readingSince = 0; }
+
+    private void recordRead(int count) {
+        if (count > 0) {
+            lastRead = clock.getAsLong();
+            metrics.read(count);
+        }
+    }
+
+    int readDirect(WireInput.DirectReader reader, ByteBuffer target) throws IOException {
+        beginRead();
+        try {
+            int n = reader.read(target);
+            recordRead(n);
+            return n;
+        } finally { endRead(); }
+    }
+
+    /**
+     * Keep channel writes independent of the socket adapter's blocking-mode
+     * monitor. A reader may hold that monitor while waiting for the server's
+     * next message; the server may itself be waiting for our request.
+     * The channel remains blocking and owned by TcpDialer for its lifetime.
+     */
+    OutputStream output(Socket socket) throws IOException {
+        var channel = socket.getChannel();
+        if (channel == null) return output(socket.getOutputStream());
+        return output(new OutputStream() {
+            private final byte[] single = new byte[1];
+
+            @Override public void write(int value) throws IOException {
+                single[0] = (byte) value;
+                write(single, 0, 1);
+            }
+
+            @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                var buffer = ByteBuffer.wrap(bytes, offset, length);
+                while (buffer.hasRemaining()) {
+                    if (channel.write(buffer) <= 0)
+                        throw new IOException("Blocking channel write made no progress");
+                }
+            }
+        });
     }
 
     OutputStream output(OutputStream socket) {

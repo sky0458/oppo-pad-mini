@@ -95,6 +95,7 @@ final class NativeLosslessReader implements AutoCloseable {
     }
 
     static void readDirect(DataInputStream in, ByteBuffer target, int bytes, byte[] chunk) throws IOException {
+        if (in instanceof WireInput input && input.readDirect(target, bytes, null)) return;
         target.clear();
         int remaining = bytes;
         while (remaining > 0) {
@@ -107,6 +108,7 @@ final class NativeLosslessReader implements AutoCloseable {
 
     /** Framed MVS payload progress, reported once per bounded socket chunk. */
     static void readDirect(DataInputStream in, ByteBuffer target, int bytes, DecodeContext context) throws IOException {
+        if (in instanceof WireInput input && input.readDirect(target, bytes, context)) return;
         target.clear();
         byte[] chunk = context.compressedChunk();
         int consumed = 0;

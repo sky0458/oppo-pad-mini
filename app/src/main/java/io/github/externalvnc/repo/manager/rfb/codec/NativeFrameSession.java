@@ -162,6 +162,33 @@ public final class NativeFrameSession implements AutoCloseable {
     /** Zero means a private initial update, not a publishable baseline. */
     long commitAuto() { return checked(nativeCommitAuto(handle.get())); }
 
+    /** Sequence in high bits, conservative changed-block flag in low bit.
+     * Older libraries retain original notification behavior. */
+    long commitAutoDamage() { return DamageCommit.commit(this); }
+
+    /** Optional, lazily negotiated JNI extension; the base transaction API
+     * remains usable with older Native libraries. */
+    private static final class DamageCommit {
+        private static final boolean V1 = available();
+
+        private DamageCommit() { }
+
+        private static boolean available() {
+            if (!AVAILABLE) return false;
+            try { return nativeDamageVersion() == 1; }
+            catch (LinkageError | SecurityException unavailable) { return false; }
+        }
+
+        static long commit(NativeFrameSession session) {
+            if (V1) return session.checked(nativeCommitAutoDamage(session.handle.get()));
+            long sequence = session.commitAuto();
+            return sequence == 0 ? 0 : Math.addExact(Math.multiplyExact(sequence, 2), 1);
+        }
+
+        private static native int nativeDamageVersion();
+        private static native long nativeCommitAutoDamage(long id);
+    }
+
     public void abort() { nativeAbort(handle.get()); }
 
     public Lease acquire(long outputGeneration) {

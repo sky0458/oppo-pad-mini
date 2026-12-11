@@ -20,6 +20,8 @@ interface PixelDataPlane {
     void begin() throws IOException;
     default void rectangle(int index) { }
     default void mark(DecodeResult result, FrameUpdateEvidence.Snapshot evidence) { }
+    /** Native transactions can report conservative changed-block evidence only after commit. */
+    default boolean commitDamageKnown() { return false; }
     Commit commit(FrameUpdateEvidence.Snapshot evidence, Consumer<FrameMetadata> beforePublish) throws IOException;
     void end(boolean parsed);
     long resize(int width, int height) throws IOException;

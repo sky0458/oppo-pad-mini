@@ -398,6 +398,7 @@
     <string name="frame_performance_copying">像素复制</string>
     <string name="frame_performance_applying">UI 应用</string>
     <string name="frame_performance_drawing">绘制</string>
+    <string name="frame_performance_native_presentation">原生呈现（非 UI 线程）</string>
     <string name="frame_performance_memory">内存</string>
     <string name="frame_performance_input">输入排队</string>
     <string name="frame_performance_mixed">多个阶段</string>

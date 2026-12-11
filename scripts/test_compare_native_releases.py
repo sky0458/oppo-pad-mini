@@ -1,0 +1,141 @@
+import importlib.util
+import pathlib
+import os
+import subprocess
+import tempfile
+from unittest.mock import patch
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+
+spec = importlib.util.spec_from_file_location("release_gate", pathlib.Path(__file__).with_name("compare-native-releases.py"))
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+class ReleaseGateTest(unittest.TestCase):
+    def test_direct_threshold_and_insufficient_pairs(self):
+        baseline = {"cpu_ns": 1000, "p95_ns": 1000, "p99_ns": 1000}
+        candidate = {"cpu_ns": 1020, "p95_ns": 1030, "p99_ns": 1050}
+        with redirect_stdout(StringIO()):
+            self.assertEqual([], gate.compare([(baseline, candidate)] * 5))
+            self.assertEqual(["cpu_ns"], gate.compare([(baseline, dict(candidate, cpu_ns=1021))] * 5))
+        with self.assertRaises(ValueError):
+            gate.compare([(baseline, candidate)] * 4)
+
+    def test_combined_evidence_cannot_discard_first_batch(self):
+        baseline = dict.fromkeys(gate.LIMITS, 1000)
+        worse = dict(baseline, cpu_ns=1100)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(["cpu_ns"], gate.compare(
+                [(baseline, worse)] * 6 + [(baseline, baseline)] * 4))
+            self.assertEqual([], gate.compare(
+                [(baseline, worse)] * 3 + [(baseline, baseline)] * 7))
+
+    def test_three_regressions_are_inconclusive_not_pass(self):
+        baseline = dict.fromkeys(gate.LIMITS, 1000)
+        worse = dict(baseline, cpu_ns=1100)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(["cpu_ns"], gate.compare([(baseline, worse)] * 3 + [(baseline, baseline)] * 2))
+        self.assertIn("INCONCLUSIVE", output.getvalue())
+
+class BenchmarkIsolationTest(unittest.TestCase):
+    def test_affinity_inherited_and_restored_after_failure(self):
+        allowed = os.sched_getaffinity(0)
+        with self.assertRaisesRegex(RuntimeError, "test"):
+            with gate.pinned_cpu():
+                self.assertEqual(os.sched_getaffinity(0), {max(allowed)})
+                out = subprocess.check_output(
+                    ["python3", "-c", "import os; print(sorted(os.sched_getaffinity(0)))"], text=True)
+                self.assertEqual(out.strip(), str([max(allowed)]))
+                raise RuntimeError("test")
+        self.assertEqual(os.sched_getaffinity(0), allowed)
+
+    def test_clean_same_path_independent_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = pathlib.Path(tmp)
+            paths = []
+
+            def fake_run(args, **kwargs):
+                if args[0] == "tar":
+                    path = pathlib.Path(args[-1])
+                    paths.append(path)
+                    (path / "native/src/bin").mkdir(parents=True)
+                    (path / "native/Cargo.toml").touch()
+                elif args[0] == "cargo":
+                    path = pathlib.Path(args[args.index("--target-dir") + 1])
+                    paths.append(path)
+                    self.assertFalse(path.exists())
+                    (path / "release").mkdir(parents=True)
+                    binary = path / "release/native-cache-packet-compare"
+                    binary.write_bytes(str(len(paths)).encode())
+                    binary.chmod(0o755)
+                else:
+                    self.fail(args)
+
+            with patch.object(gate.subprocess, "check_output", return_value=b"archive"), \
+                    patch.object(gate.subprocess, "run", side_effect=fake_run):
+                a = gate.build(parent / "0193", "a", b"driver")
+                b = gate.build(parent / "candidate", "b", b"driver")
+            self.assertEqual(paths[:2], paths[2:])
+            self.assertNotEqual(a.read_bytes(), b.read_bytes())
+            self.assertTrue(os.access(a, os.X_OK))
+            self.assertFalse((parent / "build").exists())
+
+    def test_build_failure_cleans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = pathlib.Path(tmp)
+            with patch.object(gate.subprocess, "check_output", side_effect=RuntimeError("archive failed")):
+                with self.assertRaises(RuntimeError):
+                    gate.build(parent / "0193", "a", b"driver")
+            self.assertFalse((parent / "build").exists())
+
+class FixedReleaseSamplingTest(unittest.TestCase):
+    def test_fixed_count_balanced_order_and_all_rows_retained(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        row["packets"] = 1024
+        writer = unittest.mock.Mock()
+        out = StringIO()
+        with patch.object(gate, "sample", return_value=row) as sample:
+            pairs = gate.collect_pairs({"0192": "A", "candidate": "B"},
+                                       {"0192": "old", "candidate": "new"},
+                                       "0192", "mixed", writer, out)
+        self.assertEqual(len(pairs), gate.PAIRS)
+        self.assertEqual(writer.writerow.call_count, gate.PAIRS * 2)
+        self.assertEqual([c.args[0] for c in sample.call_args_list],
+                         ["A", "B", "B", "A"] * (gate.PAIRS // 2))
+        self.assertEqual([c.args[0]["trial"] for c in writer.writerow.call_args_list],
+                         [n for n in range(1, gate.PAIRS + 1) for _ in range(2)])
+
+    def test_correctness_mismatch_cannot_be_sampled_away(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
+            with self.assertRaisesRegex(ValueError, "crc differs"):
+                gate.collect_pairs({"0192": "A", "candidate": "B"},
+                                   {"0192": "old", "candidate": "new"},
+                                   "0192", "mixed", unittest.mock.Mock(), StringIO())
+
+    def test_twenty_pairs_still_reject_regression(self):
+        a = dict.fromkeys(gate.LIMITS, 1000)
+        b = dict(a, p99_ns=1051)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(["p99_ns"], gate.compare([(a, b)] * gate.PAIRS))
+            self.assertEqual(["p99_ns"], gate.compare(
+                [(a, b)] * 11 + [(a, a)] * 9))
+        with self.assertRaises(ValueError):
+            gate.compare([(a, b)] * (gate.PAIRS - 1))
+
+    def test_aa_is_separate_and_checks_exact_fields(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        with patch.object(gate, "sample", return_value=row) as sample:
+            with redirect_stdout(StringIO()) as output:
+                gate.diagnose_aa("B", "mixed")
+        self.assertEqual(sample.call_count, gate.AA_PAIRS * 2)
+        self.assertIn("not a release gate", output.getvalue())
+        with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
+            with self.assertRaisesRegex(ValueError, "A/A mixed"):
+                gate.diagnose_aa("B", "mixed")
+
+
+if __name__ == "__main__":
+    unittest.main()

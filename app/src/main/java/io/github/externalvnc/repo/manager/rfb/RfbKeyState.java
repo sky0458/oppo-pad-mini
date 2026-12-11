@@ -35,6 +35,19 @@ final class RfbKeyState {
         return result;
     }
 
+    /** A repeated down from the same sole raw owner, never a modifier or alias transition. */
+    boolean repeatPulse(int raw) {
+        Integer wire = held.get(raw);
+        return wire != null && repeatable(wire) && !hasOtherOwner(raw, wire);
+    }
+
+    private static boolean repeatable(int sym) {
+        return (sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff)
+                || (sym >= 0x01000100 && sym <= 0x0110ffff)
+                || (sym >= 0xff50 && sym <= 0xff57)
+                || sym == 0xff08 || sym == 0xffff || sym == 0xff09 || sym == 0xff0d;
+    }
+
     private boolean hasOtherOwner(int raw, int wire) {
         for (var entry : held.entrySet()) {
             if (entry.getKey() != raw && entry.getValue() == wire) return true;

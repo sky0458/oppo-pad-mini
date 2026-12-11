@@ -94,6 +94,7 @@ final class NativePixelDataPlane implements PixelDataPlane {
         return publication.requestSnapshot(generation, identity);
     }
     @Override public boolean deferred() { return true; }
+    @Override public boolean commitDamageKnown() { return true; }
     @Override public io.github.externalvnc.common.FrameCapture capture(long generation, boolean baseline) {
         nativeMetrics.legacyCapture();
         return null;

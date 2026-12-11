@@ -56,7 +56,24 @@ public final class NativeFrameSessionCheck {
         }
     }
 
+    private static void commitDamageEvidence() {
+        try(var s=open(71,PIXEL)){
+            require(s!=null,"damage evidence session");
+            ByteBuffer raw=ByteBuffer.allocateDirect(W*H*4);
+            s.begin();s.raw(0,0,W,H,4,raw,raw.capacity());
+            require((s.commitAutoDamage()>>>1)==1,"damage baseline");
+            s.begin();s.raw(0,0,W,H,4,raw,raw.capacity());
+            require(s.commitAutoDamage()==4,"unchanged exact commit");
+            raw.put(0,(byte)0x7f);
+            s.begin();s.raw(0,0,W,H,4,raw,raw.capacity());
+            require(s.commitAutoDamage()==7,"changed exact commit");
+            s.begin();s.raw(0,0,W,H,4,raw,raw.capacity());
+            require(s.commitAutoDamage()==8,"unchanged after change");
+        }
+    }
+
     public static void main(String[] args)throws Exception{
+        commitDamageEvidence();
         long cpu = NativeFrameSession.threadCpuNanos();
         require(cpu >= 0 && NativeFrameSession.threadCpuNanos() >= cpu, "thread CPU clock capability");
         incrementalBudgetAndResize();

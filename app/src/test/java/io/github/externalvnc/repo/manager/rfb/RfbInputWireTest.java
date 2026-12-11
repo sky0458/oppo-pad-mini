@@ -72,6 +72,29 @@ public class RfbInputWireTest {
         assertEquals(12, trace.writes);
     }
 
+    @Test public void appleRepeatUsesOneWriteAndFlushWithoutReleasingShift() throws IOException {
+        Trace trace = new Trace();
+        var wire = new RfbInputWire(() -> new DataOutputStream(trace), new SessionMetrics(() -> 1));
+        var expected = new ByteArrayOutputStream();
+        var reference = new DataOutputStream(expected);
+        wire.key(0xffe1, true);
+        referenceKey(reference, 0xffe1, true);
+        wire.key(0xff08, true, true); // no prior wire down: no synthetic release
+        referenceKey(reference, 0xff08, true);
+        wire.key(0xff08, true, true);
+        referenceKey(reference, 0xff08, false);
+        referenceKey(reference, 0xff08, true);
+        wire.key(0xff08, false);
+        referenceKey(reference, 0xff08, false);
+        assertTrue(wire.held());
+        wire.key(0xffe1, false);
+        referenceKey(reference, 0xffe1, false);
+        assertFalse(wire.held());
+        assertArrayEquals(expected.toByteArray(), trace.bytes.toByteArray());
+        assertEquals(5, trace.writes);
+        assertEquals(5, trace.flushes);
+    }
+
     @Test public void failedFlushDoesNotCertifyNewHeldState() throws IOException {
         Trace trace = new Trace();
         var wire = new RfbInputWire(() -> new DataOutputStream(trace), new SessionMetrics(() -> 1));

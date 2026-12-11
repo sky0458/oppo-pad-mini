@@ -357,4 +357,51 @@ public class FrameHealthMonitorTest {
         return new FrameHealthMonitor.Observation(pipe.snapshot(now), true, false, false,
                 false, true, sentAt, 2 * SEC, 7 * SEC, 0);
     }
+
+    @Test public void appleWakeAfterLongSilenceProbesEarlyButIdleDoesNot() {
+        AtomicLong clock = new AtomicLong(SEC);
+        var p = syncedPipeline(clock);
+        p.setServerPush(true);
+        var monitor = new FrameHealthMonitor();
+        assertFalse(monitor.evaluate(600 * SEC, baseObs(p.snapshot(600 * SEC))).suggestRemoteProbe());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 600 * SEC);
+        assertFalse(monitor.evaluate(600 * SEC + SEC / 2,
+                baseObs(p.snapshot(600 * SEC + SEC / 2))).suggestRemoteProbe());
+        assertTrue(monitor.evaluate(601 * SEC, baseObs(p.snapshot(601 * SEC))).suggestRemoteProbe());
+        p.recordValidPixelDecoded(601 * SEC, true, false);
+        assertFalse(monitor.evaluate(602 * SEC, baseObs(p.snapshot(602 * SEC))).suggestRemoteProbe());
+    }
+
+    @Test public void appleStartupContinuousInputDoesNotPostponeProbe() {
+        AtomicLong clock = new AtomicLong(SEC);
+        var p = syncedPipeline(clock);
+        p.setServerPush(true);
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 10 * SEC);
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 10 * SEC + SEC / 2);
+        var monitor = new FrameHealthMonitor();
+        assertTrue(monitor.evaluate(11 * SEC, baseObs(p.snapshot(11 * SEC))).suggestRemoteProbe());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 12 * SEC);
+        var alreadyProbed = new FrameHealthMonitor.Observation(p.snapshot(13 * SEC), true, false, false,
+                false, false, 0L, 0L, 0L, 10 * SEC + SEC / 2);
+        assertFalse(monitor.evaluate(13 * SEC, alreadyProbed).suggestRemoteProbe());
+        p.recordValidPixelDecoded(13 * SEC, true, false);
+        assertFalse(monitor.evaluate(14 * SEC, baseObs(p.snapshot(14 * SEC))).suggestRemoteProbe());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 14 * SEC);
+        assertTrue(monitor.evaluate(15 * SEC, baseObs(p.snapshot(15 * SEC))).suggestRemoteProbe());
+    }
+
+    @Test public void noDamageNativeCommitIsNotAnOverduePublication() {
+        AtomicLong clock = new AtomicLong(SEC);
+        var p = syncedPipeline(clock);
+        p.recordNativeFrameCommitted(io.github.externalvnc.common.FrameMetadata.trusted(1, 1, 2,
+                3 * SEC, 3 * SEC, true, false, true, 0), 2);
+        p.recordValidatedFramePublished(1, 2, true, 3 * SEC);
+        p.recordFrameDrawn(1, 2, 3 * SEC);
+        p.recordNativeFrameCommitted(io.github.externalvnc.common.FrameMetadata.trusted(1, 1, 3,
+                4 * SEC, 4 * SEC, true, false, true, 0), 3, false);
+        p.recordPresentationDue(4 * SEC);
+        var a = new FrameHealthMonitor().evaluate(10 * SEC, baseObs(p.snapshot(10 * SEC)));
+        assertNotEquals(FrameHealthState.PUBLISH_STALLED, a.state());
+    }
+
 }

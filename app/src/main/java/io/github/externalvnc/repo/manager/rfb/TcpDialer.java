@@ -12,6 +12,9 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.nio.channels.SocketChannel;
+import java.util.function.BooleanSupplier;
+import io.github.externalvnc.repo.manager.rfb.codec.WireInput;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -37,6 +40,15 @@ final class TcpDialer implements AutoCloseable {
         Socket openSocket(InetAddress address) throws IOException;
     }
 
+    /** Platform adapter may borrow a duplicated descriptor, never replace VPN routing. */
+    interface DirectReceive extends WireInput.DirectReader, AutoCloseable {
+        @Override void close() throws IOException;
+    }
+    interface SocketAccess {
+        DirectReceive open(Socket socket, BooleanSupplier active);
+        String diagnostics(Socket socket);
+    }
+
     private static final int TIMEOUT_MS = 8000;
     private static final int MAX_PARALLEL = 4;
     private static final long STAGGER_NS = TimeUnit.MILLISECONDS.toNanos(250);
@@ -50,16 +62,22 @@ final class TcpDialer implements AutoCloseable {
     static { DNS.allowCoreThreadTimeOut(true); }
     private static final Result CANCELLED = new Result(null, null);
     private final NetworkAccess network;
+    private final SocketAccess socketAccess;
     private final Set<Socket> sockets = new HashSet<>();
     private final ExecutorService workers;
     private final BlockingQueue<Result> results = new LinkedBlockingQueue<>();
     private Future<InetAddress[]> resolver;
     private boolean stopped;
+    // Set once before submitting any dial workers; the connection is single-use.
+    private boolean directPayload = true;
 
     private record Result(Socket socket, Exception failure) { }
 
-    TcpDialer(NetworkAccess network) {
+    TcpDialer(NetworkAccess network) { this(network, null); }
+
+    TcpDialer(NetworkAccess network, SocketAccess socketAccess) {
         this.network = network;
+        this.socketAccess = socketAccess;
         workers = Executors.newFixedThreadPool(MAX_PARALLEL, task -> {
             Thread thread = new Thread(task, "vnc-dial");
             thread.setDaemon(true);
@@ -67,7 +85,20 @@ final class TcpDialer implements AutoCloseable {
         });
     }
 
+    DirectReceive nativeReceive(Socket socket, BooleanSupplier active) {
+        return socketAccess == null ? null : socketAccess.open(socket, active);
+    }
+
+    String socketDiagnostics(Socket socket) {
+        return socketAccess == null || socket == null ? "tcpInfo=unavailable" : socketAccess.diagnostics(socket);
+    }
+
     Socket connect(String host, int port) throws IOException {
+        return connect(host, port, true);
+    }
+
+    Socket connect(String host, int port, boolean direct) throws IOException {
+        directPayload = direct;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
         Socket winner = null;
         try {
@@ -162,7 +193,7 @@ final class TcpDialer implements AutoCloseable {
         workers.execute(() -> {
             Socket socket = null;
             try {
-                socket = track(network == null ? new Socket() : network.openSocket(address));
+                socket = track(network == null ? openDirectSocket() : network.openSocket(address));
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) throw new SocketTimeoutException("TCP dial timed out");
                 int timeout = Math.max(1, (int) TimeUnit.NANOSECONDS.toMillis(remaining));
@@ -177,6 +208,15 @@ final class TcpDialer implements AutoCloseable {
                 }
             }
         });
+    }
+
+    private Socket openDirectSocket() {
+        if (!directPayload) return new Socket();
+        // No hidden FD reflection or duplicate owner. A bound VPN factory remains
+        // authoritative for Tailnet sockets; never substitute an unbound channel.
+        if (!"NIO".equals(System.getProperty("externalvnc.receive", "NIO"))) return new Socket();
+        try { return SocketChannel.open().socket(); }
+        catch (IOException | UnsupportedOperationException unavailable) { return new Socket(); }
     }
 
     private synchronized Socket track(Socket socket) throws SocketException {

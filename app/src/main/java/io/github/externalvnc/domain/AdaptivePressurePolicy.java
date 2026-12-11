@@ -23,7 +23,8 @@ public final class AdaptivePressurePolicy {
         public boolean local() {
             return evidence.contains(Bottleneck.FRAMEBUFFER_LOCK) || evidence.contains(Bottleneck.COPY_PRESSURE)
                     || evidence.contains(Bottleneck.UI_APPLY_PRESSURE)
-                    || evidence.contains(Bottleneck.DRAW_PRESSURE);
+                    || evidence.contains(Bottleneck.DRAW_PRESSURE)
+                    || evidence.contains(Bottleneck.NATIVE_PRESENTATION_PRESSURE);
         }
         public boolean request() {
             return evidence.contains(Bottleneck.NETWORK_WAIT) || evidence.contains(Bottleneck.DECODER_PRESSURE)
@@ -73,10 +74,25 @@ public final class AdaptivePressurePolicy {
             evidence.add(Bottleneck.FRAMEBUFFER_LOCK);
         if (Math.max(times.copyP95Ms(), times.planP95Ms()) >= copyBudget
                 && times.copyNs() + times.planWorkNs() > times.elapsedNs() / 4) evidence.add(Bottleneck.COPY_PRESSURE);
-        if (queued || rates.applyP95Ms() >= Math.min(100, period * .75)
-                || times.uiQueueP95Ms() >= Math.min(120, period) || presentationOverdueMs(pipeline) > 100)
-            evidence.add(Bottleneck.UI_APPLY_PRESSURE);
-        if (times.drawP95Ms() >= Math.min(100, period * .75)) evidence.add(Bottleneck.DRAW_PRESSURE);
+        presentationPressure(rates, times, pipeline, queued, period, evidence);
+    }
+
+    private static void presentationPressure(SessionMetrics.Sample rates, SessionMetrics.Performance times,
+                                             FramePipelineProgress.Snapshot pipeline, boolean queued,
+                                             double period, List<Bottleneck> evidence) {
+        boolean uiQueue = times.uiQueueP95Ms() >= Math.min(120, period);
+        boolean apply = queued || rates.applyP95Ms() >= Math.min(100, period * .75)
+                || presentationOverdueMs(pipeline) > 100;
+        boolean draw = times.drawP95Ms() >= Math.min(100, period * .75);
+        if (pipeline.nativePixelCommitSourceSequence() > 0) {
+            // Native Apply and Draw are aliases of the same worker Post,
+            // not independent UI thread stages.
+            if (uiQueue) evidence.add(Bottleneck.UI_APPLY_PRESSURE);
+            if (apply || draw) evidence.add(Bottleneck.NATIVE_PRESENTATION_PRESSURE);
+        } else {
+            if (apply || uiQueue) evidence.add(Bottleneck.UI_APPLY_PRESSURE);
+            if (draw) evidence.add(Bottleneck.DRAW_PRESSURE);
+        }
     }
 
     private static TrafficPressure combine(Assessment assessment, TrafficPressure original) {

@@ -24,7 +24,8 @@ final class NativeWirePublication {
 
     synchronized UpdateOutcome commit(long affectedPixels, long decodedAtNs) {
         if (retired) throw new IllegalStateException("Native publication retired");
-        var outcome = new UpdateOutcome(session.commitAuto(), affectedPixels);
+        long packed = session.commitAutoDamage();
+        var outcome = new UpdateOutcome(packed >>> 1, affectedPixels, (packed & 1L) != 0);
         if (outcome.sequence() > 0) {
             latest = new Publication(outcome, decodedAtNs, clock.getAsLong());
         }
