@@ -1,103 +1,129 @@
-name: Android Debug APK
+name: Android CI
+run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, fix/traffic-stability-v0.15.1, fix/final-stabilization-v0.15.2, feat/rendering-resolution-v0.16.0, feat/interaction-diagnostics-v0.16.1, feat/adaptive-engine-v0.17.0, feat/pixel-pipeline-v0.18.0, fix/pixel-pipeline-stabilization-v0.18.1, fix/presentation-stabilization-v0.18.2, feat/interaction-performance-v0.18.3, fix/interaction-latency-v0.18.4, feat/native-low-latency-v0.19.0, feat/performance-v0.19.1, feat/sustained-performance-v0.19.4, feat/native-network-rfb-v0.19.5]
+    branches: [main, feat/native-network-rfb-v0.19.5, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
-      full_rebuild:
-        description: Run every gate without checkpoint reuse
-        type: boolean
-        default: false
-# Native memory experiments must retain their own performance artifacts even if
-# the next candidate is pushed. Scope this branch by commit, leaving other refs unchanged.
+      source_sha:
+        description: Full source SHA for selective tasks (control branch only)
+        type: string
+      tasks:
+        description: Comma-separated task IDs (control branch only)
+        type: string
+permissions:
+  contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) && format('{0}-{1}', github.ref, github.sha) || (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' && github.ref || github.run_id) }}
-  cancel-in-progress: ${{ (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || (github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'))) }}
+  group: android-ci-${{ github.ref }}-${{ github.sha }}-${{ github.run_id }}
+  cancel-in-progress: false
 jobs:
-  # Keep the fast host correctness gate independent of Android SDK installation,
-  # PMD, and performance benchmarks; all existing full-build gates still run.
-  native-correctness-preflight:
-    if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main')
+  plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      tasks: ${{ steps.plan.outputs.tasks }}
+      mode: ${{ steps.plan.outputs.mode }}
+      cleanup: ${{ steps.plan.outputs.cleanup }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install pinned host Rust and test checkpoint implementation
+          persist-credentials: false
+      - name: Select immutable source and explicit task set
+        id: plan
+        shell: bash
+        env:
+          INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_TASKS: ${{ inputs.tasks }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
+          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk"])
+          ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
+          cleanup = False
+          if ref == "refs/heads/ci/selective-validation":
+              mode = "selective"
+              if event == "workflow_dispatch":
+                  request = {"source_sha": os.environ["INPUT_SHA"], "tasks": [t.strip() for t in os.environ["INPUT_TASKS"].split(",") if t.strip()]}
+              elif event == "push":
+                  request = json.loads(Path(".github/selective-validation.json").read_text())
+              else:
+                  raise SystemExit("Unsupported control event")
+              sha, tasks = request["source_sha"], request["tasks"]
+              cleanup = request.get("cleanup_obsolete") is True and event == "push"
+              if "release-apk" in tasks:
+                  raise SystemExit("Release APK build requires full authorized CI")
+          else:
+              sha, tasks = os.environ["GITHUB_SHA"], full
+              mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
+          if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("Expected immutable full source SHA")
+          if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)) or (not tasks and not cleanup):
+              raise SystemExit("Invalid or empty task set")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"source={sha}", file=out)
+              print("tasks="+json.dumps(tasks,separators=(",",":")), file=out)
+              print(f"mode={mode}",file=out)
+              print("cleanup="+str(cleanup).lower(),file=out)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"Mode: {mode}; source: {sha}", file=out)
+              print("Tasks: "+", ".join(tasks), file=out)
+          PY
+  selected:
+    name: ${{ matrix.task }}
+    needs: plan
+    if: needs.plan.outputs.tasks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      TASK: ${{ matrix.task }}
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source and initialize evidence
         shell: bash
         run: |
-          rustup toolchain install 1.85.1 --profile minimal
-          python3 -m unittest discover -s scripts -p test_ci_stage.py
-      - name: Verify host JNI and real production Socket transport
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: native-preflight
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            native
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo/RemoteConnection.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb
-            scripts/check-native-jni.sh
-            scripts/benchmark
-          reports: |
-            native-preflight.log
-          command: |
-            set -o pipefail
-            # Use a separate errexit shell: a brace group on the left of a pipe can
-            # otherwise mask an intermediate failing command.
-            bash -e -o pipefail <<'NATIVE_PREFLIGHT' | tee "$RUNNER_TEMP/native-preflight.log"
-              # Run every release-mode library test before the expensive Android build.
-              # Explicit debug filters below retain their original coverage too.
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --release --locked --lib --manifest-path native/Cargo.toml
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs_fast_path_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml version_refresh_counters_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml incremental_refresh_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml cache_policy_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml compute_candidate_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml entropy_candidate_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml color_candidate_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml codec_policy_transport_
-              RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
-              RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
-              RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
-            NATIVE_PREFLIGHT
-      - name: Upload preflight report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-correctness-preflight
-          path: |
-            ${{ runner.temp }}/native-preflight.log
-            ${{ runner.temp }}/ci-stage/native-preflight/receipt.json
-            ${{ runner.temp }}/ci-stage/native-preflight/stage.log
-  build:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      release_version: ${{ steps.release_version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          printf 'source=%s\ncontrol=%s\ntask=%s\nrun=%s\nattempt=%s\n' "$SOURCE_SHA" "$GITHUB_SHA" "$TASK" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/task-identity.txt"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+      - name: Install pinned Rust
+        if: matrix.task != 'benchmark-harness' && matrix.task != 'presentation-smoke' && matrix.task != 'frozen-loopback' && matrix.task != 'zlib-damage' && !startsWith(matrix.task, 'release-loopback-')
+        shell: bash
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Install isolated ARM64 runner
+        if: startsWith(matrix.task, 'arm64-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
+          echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu' >> "$GITHUB_ENV"
+          echo 'NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu' >> "$GITHUB_ENV"
       - uses: gradle/actions/setup-gradle@v4
+        if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
         with:
           gradle-version: '8.9'
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && !(github.repository == 'sky0458/oppo-pad-mini' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
+          cache-read-only: true
       - name: Install Android SDK platform
+        if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
         shell: bash
         run: |
           echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
@@ -112,7 +138,7 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
       - name: Install pinned Native candidate toolchain
-        if: ${{ hashFiles('scripts/build-native-core.sh') != '' }}
+        if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
         shell: bash
         run: |
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -120,14 +146,276 @@ jobs:
           "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
           rustup toolchain install 1.85.1 --profile minimal
           rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-      - name: Run quality gates and assemble debug APK
-        id: quality
+      - name: Gate / native-preflight
+        if: matrix.task == 'native-preflight'
         shell: bash
         run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p test_ci_stage.py
           set -o pipefail
+          # Use a separate errexit shell: a brace group on the left of a pipe can
+          # otherwise mask an intermediate failing command.
+          bash -e -o pipefail <<'NATIVE_PREFLIGHT' | tee "$RUNNER_TEMP/native-preflight.log"
+            # Run every release-mode library test before the expensive Android build.
+            # Explicit debug filters below retain their original coverage too.
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --release --locked --lib --manifest-path native/Cargo.toml
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs_fast_path_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml version_refresh_counters_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml incremental_refresh_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml cache_policy_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml compute_candidate_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml entropy_candidate_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml color_candidate_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml codec_policy_transport_
+            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
+            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
+          NATIVE_PREFLIGHT
+          test -s "$RUNNER_TEMP/native-preflight.log"
+      - name: Gate / presentation-smoke
+        if: matrix.task == 'presentation-smoke'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          bash scripts/benchmark-rfb-loopback.sh --presentation-smoke | tee "$RUNNER_TEMP/apple-presentation.csv"
+          bash scripts/benchmark-rfb-loopback.sh --paced-smoke | tee "$RUNNER_TEMP/standard-presentation.log"
+          bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 90 60 sparse 1 \
+            | tee "$RUNNER_TEMP/mvs-presentation.csv"
+          bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 120 60 fragmented 1 \
+            | tee "$RUNNER_TEMP/mvs-fragmented-presentation.csv"
+          test -s "$RUNNER_TEMP/apple-presentation.csv"
+          test -s "$RUNNER_TEMP/standard-presentation.log"
+          test -s "$RUNNER_TEMP/mvs-presentation.csv"
+          test -s "$RUNNER_TEMP/mvs-fragmented-presentation.csv"
+      - name: Gate / native-differential
+        if: matrix.task == 'native-differential'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cat-file -e "02b6dcca48e349b1682f73124348abc09679bb70^{commit}"
+          set -o pipefail
+          rustup toolchain install 1.85.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-idct.log"
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-core.log"
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets.log"
+          test -s "$RUNNER_TEMP/native-idct.log"
+          test -s "$RUNNER_TEMP/native-mvs-core.log"
+          test -s "$RUNNER_TEMP/native-mvs-packets.log"
+      - name: Gate / native-ownership
+        if: matrix.task == 'native-ownership'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/benchmark-native-store.sh 5 60 | tee "$RUNNER_TEMP/native-store-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-tile-compare -- 5 24 | tee "$RUNNER_TEMP/mvs-tile-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-compare -- 5 | tee "$RUNNER_TEMP/native-cache-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --verify
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- 5 | tee "$RUNNER_TEMP/native-cache-packet-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --compute | tee "$RUNNER_TEMP/native-compute-packet-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --entropy | tee "$RUNNER_TEMP/native-entropy-packet-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-render-compare -- 5 | tee "$RUNNER_TEMP/native-render-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --budget | tee "$RUNNER_TEMP/native-memory-budget.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --compare 5 120 350 60 | tee "$RUNNER_TEMP/native-concurrent-presenter.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --refresh-compare 5 120 350 60 | tee "$RUNNER_TEMP/native-version-compare.csv"
+          test -s "$RUNNER_TEMP/native-store-compare.csv"
+          test -s "$RUNNER_TEMP/mvs-tile-compare.csv"
+          test -s "$RUNNER_TEMP/native-cache-compare.csv"
+          test -s "$RUNNER_TEMP/native-cache-packet-compare.csv"
+          test -s "$RUNNER_TEMP/native-compute-packet-compare.csv"
+          test -s "$RUNNER_TEMP/native-entropy-packet-compare.csv"
+          test -s "$RUNNER_TEMP/native-render-compare.csv"
+          test -s "$RUNNER_TEMP/native-memory-budget.csv"
+          test -s "$RUNNER_TEMP/native-concurrent-presenter.csv"
+          test -s "$RUNNER_TEMP/native-version-compare.csv"
+      - name: Gate / native-jni
+        if: matrix.task == 'native-jni'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
+          export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
+          export NATIVE_READER_TIMING_CSV="$RUNNER_TEMP/native-reader-timing.csv"
+          export NATIVE_CODEC_WIRE_CSV="$RUNNER_TEMP/native-codec-wire-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
+          if [[ -n "${NATIVE_MVS_JNI_CSV:-}" ]]; then
+            for report in "$NATIVE_MVS_JNI_CSV" "$NATIVE_MVS_PROFILE_CSV" "$NATIVE_READER_TIMING_CSV" "$NATIVE_CODEC_WIRE_CSV"; do
+              test -s "$report"
+            done
+          fi
+          test -s "$RUNNER_TEMP/native-jni-zlib.csv"
+          test -s "$RUNNER_TEMP/native-mvs-jni.csv"
+          test -s "$RUNNER_TEMP/native-mvs-profile.csv"
+          test -s "$RUNNER_TEMP/native-reader-timing.csv"
+          test -s "$RUNNER_TEMP/native-codec-wire-compare.csv"
+      - name: Gate / frozen-loopback
+        if: matrix.task == 'frozen-loopback'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          for scene in sparse fragmented dense; do
+            bash scripts/benchmark-rfb-loopback.sh --mvs-de 02b6dcca48e349b1682f73124348abc09679bb70 3840 2160 60 180 60 "$scene" 5 | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
+          done
+          bash scripts/benchmark-rfb-loopback.sh --input-compare 02b6dcca48e349b1682f73124348abc09679bb70 | tee "$RUNNER_TEMP/input-compare.csv"
+          test -s "$RUNNER_TEMP/mvs-compare-sparse.csv"
+          test -s "$RUNNER_TEMP/mvs-compare-fragmented.csv"
+          test -s "$RUNNER_TEMP/mvs-compare-dense.csv"
+          test -s "$RUNNER_TEMP/input-compare.csv"
+      - name: Gate / zlib-damage
+        if: matrix.task == 'zlib-damage'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          bash scripts/benchmark-encodings.sh --zlib-compare 0f40170f4409434bc3be606f33d545022bcd3d09 3 \
+            | tee "$RUNNER_TEMP/zlib-damage-compare.csv"
+          test -s "$RUNNER_TEMP/zlib-damage-compare.csv"
+      - name: Gate / native-release
+        if: matrix.task == 'native-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          python3 -m unittest discover -s scripts -p test_compare_native_releases.py
+          RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
+          test -s "$RUNNER_TEMP/native-release-pairs.csv"
+          test -s "$RUNNER_TEMP/native-release-gate.log"
+      - name: Gate / release-loopback-0190
+        if: matrix.task == 'release-loopback-0190'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          for scene in sparse fragmented dense; do
+            bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
+              | tee "$RUNNER_TEMP/previous-release-$scene.csv"
+          done
+          python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv
+          test -s "$RUNNER_TEMP/previous-release-sparse.csv"
+          test -s "$RUNNER_TEMP/previous-release-fragmented.csv"
+          test -s "$RUNNER_TEMP/previous-release-dense.csv"
+      - name: Gate / release-loopback-0192
+        if: matrix.task == 'release-loopback-0192'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          for scene in sparse fragmented dense; do
+            bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
+              | tee "$RUNNER_TEMP/0192-release-$scene.csv"
+          done
+          python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv
+          test -s "$RUNNER_TEMP/0192-release-sparse.csv"
+          test -s "$RUNNER_TEMP/0192-release-fragmented.csv"
+          test -s "$RUNNER_TEMP/0192-release-dense.csv"
+      - name: Gate / release-loopback-0193
+        if: matrix.task == 'release-loopback-0193'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          for scene in sparse fragmented dense; do
+            bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
+              | tee "$RUNNER_TEMP/0193-release-$scene.csv"
+          done
+          python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv
+          test -s "$RUNNER_TEMP/0193-release-sparse.csv"
+          test -s "$RUNNER_TEMP/0193-release-fragmented.csv"
+          test -s "$RUNNER_TEMP/0193-release-dense.csv"
+      - name: Gate / release-loopback-0194
+        if: matrix.task == 'release-loopback-0194'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          for scene in sparse fragmented dense; do
+            bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
+              | tee "$RUNNER_TEMP/0194-release-$scene.csv"
+          done
+          python3 scripts/compare-native-releases.py --loopback-0194 "$RUNNER_TEMP"/0194-release-*.csv
+          test -s "$RUNNER_TEMP/0194-release-sparse.csv"
+          test -s "$RUNNER_TEMP/0194-release-fragmented.csv"
+          test -s "$RUNNER_TEMP/0194-release-dense.csv"
+      - name: Gate / arm64-idct
+        if: matrix.task == 'arm64-idct'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-neon-qemu.log"
+          test -s "$RUNNER_TEMP/native-neon-qemu.log"
+      - name: Gate / arm64-core
+        if: matrix.task == 'arm64-core'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cat-file -e "02b6dcca48e349b1682f73124348abc09679bb70^{commit}"
+          NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-qemu.log"
+          test -s "$RUNNER_TEMP/native-mvs-qemu.log"
+      - name: Gate / arm64-packets
+        if: matrix.task == 'arm64-packets'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cat-file -e "02b6dcca48e349b1682f73124348abc09679bb70^{commit}"
+          NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
+          test -s "$RUNNER_TEMP/native-mvs-packets-qemu.log"
+      - name: Gate / arm64-tests
+        if: matrix.task == 'arm64-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml surface_tests::
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs_fast_path_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml version_refresh_counters_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml incremental_refresh_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml cache_policy_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml compute_candidate_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml entropy_candidate_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml codec_policy_transport_
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml
+      - name: Gate / benchmark-harness
+        if: matrix.task == 'benchmark-harness'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p test_compare_native_releases.py
+          python3 -m unittest discover -s scripts -p test_ci_stage.py
+          python3 -m unittest discover -s scripts -p test_verify_quality_reports.py
+          python3 -m unittest discover -s scripts -p test_analyze_performance.py
+      - name: Gate / rust-tests
+        if: matrix.task == 'rust-tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --lib --manifest-path native/Cargo.toml
+          cargo test --locked --manifest-path native/Cargo.toml
+          cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
+      - name: Gate / host-jni
+        if: matrix.task == 'host-jni'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-native-jni.sh --correctness-only
+      - name: Run quality gates and assemble debug APK
+        id: quality
+        if: matrix.task == 'android-quality'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GITHUB_SHA="$SOURCE_SHA"
           native_args=()
           cache_args=()
-          if [[ "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 && "$GITHUB_EVENT_NAME" != pull_request && "${{ inputs.full_rebuild == true }}" != true ]]; then cache_args=(--build-cache); fi
+
           if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
           for attempt in 1 2 3; do
             if gradle --no-daemon "${cache_args[@]}" --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"; then
@@ -141,7 +429,7 @@ jobs:
             sleep "$((attempt * 30))"
           done
       - name: Print concrete static analysis failures
-        if: failure() && steps.quality.outcome == 'failure'
+        if: failure() && matrix.task == 'android-quality' && steps.quality.outcome == 'failure'
         shell: bash
         run: |
           python3 - <<'PY'
@@ -174,12 +462,12 @@ jobs:
                       break
           PY
       - name: Publish quality summary
-        if: always()
+        if: always() && matrix.task == 'android-quality'
         run: |
           python3 scripts/verify-quality-reports.py workflow-summary \
             "$RUNNER_TEMP/quality-gate.log" app/build "$GITHUB_STEP_SUMMARY"
       - name: Record build metadata
-        if: always()
+        if: always() && matrix.task == 'android-quality'
         shell: bash
         run: |
           metadata=app/build/outputs/apk/debug/output-metadata.json
@@ -190,412 +478,23 @@ jobs:
               app/build/reports/quality/build-metadata.json "$version" "$metadata"
           fi
       - name: Test the report verifier
-        if: always()
+        if: always() && matrix.task == 'android-quality'
         run: python3 -m unittest discover -s scripts -p 'test_verify_quality_reports.py'
       - name: Test performance telemetry parser and comparison
-        if: always()
+        if: always() && matrix.task == 'android-quality'
         run: |
           python3 -m unittest discover -s scripts -p 'test_analyze_performance.py'
           python3 -m unittest discover -s scripts -p 'test_compare_native_releases.py'
           python3 -m unittest discover -s scripts -p 'test_ci_stage.py'
       - name: Verify required reports and APK provenance
-        if: steps.quality.outcome == 'success'
-        run: python3 scripts/verify-quality-reports.py verify-build app/build "$GITHUB_SHA" --run "$GITHUB_RUN_ID"
-      - name: Verify real RFB frame presentation in loopback
-        if: steps.quality.outcome == 'success'
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: presentation-smoke
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo
-            app/src/main/java/io/github/externalvnc/domain
-            app/src/main/java/io/github/externalvnc/service
-            scripts/benchmark-rfb-loopback.sh
-            scripts/benchmark
-          reports: |
-            apple-presentation.csv
-            standard-presentation.log
-            mvs-presentation.csv
-            mvs-fragmented-presentation.csv
-          command: |
-            set -o pipefail
-            bash scripts/benchmark-rfb-loopback.sh --presentation-smoke | tee "$RUNNER_TEMP/apple-presentation.csv"
-            bash scripts/benchmark-rfb-loopback.sh --paced-smoke | tee "$RUNNER_TEMP/standard-presentation.log"
-            bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 90 60 sparse 1 \
-              | tee "$RUNNER_TEMP/mvs-presentation.csv"
-            bash scripts/benchmark-rfb-loopback.sh --mvs-presentation 637 371 30 120 60 fragmented 1 \
-              | tee "$RUNNER_TEMP/mvs-fragmented-presentation.csv"
-      - name: Verify experimental Rust IDCT against Java
-        if: ${{ hashFiles('native/Cargo.toml') != '' }}
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: native-differential
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            native
-            app/src/main/java/io/github/externalvnc/common/FrameRegion.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/FrameCoverage.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/FramebufferState.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/codec
-            scripts/check-native-idct.sh
-            scripts/check-native-mvs-core.sh
-            scripts/check-native-mvs-packets.sh
-            scripts/benchmark
-          reports: |
-            native-idct.log
-            native-mvs-core.log
-            native-mvs-packets.log
-          command: |
-            set -o pipefail
-            rustup toolchain install 1.85.1 --profile minimal
-            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-idct.log"
-            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-core.log"
-            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets.log"
-      - name: Compare bounded Native ownership candidates (host only)
-        if: ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main')
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: native-ownership
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            native
-            scripts/benchmark-native-store.sh
-          reports: |
-            native-store-compare.csv
-            mvs-tile-compare.csv
-            native-cache-compare.csv
-            native-cache-packet-compare.csv
-            native-compute-packet-compare.csv
-            native-entropy-packet-compare.csv
-            native-render-compare.csv
-            native-memory-budget.csv
-            native-concurrent-presenter.csv
-            native-version-compare.csv
-          command: |
-            set -o pipefail
-            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/benchmark-native-store.sh 5 60 | tee "$RUNNER_TEMP/native-store-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-tile-compare -- 5 24 | tee "$RUNNER_TEMP/mvs-tile-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-compare -- 5 | tee "$RUNNER_TEMP/native-cache-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --verify
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- 5 | tee "$RUNNER_TEMP/native-cache-packet-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --compute | tee "$RUNNER_TEMP/native-compute-packet-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --entropy | tee "$RUNNER_TEMP/native-entropy-packet-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-render-compare -- 5 | tee "$RUNNER_TEMP/native-render-compare.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --budget | tee "$RUNNER_TEMP/native-memory-budget.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --compare 5 120 350 60 | tee "$RUNNER_TEMP/native-concurrent-presenter.csv"
-            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --refresh-compare 5 120 350 60 | tee "$RUNNER_TEMP/native-version-compare.csv"
-      - name: Verify Native APK ABI coverage and 16 KiB alignment
-        if: steps.quality.outcome == 'success' && hashFiles('scripts/build-native-core.sh') != ''
-        shell: bash
-        run: |
-          python3 scripts/verify-native-apk.py app/build/outputs/apk/debug/app-debug.apk
-          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
-      - name: Install ARM64 QEMU test toolchain
-        if: ${{ hashFiles('native/src/neon_idct.rs') != '' }}
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
-          rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
-      - name: Exercise ARM64 NEON against scalar and Java under QEMU (correctness only)
-        if: ${{ hashFiles('native/src/neon_idct.rs') != '' }}
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: native-qemu
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          environment: qemu
-          paths: |
-            native
-            app/src/main/java/io/github/externalvnc/common/FrameRegion.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/FrameCoverage.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/FramebufferState.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/codec
-            scripts/check-native-idct.sh
-            scripts/check-native-mvs-core.sh
-            scripts/check-native-mvs-packets.sh
-            scripts/benchmark
-          reports: |
-            native-neon-qemu.log
-            native-mvs-qemu.log
-            native-mvs-packets-qemu.log
-          command: |
-            set -o pipefail
-            export RUSTUP_TOOLCHAIN=1.85.1
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu"
-            NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-idct.sh | tee "$RUNNER_TEMP/native-neon-qemu.log"
-            NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-core.sh | tee "$RUNNER_TEMP/native-mvs-qemu.log"
-            NATIVE_TEST_TARGET=aarch64-unknown-linux-gnu bash scripts/check-native-mvs-packets.sh | tee "$RUNNER_TEMP/native-mvs-packets-qemu.log"
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml surface_tests::
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs_fast_path_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml version_refresh_counters_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml incremental_refresh_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml cache_policy_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml compute_candidate_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml entropy_candidate_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml codec_policy_transport_
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
-            cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
-      - name: Verify actual JNI path and compare complete Zlib decode
-        if: steps.quality.outcome == 'success' && hashFiles('scripts/check-native-jni.sh') != ''
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: native-jni
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            native
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo/RemoteConnection.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb
-            scripts/check-native-jni.sh
-            scripts/benchmark
-          reports: |
-            native-jni-zlib.csv
-            ?native-mvs-jni.csv
-            ?native-mvs-profile.csv
-            ?native-reader-timing.csv
-            ?native-codec-wire-compare.csv
-          command: |
-            set -o pipefail
-            if [[ "$GITHUB_REF" == 'refs/heads/feat/native-low-latency-v0.19.0' || "$GITHUB_REF" == 'refs/heads/feat/performance-v0.19.1' || ( "$GITHUB_REF" == 'refs/heads/feat/sustained-performance-v0.19.4' || "$GITHUB_REF" == 'refs/heads/feat/native-network-rfb-v0.19.5' ) || "$GITHUB_REF" == 'refs/heads/main' ]]; then
-              export NATIVE_MVS_JNI_CSV="$RUNNER_TEMP/native-mvs-jni.csv"
-              export NATIVE_MVS_PROFILE_CSV="$RUNNER_TEMP/native-mvs-profile.csv"
-              export NATIVE_READER_TIMING_CSV="$RUNNER_TEMP/native-reader-timing.csv"
-              export NATIVE_CODEC_WIRE_CSV="$RUNNER_TEMP/native-codec-wire-compare.csv"
-            fi
-            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
-            if [[ -n "${NATIVE_MVS_JNI_CSV:-}" ]]; then
-              for report in "$NATIVE_MVS_JNI_CSV" "$NATIVE_MVS_PROFILE_CSV" "$NATIVE_READER_TIMING_CSV" "$NATIVE_CODEC_WIRE_CSV"; do
-                test -s "$report"
-              done
-            fi
-      - name: Compare frozen baseline and candidate under paired 4K workloads
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main'))
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: frozen-loopback
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo
-            app/src/main/java/io/github/externalvnc/domain
-            app/src/main/java/io/github/externalvnc/service
-            scripts/benchmark-rfb-loopback.sh
-            scripts/benchmark
-          reports: |
-            mvs-compare-sparse.csv
-            mvs-compare-fragmented.csv
-            mvs-compare-dense.csv
-            input-compare.csv
-          command: |
-            set -o pipefail
-            for scene in sparse fragmented dense; do
-              if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || ( "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/feat/native-network-rfb-v0.19.5 ) || "$GITHUB_REF" == refs/heads/main ]]; then
-                bash scripts/benchmark-rfb-loopback.sh --mvs-de \
-                  02b6dcca48e349b1682f73124348abc09679bb70 3840 2160 60 180 60 "$scene" 5 \
-                  | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
-              else
-                bash scripts/benchmark-rfb-loopback.sh --mvs-compare \
-                  9a5b5d7ceedd224d2eccdb4d2db03dc28539ef84 be6779f821b87874f670ac3d488734d03d8dcec2 \
-                  3840 2160 60 180 60 "$scene" 5 | tee "$RUNNER_TEMP/mvs-compare-$scene.csv"
-              fi
-            done
-            input_base=be6779f821b87874f670ac3d488734d03d8dcec2
-            if [[ "$GITHUB_REF" == refs/heads/feat/native-low-latency-v0.19.0 || "$GITHUB_REF" == refs/heads/feat/performance-v0.19.1 || ( "$GITHUB_REF" == refs/heads/feat/sustained-performance-v0.19.4 || "$GITHUB_REF" == refs/heads/feat/native-network-rfb-v0.19.5 ) || "$GITHUB_REF" == refs/heads/main ]]; then input_base=02b6dcca48e349b1682f73124348abc09679bb70; fi
-            bash scripts/benchmark-rfb-loopback.sh --input-compare "$input_base" | tee "$RUNNER_TEMP/input-compare.csv"
-      - name: Verify large Zlib rectangles and compare reported damage
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) || github.ref == 'refs/heads/main'))
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: zlib-damage
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common/FrameRegion.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/FrameCoverage.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/FramebufferState.java
-            app/src/main/java/io/github/externalvnc/repo/manager/rfb/codec
-            scripts/benchmark-encodings.sh
-            scripts/benchmark/ZlibDamageBenchmark.java
-          reports: |
-            zlib-damage-compare.csv
-          command: |
-            set -o pipefail
-            bash scripts/benchmark-encodings.sh --zlib-compare 0f40170f4409434bc3be606f33d545022bcd3d09 3 \
-              | tee "$RUNNER_TEMP/zlib-damage-compare.csv"
-      - name: Direct previous Release Native MVS performance gate
-        id: native_release_gate
-        if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: native-release
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            native
-            scripts/compare-native-releases.py
-            scripts/test_compare_native_releases.py
-          reports: |
-            native-release-pairs.csv
-            native-release-gate.log
-          command: |
-            set -o pipefail
-            python3 -m unittest discover -s scripts -p test_compare_native_releases.py
-            RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
-      - name: Direct v0.19.0 previous Release 4K loopback gate
-        id: release_loopback_0190
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure') && steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') }}
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: release-loopback-0190
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo
-            app/src/main/java/io/github/externalvnc/domain
-            app/src/main/java/io/github/externalvnc/service
-            scripts/benchmark-rfb-loopback.sh
-            scripts/benchmark
-            scripts/compare-native-releases.py
-            scripts/test_compare_native_releases.py
-          reports: |
-            previous-release-sparse.csv
-            previous-release-fragmented.csv
-            previous-release-dense.csv
-          command: |
-            set -o pipefail
-            for scene in sparse fragmented dense; do
-              bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
-                | tee "$RUNNER_TEMP/previous-release-$scene.csv"
-            done
-            python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv
-      - name: Direct v0.19.2 previous Release 4K loopback gate
-        id: release_loopback_0192
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure') && steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') }}
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: release-loopback-0192
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo
-            app/src/main/java/io/github/externalvnc/domain
-            app/src/main/java/io/github/externalvnc/service
-            scripts/benchmark-rfb-loopback.sh
-            scripts/benchmark
-            scripts/compare-native-releases.py
-            scripts/test_compare_native_releases.py
-          reports: |
-            0192-release-sparse.csv
-            0192-release-fragmented.csv
-            0192-release-dense.csv
-          command: |
-            set -o pipefail
-            for scene in sparse fragmented dense; do
-              bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
-                | tee "$RUNNER_TEMP/0192-release-$scene.csv"
-            done
-            python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv
-      - name: Direct v0.19.3 previous Release 4K loopback gate
-        id: release_loopback_0193
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure' || steps.release_loopback_0192.outcome == 'failure') && steps.quality.outcome == 'success' && (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') }}
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: release-loopback-0193
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo
-            app/src/main/java/io/github/externalvnc/domain
-            app/src/main/java/io/github/externalvnc/service
-            scripts/benchmark-rfb-loopback.sh
-            scripts/benchmark
-            scripts/compare-native-releases.py
-            scripts/test_compare_native_releases.py
-          reports: |
-            0193-release-sparse.csv
-            0193-release-fragmented.csv
-            0193-release-dense.csv
-          command: |
-            set -o pipefail
-            for scene in sparse fragmented dense; do
-              bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
-                | tee "$RUNNER_TEMP/0193-release-$scene.csv"
-            done
-            python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv
-      - name: Direct v0.19.4 previous Release 4K loopback gate
-        id: release_loopback_0194
-        if: ${{ !cancelled() && (success() || steps.native_release_gate.outcome == 'failure' || steps.release_loopback_0190.outcome == 'failure' || steps.release_loopback_0192.outcome == 'failure' || steps.release_loopback_0193.outcome == 'failure') && steps.quality.outcome == 'success' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-        uses: ./.github/actions/ci-stage
-        with:
-          stage: release-loopback-0194
-          force: ${{ inputs.full_rebuild == true || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' }}
-          paths: |
-            app/src/main/java/io/github/externalvnc/common
-            app/src/main/java/io/github/externalvnc/repo
-            app/src/main/java/io/github/externalvnc/domain
-            app/src/main/java/io/github/externalvnc/service
-            scripts/benchmark-rfb-loopback.sh
-            scripts/benchmark
-            scripts/compare-native-releases.py
-            scripts/test_compare_native_releases.py
-          reports: |
-            0194-release-sparse.csv
-            0194-release-fragmented.csv
-            0194-release-dense.csv
-          command: |
-            set -o pipefail
-            for scene in sparse fragmented dense; do
-              bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
-                | tee "$RUNNER_TEMP/0194-release-$scene.csv"
-            done
-            python3 scripts/compare-native-releases.py --loopback-0194 "$RUNNER_TEMP"/0194-release-*.csv
-      # Only the explicitly authorized v0.19.1 release is eligible for automatic publication.
-      - name: Select authorized release version
-        id: release_version
-        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        shell: bash
-        run: |
-          set -euo pipefail
-          # AGP output-metadata schema v3 nests versions under elements.
-          version=$(jq -er '.elements | if length == 1 then .[0].versionName | select(type == "string" and length > 0) else error("Expected one APK output") end' app/build/outputs/apk/debug/output-metadata.json)
-          if [[ "$version" == '0.19.1' ]]; then
-            echo "version=$version" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Assemble and verify unsigned Native Release APK
-        if: steps.release_version.outputs.version == '0.19.1'
-        shell: bash
-        run: |
-          set -euo pipefail
-          gradle --no-daemon --console=plain -PnativeCandidate=true :app:assembleRelease
-          apk=app/build/outputs/apk/release/app-release-unsigned.apk
-          test -s "$apk"
-          python3 scripts/verify-native-apk.py "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          python3 - "$apk" <<'PY'
-          import json, os, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as apk:
-              identity = json.loads(apk.read("assets/external-vnc-build.json"))
-          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
-          assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.1" and identity["versionCode"] == 32, identity
-          assert identity["buildType"] == "release", identity
-          print("Release APK provenance verified:", identity)
-          PY
-      - name: Upload unsigned Release APK for fixed-certificate signing
-        if: steps.release_version.outputs.version == '0.19.1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: external-vnc-release-unsigned
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
-          if-no-files-found: error
+        if: matrix.task == 'android-quality' && steps.quality.outcome == 'success'
+        run: python3 scripts/verify-quality-reports.py verify-build app/build "$SOURCE_SHA" --run "$GITHUB_RUN_ID"
       - name: Assemble and verify v0.19.5 unsigned candidate APK
-        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         shell: bash
         run: |
           set -euo pipefail
+          export GITHUB_SHA="$SOURCE_SHA"
           gradle --no-daemon --console=plain -PnativeCandidate=true :app:assembleRelease
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
           test -s "$apk"
@@ -611,86 +510,69 @@ jobs:
           assert identity["buildType"] == "release", identity
           PY
       - name: Upload unsigned candidate for existing fixed-certificate signing
-        if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-0195-unsigned
+          overwrite: true
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
-      - name: Upload quality and test reports
-        if: always()
+      - name: Selective debug APK
+        if: matrix.task == 'debug-apk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GITHUB_SHA="$SOURCE_SHA"
+          gradle --no-daemon --console=plain -PnativeCandidate=true :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          python3 scripts/verify-native-apk.py "$apk"
+          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          python3 - "$apk" <<'PY'
+          import json, os, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["buildType"] == "debug", identity
+          PY
+      - name: Verify Native APK ABI coverage and 16 KiB alignment
+        if: matrix.task == 'android-quality'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-native-apk.py app/build/outputs/apk/debug/app-debug.apk
+          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload debug APK
+        if: matrix.task == 'android-quality' || matrix.task == 'debug-apk'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-quality-reports
-          path: |
-            app/build/reports/tests/testDebugUnitTest
-            app/build/test-results/testDebugUnitTest/TEST-*.xml
-            app/build/reports/jacoco/jacocoTestDebugUnitTestReport
-            app/build/reports/checkstyle
-            app/build/reports/pmd
-            app/build/reports/spotbugs
-            app/build/reports/lint-results-debug.html
-            app/build/reports/lint-results-debug.xml
-            app/build/reports/quality
-            ${{ runner.temp }}/quality-gate.log
-            ${{ runner.temp }}/ci-stage/*/receipt.json
-            ${{ runner.temp }}/ci-stage/*/stage.log
-            ${{ runner.temp }}/quality-gate-attempt-*.log
-            ${{ runner.temp }}/apple-presentation.csv
-            ${{ runner.temp }}/standard-presentation.log
-            ${{ runner.temp }}/mvs-presentation.csv
-            ${{ runner.temp }}/mvs-fragmented-presentation.csv
-            ${{ runner.temp }}/native-idct.log
-            ${{ runner.temp }}/native-mvs-core.log
-            ${{ runner.temp }}/native-mvs-qemu.log
-            ${{ runner.temp }}/native-mvs-packets.log
-            ${{ runner.temp }}/native-mvs-packets-qemu.log
-            ${{ runner.temp }}/native-neon-qemu.log
-            ${{ runner.temp }}/native-jni-zlib.csv
-            ${{ runner.temp }}/native-mvs-jni.csv
-            ${{ runner.temp }}/native-mvs-profile.csv
-            ${{ runner.temp }}/native-reader-timing.csv
-            ${{ runner.temp }}/native-release-pairs.csv
-            ${{ runner.temp }}/native-release-gate.log
-            ${{ runner.temp }}/previous-release-*.csv
-            ${{ runner.temp }}/0192-release-*.csv
-            ${{ runner.temp }}/0193-release-*.csv
-            ${{ runner.temp }}/0194-release-*.csv
-            ${{ runner.temp }}/native-codec-wire-compare.csv
-            ${{ runner.temp }}/native-cache-compare.csv
-            ${{ runner.temp }}/native-cache-packet-compare.csv
-            ${{ runner.temp }}/native-compute-packet-compare.csv
-            ${{ runner.temp }}/native-entropy-packet-compare.csv
-            ${{ runner.temp }}/native-render-compare.csv
-            ${{ runner.temp }}/native-store-compare.csv
-            ${{ runner.temp }}/mvs-tile-compare.csv
-            ${{ runner.temp }}/native-memory-budget.csv
-            ${{ runner.temp }}/native-concurrent-presenter.csv
-            ${{ runner.temp }}/native-version-compare.csv
-            ${{ runner.temp }}/mvs-compare-*.csv
-            ${{ runner.temp }}/input-compare.csv
-            ${{ runner.temp }}/zlib-damage-compare.csv
-            app/build/outputs/apk/debug/output-metadata.json
-          if-no-files-found: warn
-      - name: Upload development APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: external-vnc-dev-debug-apk
+          name: ${{ matrix.task == 'android-quality' && 'external-vnc-dev-debug-apk' || 'selective-debug-not-fixed-signed' }}
+          overwrite: true
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Upload resolution diagnostic APK
+        if: matrix.task == 'android-quality'
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-resolution-diagnostic
+          overwrite: true
           path: app/build/outputs/apk/resolutionDiagnostic/app-resolutionDiagnostic.apk
           if-no-files-found: error
-
+      - name: Upload per-task evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.task }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/task-identity.txt
+            ${{ runner.temp }}/*.csv
+            ${{ runner.temp }}/*.log
+            app/build/reports/
+            app/build/test-results/
+            app/build/outputs/apk/debug/output-metadata.json
+          if-no-files-found: warn
   sign-test-apk:
-    needs: [native-correctness-preflight, build]
-    if: >-
-      github.repository == 'sky0458/oppo-pad-mini' &&
-      (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' || github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5')) &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [plan, selected]
+    if: needs.plan.outputs.mode == 'release' && needs.selected.result == 'success' && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
     runs-on: ubuntu-latest
     environment: android-test-signing
     permissions:
@@ -720,6 +602,19 @@ jobs:
         with:
           name: external-vnc-dev-debug-apk
           path: build/test-apk-input
+      - name: Verify debug APK provenance before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/test-apk-input/app-debug.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["buildType"] == "debug", identity
+          PY
       - name: Sign and verify test APK
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
@@ -732,36 +627,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-test-apk
+          overwrite: true
           path: build/test-apk/external-vnc-test.apk
-          if-no-files-found: error
-
-      - uses: actions/download-artifact@v4
-        if: needs.build.outputs.release_version == '0.19.1'
-        with:
-          name: external-vnc-release-unsigned
-          path: build/release-input
-      - name: Sign and verify v0.19.1 Release APK with existing certificate
-        if: needs.build.outputs.release_version == '0.19.1'
-        env:
-          EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
-          EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          apk=build/release/external-vnc-v0.19.1.apk
-          bash scripts/sign-test-apk.sh build/release-input/app-release-unsigned.apk "$apk"
-          python3 scripts/verify-native-apk.py "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='32' versionName='0.19.1'"
-          (cd build/release && sha256sum external-vnc-v0.19.1.apk > SHA256SUMS.txt)
-      - name: Upload signed Release APK and checksum
-        if: needs.build.outputs.release_version == '0.19.1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: external-vnc-release-v0.19.1
-          path: |
-            build/release/external-vnc-v0.19.1.apk
-            build/release/SHA256SUMS.txt
           if-no-files-found: error
 
       - uses: actions/download-artifact@v4
@@ -769,6 +636,19 @@ jobs:
         with:
           name: external-vnc-0195-unsigned
           path: build/candidate-input
+      - name: Verify unsigned Release provenance before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/candidate-input/app-release-unsigned.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["buildType"] == "release", identity
+          PY
       - name: Sign and verify v0.19.5 test candidate with existing certificate
         if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         env:
@@ -788,64 +668,19 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: external-vnc-test-v0.19.5
+          overwrite: true
           path: |
             build/candidate/external-vnc-v0.19.5.apk
             build/candidate/SHA256SUMS.txt
           if-no-files-found: error
-
-  publish-release:
-    needs: [native-correctness-preflight, build, sign-test-apk]
-    if: >-
-      github.repository == 'sky0458/oppo-pad-mini' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      needs.build.outputs.release_version == '0.19.1'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-v0.19.1
-      cancel-in-progress: false
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: external-vnc-release-v0.19.1
-          path: build/release
-      - name: Publish immutable v0.19.1 release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag=v0.19.1
-          (cd build/release && sha256sum -c SHA256SUMS.txt)
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::notice::Release $tag already exists; will not replace assets or move its tag."
-            exit 0
-          fi
-          # An existing tag may be lightweight or annotated; resolve it to a commit.
-          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
-          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
-            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
-            [[ "$target" == "$GITHUB_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
-          fi
-          gh release create "$tag" build/release/external-vnc-v0.19.1.apk build/release/SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.1" \
-            --notes-file docs/releases/v0.19.1.md
-
-  # Explicitly authorized final 0195 publication from its development ref.
-  # Never use a selective workflow or an artifact from a different run.
   publish-release-0195:
-    needs: [native-correctness-preflight, build, sign-test-apk]
+    needs: [plan, selected, sign-test-apk]
     if: >-
       github.repository == 'sky0458/oppo-pad-mini' &&
       github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      needs.native-correctness-preflight.result == 'success' &&
-      needs.build.result == 'success' &&
+      needs.plan.outputs.mode == 'release' &&
+      needs.selected.result == 'success' &&
       needs.sign-test-apk.result == 'success'
     runs-on: ubuntu-latest
     concurrency:
@@ -894,3 +729,67 @@ jobs:
           gh release create "$tag" build/release-0195/external-vnc-v0.19.5.apk build/release-0195/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.5" \
             --notes-file docs/releases/v0.19.5.md
+
+  cleanup-obsolete:
+    needs: [plan, selected]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cleanup == 'true' && needs.plan.outputs.mode == 'selective' && (needs.selected.result == 'success' || (needs.selected.result == 'skipped' && needs.plan.outputs.tasks == '[]')) && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/ci/selective-validation' && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Disable only obsolete CI groups and delete their completed runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No checkout or arbitrary source code with the write token.
+          # List repository runs independently of a workflow resource: GitHub may
+          # remove an obsolete workflow after deletion of its last run (404).
+          snapshot_runs() {
+            local id="$1" target="$2"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
+              --jq ".workflow_runs[] | select(.workflow_id == $id) | [.id,.status,.path] | @tsv" > "$target"
+          }
+          while read -r id path; do
+            [[ "$id" =~ ^[0-9]+$ && "$id" != 418378780 ]] || exit 1
+            runs="$RUNNER_TEMP/obsolete-$id.tsv"
+            err="$RUNNER_TEMP/obsolete-$id.err"
+            snapshot_runs "$id" "$runs"
+            if metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id" 2>"$err"); then
+              [[ "$(jq -er .path <<< "$metadata")" == "$path" ]] || { echo "::error::Workflow identity mismatch"; exit 1; }
+              state=$(jq -er .state <<< "$metadata")
+              if [[ "$state" != disabled_manually && "$state" != disabled_inactivity && "$state" != deleted ]]; then
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
+              fi
+            elif grep -Fq 'HTTP 404' "$err" && [[ ! -s "$runs" ]]; then
+              echo "Already absent and no runs remain: $id $path"
+              continue
+            else
+              cat "$err" >&2
+              exit 1
+            fi
+            # Re-list after disabling so new runs cannot slip into the snapshot.
+            snapshot_runs "$id" "$runs"
+            while IFS=$'\t' read -r run status actual_path; do
+              [[ -n "$run" ]] || continue
+              [[ "$run" =~ ^[0-9]+$ && "$status" == completed && "$actual_path" == "$path" && "$run" != "$GITHUB_RUN_ID" && "$run" != 48887608011 ]] || { echo "::error::Active or mismatched run $run; refusing deletion"; exit 1; }
+            done < "$runs"
+            while IFS=$'\t' read -r run status actual_path; do
+              [[ -n "$run" ]] || continue
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$run"
+              echo "Deleted completed obsolete run $run ($path)"
+            done < "$runs"
+            snapshot_runs "$id" "$runs"
+            [[ ! -s "$runs" ]] || { echo "::error::Old runs remain for $id"; exit 1; }
+            echo "Disabled and cleared $id $path"
+          done <<'WORKFLOWS'
+          450432012 .github/workflows/selective-validation.yml
+          450421162 .github/workflows/native-repair-related-0195.yml
+          450408390 .github/workflows/native-release-repair-0195.yml
+          450391150 .github/workflows/native-release-targeted-0195.yml
+          449952253 .github/workflows/android-fast-0195.yml
+          446585846 .github/workflows/native-arm64-competition.yml
+          446226379 .github/workflows/native-memory-competition.yml
+          WORKFLOWS
