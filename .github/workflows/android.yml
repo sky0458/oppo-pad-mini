@@ -49,7 +49,9 @@ jobs:
             native-preflight.log
           command: |
             set -o pipefail
-            {
+            # Use a separate errexit shell: a brace group on the left of a pipe can
+            # otherwise mask an intermediate failing command.
+            bash -e -o pipefail <<'NATIVE_PREFLIGHT' | tee "$RUNNER_TEMP/native-preflight.log"
               # Run every release-mode library test before the expensive Android build.
               # Explicit debug filters below retain their original coverage too.
               RUSTUP_TOOLCHAIN=1.85.1 cargo test --release --locked --lib --manifest-path native/Cargo.toml
@@ -67,7 +69,7 @@ jobs:
               RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
               RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
               RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
-            } | tee "$RUNNER_TEMP/native-preflight.log"
+            NATIVE_PREFLIGHT
       - name: Upload preflight report
         if: always()
         uses: actions/upload-artifact@v4
@@ -94,6 +96,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && !(github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/sustained-performance-v0.19.4' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
       - name: Install Android SDK platform
         shell: bash
         run: |
@@ -332,6 +335,11 @@ jobs:
               export NATIVE_CODEC_WIRE_CSV="$RUNNER_TEMP/native-codec-wire-compare.csv"
             fi
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh 5 daa8c35d416a125db268b53ceb0b7412032bd8c1 | tee "$RUNNER_TEMP/native-jni-zlib.csv"
+            if [[ -n "${NATIVE_MVS_JNI_CSV:-}" ]]; then
+              for report in "$NATIVE_MVS_JNI_CSV" "$NATIVE_MVS_PROFILE_CSV" "$NATIVE_READER_TIMING_CSV" "$NATIVE_CODEC_WIRE_CSV"; do
+                test -s "$report"
+              done
+            fi
       - name: Compare frozen baseline and candidate under paired 4K workloads
         if: steps.quality.outcome == 'success' && (github.ref == 'refs/heads/fix/interaction-latency-v0.18.4' || ((github.ref == 'refs/heads/feat/native-low-latency-v0.19.0' || github.ref == 'refs/heads/feat/performance-v0.19.1' || github.ref == 'refs/heads/feat/sustained-performance-v0.19.4') || github.ref == 'refs/heads/main'))
         uses: ./.github/actions/ci-stage

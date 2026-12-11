@@ -1,6 +1,9 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -50,6 +53,59 @@ class CheckpointTest(unittest.TestCase):
             write()
             (root / "report.csv").write_text("corrupted")
             self.assertIsNone(ci.validate(root, "a", "key", "tree", "report.csv"))
+
+    def test_cross_commit_resume_and_failed_stage_do_not_create_pass_receipt(self):
+        # Execute the real wrapper against a miniature Git repo. An unrelated
+        # commit must keep the dependency tree; an input change must invalidate it.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            runner = base / "runner"
+            runner.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL,
+                                               text=True).strip()
+            git("init")
+            git("config", "user.email", "ci@example.invalid")
+            git("config", "user.name", "CI")
+            for name in ("scripts/ci-stage.py", ".github/actions/ci-stage/action.yml", "native/input"):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            git("add", ".")
+            git("commit", "-m", "initial")
+            env = dict(os.environ, CI_STAGE="fixture", CI_PATHS="native", GITHUB_SHA=git("rev-parse", "HEAD"),
+                       CI_FORCE="true", CI_REPORTS="report.csv", CI_KEY="fixture-key",
+                       CI_CACHE_HIT="false", GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1",
+                       RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(base / "output"),
+                       GITHUB_STEP_SUMMARY=str(base / "summary"),
+                       CI_COMMAND='echo run >> "$RUNNER_TEMP/count"; echo PASS > "$RUNNER_TEMP/report.csv"')
+            script = Path(ci.__file__).resolve()
+            def execute(check=True):
+                return subprocess.run([sys.executable, str(script), "execute"], cwd=repo, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=check)
+            execute()
+            receipt_path = runner / "ci-stage" / "fixture" / "receipt.json"
+            first = json.loads(receipt_path.read_text())
+            (repo / "unrelated").write_text("new")
+            git("add", ".")
+            git("commit", "-m", "unrelated")
+            env.update(GITHUB_SHA=git("rev-parse", "HEAD"), CI_CACHE_HIT="true", GITHUB_RUN_ID="2")
+            execute()
+            self.assertEqual("run\n", (runner / "count").read_text())
+            self.assertEqual(first, json.loads(receipt_path.read_text()))
+            (repo / "native/input").write_text("changed")
+            git("add", ".")
+            git("commit", "-m", "native input")
+            env.update(GITHUB_SHA=git("rev-parse", "HEAD"), CI_CACHE_HIT="true", GITHUB_RUN_ID="3")
+            execute()
+            second = json.loads(receipt_path.read_text())
+            self.assertNotEqual(first["inputs"], second["inputs"])
+            self.assertEqual("run\nrun\n", (runner / "count").read_text())
+            env.update(CI_CACHE_HIT="false", CI_COMMAND="false")
+            self.assertNotEqual(0, execute(check=False).returncode)
+            self.assertFalse(receipt_path.exists())
 
     def test_report_path_escape_is_rejected(self):
         with self.assertRaises(ValueError):
