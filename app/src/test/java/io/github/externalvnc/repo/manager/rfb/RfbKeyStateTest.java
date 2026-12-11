@@ -10,6 +10,25 @@ import static org.junit.Assert.*;
 public class RfbKeyStateTest {
     private static final int LEFT = 0xffe1, RIGHT = 0xffe2;
 
+    @Test public void repeatPulseRequiresOneAcceptedRepeatableOwner() {
+        var keys = new RfbKeyState();
+        RfbKeyState.Sender accepted = (sym, down) -> InputResult.ACCEPTED;
+        assertFalse(keys.repeatPulse(0xff08));
+        keys.send(LEFT, true, accepted);
+        assertFalse(keys.repeatPulse(LEFT));
+        keys.send(0xff08, true, accepted);
+        assertTrue(keys.repeatPulse(0xff08));
+        keys.send(0xff08, false, accepted);
+        assertFalse(keys.repeatPulse(0xff08));
+        keys.send('a', true, accepted);
+        assertTrue(keys.repeatPulse('a'));
+        keys.send('A', true, accepted);
+        assertFalse(keys.repeatPulse('a'));
+        assertFalse(keys.repeatPulse('A'));
+        keys.clear();
+        assertFalse(keys.repeatPulse('a'));
+    }
+
     @Test public void shiftedLettersAndSymbolsUseSameKeyOnReleaseEvenAfterShiftReleased() {
         var keys = new RfbKeyState();
         var events = new ArrayList<Integer>();

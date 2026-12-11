@@ -97,7 +97,9 @@ final class OnScreenKeyboardView extends View {
     private final Set<Integer> heldModifiers = new LinkedHashSet<>();
     private BiConsumer<Integer, Boolean> keyListener;
     private Hit pressed;
+    private boolean repeatedPress;
     private boolean caps, swapAltCommand;
+    private final Runnable repeatKey = this::repeatPressedKey;
 
     OnScreenKeyboardView(Context context) {
         super(context);
@@ -128,11 +130,36 @@ final class OnScreenKeyboardView extends View {
     }
 
     void releaseModifiers() {
+        removeCallbacks(repeatKey);
+        repeatedPress = false;
         if (keyListener != null)
             for (int sym : heldModifiers) keyListener.accept(sym, false);
         heldModifiers.clear();
         pressed = null;
         invalidate();
+    }
+
+    private static boolean repeatable(Key key) {
+        int sym = key.sym;
+        return !key.modifier && ((sym >= 0x20 && sym <= 0x7e)
+                || (sym >= 0xff50 && sym <= 0xff57) || sym == 0xff08 || sym == 0xffff);
+    }
+
+    private void sendTap(Key key) {
+        if (keyListener == null) return;
+        keyListener.accept(key.sym, true);
+        keyListener.accept(key.sym, false);
+    }
+
+    private void repeatPressedKey() {
+        if (!repeatedPress || pressed == null || !isAttachedToWindow() || !isShown()) return;
+        sendTap(pressed.key);
+        postDelayed(repeatKey, android.view.ViewConfiguration.getKeyRepeatDelay());
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        releaseModifiers();
+        super.onDetachedFromWindow();
     }
 
     private void tapKey(Key key) {
@@ -202,20 +229,37 @@ final class OnScreenKeyboardView extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                removeCallbacks(repeatKey);
                 pressed = hitAt(event.getX(), event.getY());
+                repeatedPress = pressed != null && repeatable(pressed.key);
+                if (repeatedPress) {
+                    sendTap(pressed.key);
+                    postDelayed(repeatKey, android.view.ViewConfiguration.getKeyRepeatTimeout());
+                }
                 invalidate();
                 return true;
+            case MotionEvent.ACTION_MOVE:
+                if (repeatedPress && (pressed == null || !pressed.area.contains(event.getX(), event.getY())))
+                    releaseModifiers();
+                return true;
             case MotionEvent.ACTION_UP:
+                removeCallbacks(repeatKey);
                 Hit released = hitAt(event.getX(), event.getY());
-                if (pressed != null && released != null && pressed.key == released.key)
+                if (repeatedPress) releaseModifiers();
+                else if (pressed != null && released != null && pressed.key == released.key)
                     tapKey(pressed.key);
                 pressed = null;
                 invalidate();
                 performClick();
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                pressed = null;
-                invalidate();
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (repeatedPress) releaseModifiers();
+                else {
+                    removeCallbacks(repeatKey);
+                    pressed = null;
+                    invalidate();
+                }
                 return true;
             default: return true;
         }

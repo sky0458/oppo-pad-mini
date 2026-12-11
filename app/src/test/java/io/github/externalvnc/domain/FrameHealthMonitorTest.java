@@ -358,6 +358,20 @@ public class FrameHealthMonitorTest {
                 false, true, sentAt, 2 * SEC, 7 * SEC, 0);
     }
 
+    @Test public void appleWakeAfterLongSilenceProbesEarlyButIdleDoesNot() {
+        AtomicLong clock = new AtomicLong(SEC);
+        var p = syncedPipeline(clock);
+        p.setServerPush(true);
+        var monitor = new FrameHealthMonitor();
+        assertFalse(monitor.evaluate(600 * SEC, baseObs(p.snapshot(600 * SEC))).suggestRemoteProbe());
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 600 * SEC);
+        assertFalse(monitor.evaluate(600 * SEC + SEC / 2,
+                baseObs(p.snapshot(600 * SEC + SEC / 2))).suggestRemoteProbe());
+        assertTrue(monitor.evaluate(601 * SEC, baseObs(p.snapshot(601 * SEC))).suggestRemoteProbe());
+        p.recordValidPixelDecoded(601 * SEC, true, false);
+        assertFalse(monitor.evaluate(602 * SEC, baseObs(p.snapshot(602 * SEC))).suggestRemoteProbe());
+    }
+
     @Test public void appleStartupContinuousInputDoesNotPostponeProbe() {
         AtomicLong clock = new AtomicLong(SEC);
         var p = syncedPipeline(clock);

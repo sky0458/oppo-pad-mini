@@ -105,6 +105,8 @@ public final class RfbClient implements RemoteConnection {
     private boolean inMessage;
     private volatile boolean closing, writingInput;
     private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince, lastPixel;
+    private volatile long lastTrustedSeedNs;
+    private final AppleWakeRearm wakeRearm = new AppleWakeRearm(); // outbound writer only
     private final TransportHealthWatchdog health = new TransportHealthWatchdog();
     private volatile ConnectionHealth healthState = ConnectionHealth.HEALTHY;
     private volatile ScheduledFuture<?> authDeadline, watchdog;
@@ -1082,8 +1084,10 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private void beforePixelPublication(FrameMetadata metadata) {
-        waitingForSeedSince = 0;
         long now = System.nanoTime();
+        if (waitingForSeedSince != 0 && metadata.framebufferCompleteTrusted())
+            lastTrustedSeedNs = now;
+        waitingForSeedSince = 0;
         if (metadata.pixelUpdateObserved()) onTrustedPixels(now);
         if (metadata.encodingObservationGeneration() > 0)
             encodingSwitch.onTargetFramePublished(metadata.encodingObservationGeneration(),
@@ -1190,7 +1194,16 @@ public final class RfbClient implements RemoteConnection {
             if (work.meaningful) {
                 pipeline.recordMeaningfulInputSent(work.inputKind, pipeline.nowNs());
                 if (readBefore == Math.max(lastProtocol, progress.lastRead)
-                        && lastInteraction <= readBefore) lastInteraction = sentAt;
+                        && lastInteraction <= readBefore) {
+                    lastInteraction = sentAt;
+                    // Only a newly unanswered burst may re-arm. No periodic full
+                    // refresh, extra socket writer, or synthetic user input.
+                    if (appleServer && waitingForSeedSince == 0
+                            && wakeRearm.shouldRearm(sentAt, readBefore, lastTrustedSeedNs,
+                            framebuffer.generation(), work.inputKind == InputKind.KEY)) {
+                        requests.offer(RefreshReason.APPLE_REARM, framebuffer.generation());
+                    }
+                }
             }
         } catch (IOException error) {
             finish(new BusinessException(Code.CONNECTION_FAILED, error), TransportCloseReason.WRITER_IO);
@@ -1295,9 +1308,10 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
+        boolean pulse = appleServer && pressed && keysDown.repeatPulse(keysym);
         return keysDown.send(keysym, pressed, (wire, down) -> submit(
                 new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
-                        ignored -> inputWire.key(wire, down)), !down));
+                        ignored -> inputWire.key(wire, down, pulse)), !down));
     }
 
     @Override public synchronized void releaseInput() {

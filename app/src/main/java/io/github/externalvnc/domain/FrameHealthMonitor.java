@@ -181,7 +181,10 @@ public final class FrameHealthMonitor {
         long seed = p.lastCompleteSeedNs();
         boolean startup = p.serverPush() && seed > 0 && oldest >= seed
                 && oldest - seed < TimeUnit.SECONDS.toNanos(60);
-        return startup ? Math.min(config.meaningfulInputWindowNs(), TimeUnit.SECONDS.toNanos(1))
+        long inbound = Math.max(p.lastProtocolMsgNs(), p.lastNetReadNs());
+        boolean waking = p.serverPush() && inbound > 0 && oldest >= inbound
+                && oldest - inbound >= TimeUnit.SECONDS.toNanos(30);
+        return startup || waking ? Math.min(config.meaningfulInputWindowNs(), TimeUnit.SECONDS.toNanos(1))
                 : config.meaningfulInputWindowNs();
     }
 
