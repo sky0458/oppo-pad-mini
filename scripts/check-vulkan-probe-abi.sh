@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+test -n "$sdk_root"
+toolchain="$sdk_root/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+for entry in 'arm64-v8a aarch64-linux-android' 'armeabi-v7a armv7a-linux-androideabi' \
+             'x86 i686-linux-android' 'x86_64 x86_64-linux-android'; do
+  read -r abi target <<< "$entry"
+  lib="$work/$abi.so"
+  "$toolchain/${target}26-clang" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror \
+    native/vulkan/probe.c -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    -Wl,-z,common-page-size=16384 -ldl -o "$lib"
+  "$toolchain/llvm-readelf" -h -l -d -W "$lib"
+  # The Vulkan loader remains optional at runtime. A DT_NEEDED dependency
+  # would make loading the core fail on unsupported devices.
+  if "$toolchain/llvm-readelf" -d -W "$lib" | grep -F 'libvulkan'; then
+    echo "Unexpected hard Vulkan dependency: $abi" >&2
+    exit 1
+  fi
+  "$toolchain/llvm-readelf" -l -W "$lib" | awk '
+    $1 == "LOAD" { n++; if ($NF != "0x4000") bad=1 }
+    END { if (!n || bad) exit 1 }'
+  echo "PASS $abi API26 dynamic loader and 16 KiB ELF alignment"
+done
