@@ -228,7 +228,7 @@ public final class RfbClient implements RemoteConnection {
             connection.setKeepAlive(true);
             connection.setSoTimeout(15000); // Avoid hanging forever during authentication.
             WireInput in = receive.open(connection);
-            output = new DataOutputStream(new BufferedOutputStream(progress.output(connection.getOutputStream()), 65536));
+            output = new DataOutputStream(new BufferedOutputStream(progress.output(connection), 65536));
             synchronized (terminationLock) {
                 if (closed.get()) return;
                 authDeadline = timers.schedule(() -> {
