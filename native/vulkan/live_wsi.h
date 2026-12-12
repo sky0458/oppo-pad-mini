@@ -29,6 +29,14 @@ struct evnc_vk_memory_owner {
     int32_t (*reserve)(void *, uint64_t, uint64_t);
     void (*release)(void *);
 };
+/* Packed 4-byte texels, at most 32 disjoint texture regions per batch.
+ * All descriptor and fill-context pointers are synchronous/borrowed. */
+#define EVNC_VK_MAX_BATCH_REGIONS 32u
+struct evnc_vk_batch_region {uint32_t x,y,width,height,offset;};
+struct evnc_vk_upload_batch {
+    const struct evnc_vk_batch_region *regions;
+    uint32_t count, bytes;
+};
 struct evnc_vk_upload {
     uint32_t x, y, width, height;
     size_t stride, length;
@@ -69,6 +77,13 @@ enum evnc_vk_live_result evnc_vk_live_upload_fill(struct evnc_vk_live_wsi *,
  * exact target. No host wait for the final combined submission. */
 enum evnc_vk_live_result evnc_vk_live_finish_fill(struct evnc_vk_live_wsi *,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height, evnc_vk_fill_staging, void *context);
+/* Sparse transaction requires an exact byte budget from the trusted plan.
+ * V1 upload is forbidden within it. No partial commit before all bytes.
+ * CPU Lease proof is still required; bytes alone do not certify coverage. */
+enum evnc_vk_live_result evnc_vk_live_begin_batch(struct evnc_vk_live_wsi *,
+    uint64_t base, uint64_t target, uint32_t seed, uint64_t planned_bytes);
+enum evnc_vk_live_result evnc_vk_live_upload_batch_fill(struct evnc_vk_live_wsi *,
+    const struct evnc_vk_upload_batch *, evnc_vk_fill_staging, void *context);
 enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *);
 void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *, struct evnc_vk_texture_stats *);

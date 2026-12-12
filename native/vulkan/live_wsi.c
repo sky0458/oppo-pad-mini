@@ -407,18 +407,12 @@ enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *o, uint64_t
     o->upload_timing = (struct evnc_vk_upload_timing){.valid = 1};
     return EVNC_LIVE_OK;
 }
-static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u,
-        evnc_vk_fill_staging fill, void *context) {
-    enum evnc_vk_live_result ready = texture_ready(o);
-    if (ready != EVNC_LIVE_OK) return ready;
+/* Shared submission path after staging was successfully filled/flushed.
+ * No BUSY return is permitted after the trusted copy cursor advances. */
+static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload *u, const struct evnc_vk_upload_batch *batch) {
     struct evnc_live_texture *t = &o->texture;
     struct evnc_wsi_resources *r = &o->r;
-    if (!evnc_live_texture_check(t, u) || (!fill && !u->pixels)) return EVNC_LIVE_INVALID;
-#ifdef EVNC_LIVE_TEST
-    o->readback_pending = false;
-#endif
-    ready = stage_upload(o, u, fill, context);
-    if (ready != EVNC_LIVE_OK) return ready;
     uint64_t flushed = monotonic_ns();
     VkResult result;
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
@@ -427,7 +421,8 @@ static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct 
     const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     RECORD(r->begin(r->command, &begin));
-    evnc_live_texture_record(t, r->command, u);
+    if (batch) evnc_live_texture_record_batch(t, r->command, batch);
+    else evnc_live_texture_record(t, r->command, u);
     RECORD(r->end(r->command));
 #undef RECORD
     uint64_t recorded = monotonic_ns();
@@ -442,8 +437,48 @@ static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct 
     o->upload_pending = true;
     ++o->upload_timing.chunks;
     o->flight = true;
-    evnc_live_texture_uploaded(t, u);
+    if (batch) evnc_live_texture_uploaded_batch(t, batch);
+    else evnc_live_texture_uploaded(t, u);
     return EVNC_LIVE_OK;
+}
+static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u,
+        evnc_vk_fill_staging fill, void *context) {
+    enum evnc_vk_live_result ready = texture_ready(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    if (!evnc_live_texture_check(&o->texture, u) || (!fill && !u->pixels)) return EVNC_LIVE_INVALID;
+#ifdef EVNC_LIVE_TEST
+    o->readback_pending = false;
+#endif
+    ready = stage_upload(o, u, fill, context);
+    return ready == EVNC_LIVE_OK ? submit_upload(o, u, NULL) : ready;
+}
+enum evnc_vk_live_result evnc_vk_live_begin_batch(struct evnc_vk_live_wsi *o,
+        uint64_t base, uint64_t target, uint32_t seed, uint64_t bytes) {
+    enum evnc_vk_live_result ready = texture_ready(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    if (seed > 1 || !evnc_live_texture_begin_batch(&o->texture, base, target, seed != 0, bytes))
+        return EVNC_LIVE_INVALID;
+    o->upload_timing = (struct evnc_vk_upload_timing){.valid = 1};
+    return EVNC_LIVE_OK;
+}
+enum evnc_vk_live_result evnc_vk_live_upload_batch_fill(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
+    enum evnc_vk_live_result ready = texture_ready(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    struct evnc_live_texture *t = &o->texture;
+    if (!fill || !context || !evnc_live_texture_check_batch(t, batch)) return EVNC_LIVE_INVALID;
+#ifdef EVNC_LIVE_TEST
+    o->readback_pending = false;
+#endif
+    uint64_t started = monotonic_ns();
+    if (fill(context, t->target, o->platform.requirements.format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
+        return retire_error(o, VK_ERROR_UNKNOWN);
+    uint64_t filled = monotonic_ns();
+    record_interval(o, &o->upload_timing.fill_ns, started, filled);
+    VkResult result = evnc_live_texture_flush(t, batch->bytes);
+    if (result != VK_SUCCESS) return retire_error(o, result);
+    record_interval(o, &o->upload_timing.flush_ns, filled, monotonic_ns());
+    return submit_upload(o, NULL, batch);
 }
 enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u) {
     return upload(o, u, NULL, NULL);

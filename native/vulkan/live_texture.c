@@ -84,12 +84,13 @@ bool evnc_live_texture_begin(struct evnc_live_texture *t, uint64_t base, uint64_
             || (seed ? base != 0 : (!t->valid || base != t->committed))) return false;
     t->transaction = true; t->seed = seed; t->target = target;
     t->next_row = 0; t->changed = false;
+    t->batch_mode = false; t->batch_remaining = 0;
     /* No partial transaction may be sampled, even if the previous texture
      * was valid. Abort invalidates it until a complete newer seed. */
     return true;
 }
 bool evnc_live_texture_check(const struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
-    if (!t->transaction || !u || !u->width || !u->height) return false;
+    if (!t->transaction || t->batch_mode || !u || !u->width || !u->height) return false;
     const struct evnc_vk_surface_context *s = &t->platform->surface;
     if (u->x >= s->width || u->y >= s->height || u->width > s->width - u->x
             || u->height > s->height - u->y) return false;
@@ -98,6 +99,50 @@ bool evnc_live_texture_check(const struct evnc_live_texture *t, const struct evn
             || u->length < row || u->height - 1 > (u->length - row) / u->stride) return false;
     if (t->seed && (u->x || u->width != s->width || u->y != t->next_row)) return false;
     return true;
+}
+bool evnc_live_texture_begin_batch(struct evnc_live_texture *t, uint64_t base, uint64_t target,
+        bool seed, uint64_t bytes) {
+    if (!t->admitted || !bytes || bytes % 4) return false;
+    const struct evnc_vk_surface_context *s = &t->platform->surface;
+    const uint64_t row = (uint64_t)s->width * 4;
+    if (!row || s->height > UINT64_MAX / row) return false;
+    const uint64_t total = row * s->height;
+    if (bytes > total || (seed && bytes != total)) return false;
+    if (!evnc_live_texture_begin(t, base, target, seed)) return false;
+    t->batch_mode = true; t->batch_remaining = bytes;
+    return true;
+}
+bool evnc_live_texture_check_batch(const struct evnc_live_texture *t,
+        const struct evnc_vk_upload_batch *batch) {
+    if (!t->transaction || !t->batch_mode || !batch || !batch->regions
+            || !batch->count || batch->count > EVNC_VK_MAX_BATCH_REGIONS
+            || !batch->bytes || batch->bytes > t->capacity || batch->bytes > t->batch_remaining)
+        return false;
+    const struct evnc_vk_surface_context *s = &t->platform->surface;
+    uint64_t offset = 0;
+    uint32_t next = t->next_row;
+    for (uint32_t i = 0; i < batch->count; ++i) {
+        const struct evnc_vk_batch_region *r = &batch->regions[i];
+        if (!r->width || !r->height || r->x >= s->width || r->y >= s->height
+                || r->width > s->width-r->x || r->height > s->height-r->y
+                || r->offset != offset) return false;
+        const uint64_t row = (uint64_t)r->width * 4;
+        if (r->height > (batch->bytes-offset)/row) return false;
+        offset += row*r->height;
+        if (t->seed) {
+            if (r->x || r->width != s->width || r->y != next) return false;
+            next += r->height;
+        } else {
+            // All earlier rectangles already passed extent/overflow checks.
+            // Reject overlapping destination writes within one Vulkan copy.
+            for (uint32_t j = 0; j < i; ++j) {
+                const struct evnc_vk_batch_region *p = &batch->regions[j];
+                if (r->x < p->x+p->width && p->x < r->x+r->width
+                        && r->y < p->y+p->height && p->y < r->y+r->height) return false;
+            }
+        }
+    }
+    return offset == batch->bytes;
 }
 void evnc_live_texture_copy(struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
     size_t row = (size_t)u->width * 4;
@@ -119,7 +164,7 @@ VkResult evnc_live_texture_flush(struct evnc_live_texture *t, uint64_t bytes) {
     };
     return t->flush(t->platform->surface.device, 1, &range);
 }
-void evnc_live_texture_record(struct evnc_live_texture *t, VkCommandBuffer cmd, const struct evnc_vk_upload *u) {
+static void record_transfer_barrier(struct evnc_live_texture *t, VkCommandBuffer cmd) {
     /* Keep the single persistent texture in TRANSFER_DST across a complete
      * transaction. Preserve write-after-write ordering for arbitrary overlapping
      * diagnostic uploads; no intermediate shader layout transition is needed. */
@@ -139,9 +184,26 @@ void evnc_live_texture_record(struct evnc_live_texture *t, VkCommandBuffer cmd, 
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = t->platform->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     t->barrier(cmd, source_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image);
+}
+void evnc_live_texture_record(struct evnc_live_texture *t, VkCommandBuffer cmd, const struct evnc_vk_upload *u) {
+    record_transfer_barrier(t, cmd);
     const VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageOffset = {(int32_t)u->x, (int32_t)u->y, 0}, .imageExtent = {u->width, u->height, 1}};
     t->copy(cmd, t->platform->staging, t->platform->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+}
+void evnc_live_texture_record_batch(struct evnc_live_texture *t, VkCommandBuffer cmd,
+        const struct evnc_vk_upload_batch *batch) {
+    // Only called after full validation; no heap allocation and one barrier/copy.
+    VkBufferImageCopy regions[EVNC_VK_MAX_BATCH_REGIONS];
+    for (uint32_t i = 0; i < batch->count; ++i) {
+        const struct evnc_vk_batch_region *r = &batch->regions[i];
+        regions[i] = (VkBufferImageCopy){.bufferOffset = r->offset,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {(int32_t)r->x, (int32_t)r->y, 0}, .imageExtent = {r->width, r->height, 1}};
+    }
+    record_transfer_barrier(t, cmd);
+    t->copy(cmd, t->platform->staging, t->platform->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        batch->count, regions);
 }
 void evnc_live_texture_record_sample(const struct evnc_live_texture *t, VkCommandBuffer cmd, bool after_upload) {
     if (!after_upload && t->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
@@ -160,8 +222,16 @@ void evnc_live_texture_uploaded(struct evnc_live_texture *t, const struct evnc_v
     uint64_t bytes = (uint64_t)u->width * u->height * 4;
     t->uploaded_bytes = UINT64_MAX - t->uploaded_bytes < bytes ? UINT64_MAX : t->uploaded_bytes + bytes;
 }
+void evnc_live_texture_uploaded_batch(struct evnc_live_texture *t, const struct evnc_vk_upload_batch *batch) {
+    t->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    t->changed = true;
+    if (t->seed) for (uint32_t i = 0; i < batch->count; ++i) t->next_row += batch->regions[i].height;
+    t->batch_remaining -= batch->bytes;
+    t->uploaded_bytes = UINT64_MAX - t->uploaded_bytes < batch->bytes ? UINT64_MAX : t->uploaded_bytes + batch->bytes;
+}
 bool evnc_live_texture_commit(struct evnc_live_texture *t) {
-    if (!t->transaction || !t->changed || (t->seed && t->next_row != t->platform->surface.height))
+    if (!t->transaction || !t->changed || (t->batch_mode && t->batch_remaining)
+            || (t->seed && t->next_row != t->platform->surface.height))
         return false;
     t->committed = t->target; t->transaction = false; t->valid = true;
     return true;
