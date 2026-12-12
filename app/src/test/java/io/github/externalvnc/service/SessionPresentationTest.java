@@ -145,6 +145,7 @@ public class SessionPresentationTest {
                     return Step.APPLIED;
                 }
                 @Override public void cancel() { }
+                @Override public void invalidate() { }
                 @Override public void abandon() { }
             };
         }

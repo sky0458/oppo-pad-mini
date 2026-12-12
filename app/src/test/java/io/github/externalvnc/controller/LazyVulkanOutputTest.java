@@ -39,7 +39,7 @@ public class LazyVulkanOutputTest {
         var lazy = new LazyVulkanOutput(CROP, 80, () -> {
             opens.incrementAndGet();
             return VulkanOpenResult.ready(backend);
-        }, failures::add);
+        }, failures::add, () -> { });
         assertEquals(0, opens.get());
         assertFalse(lazy.prepare(Runnable::run, () -> false));
         assertEquals(0, opens.get());
@@ -58,13 +58,39 @@ public class LazyVulkanOutputTest {
         assertEquals(1, opens.get());
     }
 
+    @Test public void explicitInvalidationAndStaleIdentityRebuildWithoutCpuFallback() {
+        for (boolean stale : new boolean[]{false, true}) {
+            var backend = new Backend();
+            var failures = new ArrayList<String>();
+            var invalidations = new AtomicInteger();
+            var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend),
+                    failures::add, invalidations::incrementAndGet);
+            assertTrue(lazy.prepare(Runnable::run, current::get));
+            var continuation = lazy.start(lease(), current::get);
+            if (stale) {
+                current.set(false);
+                assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+            } else continuation.invalidate();
+            continuation.invalidate();
+            continuation.cancel();
+            lazy.fail();
+            assertEquals(VulkanOutputOwner.State.CLOSED, lazy.state());
+            assertEquals(1, backend.retire);
+            assertEquals(1, backend.close);
+            assertEquals(1, invalidations.get());
+            assertTrue(failures.isEmpty());
+            assertFalse(lazy.prepare(Runnable::run, () -> true));
+        }
+    }
+
     @Test public void unavailableOwnerNeverReopensOrUsesCpu() {
         var opens = new AtomicInteger();
         var failures = new ArrayList<String>();
         var lazy = new LazyVulkanOutput(CROP, 80, () -> {
             opens.incrementAndGet();
             return VulkanOpenResult.UNAVAILABLE;
-        }, failures::add);
+        }, failures::add, () -> { });
         var target = new NativeSurfaceTarget(new Object(), CROP, lazy);
         assertTrue(target.usesGpu());
         assertEquals(-1, target.post(lease(), () -> true));
@@ -78,7 +104,7 @@ public class LazyVulkanOutputTest {
     @Test public void intentionalRetirementDoesNotReportFallbackOrReopen() {
         var backend = new Backend();
         var failures = new ArrayList<String>();
-        var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend), failures::add);
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend), failures::add, () -> { });
         assertTrue(lazy.prepare(Runnable::run, () -> true));
         lazy.retire();
         lazy.fail();
@@ -91,7 +117,7 @@ public class LazyVulkanOutputTest {
     @Test public void retirementBeforePendingFlightCancellationNeverSignalsFallback() {
         var backend = new Backend();
         var failures = new ArrayList<String>();
-        var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend), failures::add);
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend), failures::add, () -> { });
         assertTrue(lazy.prepare(Runnable::run, () -> true));
         var continuation = lazy.start(lease(), () -> true);
         lazy.retire();
@@ -109,7 +135,7 @@ public class LazyVulkanOutputTest {
         var failures = new ArrayList<String>();
         var lazy = new LazyVulkanOutput(CROP, 80,
                 () -> opens.incrementAndGet() == 1 ? VulkanOpenResult.BUSY : VulkanOpenResult.ready(backend),
-                failures::add);
+                failures::add, () -> { });
         assertEquals(VulkanSurfaceProducer.Preparation.BUSY, lazy.tryPrepare(Runnable::run, () -> true));
         assertTrue(failures.isEmpty());
         assertEquals(VulkanSurfaceProducer.Preparation.READY, lazy.tryPrepare(Runnable::run, () -> true));
@@ -126,7 +152,7 @@ public class LazyVulkanOutputTest {
         var lazy = new LazyVulkanOutput(CROP, 80, () -> {
             current.set(false);
             return VulkanOpenResult.ready(backend);
-        }, failures::add);
+        }, failures::add, () -> { });
         assertEquals(VulkanSurfaceProducer.Preparation.FAILED, lazy.tryPrepare(Runnable::run, current::get));
         assertEquals(VulkanOutputOwner.State.CLOSED, lazy.state());
         assertEquals(1, backend.retire);
@@ -142,7 +168,7 @@ public class LazyVulkanOutputTest {
         var lazy = new LazyVulkanOutput(CROP, 80, () -> {
             opens.incrementAndGet();
             throw new IllegalStateException("fixture open failed");
-        }, failures::add);
+        }, failures::add, () -> { });
         assertFalse(lazy.prepare(Runnable::run, () -> true));
         assertFalse(lazy.prepare(Runnable::run, () -> true));
         assertEquals(1, opens.get());
@@ -151,7 +177,7 @@ public class LazyVulkanOutputTest {
 
     @Test public void retiredBeforePreparationNeverTouchesNative() {
         var lazy = new LazyVulkanOutput(CROP, 80, () -> { throw new AssertionError("unexpected open"); },
-                reason -> { throw new AssertionError(reason); });
+                reason -> { throw new AssertionError(reason); }, () -> { });
         lazy.retire();
         assertFalse(lazy.prepare(Runnable::run, () -> true));
         assertEquals(PresentationContinuation.Step.FAILED, lazy.start(lease(), () -> true).advance());

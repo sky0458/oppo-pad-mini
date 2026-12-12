@@ -38,7 +38,8 @@ final class DesktopOutput extends FrameLayout {
     }
 
     private NativeSurfaceOutput createSurfaceOutput() {
-        return new NativeSurfaceOutput(getContext(), image.vulkan.enabled(), this::surfaceChanged, this::gpuFailed);
+        return new NativeSurfaceOutput(getContext(), image.vulkan.enabled(), this::surfaceChanged,
+                this::gpuFailed, this::gpuInvalidated);
     }
 
     private void surfaceChanged(NativeSurfaceOutput source) {
@@ -63,6 +64,20 @@ final class DesktopOutput extends FrameLayout {
         if (!nativeOutput.gpuMode()) return false;
         replaceSurfaceOutput();
         return true;
+    }
+
+    // An invalidated flight cannot prove its old texture, but this is not a
+    // capability/driver failure. Keep the viewer's Compute selection and
+    // create a new Surface identity, even when a delayed callback is hidden.
+    void gpuInvalidated(NativeSurfaceOutput source) {
+        if (source != nativeOutput) return;
+        if (getContext().getApplicationContext() instanceof VncApplication app)
+            app.diagnostics().log(LogLevel.INFO, "VULKAN", "Rebuild Vulkan Compute: stale flight");
+        replaceSurfaceOutput();
+        if (isShown()) {
+            redraw();
+            nativeChanged.run();
+        }
     }
 
     private void gpuFailed(NativeSurfaceOutput source, String reason) {

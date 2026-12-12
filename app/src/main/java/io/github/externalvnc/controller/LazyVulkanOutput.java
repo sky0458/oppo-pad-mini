@@ -18,16 +18,18 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
     private final long stagingBytes;
     private final Supplier<VulkanOpenResult> opener;
     private final Consumer<String> fallback;
+    private final Runnable invalidation;
     private final AtomicBoolean failed = new AtomicBoolean();
     private volatile VulkanOutputOwner owner;
     private volatile boolean retired;
 
     LazyVulkanOutput(NativeSurfaceGeometry crop, long stagingBytes,
-                     Supplier<VulkanOpenResult> opener, Consumer<String> fallback) {
+                     Supplier<VulkanOpenResult> opener, Consumer<String> fallback, Runnable invalidation) {
         this.crop = Objects.requireNonNull(crop);
         this.stagingBytes = stagingBytes;
         this.opener = Objects.requireNonNull(opener);
         this.fallback = Objects.requireNonNull(fallback);
+        this.invalidation = Objects.requireNonNull(invalidation);
     }
 
     @Override public synchronized Preparation tryPrepare(Executor worker, BooleanSupplier current) {
@@ -48,7 +50,8 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         var backend = attempt.backend();
         if (backend == null) return reject("GPU unavailable");
         owner = new VulkanOutputOwner(backend, crop, backend.stagingCapacity(stagingBytes), worker,
-                PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"));
+                PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"),
+                this::invalidated);
         if (retired || !current.getAsBoolean()) {
             owner.retire();
             return Preparation.FAILED;
@@ -85,8 +88,18 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
 
     @Override public void fail() {
         VulkanOutputOwner selected = owner;
+        // Once opened, only the owner's first retirement transition may
+        // report failure. A late proof rejection cannot override invalidation.
         if (selected != null) selected.fail();
-        reject("GPU final proof rejected");
+        else reject("GPU final proof rejected");
+    }
+
+    private void invalidated() {
+        if (retired || failed.get()) return;
+        retired = true;
+        // Never reopen this Surface or convert a later rejection of its old
+        // Lease into a viewer-wide CPU fallback.
+        invalidation.run();
     }
 
     private Preparation reject(String reason) {

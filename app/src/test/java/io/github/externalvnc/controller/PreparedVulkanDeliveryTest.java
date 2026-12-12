@@ -15,7 +15,7 @@ public class PreparedVulkanDeliveryTest {
         final ArrayDeque<Runnable> worker = new ArrayDeque<>(), timers = new ArrayDeque<>();
         final List<PreparedVulkanDelivery.Outcome> results = new ArrayList<>();
         long now, bytes = 64, delay;
-        int steps, progress, cancelled, abandoned, finishes;
+        int steps, progress, cancelled, invalidated, abandoned, finishes;
         boolean current = true, rejectWorker, rejectTimer;
         Step next = Step.BUSY;
         final PreparedVulkanDelivery task = new PreparedVulkanDelivery(this, this, () -> current, job -> {
@@ -36,6 +36,7 @@ public class PreparedVulkanDeliveryTest {
             return progress-- > 0 ? Step.PROGRESS : next;
         }
         @Override public void cancel() { cancelled++; }
+        @Override public void invalidate() { invalidated++; }
         @Override public void abandon() { abandoned++; }
         void resume() { timers.remove().run(); worker.remove().run(); }
     }
@@ -85,7 +86,8 @@ public class PreparedVulkanDeliveryTest {
             h.resume();
             assertEquals(1, h.steps);
             assertEquals(stale ? -1 : -2, h.results.get(0).bytes());
-            assertEquals(1, h.cancelled);
+            assertEquals(stale ? 0 : 1, h.cancelled);
+            assertEquals(stale ? 1 : 0, h.invalidated);
             assertEquals(0, h.finishes);
         }
     }

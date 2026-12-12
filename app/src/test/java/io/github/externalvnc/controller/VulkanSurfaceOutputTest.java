@@ -92,9 +92,32 @@ public class VulkanSurfaceOutputTest {
         }
     }
 
+    @Test public void invalidatedFlightReplacesOnlyItsOwnSurfaceWithoutDisablingCompute() {
+        var app = (VncApplication) RuntimeEnvironment.getApplication();
+        boolean previous = app.experimentalVulkan();
+        try {
+            app.setExperimentalVulkan(true);
+            var image = new DesktopImage();
+            var output = new DesktopOutput(app, image, error -> { throw new AssertionError(error); },
+                    (view, sequence) -> { });
+            var first = (NativeSurfaceOutput) output.getChildAt(0);
+            output.gpuInvalidated(first);
+            var next = (NativeSurfaceOutput) output.getChildAt(0);
+            assertNotSame(first, next);
+            assertTrue(next.gpuMode());
+            assertTrue(image.vulkan.enabled());
+            output.gpuInvalidated(first);
+            assertSame(next, output.getChildAt(0));
+            assertSame(output.frame, output.getChildAt(1));
+            assertSame(output.cursor, output.getChildAt(2));
+        } finally {
+            app.setExperimentalVulkan(previous);
+        }
+    }
+
     @Test public void freshGpuViewRejectsModeChangeBeforeAnyNativeCall() {
         Context context = RuntimeEnvironment.getApplication();
-        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });
+        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { }, source -> { });
         var geometry = new NativeSurfaceGeometry(0, 0, 4, 5, 0, 0, 4, 5);
         assertFalse(view.requiresFresh(true, geometry));
         assertTrue(view.requiresFresh(false, geometry));
@@ -103,7 +126,7 @@ public class VulkanSurfaceOutputTest {
 
     @Test public void gpuTextureIdentityDoesNotSurviveEpochGenerationOrRevisionChange() {
         Context context = RuntimeEnvironment.getApplication();
-        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });
+        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { }, source -> { });
         assertFalse(view.requiresFreshFrame(7, 2, 10));
         view.bindFrame(7, 2, 10);
         assertFalse(view.requiresFreshFrame(7, 2, 10));
@@ -113,7 +136,7 @@ public class VulkanSurfaceOutputTest {
         view.bindFrame(8, 3, 11);
         assertTrue(view.requiresFreshFrame(8, 3, 11));
         view.dispose();
-        var cpu = new NativeSurfaceOutput(context, false, source -> { }, (source, reason) -> { });
+        var cpu = new NativeSurfaceOutput(context, false, source -> { }, (source, reason) -> { }, source -> { });
         cpu.bindFrame(7, 2, 10);
         assertFalse(cpu.requiresFreshFrame(8, 3, 11));
         cpu.dispose();

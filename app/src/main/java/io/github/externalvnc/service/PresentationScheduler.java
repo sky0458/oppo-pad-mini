@@ -329,7 +329,7 @@ final class PresentationScheduler<T> {
                 acknowledged = target.releaseAccepted(batch, applied);
             } finally {
                 try {
-                    if (!acknowledged && continuation != null) continuation.cancel();
+                    if (!acknowledged && continuation != null) cancelContinuation(flight, continuation);
                 } finally {
                     observeCompletion(flight, batch, acknowledged);
                 }
@@ -404,12 +404,20 @@ final class PresentationScheduler<T> {
 
         private void stop(Throwable error) {
             try {
-                continuation.cancel();
-                if (error != null) target.failed(new IllegalStateException("Worker continuation failed", error));
+                if (error == null) cancelContinuation(flight, continuation);
+                else {
+                    continuation.cancel();
+                    target.failed(new IllegalStateException("Worker continuation failed", error));
+                }
             } finally {
                 captureDelivery.finishWorker(flight, batch, false);
             }
         }
+    }
+
+    private void cancelContinuation(Flight<T> flight, PresentationContinuation continuation) {
+        if (ready(flight)) continuation.cancel();
+        else continuation.invalidate();
     }
 
     /** Hold at most the one existing flight until its pacing deadline; never route an

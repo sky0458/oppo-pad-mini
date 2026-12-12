@@ -23,6 +23,7 @@ interface VulkanSurfaceProducer {
         INSTANCE;
         @Override public Step advance() { return Step.FAILED; }
         @Override public void cancel() { }
+        @Override public void invalidate() { }
         @Override public void abandon() { }
     }
 }

@@ -152,6 +152,7 @@ final class PreparedVulkanDelivery {
         try {
             if (result.bytes() < 0 && continuation != null) {
                 if (abandoned) continuation.abandon();
+                else if (result.bytes() == -1) continuation.invalidate();
                 else continuation.cancel();
             }
         } finally {

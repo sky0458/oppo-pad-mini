@@ -34,5 +34,7 @@ final class VulkanWorkerContinuation implements PresentationContinuation {
 
     @Override public void cancel() { pump.cancel(); }
 
+    @Override public void invalidate() { pump.cancel(); }
+
     @Override public void abandon() { pump.abandon(); }
 }

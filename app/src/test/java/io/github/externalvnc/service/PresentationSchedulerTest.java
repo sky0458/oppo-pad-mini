@@ -708,7 +708,7 @@ public class PresentationSchedulerTest {
 
 
     private static final class Continuation implements PresentationContinuation {
-        int advances, cancelled, abandoned;
+        int advances, cancelled, invalidated, abandoned;
         int progress;
         Step outcome = Step.BUSY;
         @Override public Step advance() {
@@ -720,6 +720,7 @@ public class PresentationSchedulerTest {
             return outcome;
         }
         @Override public void cancel() { cancelled++; }
+        @Override public void invalidate() { invalidated++; }
         @Override public void abandon() { abandoned++; }
     }
 
@@ -794,7 +795,8 @@ public class PresentationSchedulerTest {
         h.offer(2, false);
         h.advanceTo(100);
         assertEquals(1, continuation.advances);
-        assertEquals(1, continuation.cancelled);
+        assertEquals(0, continuation.cancelled);
+        assertEquals(1, continuation.invalidated);
         assertEquals(List.of(2), h.target.frames);
         assertEquals(2, h.target.released);
         assertTrue(h.ui.isEmpty());
@@ -809,6 +811,7 @@ public class PresentationSchedulerTest {
         h.drain();
         h.advanceTo(300);
         assertEquals(1, continuation.cancelled);
+        assertEquals(0, continuation.invalidated);
         assertEquals(1, h.target.released);
         assertFalse(h.target.lastAccepted);
         assertTrue(h.timers.isEmpty());

@@ -33,22 +33,25 @@ final class VulkanOutputOwner implements VulkanSurfaceProducer {
     private final Executor worker;
     private final Timer timer;
     private final LongSupplier clock;
-    private final Runnable failure;
+    private final Runnable failure, invalidation;
+
+    private enum Retirement { QUIET, INVALIDATED, FAILED }
     private final AtomicReference<State> state = new AtomicReference<>(State.ACTIVE);
     private final AtomicLong wake = new AtomicLong();
 
     VulkanOutputOwner(Backend backend, NativeSurfaceGeometry crop, long stagingBytes,
                       Executor worker, Timer timer, LongSupplier clock) {
-        this(backend, crop, stagingBytes, worker, timer, clock, () -> { });
+        this(backend, crop, stagingBytes, worker, timer, clock, () -> { }, () -> { });
     }
 
     VulkanOutputOwner(Backend backend, NativeSurfaceGeometry crop, long stagingBytes,
-                      Executor worker, Timer timer, LongSupplier clock, Runnable failure) {
+                      Executor worker, Timer timer, LongSupplier clock, Runnable failure, Runnable invalidation) {
         this.backend = Objects.requireNonNull(backend);
         this.worker = Objects.requireNonNull(worker);
         this.timer = Objects.requireNonNull(timer);
         this.clock = Objects.requireNonNull(clock);
         this.failure = Objects.requireNonNull(failure);
+        this.invalidation = Objects.requireNonNull(invalidation);
         pump = new VulkanLeasePump(backend, crop, stagingBytes);
     }
 
@@ -58,13 +61,17 @@ final class VulkanOutputOwner implements VulkanSurfaceProducer {
     @Override public synchronized PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current) {
         if (!active()) return Rejected.INSTANCE;
         return new Guarded(VulkanWorkerContinuation.start(pump, delivery,
-                () -> active() && current.getAsBoolean()));
+                () -> active() && current.getAsBoolean()), current);
     }
 
     private final class Guarded implements PresentationContinuation {
         private final PresentationContinuation delegate;
+        private final BooleanSupplier current;
 
-        Guarded(PresentationContinuation delegate) { this.delegate = delegate; }
+        Guarded(PresentationContinuation delegate, BooleanSupplier current) {
+            this.delegate = delegate;
+            this.current = current;
+        }
 
         @Override public Step advance() {
             Step result;
@@ -77,21 +84,25 @@ final class VulkanOutputOwner implements VulkanSurfaceProducer {
                 fail();
                 throw failure;
             }
-            if (result == Step.FAILED) fail();
+            if (result == Step.FAILED) {
+                if (current.getAsBoolean()) fail();
+                else invalidate();
+            }
             return active() ? result : Step.FAILED;
         }
 
         @Override public void cancel() { fail(); }
+        @Override public void invalidate() { retire(Retirement.INVALIDATED); }
         @Override public void abandon() { fail(); }
     }
 
     /** May be called from UI or worker. CAS fences admission before the drain.
      * The actual Native owner remains held until tryClose proves retirement. */
-    @Override public void retire() { retire(false); }
+    @Override public void retire() { retire(Retirement.QUIET); }
 
-    @Override public void fail() { retire(true); }
+    @Override public void fail() { retire(Retirement.FAILED); }
 
-    private void retire(boolean failed) {
+    private void retire(Retirement reason) {
         boolean first = state.compareAndSet(State.ACTIVE, State.RETIRING);
         synchronized (this) {
             if (!first) return;
@@ -101,7 +112,8 @@ final class VulkanOutputOwner implements VulkanSurfaceProducer {
         try {
             dispatch(this::beginRetirement);
         } finally {
-            if (failed) failure.run();
+            if (reason == Retirement.FAILED) failure.run();
+            else if (reason == Retirement.INVALIDATED) invalidation.run();
         }
     }
 
