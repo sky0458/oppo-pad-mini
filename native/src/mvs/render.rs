@@ -16,14 +16,28 @@ const ZIGZAG:[usize;64]=[0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
 pub const LUMA:[u8;64]=[16, 11, 11, 14, 24, 22, 24, 33, 11, 12, 11, 11, 26, 18, 19, 23, 13, 13, 14, 24, 20, 21, 22, 28, 13, 17, 14, 21, 23, 25, 34, 34, 17, 22, 18, 25, 31, 32, 34, 44, 24, 20, 17, 27, 35, 40, 44, 54, 30, 35, 28, 30, 34, 44, 54, 64, 35, 30, 33, 38, 45, 55, 65, 75];
 pub const CHROMA:[u8;64]=[19, 19, 24, 47, 76, 99, 99, 99, 19, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 76, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99];
 
+// Build the packed-order lookup once per quant generation, not per cache
+// miss. Keep the natural-order tables for the independent generic renderer.
+const fn packed_quant(natural:&[u8;64])->[u8;64]{
+    let mut packed=[0;64];
+    let mut i=0;
+    while i<64{
+        packed[i]=natural[ZIGZAG[i]];
+        i+=1;
+    }
+    packed
+}
 #[derive(Clone)]
 pub struct Quant {
     luma:[u8;64],
     chroma:[u8;64],
+    luma_packed:[u8;64],
+    chroma_packed:[u8;64],
     generation:u32,
 }
 impl Default for Quant{
-    fn default()->Self{Self{luma:LUMA,chroma:CHROMA,generation:1}}
+    fn default()->Self{Self{luma:LUMA,chroma:CHROMA,
+        luma_packed:packed_quant(&LUMA),chroma_packed:packed_quant(&CHROMA),generation:1}}
 }
 impl Quant{
     pub fn generation(&self)->u32{self.generation}
@@ -31,6 +45,8 @@ impl Quant{
         if packet.len()!=129||packet[0]!=2{return false;}
         self.luma.copy_from_slice(&packet[1..65]);
         self.chroma.copy_from_slice(&packet[65..129]);
+        self.luma_packed=packed_quant(&self.luma);
+        self.chroma_packed=packed_quant(&self.chroma);
         self.generation=self.generation.wrapping_add(1).max(1);
         true
     }
@@ -41,9 +57,9 @@ impl Quant{
     }
 
     pub(crate) fn render_packed_with<const COLOR:bool>(&self,entry:&[i8;99],optimized:bool)->[u32;64]{
-        let y=plane_packed(&entry[..64],&self.luma,optimized);
-        let cb=plane_packed(&entry[79..],&self.chroma,optimized);
-        let cr=plane_packed(&entry[64..79],&self.chroma,optimized);
+        let y=plane_packed::<64>(entry[..64].try_into().expect("luma length"),&self.luma_packed,optimized);
+        let cb=plane_packed::<20>(entry[79..].try_into().expect("Cb length"),&self.chroma_packed,optimized);
+        let cr=plane_packed::<15>(entry[64..79].try_into().expect("Cr length"),&self.chroma_packed,optimized);
         finish_packed::<COLOR>(&y,&cb,&cr,optimized)
     }
 
@@ -104,12 +120,16 @@ fn flat(dc:i32)->Plane{
     Plane{flat:Some(range_limit(dc.wrapping_add(4)>>3)),values:[0;64]}
 }
 
-fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
+#[inline]
+fn plane_packed<const N:usize>(coeff:&[i8;N],quant:&[u8;64],optimized:bool)->Plane{
+    debug_assert!(matches!(N,15|20|64));
     let dc=i32::from(coeff[0])*i32::from(quant[0]);
     if coeff[1..].iter().all(|&v|v==0){return flat(dc);}
     let mut dq=[0;64];
-    for (&v,&n) in coeff.iter().zip(&ZIGZAG){
-        dq[n]=i32::from(v)*i32::from(quant[n]);
+    // N is fixed at each call site. Both inputs are contiguous in packed
+    // order; only the natural-order output requires the compile-time scatter.
+    for i in 0..N{
+        dq[ZIGZAG[i]]=i32::from(coeff[i])*i32::from(quant[i]);
     }
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
@@ -296,6 +316,38 @@ mod tests{
             for j in 0..15{entry[64+j]=coeff[128+j] as i8;}
             for j in 0..20{entry[79+j]=coeff[64+j] as i8;}
             assert_eq!(q.render_packed_with::<true>(&entry,true),q.render_packed(&entry,false));
+        }
+    }
+
+    #[test]
+    fn packed_quant_refresh_and_each_coefficient_match_independent_reference(){
+        let mut q=Quant::default();
+        for pattern in 0..5{
+            if pattern!=0{
+                let mut p=[0u8;129];p[0]=2;
+                for (i,value) in p[1..].iter_mut().enumerate(){
+                    *value=match pattern{1=>0,2=>255,3=>(i*37+19) as u8,_=>(i*73+211) as u8};
+                }
+                assert!(q.update(&p));
+            }
+            for i in 0..64{
+                assert_eq!(q.luma_packed[i],q.luma[ZIGZAG[i]]);
+                assert_eq!(q.chroma_packed[i],q.chroma[ZIGZAG[i]]);
+            }
+            let previous=q.generation();
+            assert!(!q.update(&[2;128]));
+            assert_eq!(q.generation(),previous);
+            for j in 0..99{
+                for value in [-128i8,-1,1,127]{
+                    let mut entry=[0i8;99];entry[j]=value;
+                    let mut coeff=[0i16;192];
+                    let natural_index=if j<64{j}else if j<79{128+j-64}else{64+j-79};
+                    coeff[natural_index]=i16::from(value);
+                    let expected=q.render(&coeff,false);
+                    assert_eq!(q.render_packed_with::<false>(&entry,false),expected);
+                    assert_eq!(q.render_packed_with::<true>(&entry,true),expected);
+                }
+            }
         }
     }
 
