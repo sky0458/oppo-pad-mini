@@ -358,10 +358,14 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     };
     result = create_image(device, &image_info, NULL, &image);
     if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
+    VkBufferUsageFlags staging_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (action ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0);
+#ifdef EVNC_LIVE_TEST
+    if (with_texture) staging_usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+#endif
     const VkBufferCreateInfo staging_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = staging_bytes,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (action ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
+        .usage = staging_usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
     result = create_buffer(device, &staging_info, NULL, &staging);

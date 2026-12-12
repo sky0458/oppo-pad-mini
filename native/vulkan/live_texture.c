@@ -10,6 +10,8 @@ enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *t, struct
     t->budget = *owner;
     t->capacity = capacity;
     const struct evnc_vk_report *r = &p->requirements;
+    if (!r->non_coherent_atom_size || r->non_coherent_atom_size > r->staging_bytes)
+        return EVNC_VK_MEMORY_TYPE_UNSUPPORTED;
     if (r->image_heap_index == r->staging_heap_index
             && r->staging_bytes > r->image_heap_bytes - r->image_bytes)
         return EVNC_VK_MEMORY_TYPE_UNSUPPORTED;

@@ -16,6 +16,10 @@ struct evnc_vk_live_wsi {
     struct evnc_live_texture texture;
     uint64_t submitted_version;
     bool textured;
+#ifdef EVNC_LIVE_TEST
+    uint32_t readback_y, readback_height, next_readback_y;
+    bool readback_pending;
+#endif
     void *window;
     evnc_vk_release_platform release_window;
     VkFence acquire_done;
@@ -53,7 +57,11 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
     if (status != EVNC_VK_OK) goto failure;
     struct evnc_vk_wsi_report report = {0};
     VkResult result = VK_SUCCESS;
-    status = evnc_wsi_resources_create(&o->r, &o->platform.surface, false, &report, &result);
+    bool verify_output = false;
+#ifdef EVNC_LIVE_TEST
+    verify_output = budget != NULL;
+#endif
+    status = evnc_wsi_resources_create(&o->r, &o->platform.surface, verify_output, &report, &result);
     *vk_result = result;
     if (status != EVNC_VK_OK) goto failure;
     if (!o->r.release_images) {status = EVNC_VK_MISSING_ENTRY; goto failure;}
@@ -159,6 +167,38 @@ static enum evnc_vk_live_result acquire_image(struct evnc_vk_live_wsi *o) {
     return EVNC_LIVE_OK;
 }
 
+#ifdef EVNC_LIVE_TEST
+static void record_readback(struct evnc_vk_live_wsi *o, VkImage image) {
+    struct evnc_live_texture *t = &o->texture;
+    struct evnc_wsi_resources *r = &o->r;
+    uint32_t width = r->extent.width, height = r->extent.height;
+    uint64_t rows = t->capacity / ((uint64_t)width * 4);
+    uint32_t y = o->next_readback_y;
+    uint32_t n = (uint32_t)(rows < height - y ? rows : height - y);
+    o->readback_y = y; o->readback_height = n;
+    o->next_readback_y = y + n == height ? 0 : y + n;
+    const VkBufferImageCopy copy = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageOffset = {0, (int32_t)y, 0}, .imageExtent = {width, n, 1}
+    };
+    t->readback(r->command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o->platform.staging, 1, &copy);
+    const VkBufferMemoryBarrier host = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = o->platform.staging, .offset = 0, .size = (uint64_t)width * n * 4
+    };
+    const VkImageMemoryBarrier present = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+    };
+    t->barrier(r->command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        0, 0, NULL, 1, &host, 1, &present);
+}
+#endif
+
 enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t rgba) {
     if (o && o->textured && (!o->texture.valid || o->texture.transaction)) return EVNC_LIVE_INVALID;
     enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
@@ -186,6 +226,9 @@ enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t
     r->begin_pass(r->command, &pass, VK_SUBPASS_CONTENTS_INLINE);
     if (o->textured) evnc_desktop_pipeline_record(&o->texture.pipeline, r->command);
     r->end_pass(r->command);
+#ifdef EVNC_LIVE_TEST
+    if (o->textured) record_readback(o, r->images[o->index]);
+#endif
     RECORD(r->end(r->command));
 #undef RECORD
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -205,6 +248,9 @@ enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return blocked(o, result);
     s->pending = true; o->held = false; ++o->stats.presents;
     if (o->textured) o->submitted_version = o->texture.committed;
+#ifdef EVNC_LIVE_TEST
+    if (o->textured) o->readback_pending = true;
+#endif
     if (result == VK_SUBOPTIMAL_KHR) return retire_error(o, result);
     return EVNC_LIVE_OK;
 }
@@ -260,6 +306,9 @@ enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const s
     struct evnc_live_texture *t = &o->texture;
     struct evnc_wsi_resources *r = &o->r;
     if (!evnc_live_texture_check(t, u)) return EVNC_LIVE_INVALID;
+#ifdef EVNC_LIVE_TEST
+    o->readback_pending = false;
+#endif
     VkResult result = evnc_live_texture_stage(t, u);
     if (result != VK_SUCCESS) return retire_error(o, result);
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
@@ -282,7 +331,11 @@ enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const s
 enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *o) {
     enum evnc_vk_live_result ready = texture_ready(o);
     if (ready != EVNC_LIVE_OK) return ready;
-    return evnc_live_texture_commit(&o->texture) ? EVNC_LIVE_OK : EVNC_LIVE_INVALID;
+    if (!evnc_live_texture_commit(&o->texture)) return EVNC_LIVE_INVALID;
+#ifdef EVNC_LIVE_TEST
+    o->next_readback_y = 0;
+#endif
+    return EVNC_LIVE_OK;
 }
 enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *o) {
     enum evnc_vk_live_result ready = texture_ready(o);
@@ -302,3 +355,22 @@ void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk
         .format = o->platform.requirements.format, .valid = t->valid && !t->transaction,
         .transaction = t->transaction};
 }
+
+#ifdef EVNC_LIVE_TEST
+/* Readback data is valid until next GPU/host write to staging. Diagnostic
+ * caller must consume it immediately before any other owner operation. */
+enum evnc_vk_live_result evnc_vk_live_test_readback(struct evnc_vk_live_wsi *o,
+        const uint8_t **pixels, uint32_t *y, uint32_t *height, uint32_t *format) {
+    if (!o || !o->textured || !pixels || !y || !height || !format || !o->readback_pending)
+        return EVNC_LIVE_INVALID;
+    enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    const VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = o->texture.staging_memory, .offset = 0, .size = VK_WHOLE_SIZE};
+    VkResult result = o->texture.invalidate(o->r.device, 1, &range);
+    if (result != VK_SUCCESS) return retire_error(o, result);
+    *pixels = o->texture.mapped; *y = o->readback_y; *height = o->readback_height; *format = o->r.format;
+    o->readback_pending = false;
+    return EVNC_LIVE_OK;
+}
+#endif
