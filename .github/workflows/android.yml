@@ -494,6 +494,7 @@ jobs:
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml codec_policy_transport_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml neon_idct::tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml
       - name: Gate / benchmark-harness
