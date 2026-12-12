@@ -377,6 +377,18 @@ enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *o) {
     evnc_live_texture_abort(&o->texture);
     return EVNC_LIVE_OK;
 }
+void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_geometry *geometry) {
+    if (!geometry) return;
+    memset(geometry, 0, sizeof(*geometry));
+    if (!o || !o->textured) return;
+    *geometry = (struct evnc_vk_live_geometry){
+        .texture_width = o->platform.surface.width, .texture_height = o->platform.surface.height,
+        .surface_width = o->r.surface_extent.width, .surface_height = o->r.surface_extent.height,
+        .swapchain_width = o->r.extent.width, .swapchain_height = o->r.extent.height,
+        .current_transform = o->r.current_transform, .pre_transform = o->r.pre_transform,
+        .shader_transform = o->r.texture_transform
+    };
+}
 void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk_texture_stats *stats) {
     if (!stats) return;
     memset(stats, 0, sizeof(*stats));

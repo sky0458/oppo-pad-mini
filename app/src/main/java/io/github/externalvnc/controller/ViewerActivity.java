@@ -1584,7 +1584,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onDisplayAdded(int displayId) { refreshDisplays(); }
-    @Override public void onDisplayChanged(int displayId) { refreshDisplays(); }
+    @Override public void onDisplayChanged(int displayId) { refreshDisplays(); activeOutput().displayChanged(displayId); }
 
     @Override public void onDisplayRemoved(int displayId) {
         if (outputId() == displayId) returnToPad();

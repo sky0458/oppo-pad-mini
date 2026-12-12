@@ -210,6 +210,9 @@ enum evnc_vk_status evnc_wsi_resources_create(struct evnc_wsi_resources *r,
     CHECK(r->allocate_command(device, &cmd_info, &r->command));
 
     r->extent = extent;
+    r->surface_extent = caps.currentExtent;
+    r->current_transform = caps.currentTransform;
+    r->pre_transform = pre_transform;
     r->texture_transform = texture_transform;
     r->format = selected.format;
     return EVNC_VK_OK;

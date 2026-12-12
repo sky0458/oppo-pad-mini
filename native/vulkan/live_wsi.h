@@ -34,6 +34,12 @@ struct evnc_vk_upload {
     size_t stride, length;
     const void *pixels; /* tightly packed or strided native texture format */
 };
+/* Cold owner evidence: no driver query or frame-path counter update. */
+struct evnc_vk_live_geometry {
+    uint32_t texture_width, texture_height, surface_width, surface_height;
+    uint32_t swapchain_width, swapchain_height, current_transform, pre_transform, shader_transform;
+};
+void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *, struct evnc_vk_live_geometry *);
 struct evnc_vk_texture_stats {
     uint64_t committed_version, submitted_version, uploaded_bytes, image_bytes, staging_bytes;
     uint32_t format, valid, transaction;

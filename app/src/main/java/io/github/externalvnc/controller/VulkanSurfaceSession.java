@@ -3,6 +3,7 @@ package io.github.externalvnc.controller;
 import android.os.Looper;
 import android.view.Surface;
 import java.nio.ByteBuffer;
+import java.util.function.Consumer;
 
 /**
  * Worker-confined JNI boundary for the experimental Vulkan output owner.
@@ -16,18 +17,21 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int RETIRED = 2;
     static final int BLOCKED = 3;
     static final int INVALID = 4;
-    static final int STATS_COUNT = 12;
+    static final int STATS_COUNT = 21;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
     private final VulkanSurfaceAdmission.Ticket ticket;
     private final long stagingCapacity;
+    private final Consumer<String> geometryLog;
     private long generation;
 
-    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity) {
+    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity,
+                                 Consumer<String> geometryLog) {
         this.generation = generation;
         this.ticket = ticket;
         this.stagingCapacity = stagingCapacity;
+        this.geometryLog = geometryLog;
     }
 
     private static final class Loader {
@@ -36,7 +40,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 4;
+                return nativeVersion() == 5;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -46,7 +50,8 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static boolean available() { return Loader.AVAILABLE; }
 
     /** The caller must exclusively own this Surface producer and be off UI. */
-    static VulkanSurfaceSession open(Surface surface, int width, int height, long stagingBytes) {
+    static VulkanSurfaceSession open(Surface surface, int width, int height, long stagingBytes,
+                                     Consumer<String> geometryLog) {
         if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
                 || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return null;
         var ticket = ADMISSION.tryClaim();
@@ -60,7 +65,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
             throw new IllegalStateException("Vulkan nativeOpen rejected: " + attempt.result()
                     + " stagingCapacity=" + attempt.capacity());
         }
-        return new VulkanSurfaceSession(attempt.result(), ticket, attempt.capacity());
+        return new VulkanSurfaceSession(attempt.result(), ticket, attempt.capacity(), geometryLog);
     }
 
     @Override public long stagingCapacity(long requested) { return stagingCapacity; }
@@ -119,8 +124,10 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
 
     /** Reuse caller-owned array: versions, bytes, format, validity, pending work. */
     @Override public boolean stats(long[] destination) {
-        return owned() && destination != null && destination.length == STATS_COUNT
-                && nativeStats(generation, destination);
+        if (!owned() || destination == null || destination.length != STATS_COUNT
+                || !nativeStats(generation, destination)) return false;
+        geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination));
+        return true;
     }
 
     private static native int nativeVersion();

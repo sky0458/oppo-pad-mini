@@ -95,6 +95,11 @@ final class DesktopOutput extends FrameLayout {
         if (image.nativeMode) post(this::redraw);
     }
 
+    /** Handles 180-degree changes which may not trigger a View size callback. */
+    void displayChanged(int displayId) {
+        if (nativeOutput.displayRotationChanged(displayId)) redraw();
+    }
+
     void redraw() {
         configureNative();
         frame.invalidate();

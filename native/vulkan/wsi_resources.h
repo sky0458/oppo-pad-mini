@@ -23,7 +23,8 @@ struct evnc_wsi_resources {
     struct evnc_wsi_slot slots[EVNC_WSI_MAX_IMAGES];
     uint32_t count;
     VkExtent2D extent;
-    VkSurfaceTransformFlagBitsKHR texture_transform;
+    VkExtent2D surface_extent;
+    VkSurfaceTransformFlagBitsKHR current_transform, pre_transform, texture_transform;
     VkFormat format;
     PFN_vkCreateSwapchainKHR create_swapchain;
     PFN_vkDestroySwapchainKHR destroy_swapchain;

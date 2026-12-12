@@ -78,7 +78,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 4;
+    return 5;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -232,16 +232,22 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
 }
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeStats)(JNIEnv *env, jclass type, jlong id, jlongArray target) {
     (void)type;
-    if (!target || (*env)->GetArrayLength(env, target) != 12 || !enter(id)) return JNI_FALSE;
+    if (!target || (*env)->GetArrayLength(env, target) != 21 || !enter(id)) return JNI_FALSE;
     struct evnc_vk_live_stats live;
     struct evnc_vk_texture_stats texture;
     evnc_vk_live_stats(owner, &live);
     evnc_vk_live_texture_stats(owner, &texture);
-    const jlong values[12] = {(jlong)texture.committed_version, (jlong)texture.submitted_version,
+    struct evnc_vk_live_geometry geometry;
+    evnc_vk_live_geometry(owner, &geometry);
+    const jlong values[21] = {(jlong)texture.committed_version, (jlong)texture.submitted_version,
         (jlong)texture.uploaded_bytes, (jlong)texture.image_bytes, (jlong)texture.staging_bytes,
         (jlong)texture.format, (jlong)texture.valid, (jlong)texture.transaction,
-        (jlong)live.in_flight, (jlong)live.pending, (jlong)live.blocked, (jlong)live.vk_result};
-    (*env)->SetLongArrayRegion(env, target, 0, 12, values);
+        (jlong)live.in_flight, (jlong)live.pending, (jlong)live.blocked, (jlong)live.vk_result,
+        (jlong)geometry.texture_width, (jlong)geometry.texture_height,
+        (jlong)geometry.surface_width, (jlong)geometry.surface_height,
+        (jlong)geometry.swapchain_width, (jlong)geometry.swapchain_height,
+        (jlong)geometry.current_transform, (jlong)geometry.pre_transform, (jlong)geometry.shader_transform};
+    (*env)->SetLongArrayRegion(env, target, 0, 21, values);
     pthread_mutex_unlock(&gate);
     return (*env)->ExceptionCheck(env) ? JNI_FALSE : JNI_TRUE;
 }

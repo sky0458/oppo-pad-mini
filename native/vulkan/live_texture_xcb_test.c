@@ -421,6 +421,13 @@ static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTra
     require(scratch && expected,"rotation scratch");
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner,&stats);
+    struct evnc_vk_live_geometry geometry;
+    evnc_vk_live_geometry(owner,&geometry);
+    require(geometry.texture_width==w && geometry.texture_height==h
+        && geometry.surface_width==dw && geometry.surface_height==dh
+        && geometry.swapchain_width==dw && geometry.swapchain_height==dh
+        && geometry.current_transform==geometry.pre_transform
+        && geometry.shader_transform==(uint32_t)transform,"exact rotation geometry evidence");
     seed(owner,scratch,capacity,w,h,stats.format,1);
     for (unsigned phase=0;phase<2;++phase) {
         const struct region changed={11,19,23,17};

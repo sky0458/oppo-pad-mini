@@ -12,9 +12,10 @@ public class VulkanSurfaceSessionTest {
     private static VulkanSurfaceSession session(long generation) throws Exception {
         Constructor<VulkanSurfaceSession> constructor =
                 VulkanSurfaceSession.class.getDeclaredConstructor(
-                        long.class, VulkanSurfaceAdmission.Ticket.class, long.class);
+                        long.class, VulkanSurfaceAdmission.Ticket.class, long.class, java.util.function.Consumer.class);
         constructor.setAccessible(true);
-        return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim(), 8L * 1024 * 1024);
+        return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim(), 8L * 1024 * 1024,
+                (java.util.function.Consumer<String>) ignored -> { });
     }
 
     @Test public void closedGenerationNeverEntersNative() throws Exception {
