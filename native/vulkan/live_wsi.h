@@ -84,6 +84,10 @@ enum evnc_vk_live_result evnc_vk_live_begin_batch(struct evnc_vk_live_wsi *,
     uint64_t base, uint64_t target, uint32_t seed, uint64_t planned_bytes);
 enum evnc_vk_live_result evnc_vk_live_upload_batch_fill(struct evnc_vk_live_wsi *,
     const struct evnc_vk_upload_batch *, evnc_vk_fill_staging, void *context);
+/* Final exact sparse batch: upload, sample and present in one submission.
+ * All BUSY paths precede the fill; the remaining byte budget must match. */
+enum evnc_vk_live_result evnc_vk_live_finish_batch_fill(struct evnc_vk_live_wsi *,
+    const struct evnc_vk_upload_batch *, evnc_vk_fill_staging, void *context);
 enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *);
 void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *, struct evnc_vk_texture_stats *);

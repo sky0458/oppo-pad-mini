@@ -251,9 +251,31 @@ static enum evnc_vk_live_result stage_upload(struct evnc_vk_live_wsi *o, const s
     return EVNC_LIVE_OK;
 }
 
+static enum evnc_vk_live_result stage_batch(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
+    struct evnc_live_texture *t = &o->texture;
+    uint64_t started = monotonic_ns();
+    if (fill(context, t->target, o->platform.requirements.format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
+        return retire_error(o, VK_ERROR_UNKNOWN);
+    uint64_t filled = monotonic_ns();
+    record_interval(o, &o->upload_timing.fill_ns, started, filled);
+    VkResult result = evnc_live_texture_flush(t, batch->bytes);
+    if (result != VK_SUCCESS) return retire_error(o, result);
+    record_interval(o, &o->upload_timing.flush_ns, filled, monotonic_ns());
+    return EVNC_LIVE_OK;
+}
+
 static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
-        const struct evnc_vk_upload *final, evnc_vk_fill_staging fill, void *context) {
-    if (final) {
+        const struct evnc_vk_upload *final, const struct evnc_vk_upload_batch *batch,
+        evnc_vk_fill_staging fill, void *context) {
+    const bool uploading = final != NULL || batch != NULL;
+    if (batch) {
+        if (final || !o || !o->textured || !fill || !context
+                || !evnc_live_texture_check_batch(&o->texture, batch)
+                || batch->bytes != o->texture.batch_remaining) return EVNC_LIVE_INVALID;
+        /* Seed geometry is independently checked by check_batch, and the
+         * exact remaining byte count proves that all rows end at height. */
+    } else if (final) {
         if (!o || !o->textured || !evnc_live_texture_check(&o->texture, final)
                 || (o->texture.seed && final->height != o->platform.surface.height - o->texture.next_row))
             return EVNC_LIVE_INVALID;
@@ -268,8 +290,8 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     /* All possible BUSY returns precede staging writes. Once a final fill
      * advances the immutable lease, either submit it or retire this owner. */
     uint64_t record_started = 0;
-    if (final) {
-        ready = stage_upload(o, final, fill, context);
+    if (uploading) {
+        ready = batch ? stage_batch(o, batch, fill, context) : stage_upload(o, final, fill, context);
         if (ready == EVNC_LIVE_INVALID) return retire_error(o, VK_ERROR_UNKNOWN);
         if (ready != EVNC_LIVE_OK) return ready;
         record_started = monotonic_ns();
@@ -293,13 +315,14 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
         .clearValueCount = 1, .pClearValues = &color};
-    if (final) evnc_live_texture_record(&o->texture, r->command, final);
-    if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, final != NULL);
+    if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
+    else if (final) evnc_live_texture_record(&o->texture, r->command, final);
+    if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
     r->begin_pass(r->command, &pass, VK_SUBPASS_CONTENTS_INLINE);
     if (o->textured) evnc_desktop_pipeline_record(&o->texture.pipeline, r->command);
     r->end_pass(r->command);
 #ifdef EVNC_LIVE_TEST
-    if (final) {
+    if (uploading) {
         /* The diagnostic readback reuses the upload buffer. Order the copy's
          * buffer reads before the readback writes; not present in Android. */
         const VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -318,16 +341,17 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &r->acquired, .pWaitDstStageMask = &stage,
         .commandBufferCount = 1, .pCommandBuffers = &r->command,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &s->rendered};
-    uint64_t recorded = final ? monotonic_ns() : 0;
+    uint64_t recorded = uploading ? monotonic_ns() : 0;
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
     if (result != VK_SUCCESS) return blocked(o, result);
     o->flight = true; ++o->stats.submitted;
-    if (final) {
+    if (uploading) {
         record_interval(o, &o->upload_timing.record_ns, record_started, recorded);
         record_interval(o, &o->upload_timing.submit_ns, recorded, monotonic_ns());
         ++o->upload_timing.chunks;
         o->upload_timing.fused = 1;
-        evnc_live_texture_uploaded(&o->texture, final);
+        if (batch) evnc_live_texture_uploaded_batch(&o->texture, batch);
+        else evnc_live_texture_uploaded(&o->texture, final);
         /* Preconditions above prove complete seed coverage; a planned delta
          * is certified separately by the caller's exact immutable lease. */
         if (!evnc_live_texture_commit(&o->texture)) return blocked(o, VK_ERROR_UNKNOWN);
@@ -349,7 +373,7 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     return EVNC_LIVE_OK;
 }
 enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t rgba) {
-    return draw(o, rgba, NULL, NULL, NULL);
+    return draw(o, rgba, NULL, NULL, NULL, NULL);
 }
 enum evnc_vk_live_result evnc_vk_live_finish_fill(struct evnc_vk_live_wsi *o,
         uint32_t x, uint32_t y, uint32_t width, uint32_t height, evnc_vk_fill_staging fill, void *context) {
@@ -358,7 +382,12 @@ enum evnc_vk_live_result evnc_vk_live_finish_fill(struct evnc_vk_live_wsi *o,
         return EVNC_LIVE_INVALID;
     const struct evnc_vk_upload region = {.x = x, .y = y, .width = width, .height = height,
         .stride = (size_t)row, .length = (size_t)(row * height)};
-    return draw(o, 0, &region, fill, context);
+    return draw(o, 0, &region, NULL, fill, context);
+}
+enum evnc_vk_live_result evnc_vk_live_finish_batch_fill(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
+    if (!batch) return EVNC_LIVE_INVALID;
+    return draw(o, 0, NULL, batch, fill, context);
 }
 void evnc_vk_live_retire(struct evnc_vk_live_wsi *o) {
     if (o) o->accepting = false;
@@ -470,15 +499,8 @@ enum evnc_vk_live_result evnc_vk_live_upload_batch_fill(struct evnc_vk_live_wsi 
 #ifdef EVNC_LIVE_TEST
     o->readback_pending = false;
 #endif
-    uint64_t started = monotonic_ns();
-    if (fill(context, t->target, o->platform.requirements.format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
-        return retire_error(o, VK_ERROR_UNKNOWN);
-    uint64_t filled = monotonic_ns();
-    record_interval(o, &o->upload_timing.fill_ns, started, filled);
-    VkResult result = evnc_live_texture_flush(t, batch->bytes);
-    if (result != VK_SUCCESS) return retire_error(o, result);
-    record_interval(o, &o->upload_timing.flush_ns, filled, monotonic_ns());
-    return submit_upload(o, NULL, batch);
+    ready = stage_batch(o, batch, fill, context);
+    return ready == EVNC_LIVE_OK ? submit_upload(o, NULL, batch) : ready;
 }
 enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u) {
     return upload(o, u, NULL, NULL);

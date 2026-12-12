@@ -450,7 +450,7 @@ static int64_t fill_sparse(void *context,uint64_t version,uint32_t format,void *
         destination,length,format==VK_FORMAT_B8G8R8A8_UNORM?0u:1u);
 }
 static uint32_t sparse_upload(struct evnc_vk_live_wsi *o, uint64_t capture, uint64_t epoch,
-        uint64_t target, uint32_t capacity, uint64_t expected, bool seed) {
+        uint64_t target, uint32_t capacity, uint64_t expected, bool seed, bool fused) {
     struct sparse_fill f={.capture=capture,.epoch=epoch,.target=target,.capacity=capacity};
     struct evnc_vk_batch_region regions[EVNC_VK_MAX_BATCH_REGIONS];
     uint32_t meta[2], batches=0;
@@ -482,9 +482,13 @@ static uint32_t sparse_upload(struct evnc_vk_live_wsi *o, uint64_t capture, uint
         }
         require(evnc_vk_live_upload_fill(o,regions[0].x,regions[0].y,regions[0].width,regions[0].height,
             fill_sparse,&f)==EVNC_LIVE_INVALID && !f.calls,"V1 upload forbidden in V2 transaction");
+        if (!meta[1])
+            require(evnc_vk_live_finish_batch_fill(o,&batch,fill_sparse,&f)==EVNC_LIVE_INVALID && !f.calls,
+                "incomplete fused batch rejected before fill");
         enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
         for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){
-            r=evnc_vk_live_upload_batch_fill(o,&batch,fill_sparse,&f);
+            r=fused && meta[1] ? evnc_vk_live_finish_batch_fill(o,&batch,fill_sparse,&f)
+                : evnc_vk_live_upload_batch_fill(o,&batch,fill_sparse,&f);
             if(r==EVNC_LIVE_BUSY){require(!f.calls,"BUSY before V2 fill");pause_poll();}
         }
         require(r==EVNC_LIVE_OK && f.calls==1,"exact V2 batch copy and submit");
@@ -496,16 +500,25 @@ static uint32_t sparse_upload(struct evnc_vk_live_wsi *o, uint64_t capture, uint
         }
     }
     require(total==expected,"all planned bytes copied");
-    ready(o);
-    require(evnc_vk_live_commit(o)==EVNC_LIVE_OK,"complete sparse transaction");
+    if (!fused) {
+        ready(o);
+        require(evnc_vk_live_commit(o)==EVNC_LIVE_OK,"complete sparse transaction");
+    }
     struct evnc_vk_upload_timing timing;
     evnc_vk_live_upload_timing(o,&timing);
-    require(timing.valid && !timing.fused && timing.chunks==batches && timing.fences==batches,
-        "one standalone submit and fence per packed batch");
+    require(timing.valid && timing.fused==(uint32_t)fused && timing.chunks==batches
+            && timing.fences==batches-(uint32_t)fused,
+        "final fused batch removes exactly one standalone fence");
+    if (fused) {
+        struct evnc_vk_texture_stats stats;
+        evnc_vk_live_texture_stats(o,&stats);
+        require(!stats.transaction && stats.committed_version==target && stats.submitted_version==target,
+            "fused batch publishes exact target after accepted present");
+    }
     if(!seed) require(batches==1,"two distant regions share a single Vulkan submit");
     return batches;
 }
-static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint32_t capacity,uint32_t ox,uint32_t oy) {
+static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint32_t capacity,uint32_t ox,uint32_t oy,bool fused) {
     struct window window={c,xcb_generate_id(c)};
     checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
@@ -530,9 +543,9 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
         plan[0]==0 && plan[1]==1 && plan[2]==(int64_t)w*h*4 && plan[3]==1,"V2 exact seed");
     require(evnc_vk_live_begin_batch(owner,0,1,1,(uint64_t)plan[2]-4)==EVNC_LIVE_INVALID,"short seed budget");
     require(evnc_vk_live_begin_batch(owner,0,1,1,(uint64_t)plan[2])==EVNC_LIVE_OK,"V2 begin seed");
-    uint32_t seed_batches=sparse_upload(owner,capture,epoch,1,capacity,(uint64_t)plan[2],true);
+    uint32_t seed_batches=sparse_upload(owner,capture,epoch,1,capacity,(uint64_t)plan[2],true,fused);
     struct region changes[2]={{1,1,7,9},{w-12,h-13,7,9}};
-    uint64_t pixels=verify_regions(owner,w,h,changes,2,false,false);
+    uint64_t pixels=verify_regions(owner,w,h,changes,2,false,fused);
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner,&stats);
     require(evnc_gpu_lease_ack_v2(capture,epoch,stats.committed_version,stats.submitted_version)==0 &&
@@ -548,8 +561,8 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
         plan[0]==1 && plan[1]==3 && plan[3]>=2 && plan[2]<plan[4],"V2 sparse skipped versions");
     uint64_t delta=(uint64_t)plan[2], bounds=(uint64_t)plan[4];
     require(evnc_vk_live_begin_batch(owner,1,3,0,delta)==EVNC_LIVE_OK,"V2 begin delta");
-    uint32_t delta_batches=sparse_upload(owner,capture,epoch,3,capacity,delta,false);
-    pixels+=verify_regions(owner,w,h,changes,2,true,false);
+    uint32_t delta_batches=sparse_upload(owner,capture,epoch,3,capacity,delta,false,fused);
+    pixels+=verify_regions(owner,w,h,changes,2,true,fused);
     evnc_vk_live_texture_stats(owner,&stats);
     require(stats.committed_version==3 && stats.submitted_version==3 &&
         stats.uploaded_bytes==(uint64_t)w*h*4+delta,"exact V2 submitted version and bytes");
@@ -566,8 +579,8 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"V2 retirement and budget");
     checked(c,xcb_destroy_window_checked(c,window.id));
     printf("PASS V2 real sparse batch %ux%u crop=%u,%u pixels=%" PRIu64
-        " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 "\n",
-        w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds);
+        " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 " fused=%u\n",
+        w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds,(unsigned)fused);
 }
 
 struct rotation_fill {
@@ -714,8 +727,10 @@ int main(void) {
     run_lease(c,it.data,3840,2160,8*MIB,0,0);
     run_planned(c,it.data,637,371,64*1024,8,8);
     run_planned(c,it.data,3840,2160,8*MIB,0,0);
-    run_sparse(c,it.data,637,371,64*1024,8,8);
-    run_sparse(c,it.data,3840,2160,16*MIB,0,0);
+    for (unsigned fused=0;fused<2;++fused) {
+        run_sparse(c,it.data,637,371,64*1024,8,8,fused!=0);
+        run_sparse(c,it.data,3840,2160,16*MIB,0,0,fused!=0);
+    }
     xcb_disconnect(c);
     return 0;
 }
