@@ -1,8 +1,17 @@
 {
   "source_sha": "97f3a2f211f12d617c07ecd1f7437b07441df62f",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2a-direct-lease-android"
+  "request_id": "0200-a2a-direct-lease-native"
 }
