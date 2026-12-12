@@ -22,10 +22,14 @@ static void record_api(struct evnc_live_texture *t, uint64_t *total, uint64_t *c
 
 enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *t, struct evnc_vk_platform *p,
         uint64_t capacity, const struct evnc_vk_memory_owner *owner,
-        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkResult *result) {
+        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, bool compute, VkResult *result) {
     t->platform = p;
     t->budget = *owner;
-    t->capacity = capacity;
+    t->compute = compute;
+    if (compute && (capacity <= EVNC_COMPUTE_META_BYTES
+            || capacity - EVNC_COMPUTE_META_BYTES < (uint64_t)p->surface.width * 4))
+        return EVNC_VK_INVALID_ARGUMENT;
+    t->capacity = capacity - (compute ? EVNC_COMPUTE_META_BYTES : 0);
     const struct evnc_vk_report *r = &p->requirements;
     if (!r->non_coherent_atom_size || r->non_coherent_atom_size > r->staging_bytes)
         return EVNC_VK_MEMORY_TYPE_UNSUPPORTED;
@@ -79,14 +83,21 @@ enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *t, struct
     CHECK(map(device, t->staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
     t->mapped = mapped;
     if (!t->mapped) return EVNC_VK_DRIVER_FAILURE;
+    if (compute) {
+        enum evnc_vk_status status = evnc_compute_upload_create(&t->compute_upload, device,
+            r->queue_family, get, p->image, p->staging, capacity, result);
+        if (status != EVNC_VK_OK) return status;
+    }
     return evnc_desktop_pipeline_create(&t->pipeline, &p->surface, p->image,
-        (VkFormat)r->format, pass, extent, transform, result);
+        (VkFormat)r->format, pass, extent, transform,
+        compute ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, result);
 #undef CHECK
 }
 void evnc_live_texture_destroy(struct evnc_live_texture *t) {
     if (!t->platform) return;
     struct evnc_vk_platform *p = t->platform;
     VkDevice device = p->surface.device;
+    evnc_compute_upload_destroy(&t->compute_upload);
     evnc_desktop_pipeline_destroy(&t->pipeline);
     if (t->mapped) t->unmap(device, t->staging_memory);
     if (p->staging) {p->destroy_buffer(device, p->staging, NULL); p->staging = VK_NULL_HANDLE;}
@@ -100,7 +111,7 @@ bool evnc_live_texture_begin(struct evnc_live_texture *t, uint64_t base, uint64_
     if (!t->admitted || t->transaction || !target || target <= t->committed
             || (seed ? base != 0 : (!t->valid || base != t->committed))) return false;
     t->transaction = true; t->seed = seed; t->target = target;
-    t->transfer_api = (struct evnc_vk_transfer_record_timing){.valid = 1};
+    t->transfer_api = (struct evnc_vk_transfer_record_timing){.valid = !t->compute};
     t->next_row = 0; t->changed = false;
     t->batch_mode = false; t->batch_remaining = 0;
     /* No partial transaction may be sampled, even if the previous texture
@@ -108,7 +119,7 @@ bool evnc_live_texture_begin(struct evnc_live_texture *t, uint64_t base, uint64_
     return true;
 }
 bool evnc_live_texture_check(const struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
-    if (!t->transaction || t->batch_mode || !u || !u->width || !u->height) return false;
+    if (t->compute || !t->transaction || t->batch_mode || !u || !u->width || !u->height) return false;
     const struct evnc_vk_surface_context *s = &t->platform->surface;
     if (u->x >= s->width || u->y >= s->height || u->width > s->width - u->x
             || u->height > s->height - u->y) return false;
@@ -174,6 +185,12 @@ VkResult evnc_live_texture_flush(struct evnc_live_texture *t, uint64_t bytes) {
     if (t->platform->requirements.staging_host_coherent) return VK_SUCCESS;
     /* Round used bytes up to atom; VK_WHOLE_SIZE handles a non-aligned tail. */
     uint64_t atom = t->platform->requirements.non_coherent_atom_size;
+    if (t->compute) {
+        /* Both disjoint mapped payload and metadata tail are visible. */
+        const VkMappedMemoryRange all = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = t->staging_memory, .size = VK_WHOLE_SIZE};
+        return t->flush(t->platform->surface.device, 1, &all);
+    }
     uint64_t rem = bytes % atom;
     uint64_t padded = rem ? bytes + atom - rem : bytes;
     const VkMappedMemoryRange range = {
@@ -251,7 +268,7 @@ void evnc_live_texture_uploaded(struct evnc_live_texture *t, const struct evnc_v
     t->uploaded_bytes = UINT64_MAX - t->uploaded_bytes < bytes ? UINT64_MAX : t->uploaded_bytes + bytes;
 }
 void evnc_live_texture_uploaded_batch(struct evnc_live_texture *t, const struct evnc_vk_upload_batch *batch) {
-    t->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    t->layout = t->compute ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     t->changed = true;
     if (t->seed) for (uint32_t i = 0; i < batch->count; ++i) t->next_row += batch->regions[i].height;
     t->batch_remaining -= batch->bytes;

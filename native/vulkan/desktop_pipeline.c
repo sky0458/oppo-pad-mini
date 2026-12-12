@@ -4,7 +4,7 @@
 #include <string.h>
 enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s,
         const struct evnc_vk_surface_context *c, VkImage image, VkFormat source_format,
-        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkResult *result) {
+        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkImageLayout image_layout, VkResult *result) {
     s->device = c->device;
     VkDevice device = c->device;
     PFN_vkGetDeviceProcAddr get = c->get_device;
@@ -71,7 +71,7 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
     CHECK(allocate_set(device, &allocation, &s->set));
     const VkDescriptorImageInfo info = {
         .sampler = s->sampler, .imageView = s->view,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        .imageLayout = image_layout
     };
     const VkWriteDescriptorSet write = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set,

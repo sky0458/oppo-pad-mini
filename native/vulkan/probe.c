@@ -559,3 +559,18 @@ enum evnc_vk_status evnc_vk_platform_open_texture(uint32_t width, uint32_t heigh
     *vk_result = report.vk_result;
     return status;
 }
+
+enum evnc_vk_status evnc_vk_platform_open_compute_texture(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, const struct evnc_vk_surface_request *request,
+        struct evnc_vk_platform *owned, int32_t *vk_result) {
+    if (!vk_result) return EVNC_VK_INVALID_ARGUMENT;
+    *vk_result = VK_SUCCESS;
+    if (!request || !request->extension || !request->create || !request->platform || !owned
+            || staging_bytes < (uint64_t)width * 4) return EVNC_VK_INVALID_ARGUMENT;
+    memset(owned, 0, sizeof(*owned));
+    struct evnc_vk_report report;
+    enum evnc_vk_status status = run(width, height, staging_bytes, &report,
+        NULL, NULL, request, owned, true, true);
+    *vk_result = report.vk_result;
+    return status;
+}

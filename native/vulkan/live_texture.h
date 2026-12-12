@@ -3,11 +3,14 @@
 #define EVNC_LIVE_TEXTURE_H
 #include "desktop_pipeline.h"
 #include "live_wsi.h"
+#include "compute_upload.h"
 #include <stdbool.h>
 
 struct evnc_live_texture {
     struct evnc_vk_platform *platform;
     struct evnc_desktop_pipeline pipeline;
+    struct evnc_compute_upload compute_upload;
+    bool compute;
     struct evnc_vk_memory_owner budget;
     VkDeviceMemory image_memory, staging_memory;
     uint8_t *mapped;
@@ -28,7 +31,7 @@ struct evnc_live_texture {
 #endif
 };
 enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *, struct evnc_vk_platform *,
-    uint64_t, const struct evnc_vk_memory_owner *, VkRenderPass, VkExtent2D, VkSurfaceTransformFlagBitsKHR, VkResult *);
+    uint64_t, const struct evnc_vk_memory_owner *, VkRenderPass, VkExtent2D, VkSurfaceTransformFlagBitsKHR, bool compute, VkResult *);
 /* Destroy child objects and allocations only after proven idle; return the
  * admission ticket after freeing both allocations. */
 void evnc_live_texture_destroy(struct evnc_live_texture *);

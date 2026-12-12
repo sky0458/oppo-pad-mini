@@ -33,7 +33,7 @@ static enum evnc_vk_status setup(void *opaque, const struct evnc_vk_surface_cont
     s->invalidate = (PFN_vkInvalidateMappedMemoryRanges)c->get_device(c->device, "vkInvalidateMappedMemoryRanges");
     if (!s->copy || !s->invalidate) return EVNC_VK_MISSING_ENTRY;
     return evnc_desktop_pipeline_create(&s->pipeline, c, *s->r->image,
-        (VkFormat)s->r->report->format, pass, extent, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, result);
+        (VkFormat)s->r->report->format, pass, extent, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, result);
 }
 /* Transition source before entering the render pass, not inside it. */
 static void prepare(void *opaque, VkCommandBuffer cmd) {

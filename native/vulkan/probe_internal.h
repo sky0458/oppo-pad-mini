@@ -83,5 +83,7 @@ enum evnc_vk_status evnc_vk_platform_open(uint32_t width, uint32_t height,
         const struct evnc_vk_surface_request *, struct evnc_vk_platform *, int32_t *);
 enum evnc_vk_status evnc_vk_platform_open_texture(uint32_t width, uint32_t height,
         uint64_t staging_bytes, const struct evnc_vk_surface_request *, struct evnc_vk_platform *, int32_t *);
+enum evnc_vk_status evnc_vk_platform_open_compute_texture(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, const struct evnc_vk_surface_request *, struct evnc_vk_platform *, int32_t *);
 void evnc_vk_platform_close(struct evnc_vk_platform *);
 #endif

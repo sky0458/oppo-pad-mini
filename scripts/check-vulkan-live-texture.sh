@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bash scripts/build-vulkan-shaders.sh "$work"
-for file in probe wsi_resources desktop_pipeline live_texture live_wsi sparse_lease live_texture_xcb_test; do
+bash scripts/build-vulkan-compute-shader.sh "$work"
+for file in probe wsi_resources desktop_pipeline compute_upload live_texture live_wsi sparse_lease live_texture_xcb_test; do
     cc -std=c11 -O2 -Wall -Wextra -Werror -DEVNC_LIVE_TEST -I"$work" -c "native/vulkan/$file.c" -o "$work/$file.o"
 done
 rustc +1.85.1 --edition=2021 --crate-type staticlib -C opt-level=3 native/vulkan/live_budget_test.rs -o "$work/libbudget.a"

@@ -86,7 +86,8 @@ static uint64_t verify_regions(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t 
             if (r == EVNC_LIVE_BUSY) pause_poll();
         }
         require(r == EVNC_LIVE_OK, "sampled submit");
-        require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            || evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_GENERAL,
             "accepted draw owns shader layout");
         const uint8_t *pixels = NULL;
         uint32_t y=0, rows=0, format=0;
@@ -571,7 +572,7 @@ static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_spar
     return batches;
 }
 static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint32_t capacity,uint32_t ox,uint32_t oy,unsigned mode) {
-    const bool fused=mode!=0, worker_mode=mode==2;
+    const bool fused=mode!=0, worker_mode=mode>=2, compute=mode==3;
     struct evnc_sparse_lease worker={0};
     struct window window={c,xcb_generate_id(c)};
     checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
@@ -588,8 +589,11 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     int32_t vk=0;
     void *budget=evnc_test_budget_new(1);
     struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
-    require(evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,
+    require((compute ? evnc_vk_live_open_compute_texture : evnc_vk_live_open_texture)
+        (w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,
         &admission,&owner,&vk)==EVNC_VK_OK && owner,"V2 open");
+    if (compute) capacity -= 1024;
+    if (compute) require(evnc_vk_live_begin(owner,0,1,1)==EVNC_LIVE_INVALID,"compute is V2 only");
     const uint64_t epoch=23;
     int64_t plan[5];
     int64_t capture=evnc_frame_acquire(session,72);
@@ -628,6 +632,13 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
         delta_batches=sparse_upload(owner,capture,epoch,3,capacity,delta,false,fused);
     }
     require(delta_batches==1,"one sparse delta batch");
+    if (compute) {
+        struct evnc_vk_upload_timing timing;
+        evnc_vk_live_upload_timing(owner,&timing);
+        require(evnc_vk_live_test_texture_layout(owner)==VK_IMAGE_LAYOUT_GENERAL
+            && !timing.transfer_api.valid && !timing.record_cache_hits && !timing.record_cache_builds,
+            "compute uses immutable dispatch, not transfer cache");
+    }
     pixels+=verify_regions(owner,w,h,changes,2,true,fused);
     evnc_vk_live_texture_stats(owner,&stats);
     require(stats.committed_version==3 && stats.submitted_version==3 &&
@@ -941,7 +952,7 @@ int main(void) {
     run_lease(c,it.data,3840,2160,8*MIB,0,0);
     run_planned(c,it.data,637,371,64*1024,8,8);
     run_planned(c,it.data,3840,2160,8*MIB,0,0);
-    for (unsigned mode=0;mode<3;++mode) {
+    for (unsigned mode=0;mode<4;++mode) {
         run_sparse(c,it.data,637,371,64*1024,8,8,mode);
         run_sparse(c,it.data,3840,2160,16*MIB,0,0,mode);
     }

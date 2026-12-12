@@ -201,7 +201,7 @@ static enum evnc_vk_live_result retire_error(struct evnc_vk_live_wsi *o, VkResul
 static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *budget,
-        VkSurfaceTransformFlagBitsKHR test_transform, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
+        VkSurfaceTransformFlagBitsKHR test_transform, bool compute, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!out || *out || !vk_result || !platform) return EVNC_VK_INVALID_ARGUMENT;
     *vk_result = VK_SUCCESS;
     bool expected = false;
@@ -210,7 +210,8 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
     enum evnc_vk_status status = EVNC_VK_DRIVER_FAILURE;
     if (!o) goto failure;
     const struct evnc_vk_surface_request request = {.extension = extension, .create = create, .platform = platform};
-    status = budget ? evnc_vk_platform_open_texture(width, height, staging, &request, &o->platform, vk_result)
+    status = budget ? (compute ? evnc_vk_platform_open_compute_texture(width, height, staging, &request, &o->platform, vk_result)
+                    : evnc_vk_platform_open_texture(width, height, staging, &request, &o->platform, vk_result))
                     : evnc_vk_platform_open(width, height, &request, &o->platform, vk_result);
     if (status != EVNC_VK_OK) goto failure;
     struct evnc_vk_wsi_report report = {0};
@@ -230,7 +231,7 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
     if (result != VK_SUCCESS) {status = EVNC_VK_DRIVER_FAILURE; goto failure;}
     if (budget) {
         status = evnc_live_texture_create(&o->texture, &o->platform, staging, budget,
-            o->r.renderpass, o->r.extent, o->r.texture_transform, &result);
+            o->r.renderpass, o->r.extent, o->r.texture_transform, compute, &result);
         *vk_result = result;
         if (status != EVNC_VK_OK) goto failure;
         result = prepare_static_draw(o);
@@ -259,7 +260,7 @@ failure:
 enum evnc_vk_status evnc_vk_live_open(uint32_t width, uint32_t height,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
-    return open_owner(width, height, 0, extension, create, platform, release_platform, NULL, 0, out, vk_result);
+    return open_owner(width, height, 0, extension, create, platform, release_platform, NULL, 0, false, out, vk_result);
 }
 enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
@@ -267,7 +268,16 @@ enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, u
         struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!budget || !budget->context || !budget->reserve || !budget->release)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, 0, out, vk_result);
+    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, 0, false, out, vk_result);
+}
+enum evnc_vk_status evnc_vk_live_open_compute_texture(uint32_t width, uint32_t height, uint64_t staging,
+        const char *extension, evnc_vk_create_surface create, void *platform,
+        evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *budget,
+        struct evnc_vk_live_wsi **out, int32_t *vk_result) {
+    if (!budget || !budget->context || !budget->reserve || !budget->release
+            || staging <= EVNC_COMPUTE_META_BYTES || staging - EVNC_COMPUTE_META_BYTES < (uint64_t)width * 4)
+        return EVNC_VK_INVALID_ARGUMENT;
+    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, 0, true, out, vk_result);
 }
 #ifdef EVNC_LIVE_TEST
 enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint32_t height, uint64_t staging,
@@ -276,7 +286,7 @@ enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint3
         struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!budget || !budget->context || !budget->reserve || !budget->release || !transform)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, NULL, budget, transform, out, vk_result);
+    return open_owner(width, height, staging, extension, create, platform, NULL, budget, transform, false, out, vk_result);
 }
 #endif
 enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
@@ -395,10 +405,15 @@ static enum evnc_vk_live_result stage_batch(struct evnc_vk_live_wsi *o,
         const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
     struct evnc_live_texture *t = &o->texture;
     uint64_t started = monotonic_ns();
+    struct evnc_compute_meta meta;
+    if (t->compute && !evnc_compute_meta_build(o->platform.surface.width, o->platform.surface.height,
+            t->capacity + EVNC_COMPUTE_META_BYTES, batch, &meta))
+        return retire_error(o, VK_ERROR_UNKNOWN);
     if (fill(context, t->target, o->platform.requirements.format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
         return retire_error(o, VK_ERROR_UNKNOWN);
     uint64_t filled = monotonic_ns();
     record_interval(o, &o->upload_timing.fill_ns, started, filled);
+    if (t->compute) memcpy(t->mapped + t->capacity, &meta, sizeof(meta));
     VkResult result = evnc_live_texture_flush(t, batch->bytes);
     if (result != VK_SUCCESS) return retire_error(o, result);
     record_interval(o, &o->upload_timing.flush_ns, filled, monotonic_ns());
@@ -463,8 +478,12 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     uint32_t command_count = 1;
     /* A redraw without uploads has no transfer geometry. In particular,
      * partial readback/redraw must not erase the probationary shape. */
-    struct transfer_cache *cache = batch ? select_transfer(o, batch, true) : NULL;
-    if (cache) {
+    struct transfer_cache *cache = batch && !o->texture.compute ? select_transfer(o, batch, true) : NULL;
+    if (batch && o->texture.compute) {
+        commands[0] = o->texture.compute_upload.commands[o->texture.layout != VK_IMAGE_LAYOUT_UNDEFINED];
+        commands[1] = r->command;
+        command_count = 2;
+    } else if (cache) {
         /* Same submit, same queue, same fence. The cached primary ends with
          * TRANSFER_WRITE -> FRAGMENT_SHADER_READ, whose second scope includes
          * later commands in submission order, including the draw primary.
@@ -475,7 +494,7 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     } else {
         if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
         else if (final) evnc_live_texture_record(&o->texture, r->command, final);
-        if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
+        if (o->textured && !o->texture.compute) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
     }
     record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
     r->begin_pass(r->command, &pass, o->textured ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
@@ -486,10 +505,12 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         /* The diagnostic readback reuses the upload buffer. Order the copy's
          * buffer reads before the readback writes; not present in Android. */
         const VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .srcAccessMask = o->texture.compute ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
+                : VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .buffer = o->platform.staging, .offset = 0, .size = VK_WHOLE_SIZE};
-        o->texture.barrier(r->command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        o->texture.barrier(r->command, o->texture.compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+            : VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, NULL, 1, &reuse, 0, NULL);
     }
     if (o->textured) record_readback(o, r->images[o->index]);
@@ -519,7 +540,7 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
          * is certified separately by the caller's exact immutable lease. */
         if (!evnc_live_texture_commit(&o->texture)) return blocked(o, VK_ERROR_UNKNOWN);
     }
-    if (o->textured) o->texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (o->textured && !o->texture.compute) o->texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const VkSwapchainPresentFenceInfoEXT fence = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
         .swapchainCount = 1, .pFences = &s->presented};
     const VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &fence,
@@ -599,7 +620,7 @@ static enum evnc_vk_live_result texture_ready(struct evnc_vk_live_wsi *o) {
 enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *o, uint64_t base, uint64_t target, uint32_t seed) {
     enum evnc_vk_live_result ready = texture_ready(o);
     if (ready != EVNC_LIVE_OK) return ready;
-    if (seed > 1 || !evnc_live_texture_begin(&o->texture, base, target, seed != 0)) return EVNC_LIVE_INVALID;
+    if (o->texture.compute || seed > 1 || !evnc_live_texture_begin(&o->texture, base, target, seed != 0)) return EVNC_LIVE_INVALID;
     o->upload_timing = (struct evnc_vk_upload_timing){.valid = 1};
     return EVNC_LIVE_OK;
 }
@@ -611,14 +632,17 @@ static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
     struct evnc_wsi_resources *r = &o->r;
     uint64_t cpu = thread_cpu_ns();
     uint64_t flushed = monotonic_ns(), boundary = flushed;
-    struct transfer_cache *cache = select_transfer(o, batch, false);
+    struct transfer_cache *cache = t->compute ? NULL : select_transfer(o, batch, false);
     VkCommandBuffer command = r->command;
     VkResult result;
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
-    if (!cache) RECORD(r->reset_pool(r->device, r->pool, 0));
+    if (!cache && !t->compute) RECORD(r->reset_pool(r->device, r->pool, 0));
     RECORD(r->reset_fences(r->device, 1, &r->submitted));
     record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
-    if (cache) {
+    if (t->compute) {
+        command = t->compute_upload.commands[t->layout != VK_IMAGE_LAYOUT_UNDEFINED];
+        record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
+    } else if (cache) {
         RECORD(cached_transfer(o, cache, batch, false, &command));
         record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
     } else {

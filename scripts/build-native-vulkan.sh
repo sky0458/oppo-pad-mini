@@ -12,6 +12,7 @@ toolchain="$sdk_root/ndk/27.2.12479018/toolchains/llvm/prebuilt/$host/bin"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bash scripts/build-vulkan-shaders.sh "$work"
+bash scripts/build-vulkan-compute-shader.sh "$work"
 for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
              'armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi' \
              'x86 i686-linux-android i686-linux-android' \
@@ -25,7 +26,7 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     lib="$output/$abi/libexternal_vnc_vulkan.so"
     "$clang" -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror -I"$work" \
         native/vulkan/probe.c native/vulkan/wsi_resources.c native/vulkan/desktop_pipeline.c \
-        native/vulkan/live_texture.c native/vulkan/live_wsi.c native/vulkan/sparse_lease.c native/vulkan/live_wsi_android.c \
+        native/vulkan/compute_upload.c native/vulkan/live_texture.c native/vulkan/live_wsi.c native/vulkan/sparse_lease.c native/vulkan/live_wsi_android.c \
         native/jni/vulkan_session.c "$work/budget-$abi.a" \
         -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 \
         -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -landroid -o "$lib"
