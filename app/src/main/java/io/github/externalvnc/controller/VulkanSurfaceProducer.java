@@ -7,7 +7,13 @@ import java.util.function.BooleanSupplier;
 
 /** Exclusive producer selection, independent of the Android view and Lease owner. */
 interface VulkanSurfaceProducer {
-    default boolean prepare(Executor worker, BooleanSupplier current) { return current.getAsBoolean(); }
+    enum Preparation { READY, BUSY, FAILED }
+    default Preparation tryPrepare(Executor worker, BooleanSupplier current) {
+        return current.getAsBoolean() ? Preparation.READY : Preparation.FAILED;
+    }
+    default boolean prepare(Executor worker, BooleanSupplier current) {
+        return tryPrepare(worker, current) == Preparation.READY;
+    }
     PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current);
     void retire();
     default void fail() { retire(); }

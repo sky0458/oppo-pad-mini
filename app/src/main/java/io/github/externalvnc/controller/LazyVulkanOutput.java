@@ -16,33 +16,36 @@ import java.util.function.Supplier;
 final class LazyVulkanOutput implements VulkanSurfaceProducer {
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
-    private final Supplier<? extends VulkanOutputOwner.Backend> opener;
+    private final Supplier<VulkanOpenResult> opener;
     private final Consumer<String> fallback;
     private final AtomicBoolean failed = new AtomicBoolean();
     private volatile VulkanOutputOwner owner;
     private volatile boolean retired;
 
     LazyVulkanOutput(NativeSurfaceGeometry crop, long stagingBytes,
-                     Supplier<? extends VulkanOutputOwner.Backend> opener, Consumer<String> fallback) {
+                     Supplier<VulkanOpenResult> opener, Consumer<String> fallback) {
         this.crop = Objects.requireNonNull(crop);
         this.stagingBytes = stagingBytes;
         this.opener = Objects.requireNonNull(opener);
         this.fallback = Objects.requireNonNull(fallback);
     }
 
-    @Override public synchronized boolean prepare(Executor worker, BooleanSupplier current) {
-        if (retired || failed.get() || !current.getAsBoolean()) return false;
-        if (owner != null) return owner.state() == VulkanOutputOwner.State.ACTIVE;
+    @Override public synchronized Preparation tryPrepare(Executor worker, BooleanSupplier current) {
+        if (retired || failed.get() || !current.getAsBoolean()) return Preparation.FAILED;
+        if (owner != null)
+            return owner.state() == VulkanOutputOwner.State.ACTIVE ? Preparation.READY : Preparation.FAILED;
         try {
-            var backend = opener.get();
-            if (backend == null) return reject("GPU unavailable or previous owner not closed");
+            var attempt = opener.get();
+            if (attempt.busy()) return Preparation.BUSY;
+            var backend = attempt.backend();
+            if (backend == null) return reject("GPU unavailable");
             owner = new VulkanOutputOwner(backend, crop, backend.stagingCapacity(stagingBytes), worker,
                     PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"));
             if (retired || !current.getAsBoolean()) {
                 owner.retire();
-                return false;
+                return Preparation.FAILED;
             }
-            return true;
+            return Preparation.READY;
         } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
             return reject(error.getClass().getSimpleName() + ": " + error.getMessage());
         }
@@ -81,8 +84,8 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         reject("GPU final proof rejected");
     }
 
-    private boolean reject(String reason) {
+    private Preparation reject(String reason) {
         if (!retired && failed.compareAndSet(false, true)) fallback.accept(reason);
-        return false;
+        return Preparation.FAILED;
     }
 }

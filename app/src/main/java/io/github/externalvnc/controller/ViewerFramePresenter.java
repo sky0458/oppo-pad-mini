@@ -154,14 +154,7 @@ final class ViewerFramePresenter {
                                  Executor worker, Consumer<NativePostResult> done) {
         PreparedVulkanDelivery task;
         try {
-            if (!prepared.surface().prepareGpu(worker, current)) {
-                done.accept(gpuPreparedResult(frame, prepared, resized, current,
-                        new PreparedVulkanDelivery.Outcome(-1, 0, null)));
-                return;
-            }
-            var continuation = prepared.surface().continueWorker(frame.nativeDelivery, current);
-            if (continuation == null) throw new IllegalStateException("Missing selected GPU producer");
-            task = new PreparedVulkanDelivery(frame.nativeDelivery, continuation, current, worker,
+            task = new PreparedVulkanDelivery(frame.nativeDelivery, prepared.surface(), current, worker,
                     PresentationTimer::schedule, System::nanoTime,
                     result -> done.accept(gpuPreparedResult(frame, prepared, resized, current, result)));
         } catch (RuntimeException | LinkageError | OutOfMemoryError error) {

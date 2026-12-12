@@ -38,7 +38,7 @@ public class LazyVulkanOutputTest {
         var failures = new ArrayList<String>();
         var lazy = new LazyVulkanOutput(CROP, 80, () -> {
             opens.incrementAndGet();
-            return backend;
+            return VulkanOpenResult.ready(backend);
         }, failures::add);
         assertEquals(0, opens.get());
         assertFalse(lazy.prepare(Runnable::run, () -> false));
@@ -63,7 +63,7 @@ public class LazyVulkanOutputTest {
         var failures = new ArrayList<String>();
         var lazy = new LazyVulkanOutput(CROP, 80, () -> {
             opens.incrementAndGet();
-            return null;
+            return VulkanOpenResult.UNAVAILABLE;
         }, failures::add);
         var target = new NativeSurfaceTarget(new Object(), CROP, lazy);
         assertTrue(target.usesGpu());
@@ -78,12 +78,28 @@ public class LazyVulkanOutputTest {
     @Test public void intentionalRetirementDoesNotReportFallbackOrReopen() {
         var backend = new Backend();
         var failures = new ArrayList<String>();
-        var lazy = new LazyVulkanOutput(CROP, 80, () -> backend, failures::add);
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend), failures::add);
         assertTrue(lazy.prepare(Runnable::run, () -> true));
         lazy.retire();
         lazy.fail();
         assertFalse(lazy.prepare(Runnable::run, () -> true));
         assertEquals(1, backend.retire);
+        assertEquals(1, backend.close);
+        assertTrue(failures.isEmpty());
+    }
+
+    @Test public void busyAdmissionDoesNotPermanentlyDisableGpu() {
+        var opens = new AtomicInteger();
+        var backend = new Backend();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80,
+                () -> opens.incrementAndGet() == 1 ? VulkanOpenResult.BUSY : VulkanOpenResult.ready(backend),
+                failures::add);
+        assertEquals(VulkanSurfaceProducer.Preparation.BUSY, lazy.tryPrepare(Runnable::run, () -> true));
+        assertTrue(failures.isEmpty());
+        assertEquals(VulkanSurfaceProducer.Preparation.READY, lazy.tryPrepare(Runnable::run, () -> true));
+        assertEquals(2, opens.get());
+        lazy.retire();
         assertEquals(1, backend.close);
         assertTrue(failures.isEmpty());
     }

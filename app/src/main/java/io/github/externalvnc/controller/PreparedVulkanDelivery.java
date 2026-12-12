@@ -26,21 +26,35 @@ final class PreparedVulkanDelivery {
     private static final long LIMIT_NS = TimeUnit.MILLISECONDS.toNanos(250);
     private final Thread ownerThread = Thread.currentThread();
     private final FrameDelivery lease;
-    private final PresentationContinuation continuation;
+    private PresentationContinuation continuation;
+    private final NativeSurfaceTarget target;
     private final BooleanSupplier current;
     private final Executor worker;
     private final Timer timer;
     private final LongSupplier clock;
     private final Consumer<Outcome> done;
-    private final long started;
+    private long started;
     private final AtomicLong wakeTicket = new AtomicLong();
     private final AtomicBoolean completed = new AtomicBoolean();
 
     PreparedVulkanDelivery(FrameDelivery lease, PresentationContinuation continuation,
                            BooleanSupplier current, Executor worker, Timer timer,
                            LongSupplier clock, Consumer<Outcome> done) {
+        this(lease, continuation, null, current, worker, timer, clock, done);
+    }
+
+    PreparedVulkanDelivery(FrameDelivery lease, NativeSurfaceTarget target,
+                           BooleanSupplier current, Executor worker, Timer timer,
+                           LongSupplier clock, Consumer<Outcome> done) {
+        this(lease, null, target, current, worker, timer, clock, done);
+    }
+
+    private PreparedVulkanDelivery(FrameDelivery lease, PresentationContinuation continuation,
+                                   NativeSurfaceTarget target, BooleanSupplier current, Executor worker,
+                                   Timer timer, LongSupplier clock, Consumer<Outcome> done) {
         this.lease = lease;
         this.continuation = continuation;
+        this.target = target;
         this.current = current;
         this.worker = worker;
         this.timer = timer;
@@ -57,6 +71,7 @@ final class PreparedVulkanDelivery {
         }
         Outcome result;
         try {
+            if (!prepare()) return;
             var step = advanceBounded();
             if (step == PresentationContinuation.Step.PROGRESS || step == PresentationContinuation.Step.BUSY) {
                 delay(step == PresentationContinuation.Step.BUSY ? POLL_NS : 0);
@@ -67,6 +82,29 @@ final class PreparedVulkanDelivery {
             result = outcome(-2, error);
         }
         finish(result, false);
+    }
+
+    /** Cold handoff may wait for proven retirement, never by blocking the owner worker.
+     * Flight timing begins after a successful cold open, as on the previous route. */
+    private boolean prepare() {
+        if (continuation != null) return true;
+        if (!live()) {
+            finish(outcome(current.getAsBoolean() ? -2 : -1, null), false);
+            return false;
+        }
+        var state = target.prepareGpuStep(worker, current);
+        if (state == VulkanSurfaceProducer.Preparation.BUSY) {
+            delay(POLL_NS);
+            return false;
+        }
+        if (state != VulkanSurfaceProducer.Preparation.READY) {
+            finish(outcome(-1, null), false);
+            return false;
+        }
+        continuation = target.continueWorker(lease, current);
+        if (continuation == null) throw new IllegalStateException("Missing selected GPU producer");
+        started = clock.getAsLong();
+        return true;
     }
 
     private PresentationContinuation.Step advanceBounded() {
@@ -112,7 +150,7 @@ final class PreparedVulkanDelivery {
     private void finish(Outcome result, boolean abandoned) {
         if (!completed.compareAndSet(false, true)) return;
         try {
-            if (result.bytes() < 0) {
+            if (result.bytes() < 0 && continuation != null) {
                 if (abandoned) continuation.abandon();
                 else continuation.cancel();
             }

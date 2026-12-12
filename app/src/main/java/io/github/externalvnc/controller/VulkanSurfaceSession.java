@@ -50,12 +50,12 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static boolean available() { return Loader.AVAILABLE; }
 
     /** The caller must exclusively own this Surface producer and be off UI. */
-    static VulkanSurfaceSession open(Surface surface, int width, int height, long stagingBytes,
+    static VulkanOpenResult open(Surface surface, int width, int height, long stagingBytes,
                                      Consumer<String> geometryLog) {
         if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
-                || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return null;
+                || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return VulkanOpenResult.UNAVAILABLE;
         var ticket = ADMISSION.tryClaim();
-        if (ticket == null) return null;
+        if (ticket == null) return VulkanOpenResult.BUSY;
         var attempt = VulkanOpenPolicy.open(width, stagingBytes,
                 capacity -> nativeOpen(surface, width, height, capacity));
         if (attempt.result() <= 0) {
@@ -65,7 +65,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
             throw new IllegalStateException("Vulkan nativeOpen rejected: " + attempt.result()
                     + " stagingCapacity=" + attempt.capacity());
         }
-        return new VulkanSurfaceSession(attempt.result(), ticket, attempt.capacity(), geometryLog);
+        return VulkanOpenResult.ready(new VulkanSurfaceSession(attempt.result(), ticket, attempt.capacity(), geometryLog));
     }
 
     @Override public long stagingCapacity(long requested) { return stagingCapacity; }

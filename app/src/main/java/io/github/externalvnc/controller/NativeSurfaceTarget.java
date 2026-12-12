@@ -31,7 +31,12 @@ final class NativeSurfaceTarget {
     VulkanOutputOwner.State gpuState() { return gpu == null ? null : gpu.state(); }
 
     boolean prepareGpu(Executor worker, BooleanSupplier current) {
-        return gpu != null && !retired && gpu.prepare(worker, () -> !retired && current.getAsBoolean());
+        return prepareGpuStep(worker, current) == VulkanSurfaceProducer.Preparation.READY;
+    }
+
+    VulkanSurfaceProducer.Preparation prepareGpuStep(Executor worker, BooleanSupplier current) {
+        if (gpu == null || retired) return VulkanSurfaceProducer.Preparation.FAILED;
+        return gpu.tryPrepare(worker, () -> !retired && current.getAsBoolean());
     }
 
     void failGpu() { if (gpu != null && !retired) gpu.fail(); }

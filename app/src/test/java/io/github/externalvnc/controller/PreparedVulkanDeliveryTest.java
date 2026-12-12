@@ -108,6 +108,69 @@ public class PreparedVulkanDeliveryTest {
         assertEquals(0, timer.finishes);
     }
 
+    private static final class AdmissionProducer implements VulkanSurfaceProducer {
+        int prepares, starts;
+        Preparation state = Preparation.BUSY;
+        final Harness harness;
+        AdmissionProducer(Harness harness) { this.harness = harness; }
+        @Override public Preparation tryPrepare(java.util.concurrent.Executor worker,
+                                               java.util.function.BooleanSupplier current) {
+            prepares++;
+            return state;
+        }
+        @Override public PresentationContinuation start(FrameDelivery delivery,
+                                                         java.util.function.BooleanSupplier current) {
+            starts++;
+            return harness;
+        }
+        @Override public void retire() { }
+        @Override public VulkanOutputOwner.State state() { return null; }
+    }
+
+    private static PreparedVulkanDelivery admissionTask(Harness h, AdmissionProducer producer) {
+        var target = new NativeSurfaceTarget(new Object(),
+                new NativeSurfaceGeometry(0, 0, 4, 4, 0, 0, 4, 4), producer);
+        return new PreparedVulkanDelivery(h, target, () -> h.current, h.worker::add,
+                (ns, wake) -> h.timers.add(wake), () -> h.now, h.results::add);
+    }
+
+    @Test public void admissionBusyYieldsThenStartsFreshFlightExactlyOnce() {
+        var h = new Harness();
+        var producer = new AdmissionProducer(h);
+        var task = admissionTask(h, producer);
+        task.run();
+        assertEquals(1, producer.prepares);
+        assertEquals(0, producer.starts);
+        assertTrue(h.results.isEmpty());
+        producer.state = VulkanSurfaceProducer.Preparation.READY;
+        h.now = 200_000_000;
+        h.next = PresentationContinuation.Step.BUSY;
+        h.resume();
+        assertEquals(1, producer.starts);
+        h.now = 300_000_000;
+        h.next = PresentationContinuation.Step.APPLIED;
+        h.resume();
+        assertEquals(64, h.results.get(0).bytes());
+        assertEquals(100_000_000L, h.results.get(0).durationNs());
+        assertEquals(2, producer.prepares);
+        assertEquals(0, h.finishes);
+    }
+
+    @Test public void expiredOrStaleAdmissionNeverStartsOrFinishesLease() {
+        for (boolean stale : new boolean[]{false, true}) {
+            var h = new Harness();
+            var producer = new AdmissionProducer(h);
+            admissionTask(h, producer).run();
+            h.current = !stale;
+            h.now = 250_000_000;
+            h.resume();
+            assertEquals(stale ? -1 : -2, h.results.get(0).bytes());
+            assertEquals(1, producer.prepares);
+            assertEquals(0, producer.starts);
+            assertEquals(0, h.finishes);
+        }
+    }
+
     @Test public void successfulStepWithoutNativeProofIsRejected() {
         var h = new Harness();
         h.next = PresentationContinuation.Step.APPLIED;
