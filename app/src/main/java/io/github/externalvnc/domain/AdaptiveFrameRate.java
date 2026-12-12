@@ -51,7 +51,13 @@ public final class AdaptiveFrameRate {
 
     public record Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms, long queueP95Ms,
                          long inputP95Ms, boolean pressured, Load load, long freshnessMs, long lockMs,
-                         long startedAtNs, Costs costs) {
+                         long startedAtNs, Costs costs, boolean nativeCapacity) {
+        public Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms, long queueP95Ms,
+                      long inputP95Ms, boolean pressured, Load load, long freshnessMs, long lockMs,
+                      long startedAtNs, Costs costs) {
+            this(receiveFps, workFps, workPerUpdate, timeP95Ms, queueP95Ms, inputP95Ms, pressured,
+                    load, freshnessMs, lockMs, startedAtNs, costs, false);
+        }
         public Window(float receiveFps, float workFps, long workPerUpdate, long timeP95Ms, long queueP95Ms,
                       long inputP95Ms, boolean pressured, Load load, long freshnessMs, long lockMs, long startedAtNs) {
             this(receiveFps, workFps, workPerUpdate, timeP95Ms, queueP95Ms, inputP95Ms, pressured, load, freshnessMs,
@@ -151,6 +157,7 @@ public final class AdaptiveFrameRate {
     private final boolean local;
     private final RateWindows baseline = new RateWindows(), followup = new RateWindows();
     private int pressureWindows, from, expectedFps;
+    private final NativeCapacityProbe nativeProbe = new NativeCapacityProbe();
     private long stableSince, changedAt, previouslyChangedAt;
     private Window before;
     private Observation observation = Observation.UNKNOWN;
@@ -203,6 +210,7 @@ public final class AdaptiveFrameRate {
         pressureWindows = 0;
         baseline.clear();
         followup.clear();
+        nativeProbe.clear();
     }
 
     public void rejectAdjustment() {
@@ -273,9 +281,11 @@ public final class AdaptiveFrameRate {
 
     private Adjustment verify(int fps, Window sample, long now) {
         long start = sample.startedAtNs() >= 0 ? sample.startedAtNs() : now - TimeUnit.SECONDS.toNanos(2);
-        if (start - changedAt >= SETTLE_NS && before.hasSafeguards(sample)
-                && sample.comparableSource(before, local)) {
-            followup.observe(sample);
+        if (start - changedAt >= SETTLE_NS) {
+            if (local && fps > from && nativeProbe.observe(before, sample, fps, start))
+                return finish(fps, Effect.PROBE_ACCEPTED);
+            if (before.hasSafeguards(sample) && sample.comparableSource(before, local))
+                followup.observe(sample);
         }
         if (followup.full()) return compare(fps, followup.median(), now);
         if (now - changedAt < VERIFY_NS) return hold(fps, Effect.NONE);

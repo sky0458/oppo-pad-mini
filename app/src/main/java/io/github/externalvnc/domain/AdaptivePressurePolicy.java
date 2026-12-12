@@ -88,7 +88,8 @@ public final class AdaptivePressurePolicy {
             // Native Apply and Draw are aliases of the same worker Post,
             // not independent UI thread stages.
             if (uiQueue) evidence.add(Bottleneck.UI_APPLY_PRESSURE);
-            if (apply || draw) evidence.add(Bottleneck.NATIVE_PRESENTATION_PRESSURE);
+            if ((apply || draw) && !NativePresentationCapacity.proven(rates, times, pipeline, period))
+                evidence.add(Bottleneck.NATIVE_PRESENTATION_PRESSURE);
         } else {
             if (apply || uiQueue) evidence.add(Bottleneck.UI_APPLY_PRESSURE);
             if (draw) evidence.add(Bottleneck.DRAW_PRESSURE);

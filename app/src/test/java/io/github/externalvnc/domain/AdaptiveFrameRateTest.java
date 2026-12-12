@@ -22,6 +22,18 @@ public class AdaptiveFrameRateTest {
     private static final Window STABLE = new Window(60, 20, 50, 8, 4, 5, false);
     private static final Window UNKNOWN = new Window(-1, 0, 0, -1, -1, -1, false);
 
+    @Test public void nativeUpProbeCanProveCapacityDespiteVariableSourceButNotInputRegression() {
+        var accepted = startProbe();
+        Window changing = new Window(300, 29, 1000, 12, 4, 5, false,
+                Load.UNKNOWN, 4, -1, -1, Costs.LEGACY, true);
+        assertEquals(Effect.PROBE_ACCEPTED, verify(accepted, 30, changing, 32).effect());
+        var unsafe = startProbe();
+        Window delayed = new Window(300, 29, 1000, 12, 4, 50, false,
+                Load.UNKNOWN, 4, -1, -1, Costs.LEGACY, true);
+        assertEquals(Effect.NONE, verify(unsafe, 30, delayed, 32).effect());
+        assertEquals(Effect.INSUFFICIENT_EVIDENCE, evaluate(unsafe, 30, delayed, 52).effect());
+    }
+
     @Test public void fixedSettingAndMinimumHoldDuringPressure() {
         var fixed = policy(30);
         assertEquals(30, evaluate(fixed, 30, STRESSED, 20).fps());
