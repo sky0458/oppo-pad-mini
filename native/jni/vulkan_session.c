@@ -20,7 +20,7 @@ extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, ui
 #define JNI_NAME(name) Java_io_github_externalvnc_controller_VulkanSurfaceSession_##name
 #define UNUSED (void)env; (void)type
 #define INVALID EVNC_LIVE_INVALID
-#define MIB (1024ull * 1024)
+#define MIB (1024LL * 1024)
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static struct evnc_vk_live_wsi *owner;
 static void *budget;
@@ -52,7 +52,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
             || (uint64_t)width * height > 16777216ull) return -101;
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
-    if (owner || stranded || generation >= INT64_MAX) goto done;
+    if (owner || stranded || generation >= (uint64_t)INT64_MAX) goto done;
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
     if (!window) {answer = -101; goto done;}
     if (ANativeWindow_getWidth(window) != width || ANativeWindow_getHeight(window) != height) {

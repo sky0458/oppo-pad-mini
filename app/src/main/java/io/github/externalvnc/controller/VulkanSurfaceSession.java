@@ -49,7 +49,7 @@ final class VulkanSurfaceSession {
     }
 
     private boolean owned() {
-        return generation > 0 && Thread.currentThread() == worker;
+        return Thread.currentThread() == worker && generation > 0;
     }
 
     int begin(long base, long target, boolean seed) {

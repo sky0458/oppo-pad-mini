@@ -1,0 +1,58 @@
+package io.github.externalvnc.controller;
+
+import java.lang.reflect.Constructor;
+import java.nio.ByteBuffer;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import org.junit.Test;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+
+public class VulkanSurfaceSessionTest {
+    private static VulkanSurfaceSession session(long generation) throws Exception {
+        Constructor<VulkanSurfaceSession> constructor =
+                VulkanSurfaceSession.class.getDeclaredConstructor(long.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(generation);
+    }
+
+    @Test public void closedGenerationNeverEntersNative() throws Exception {
+        var closed = session(0);
+        assertEquals(VulkanSurfaceSession.INVALID, closed.poll());
+        assertEquals(VulkanSurfaceSession.INVALID, closed.tryClose());
+        assertFalse(closed.stats(new long[VulkanSurfaceSession.STATS_COUNT]));
+    }
+
+    @Test public void foreignWorkerCannotTouchAnyNativeOperation() throws Exception {
+        var owned = session(7);
+        var task = new FutureTask<>(() -> {
+            assertEquals(VulkanSurfaceSession.INVALID, owned.begin(0, 1, true));
+            assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4,
+                    ByteBuffer.allocateDirect(4), 4));
+            assertEquals(VulkanSurfaceSession.INVALID, owned.poll());
+            assertEquals(VulkanSurfaceSession.INVALID, owned.commit());
+            assertEquals(VulkanSurfaceSession.INVALID, owned.abort());
+            assertEquals(VulkanSurfaceSession.INVALID, owned.present());
+            assertEquals(VulkanSurfaceSession.INVALID, owned.retire());
+            assertEquals(VulkanSurfaceSession.INVALID, owned.tryClose());
+            assertFalse(owned.stats(new long[VulkanSurfaceSession.STATS_COUNT]));
+            return true;
+        });
+        Thread worker = new Thread(task, "foreign-vulkan-worker-test");
+        worker.start();
+        assertEquals(Boolean.TRUE, task.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test public void invalidInputBufferNeverEntersNative() throws Exception {
+        var owned = session(7);
+        assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4, null, 4));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4,
+                ByteBuffer.allocate(4), 4));
+        ByteBuffer offset = ByteBuffer.allocateDirect(8);
+        offset.position(4);
+        assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4, offset, 4));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4,
+                ByteBuffer.allocateDirect(4), 8));
+        assertFalse(owned.stats(new long[1]));
+    }
+}
