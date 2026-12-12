@@ -669,6 +669,78 @@ static int64_t fill_rotation(void *context, uint64_t version, uint32_t format, v
     return (int64_t)length;
 }
 
+/* The ordered offsets are significant even when total byte counts match. */
+struct cache_regions_fill {
+    const struct evnc_vk_upload_batch *batch;
+    uint64_t target;
+    bool updated;
+    unsigned calls;
+};
+static int64_t fill_cache_regions(void *context, uint64_t version, uint32_t format,
+        void *destination, size_t length) {
+    struct cache_regions_fill *f=context;
+    require(++f->calls==1 && version==f->target && length==f->batch->bytes,
+        "cache multi-region fill exactly once");
+    uint8_t *dst=destination;
+    for(uint32_t i=0;i<f->batch->count;++i) {
+        const struct evnc_vk_batch_region *r=&f->batch->regions[i];
+        for(uint32_t y=0;y<r->height;++y) for(uint32_t x=0;x<r->width;++x)
+            pixel(r->x+x,r->y+y,f->updated,format,
+                dst+r->offset+((size_t)y*r->width+x)*4);
+    }
+    return (int64_t)length;
+}
+static void submit_cache_regions(struct evnc_vk_live_wsi *owner, uint64_t target,
+        const struct evnc_vk_upload_batch *batch, bool updated, bool final) {
+    struct cache_regions_fill f={.batch=batch,.target=target,.updated=updated};
+    enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
+    for(int n=0;r==EVNC_LIVE_BUSY && n<10000;++n) {
+        r=final?evnc_vk_live_finish_batch_fill(owner,batch,fill_cache_regions,&f)
+            :evnc_vk_live_upload_batch_fill(owner,batch,fill_cache_regions,&f);
+        if(r==EVNC_LIVE_BUSY){require(!f.calls,"cache multi-region BUSY before fill");pause_poll();}
+    }
+    require(r==EVNC_LIVE_OK && f.calls==1,"cache multi-region submit");
+}
+/* Same destination coverage, same byte count, different ordered geometry
+ * and old image layouts. A cache key cannot ignore either dimension.
+ * Start after a full baseline restored to the unmodified pattern. */
+static void run_cache_keys(struct evnc_vk_live_wsi *owner, uint32_t w, uint32_t h) {
+    const struct region changes[3]={{11,19,23,17},{45,19,23,17},{81,33,19,11}};
+    const uint32_t bytes=23*17*4, prefix_bytes=19*11*4;
+    for(unsigned phase=10;phase<=20;++phase) {
+        const bool prefixed=phase>=15 && phase<=17;
+        const bool updated=phase%2==0;
+        const unsigned first=phase==13?1u:0u, second=1-first;
+        const struct region a=changes[first], b=changes[second], c=changes[2];
+        const struct evnc_vk_batch_region regions[2]={
+            {a.x,a.y,a.w,a.h,0},{b.x,b.y,b.w,b.h,bytes}};
+        const struct evnc_vk_upload_batch batch={regions,2,bytes*2};
+        const struct evnc_vk_batch_region prefix={c.x,c.y,c.w,c.h,0};
+        const struct evnc_vk_upload_batch prefix_batch={&prefix,1,prefix_bytes};
+        ready(owner);
+        require(evnc_vk_live_begin_batch(owner,phase,phase+1,0,
+            bytes*2+(prefixed?prefix_bytes:0))==EVNC_LIVE_OK,"cache key begin");
+        if(prefixed)submit_cache_regions(owner,phase+1,&prefix_batch,updated,false);
+        submit_cache_regions(owner,phase+1,&batch,updated,true);
+        struct evnc_vk_upload_timing timing;
+        evnc_vk_live_upload_timing(owner,&timing);
+        /* 10/11/12: probation/build/hit for two regions. 13: order miss.
+         * 14: hot ordered key survives. 15: layout miss, prefix miss.
+         * 16/17: both roles build/hit. 18: layout mismatch again.
+         * 19/20: single-batch role rebuild/hit. */
+        const uint64_t builds=phase==16?2u:(phase==11||phase==19?1u:0u);
+        const uint64_t hits=phase==17?2u:(phase==12||phase==14||phase==20?1u:0u);
+        if(!timing.valid || timing.record_cache_builds!=builds || timing.record_cache_hits!=hits)
+            fprintf(stderr,"cache keys phase=%u size=%ux%u valid=%u builds=%" PRIu64
+                "/%" PRIu64 " hits=%" PRIu64 "/%" PRIu64 "\n",phase,w,h,timing.valid,
+                timing.record_cache_builds,builds,timing.record_cache_hits,hits);
+        require(timing.valid && timing.record_cache_builds==builds
+            && timing.record_cache_hits==hits,"cache keys exact order/layout counters");
+        require(verify_regions(owner,w,h,changes,prefixed?3u:2u,updated,true)==(uint64_t)w*h,
+            "cache key ordered multi-region pixel oracle");
+    }
+    printf("PASS adaptive transfer exact ordered offsets/layout keys %ux%u\n",w,h);
+}
 /* Two fixed bands exercise cold recording, exact replay with different pixels,
  * then an arbitrary sparse delta. Every readback still uses the real shader. */
 static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
@@ -723,6 +795,7 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
         struct region expected=phase==6?a:changed;
         require(verify_regions(owner,w,h,&expected,1,updated||phase==6,true)==(uint64_t)w*h,"transfer replay pixels");
     }
+    run_cache_keys(owner,w,h);
     evnc_vk_live_retire(owner);
     enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
     for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){r=evnc_vk_live_close(&owner);if(r==EVNC_LIVE_BUSY)pause_poll();}
