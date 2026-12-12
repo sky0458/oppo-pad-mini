@@ -1,8 +1,8 @@
 {
-  "source_sha": "63267e6f2e4db8fc767b06a4712c878d1b08d642",
+  "source_sha": "2e608673e73d69642bcfb808a7c6a9c983ee0a06",
   "tasks": [
-    "native-release-diagnostic"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a4c-dense-conflict-linked-layout"
+  "request_id": "0200-a4f-native-pacing-device-log"
 }
