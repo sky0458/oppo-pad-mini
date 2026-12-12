@@ -10,7 +10,7 @@ import java.nio.ByteBuffer;
  * A busy close must be polled by the same worker. A blocked owner is retained.
  * Not selected by NativeSurfaceTarget until the canonical lease integration.
  */
-final class VulkanSurfaceSession implements VulkanLeasePump.Backend {
+final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int OK = 0;
     static final int BUSY = 1;
     static final int RETIRED = 2;
@@ -91,7 +91,7 @@ final class VulkanSurfaceSession implements VulkanLeasePump.Backend {
     @Override public int retire() { return step(4); }
 
     /** No blocking wait and no false release on BUSY/BLOCKED. */
-    int tryClose() {
+    @Override public int tryClose() {
         int result = step(5);
         if (result == OK) generation = 0;
         return result;

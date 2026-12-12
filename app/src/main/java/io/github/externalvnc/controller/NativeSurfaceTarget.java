@@ -9,7 +9,7 @@ import java.util.function.BooleanSupplier;
 final class NativeSurfaceTarget {
     private final Object surface;
     private final NativeSurfaceGeometry crop;
-    private final VulkanLeasePump gpu;
+    private final VulkanOutputOwner gpu;
     private volatile boolean retired;
     private FrameDelivery.SurfaceWindow window;
 
@@ -19,7 +19,7 @@ final class NativeSurfaceTarget {
 
     /** Only for a separately proven exclusive GPU producer. A2d owns its WSI
      * retirement; no production Surface creation selects this overload yet. */
-    NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanLeasePump gpu) {
+    NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanOutputOwner gpu) {
         this.surface = surface;
         this.crop = crop;
         this.gpu = gpu;
@@ -27,9 +27,11 @@ final class NativeSurfaceTarget {
 
     boolean usesGpu() { return gpu != null; }
 
+    VulkanOutputOwner.State gpuState() { return gpu == null ? null : gpu.state(); }
+
     PresentationContinuation continueWorker(FrameDelivery delivery, BooleanSupplier current) {
         if (gpu == null) return null;
-        return VulkanWorkerContinuation.start(gpu, delivery, () -> !retired && current.getAsBoolean());
+        return gpu.start(delivery, () -> !retired && current.getAsBoolean());
     }
 
     synchronized long post(FrameDelivery delivery, BooleanSupplier current) {
@@ -58,7 +60,11 @@ final class NativeSurfaceTarget {
         // Publish retirement intent before waiting for the current producer.
         // The monitor still drains any post already admitted before retirement.
         retired = true;
-        // A GPU target fences subsequent advances; only its worker may retire/close WSI.
+        // GPU retirement drains only an admitted synchronous step, not a fence.
+        if (gpu != null) {
+            gpu.retire();
+            return;
+        }
         synchronized (this) {
             var previous = window;
             window = null;

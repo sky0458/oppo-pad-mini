@@ -13,7 +13,7 @@ import static org.junit.Assert.assertTrue;
 public class VulkanLeasePumpTest {
     private static final NativeSurfaceGeometry CROP = new NativeSurfaceGeometry(7, 11, 4, 5, 0, 0, 4, 5);
 
-    private static final class Backend implements VulkanLeasePump.Backend {
+    private static final class Backend implements VulkanOutputOwner.Backend {
         final List<String> calls = new ArrayList<>();
         final long[] plan = {0, 8, 0, 0, 4, 5};
         int kind = 2;
@@ -22,6 +22,7 @@ public class VulkanLeasePumpTest {
         int busyCommit;
         int uploadStatus = VulkanSurfaceSession.OK;
         boolean ack = true;
+        int closeStatus = VulkanSurfaceSession.OK;
         @Override public int planLease(long id, int x, int y, int w, int h, long[] target) {
             assertEquals(42, id);
             assertEquals(7, x);
@@ -71,6 +72,10 @@ public class VulkanLeasePumpTest {
         @Override public int retire() {
             calls.add("retire");
             return VulkanSurfaceSession.OK;
+        }
+        @Override public int tryClose() {
+            calls.add("close");
+            return closeStatus;
         }
     }
 
@@ -248,8 +253,8 @@ public class VulkanLeasePumpTest {
 
     @Test public void selectedGpuSurfaceRejectsCpuAndDoesNotFallThroughOnFailedClaim() {
         var backend = new Backend();
-        var pump = new VulkanLeasePump(backend, CROP, 80);
-        var target = new NativeSurfaceTarget(new Object(), CROP, pump);
+        var gpu = new VulkanOutputOwner(backend, CROP, 80, Runnable::run, (delay, wake) -> { }, () -> 0);
+        var target = new NativeSurfaceTarget(new Object(), CROP, gpu);
         var lease = new Lease();
         assertTrue(target.usesGpu());
         assertEquals(-1, target.post(lease, () -> true));
@@ -258,22 +263,111 @@ public class VulkanLeasePumpTest {
         var continuation = target.continueWorker(lease, () -> true);
         assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
         continuation.cancel();
-        assertEquals(List.of("retire"), backend.calls);
+        assertEquals(List.of("retire", "close"), backend.calls);
+        assertEquals(VulkanOutputOwner.State.CLOSED, target.gpuState());
         assertTrue(lease.finishes.isEmpty());
     }
 
     @Test public void surfaceRetirementFencesGpuBeforeNextNativeOperation() {
         var backend = new Backend();
-        var pump = new VulkanLeasePump(backend, CROP, 80);
-        var target = new NativeSurfaceTarget(new Object(), CROP, pump);
+        var gpu = new VulkanOutputOwner(backend, CROP, 80, Runnable::run, (delay, wake) -> { }, () -> 0);
+        var target = new NativeSurfaceTarget(new Object(), CROP, gpu);
         var lease = new Lease();
         var continuation = target.continueWorker(lease, () -> true);
         assertEquals(PresentationContinuation.Step.PROGRESS, continuation.advance());
         target.retire();
-        assertEquals(List.of("plan"), backend.calls);
+        assertEquals(List.of("plan", "retire", "close"), backend.calls);
         assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
-        assertEquals(List.of("plan", "retire"), backend.calls);
+        assertEquals(List.of("plan", "retire", "close"), backend.calls);
         assertEquals(-1, target.post(lease, () -> true));
         assertTrue(lease.finishes.isEmpty());
+    }
+
+    @Test public void gpuOwnerRetirementRetriesOnlyOnWorkerAndOnlyOneWake() {
+        var backend = new Backend();
+        backend.closeStatus = VulkanSurfaceSession.BUSY;
+        var worker = new java.util.ArrayDeque<Runnable>();
+        var timers = new java.util.ArrayDeque<Runnable>();
+        var owner = new VulkanOutputOwner(backend, CROP, 80, worker::add,
+                (delay, wake) -> { assertEquals(1_000_000L, delay); timers.add(wake); }, () -> 0);
+        owner.retire();
+        owner.retire();
+        assertEquals(VulkanOutputOwner.State.RETIRING, owner.state());
+        assertTrue(backend.calls.isEmpty());
+        assertEquals(1, worker.size());
+        worker.remove().run();
+        assertEquals(List.of("retire", "close"), backend.calls);
+        assertEquals(1, timers.size());
+        assertTrue(worker.isEmpty());
+        Runnable wake = timers.remove();
+        wake.run();
+        wake.run();
+        assertEquals(1, worker.size());
+        backend.closeStatus = VulkanSurfaceSession.OK;
+        worker.remove().run();
+        assertEquals(List.of("retire", "close", "close"), backend.calls);
+        assertEquals(VulkanOutputOwner.State.CLOSED, owner.state());
+        assertTrue(timers.isEmpty());
+        assertEquals(PresentationContinuation.Step.FAILED, owner.start(new Lease(), () -> true).advance());
+    }
+
+    @Test public void gpuOwnerTimeoutRetainsUnprovenResourceWithoutClaimingClosed() {
+        var backend = new Backend();
+        backend.closeStatus = VulkanSurfaceSession.BUSY;
+        var time = new java.util.concurrent.atomic.AtomicLong();
+        var timers = new java.util.ArrayDeque<Runnable>();
+        var owner = new VulkanOutputOwner(backend, CROP, 80, Runnable::run,
+                (delay, wake) -> timers.add(wake), time::get);
+        owner.retire();
+        time.set(2_000_000_000L);
+        timers.remove().run();
+        assertEquals(VulkanOutputOwner.State.BLOCKED, owner.state());
+        assertEquals(List.of("retire", "close", "close"), backend.calls);
+        owner.retire();
+        assertTrue(timers.isEmpty());
+        assertEquals(PresentationContinuation.Step.FAILED, owner.start(new Lease(), () -> true).advance());
+    }
+
+    @Test public void gpuOwnerWorkerRejectionNeverCallsNativeAndDropsBorrowedLease() {
+        var backend = new Backend();
+        var owner = new VulkanOutputOwner(backend, CROP, 80, work -> {
+            throw new java.util.concurrent.RejectedExecutionException();
+        }, (delay, wake) -> { }, () -> 0);
+        var lease = new Lease();
+        var continuation = owner.start(lease, () -> true);
+        assertEquals(PresentationContinuation.Step.PROGRESS, continuation.advance());
+        continuation.abandon();
+        assertEquals(VulkanOutputOwner.State.BLOCKED, owner.state());
+        assertEquals(List.of("plan"), backend.calls);
+        assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+        assertTrue(lease.finishes.isEmpty());
+    }
+
+    @Test public void gpuOwnerRejectsForeignWorkerAndBlockedDriver() throws Exception {
+        var backend = new Backend();
+        var work = new java.util.ArrayDeque<Runnable>();
+        var owner = new VulkanOutputOwner(backend, CROP, 80, work::add, (delay, wake) -> { }, () -> 0);
+        owner.retire();
+        var task = new java.util.concurrent.FutureTask<>(work.remove(), null);
+        new Thread(task).start();
+        task.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(VulkanOutputOwner.State.BLOCKED, owner.state());
+        assertTrue(backend.calls.isEmpty());
+        backend.closeStatus = VulkanSurfaceSession.BLOCKED;
+        var blocked = new VulkanOutputOwner(backend, CROP, 80, Runnable::run, (delay, wake) -> { }, () -> 0);
+        blocked.retire();
+        assertEquals(VulkanOutputOwner.State.BLOCKED, blocked.state());
+        assertEquals(List.of("retire", "close"), backend.calls);
+    }
+
+    @Test public void gpuOwnerRejectedTimerRetainsNativeReservation() {
+        var backend = new Backend();
+        backend.closeStatus = VulkanSurfaceSession.BUSY;
+        var owner = new VulkanOutputOwner(backend, CROP, 80, Runnable::run, (delay, wake) -> {
+            throw new java.util.concurrent.RejectedExecutionException();
+        }, () -> 0);
+        owner.retire();
+        assertEquals(VulkanOutputOwner.State.BLOCKED, owner.state());
+        assertEquals(List.of("retire", "close"), backend.calls);
     }
 }
