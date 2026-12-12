@@ -33,6 +33,13 @@ static void *core_library;
 static evnc_gpu_lease_copy_v1_fn copy_lease;
 static evnc_gpu_lease_plan_v1_fn plan_lease;
 static evnc_gpu_lease_ack_v1_fn ack_lease;
+static uint32_t output_width, output_height;
+struct planned_lease {
+    uint64_t capture, base, target;
+    uint32_t crop_x, crop_y;
+    int32_t kind;
+};
+static struct planned_lease planned;
 
 static bool enter(jlong id) {
     if (pthread_mutex_trylock(&gate) != 0) return false;
@@ -102,6 +109,8 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
         goto done;
     }
     worker = pthread_self();
+    output_width = (uint32_t)width; output_height = (uint32_t)height;
+    planned = (struct planned_lease){0};
     answer = (jlong)++generation;
 done:
     pthread_mutex_unlock(&gate);
@@ -111,6 +120,9 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeBegin)(JNIEnv *env, jclass type, jlong id,
         jlong base, jlong target, jboolean seed) {
     UNUSED;
     if (base < 0 || target <= 0 || !enter(id)) return INVALID;
+    if (planned.capture && (planned.kind == 0 || planned.base != (uint64_t)base
+            || planned.target != (uint64_t)target || (planned.kind == 2) != (seed != 0)))
+        return leave(INVALID);
     return leave(evnc_vk_live_begin(owner, (uint64_t)base, (uint64_t)target, seed ? 1u : 0u));
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id,
@@ -118,6 +130,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id
     (void)type;
     if (x < 0 || y < 0 || width <= 0 || height <= 0 || stride <= 0 || length <= 0
             || length > 16 * MIB || !pixels || !enter(id)) return INVALID;
+    if (planned.capture) return leave(INVALID);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, pixels);
     const void *source = (*env)->GetDirectBufferAddress(env, pixels);
     if (!source || capacity < length) return leave(INVALID);
@@ -130,7 +143,10 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUploadLease)(JNIEnv *env, jclass type, jlo
     UNUSED;
     if (capture <= 0 || source_x < 0 || source_y < 0 || x < 0 || y < 0
             || width <= 0 || height <= 0 || !enter(id)) return INVALID;
-    if (!resolve_core()) return leave(INVALID);
+    if (!resolve_core() || planned.capture != (uint64_t)capture || planned.kind == 0
+            || (uint64_t)source_x != (uint64_t)planned.crop_x + (uint32_t)x
+            || (uint64_t)source_y != (uint64_t)planned.crop_y + (uint32_t)y)
+        return leave(INVALID);
     struct lease_chunk chunk = {(uint64_t)capture, (uint32_t)source_x, (uint32_t)source_y,
         (uint32_t)width, (uint32_t)height};
     return leave(evnc_vk_live_upload_fill(owner, (uint32_t)x, (uint32_t)y,
@@ -144,11 +160,17 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     jint answer = -1;
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner, &stats);
-    if (resolve_core() && !stats.transaction) {
+    struct evnc_vk_live_stats live;
+    evnc_vk_live_stats(owner, &live);
+    if (!planned.capture && resolve_core() && !stats.transaction && live.accepting && !live.blocked
+            && (uint32_t)width == output_width && (uint32_t)height == output_height) {
         int64_t plan[6];
         int64_t result = plan_lease((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
             (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, plan);
         if (result >= 0 && result <= 2) {
+            planned = (struct planned_lease){.capture = (uint64_t)capture,
+                .base = (uint64_t)plan[0], .target = (uint64_t)plan[1],
+                .crop_x = (uint32_t)x, .crop_y = (uint32_t)y, .kind = (int32_t)result};
             jlong values[6];
             for (size_t i = 0; i < 6; ++i) values[i] = (jlong)plan[i];
             (*env)->SetLongArrayRegion(env, destination, 0, 6, values);
@@ -165,9 +187,11 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
     struct evnc_vk_live_stats live;
     evnc_vk_live_texture_stats(owner, &stats);
     evnc_vk_live_stats(owner, &live);
-    bool confirmed = resolve_core() && stats.valid && !stats.transaction && !live.blocked
+    bool confirmed = planned.capture == (uint64_t)capture
+        && resolve_core() && stats.valid && !stats.transaction && !live.blocked
         && live.accepting && ack_lease((uint64_t)capture, generation,
             stats.committed_version, stats.submitted_version) == 0;
+    if (confirmed) planned = (struct planned_lease){0};
     pthread_mutex_unlock(&gate);
     return confirmed ? JNI_TRUE : JNI_FALSE;
 }
@@ -178,9 +202,16 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
     switch (operation) {
         case 0: result = evnc_vk_live_poll(owner); break;
         case 1: result = evnc_vk_live_commit(owner); break;
-        case 2: result = evnc_vk_live_abort(owner); break;
+        case 2:
+            result = evnc_vk_live_abort(owner);
+            if (result == EVNC_LIVE_OK) planned = (struct planned_lease){0};
+            break;
         case 3: result = evnc_vk_live_frame(owner, 0); break;
-        case 4: evnc_vk_live_retire(owner); result = EVNC_LIVE_OK; break;
+        case 4:
+            evnc_vk_live_retire(owner);
+            planned = (struct planned_lease){0};
+            result = EVNC_LIVE_OK;
+            break;
         case 5:
             result = evnc_vk_live_close(&owner);
             if (result == EVNC_LIVE_OK) {

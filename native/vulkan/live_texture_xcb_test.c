@@ -169,6 +169,7 @@ extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint3
 extern int64_t evnc_frame_commit_auto(uint64_t);
 extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
 extern int64_t evnc_frame_finish(uint64_t,int32_t);
+extern int64_t evnc_frame_surface_plan(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t*);
 extern int64_t evnc_frame_close(uint64_t);
 struct lease_chunk {uint64_t capture; uint32_t x,y,w,h;};
 static int64_t fill_lease(void *context,uint64_t version,uint32_t format,void *destination,size_t length) {
@@ -310,6 +311,11 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     require(evnc_gpu_lease_plan_v1(capture,epoch,0,ox,oy,w,h,plan)==2
         && plan[0]==0 && plan[1]==1 && plan[2]==0 && plan[3]==0 && plan[4]==w && plan[5]==h,"real full seed plan");
     require(evnc_gpu_lease_ack_v1(capture,epoch,1,1)<0,"incomplete seed rejected");
+    uint32_t guard=0xdeadbeefu;
+    require(evnc_gpu_lease_copy_v1(capture,1,ox,oy+1,1,1,&guard,4,0)<0
+        && guard==0xdeadbeefu,"wrong row-band cannot alter staging");
+    int32_t cpu_damage[4];
+    require(evnc_frame_surface_plan(capture,ox,oy,w,h,cpu_damage)<0,"cannot mix CPU and GPU apply");
     struct evnc_vk_live_wsi *owner=NULL;
     int32_t vk=0;
     void *budget=evnc_test_budget_new(1);
@@ -368,6 +374,11 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     capture=evnc_frame_acquire(session,71);
     require(capture>0&&evnc_gpu_lease_plan_v1(capture,epoch,3,ox,oy,w,h,plan)==0,"unchanged crop");
     require(evnc_gpu_lease_ack_v1(capture,epoch,3,3)==0&&evnc_frame_finish(capture,1)==0,"unchanged no upload");
+    capture=evnc_frame_acquire(session,71);
+    require(capture>0 && evnc_frame_surface_plan(capture,ox,oy,w,h,cpu_damage)==1
+        && cpu_damage[0]==0 && cpu_damage[1]==0 && cpu_damage[2]==w && cpu_damage[3]==h,
+        "GPU acknowledgement cannot certify CPU buffer");
+    require(evnc_frame_finish(capture,0)==0,"discard CPU fallback plan");
     capture=evnc_frame_acquire(session,71);
     require(capture>0&&evnc_gpu_lease_plan_v1(capture,epoch+1,0,ox,oy,w,h,plan)==2,"new owner full seed");
     require(evnc_frame_finish(capture,1)<0,"unconfirmed finish rejected");

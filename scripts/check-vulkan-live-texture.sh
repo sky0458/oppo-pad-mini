@@ -25,6 +25,7 @@ cat > "$work/core.exports" <<'MAP'
         evnc_frame_commit_auto;
         evnc_frame_acquire;
         evnc_frame_finish;
+        evnc_frame_surface_plan;
         evnc_frame_close;
     local: *;
 };
