@@ -784,6 +784,30 @@ impl Store {
     /// Compare aligned match tiles directly before creating a temporary
     /// snapshot. On a difference, snapshot once before mutation (including
     /// same-block copies) and write without repeating the comparison.
+    // Both aligned spans were already validated by Geometry and copy_inner.
+    // Fixed row offsets remove per-row variable-stride checks on the common
+    // 64-wide storage geometry. Keep the first mismatch cheap.
+    #[inline]
+    fn matches_mvs_spans_64(src:&[u32],s0:usize,dst:&[u32],d0:usize)->bool {
+        let a:&[u32;Self::MVS_64_SPAN]=src[s0..s0+Self::MVS_64_SPAN]
+            .try_into().expect("validated source tile span");
+        let b:&[u32;Self::MVS_64_SPAN]=dst[d0..d0+Self::MVS_64_SPAN]
+            .try_into().expect("validated destination tile span");
+        a[0..8]==b[0..8]
+            && ((a[64..72]==b[64..72]) & (a[128..136]==b[128..136]) & (a[192..200]==b[192..200]))
+            && ((a[256..264]==b[256..264]) & (a[320..328]==b[320..328])
+                & (a[384..392]==b[384..392]) & (a[448..456]==b[448..456]))
+    }
+
+    #[inline]
+    fn snapshot_mvs_64(src:&[u32],start:usize,pixels:&mut[u32;64]) {
+        let span:&[u32;Self::MVS_64_SPAN]=src[start..start+Self::MVS_64_SPAN]
+            .try_into().expect("validated source tile span");
+        for y in 0..8 {
+            pixels[y*8..y*8+8].copy_from_slice(&span[y*64..y*64+8]);
+        }
+    }
+
     #[inline]
     fn copy_aligned_mvs(&mut self,source:Rect,dst:Rect)->Result<(),Error> {
         let (st,sb,s0)=self.g.mvs_span(source);
@@ -792,12 +816,19 @@ impl Store {
         let v=&self.versions[i];
         let src=&v.entries[st].block.pixels;
         let old=&v.entries[dt].block.pixels;
-        if (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8]) {
-            return Ok(());
-        }
+        let unchanged=if sb.w==64 && db.w==64 {
+            Self::matches_mvs_spans_64(src,s0,old,d0)
+        }else{
+            (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8])
+        };
+        if unchanged { return Ok(()); }
         let mut pixels=[0u32;64];
-        for (y,row) in pixels.chunks_exact_mut(8).enumerate() {
-            row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
+        if sb.w==64 {
+            Self::snapshot_mvs_64(src,s0,&mut pixels);
+        }else{
+            for (y,row) in pixels.chunks_exact_mut(8).enumerate() {
+                row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
+            }
         }
         let sequence=v.sequence;
         self.write_changed_mvs(dt,db,dst,d0,&pixels,sequence)
@@ -1798,6 +1829,20 @@ mod tests {
                     assert_eq!(Store::mvs_64_bands(start),(x/8,8+y/8));
                     let original:[u32;64]=std::array::from_fn(|i|initial[start+i/8*64+i%8]);
                     assert!(Store::matches_mvs_64(&initial,start,&original));
+                    let mut snapshot=[0;64];
+                    Store::snapshot_mvs_64(&initial,start,&mut snapshot);
+                    assert_eq!(snapshot,original);
+                    // Compare different legal offsets, including the bottom/right edge.
+                    let other=(height-8-y)*64+(56-x);
+                    let mut paired=initial.clone();
+                    Store::copy_mvs_64(&mut paired,other,&original);
+                    assert!(Store::matches_mvs_spans_64(&initial,start,&paired,other));
+                    for i in 0..64 {
+                        let pixel=other+i/8*64+i%8;
+                        paired[pixel]^=0xffffffff;
+                        assert!(!Store::matches_mvs_spans_64(&initial,start,&paired,other));
+                        paired[pixel]^=0xffffffff;
+                    }
                     // Independent mismatch in every position, including the last
                     // row of the last legal span, not cumulative mutations.
                     for i in 0..64 {
