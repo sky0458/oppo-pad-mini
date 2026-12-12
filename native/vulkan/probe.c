@@ -81,7 +81,7 @@ static bool choose_memory(const VkPhysicalDeviceMemoryProperties *memory,
 static enum evnc_vk_status run(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context,
-        const struct evnc_vk_surface_request *wsi, struct evnc_vk_platform *owned, bool with_texture) {
+        const struct evnc_vk_surface_request *wsi, struct evnc_vk_platform *owned, bool with_texture, bool compute) {
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!width || !height || (uint64_t)width * height > MAX_PIXELS
@@ -204,7 +204,8 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     if (result != VK_SUCCESS) { status = EVNC_VK_ENUMERATION_FAILED; goto cleanup; }
     struct device_choice choice = {0};
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-            | (action ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+            | (action ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)
+            | (compute ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     for (uint32_t i = 0; i < device_count; ++i) {
         struct device_choice candidate = {.physical = physicals[i]};
         get_properties(candidate.physical, &candidate.properties);
@@ -219,7 +220,8 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         get_queues(candidate.physical, &queue_count, queues);
         bool graphics = false;
         for (uint32_t q = 0; q < queue_count; ++q) {
-            if (queues[q].queueCount && (queues[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            const VkQueueFlags required_queue = VK_QUEUE_GRAPHICS_BIT | (compute ? VK_QUEUE_COMPUTE_BIT : 0);
+            if (queues[q].queueCount && (queues[q].queueFlags & required_queue) == required_queue) {
                 if (wsi) {
                     VkBool32 supported = VK_FALSE;
                     result = surface_support(candidate.physical, q, surface, &supported);
@@ -236,11 +238,14 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
 
         const VkFormat formats[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
         for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
+            /* Typed rgba8 storage image; do not assume BGRA storage support. */
+            if (compute && formats[f] != VK_FORMAT_R8G8B8A8_UNORM) continue;
             VkFormatProperties format_properties;
             get_format(candidate.physical, formats[f], &format_properties);
             const VkFormatFeatureFlags required =
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
-                    | (action ? VK_FORMAT_FEATURE_TRANSFER_SRC_BIT : 0);
+                    | (action ? VK_FORMAT_FEATURE_TRANSFER_SRC_BIT : 0)
+                    | (compute ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : 0);
             if ((format_properties.optimalTilingFeatures & required) != required) continue;
             VkImageFormatProperties image_properties;
             VkResult supported = get_image_format(candidate.physical, formats[f],
@@ -358,7 +363,8 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     };
     result = create_image(device, &image_info, NULL, &image);
     if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
-    VkBufferUsageFlags staging_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (action ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0);
+    VkBufferUsageFlags staging_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (action ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0)
+            | (compute ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0);
 #ifdef EVNC_LIVE_TEST
     if (with_texture) staging_usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 #endif
@@ -471,7 +477,15 @@ cleanup:
 enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context) {
-    return run(width, height, staging_bytes, report, action, context, NULL, NULL, false);
+    return run(width, height, staging_bytes, report, action, context, NULL, NULL, false, false);
+}
+
+/* Separate experimental resource recipe. Production transfer admission is unchanged. */
+enum evnc_vk_status evnc_vk_with_compute_resources(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, struct evnc_vk_report *report,
+        evnc_vk_resource_action action, void *context) {
+    if (!action || !context) return EVNC_VK_INVALID_ARGUMENT;
+    return run(width, height, staging_bytes, report, action, context, NULL, NULL, false, true);
 }
 
 enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
@@ -486,7 +500,7 @@ enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
     if (!request || !request->extension || !request->create || !request->action
             || !request->platform || !request->context) return EVNC_VK_INVALID_ARGUMENT;
     struct evnc_vk_report report;
-    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, NULL, false);
+    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, NULL, false, false);
     *vk_result = report.vk_result;
     return status;
 }
@@ -501,7 +515,7 @@ enum evnc_vk_status evnc_vk_with_surface_resources(uint32_t width, uint32_t heig
     if (!request || !request->extension || !request->create || !request->platform
             || !action || !context) return EVNC_VK_INVALID_ARGUMENT;
     struct evnc_vk_report report;
-    enum evnc_vk_status status = run(width, height, staging_bytes, &report, action, context, request, NULL, false);
+    enum evnc_vk_status status = run(width, height, staging_bytes, &report, action, context, request, NULL, false, false);
     *vk_result = report.vk_result;
     return status;
 }
@@ -515,7 +529,7 @@ enum evnc_vk_status evnc_vk_platform_open(uint32_t width, uint32_t height,
         return EVNC_VK_INVALID_ARGUMENT;
     memset(owned, 0, sizeof(*owned));
     struct evnc_vk_report report;
-    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, owned, false);
+    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, owned, false, false);
     *vk_result = report.vk_result;
     return status;
 }
@@ -541,7 +555,7 @@ enum evnc_vk_status evnc_vk_platform_open_texture(uint32_t width, uint32_t heigh
     memset(owned, 0, sizeof(*owned));
     struct evnc_vk_report report;
     enum evnc_vk_status status = run(width, height, staging_bytes, &report,
-        NULL, NULL, request, owned, true);
+        NULL, NULL, request, owned, true, false);
     *vk_result = report.vk_result;
     return status;
 }

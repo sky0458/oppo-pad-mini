@@ -1,0 +1,32 @@
+#version 450
+layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+layout(constant_id=0) const uint meta = 0;
+layout(std430, set=0, binding=0) readonly buffer Staging { uint words[]; } input_data;
+layout(rgba8, set=0, binding=1) uniform writeonly image2D output_image;
+shared uint region_word;
+shared uint tile_index;
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= input_data.words[meta + 3]) return;
+    if (gl_LocalInvocationIndex == 0) {
+        uint lo = 0, hi = input_data.words[meta + 4];
+        // Prefix group counts, not one branch per pixel or rectangle dispatch.
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1;
+            if (group < input_data.words[meta + 8 + 6 * mid + 5]) hi = mid;
+            else lo = mid + 1;
+        }
+        region_word = meta + 8 + 6 * lo;
+        tile_index = group - (lo == 0 ? 0 : input_data.words[region_word - 1]);
+    }
+    barrier();
+    uint w = input_data.words[region_word + 2];
+    uint h = input_data.words[region_word + 3];
+    uint tiles_x = (w + 7) / 8;
+    uint x = (tile_index % tiles_x) * 8 + gl_LocalInvocationID.x;
+    uint y = (tile_index / tiles_x) * 8 + gl_LocalInvocationID.y;
+    if (x >= w || y >= h) return;
+    uint at = input_data.words[region_word + 4] + y * w + x;
+    ivec2 dest = ivec2(input_data.words[region_word] + x, input_data.words[region_word + 1] + y);
+    imageStore(output_image, dest, unpackUnorm4x8(input_data.words[at]));
+}

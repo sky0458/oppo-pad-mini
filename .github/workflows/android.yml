@@ -47,7 +47,7 @@ jobs:
           import json, os, re
           from pathlib import Path
           full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
-          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle","vulkan-wsi","vulkan-sampled-wsi","vulkan-live-wsi","vulkan-live-texture"])
+          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle","vulkan-wsi","vulkan-sampled-wsi","vulkan-live-wsi","vulkan-live-texture","vulkan-compute-upload"])
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
           version_name, version_code = "", ""
@@ -79,6 +79,8 @@ jobs:
                   tasks += ["vulkan-live-wsi"]
               if Path("native/vulkan/live_texture.c").is_file():
                   tasks += ["vulkan-live-texture"]
+              if Path("native/vulkan/compute_upload.c").is_file():
+                  tasks += ["vulkan-compute-upload"]
               mode = "full"
               if event in ("push", "workflow_dispatch"):
                   if ref == "refs/heads/feat/native-network-rfb-v0.19.5":
@@ -433,6 +435,26 @@ jobs:
                   raise
               print("Independent diagnostic:", result)
           PY
+      - name: Diagnostic / 0201 exact base dense loopback attribution
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0190' && github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=a722dae409f2e276015286d560b203ba7f0f9265
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-0201-base.log" >&2) | tee "$RUNNER_TEMP/dense-0201-base.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-0201-base.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Timing attribution only; invalid rows or CRC still fail.
+              # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
       - name: Gate / arm64-idct
         if: matrix.task == 'arm64-idct'
         shell: bash
@@ -510,7 +532,7 @@ jobs:
           set -euo pipefail
           bash scripts/check-vulkan-texture.sh | tee "$RUNNER_TEMP/vulkan-texture-oracle.log"
       - name: Install software WSI dependencies
-        if: matrix.task == 'vulkan-wsi' || matrix.task == 'vulkan-sampled-wsi' || matrix.task == 'vulkan-live-wsi' || matrix.task == 'vulkan-live-texture'
+        if: matrix.task == 'vulkan-wsi' || matrix.task == 'vulkan-sampled-wsi' || matrix.task == 'vulkan-live-wsi' || matrix.task == 'vulkan-live-texture' || matrix.task == 'vulkan-compute-upload'
         shell: bash
         run: |
           set -euo pipefail
@@ -530,6 +552,12 @@ jobs:
           bash scripts/check-vulkan-live-texture.sh | tee "$RUNNER_TEMP/vulkan-live-texture.log"
           rustc +1.85.1 --edition=2021 --test native/vulkan/gpu_budget_owner.rs -o "$RUNNER_TEMP/gpu-budget-owner-test"
           "$RUNNER_TEMP/gpu-budget-owner-test"
+      - name: Gate / vulkan-compute-upload
+        if: matrix.task == 'vulkan-compute-upload'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-compute-upload.sh | tee "$RUNNER_TEMP/vulkan-compute-upload.log"
       - name: Gate / vulkan-live-wsi
         if: matrix.task == 'vulkan-live-wsi'
         shell: bash

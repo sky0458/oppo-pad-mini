@@ -32,6 +32,12 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context);
 
+/* Experimental typed RGBA8 storage image + indirect/storage staging buffer.
+ * Same resource admission/ownership contract; never selects this recipe implicitly. */
+enum evnc_vk_status evnc_vk_with_compute_resources(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, struct evnc_vk_report *report,
+        evnc_vk_resource_action action, void *context);
+
 /* Surface exists before queue selection. Platform window is caller-owned. */
 struct evnc_vk_surface_context {
     VkInstance instance;
