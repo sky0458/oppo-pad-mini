@@ -1,6 +1,7 @@
 {
-  "source_sha": "2b67893b669f1371ac4d899e36ae835338aba094",
+  "source_sha": "e78394cb97841a921fa49d11b7234237453b03b6",
   "tasks": [
+    "vulkan-live-texture",
     "vulkan-live-wsi",
     "vulkan-sampled-wsi",
     "vulkan-wsi",
@@ -10,5 +11,5 @@
     "vulkan-texture-oracle"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a1c2b1-live-wsi"
+  "request_id": "0200-a1c2b2-live-texture"
 }
