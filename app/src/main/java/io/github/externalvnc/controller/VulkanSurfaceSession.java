@@ -10,7 +10,7 @@ import java.nio.ByteBuffer;
  * A busy close must be polled by the same worker. A blocked owner is retained.
  * Not selected by NativeSurfaceTarget until the canonical lease integration.
  */
-final class VulkanSurfaceSession {
+final class VulkanSurfaceSession implements VulkanLeasePump.Backend {
     static final int OK = 0;
     static final int BUSY = 1;
     static final int RETIRED = 2;
@@ -52,7 +52,7 @@ final class VulkanSurfaceSession {
         return Thread.currentThread() == worker && generation > 0;
     }
 
-    int begin(long base, long target, boolean seed) {
+    @Override public int begin(long base, long target, boolean seed) {
         return owned() ? nativeBegin(generation, base, target, seed) : INVALID;
     }
 
@@ -65,30 +65,30 @@ final class VulkanSurfaceSession {
     }
 
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
-    int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
+    @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
         if (!owned() || capture <= 0 || sourceX < 0 || sourceY < 0 || x < 0 || y < 0
                 || width <= 0 || height <= 0) return INVALID;
         return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height);
     }
 
     /** Fixed schema: base, target, crop-relative left/top/right/bottom. */
-    int planLease(long capture, int x, int y, int width, int height, long[] destination) {
+    @Override public int planLease(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
                 || destination == null || destination.length != 6) return -1;
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
     /** Actual committed/submitted versions are checked in Native. */
-    boolean acknowledgeLease(long capture) {
+    @Override public boolean acknowledgeLease(long capture) {
         return owned() && capture > 0 && nativeAckLease(generation, capture);
     }
 
     private int step(int operation) { return owned() ? nativeStep(generation, operation) : INVALID; }
     int poll() { return step(0); }
-    int commit() { return step(1); }
+    @Override public int commit() { return step(1); }
     int abort() { return step(2); }
-    int present() { return step(3); }
-    int retire() { return step(4); }
+    @Override public int present() { return step(3); }
+    @Override public int retire() { return step(4); }
 
     /** No blocking wait and no false release on BUSY/BLOCKED. */
     int tryClose() {

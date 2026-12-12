@@ -1,0 +1,168 @@
+package io.github.externalvnc.controller;
+
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
+
+/**
+ * Worker-confined, resumable single-Lease transaction. The caller owns the
+ * scheduling and the Surface generation; this class never waits or schedules.
+ * A failed transaction retires admission, not the actual WSI resources.
+ * The caller must separately poll and close the native owner with proof.
+ */
+final class VulkanLeasePump {
+    interface Backend {
+        int planLease(long capture, int x, int y, int width, int height, long[] destination);
+        int begin(long base, long target, boolean seed);
+        int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height);
+        int commit();
+        int present();
+        boolean acknowledgeLease(long capture);
+        int retire();
+    }
+
+    /** A capture identity and its matching, exactly-once retirement operation. */
+    interface Lease {
+        long capture();
+        boolean finishAcknowledged(boolean applied);
+    }
+
+    enum Result { IDLE, PROGRESS, BUSY, APPLIED, UNCHANGED, FAILED }
+    private enum Phase { PLAN, BEGIN, UPLOAD, COMMIT, PRESENT, ACK }
+
+    private final Thread worker = Thread.currentThread();
+    private final Backend backend;
+    private final NativeSurfaceGeometry crop;
+    private final long stagingBytes;
+    private final long[] plan = new long[6];
+    private Lease lease;
+    private long capture;
+    private Phase phase;
+    private int kind;
+    private int nextRow;
+    private int chunkRows;
+    private boolean retired;
+
+    VulkanLeasePump(Backend backend, NativeSurfaceGeometry crop, long stagingBytes) {
+        this.backend = Objects.requireNonNull(backend);
+        this.crop = Objects.requireNonNull(crop);
+        if (crop.x() < 0 || crop.y() < 0 || crop.width() <= 0 || crop.height() <= 0
+                || (long) crop.x() + crop.width() > Integer.MAX_VALUE
+                || (long) crop.y() + crop.height() > Integer.MAX_VALUE
+                || stagingBytes < (long) crop.width() * 4) {
+            throw new IllegalArgumentException("Invalid crop or staging capacity");
+        }
+        this.stagingBytes = stagingBytes;
+    }
+
+    /** Ownership transfers only on true; a rejected Lease remains caller-owned. */
+    boolean start(Lease candidate) {
+        requireWorker();
+        if (retired || lease != null || candidate == null) return false;
+        long id = candidate.capture();
+        if (id <= 0) return false;
+        capture = id;
+        lease = candidate;
+        phase = Phase.PLAN;
+        return true;
+    }
+
+    /** At most one backend operation per ordinary step; no spinning on BUSY. */
+    Result advance(BooleanSupplier current) {
+        requireWorker();
+        if (retired) return Result.FAILED;
+        if (lease == null) return Result.IDLE;
+        try {
+            if (!current.getAsBoolean()) return fail();
+            return switch (phase) {
+                case PLAN -> plan();
+                case BEGIN -> transition(backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
+                case UPLOAD -> upload();
+                case COMMIT -> transition(backend.commit(), Phase.PRESENT);
+                case PRESENT -> transition(backend.present(), Phase.ACK);
+                case ACK -> acknowledge(current);
+            };
+        } catch (RuntimeException | LinkageError failure) {
+            try {
+                fail();
+            } catch (RuntimeException | LinkageError cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    private Result plan() {
+        kind = backend.planLease(capture, crop.x(), crop.y(), crop.width(), crop.height(), plan);
+        if (kind == 0) {
+            phase = Phase.ACK;
+            return Result.PROGRESS;
+        }
+        if ((kind != 1 && kind != 2) || !validDamage()) return fail();
+        nextRow = (int) plan[3];
+        long rowBytes = (plan[4] - plan[2]) * 4;
+        chunkRows = (int) Math.min(plan[5] - plan[3], stagingBytes / rowBytes);
+        phase = Phase.BEGIN;
+        return Result.PROGRESS;
+    }
+
+    private boolean validDamage() {
+        if (plan[0] < 0 || plan[1] <= plan[0] || plan[2] < 0 || plan[3] < 0
+                || plan[4] <= plan[2] || plan[5] <= plan[3]
+                || plan[4] > crop.width() || plan[5] > crop.height()) return false;
+        return kind == 2
+                ? plan[0] == 0 && plan[2] == 0 && plan[3] == 0
+                    && plan[4] == crop.width() && plan[5] == crop.height()
+                : plan[0] > 0;
+    }
+
+    private Result upload() {
+        int x = (int) plan[2];
+        int rows = Math.min(chunkRows, (int) plan[5] - nextRow);
+        int status = backend.uploadLease(capture, crop.x() + x, crop.y() + nextRow,
+                x, nextRow, (int) (plan[4] - plan[2]), rows);
+        if (status == VulkanSurfaceSession.BUSY) return Result.BUSY;
+        if (status != VulkanSurfaceSession.OK) return fail();
+        nextRow += rows;
+        if (nextRow == plan[5]) phase = Phase.COMMIT;
+        return Result.PROGRESS;
+    }
+
+    private Result transition(int status, Phase next) {
+        if (status == VulkanSurfaceSession.BUSY) return Result.BUSY;
+        if (status != VulkanSurfaceSession.OK) return fail();
+        phase = next;
+        return Result.PROGRESS;
+    }
+
+    private Result acknowledge(BooleanSupplier current) {
+        if (!backend.acknowledgeLease(capture) || !current.getAsBoolean()) return fail();
+        // Do not retry finish even if it returns false or throws.
+        Lease completed = lease;
+        lease = null;
+        if (!completed.finishAcknowledged(true)) return fail();
+        return kind == 0 ? Result.UNCHANGED : Result.APPLIED;
+    }
+
+    /** Stops admission even when idle; GPU resource retirement is separate. */
+    void cancel() {
+        requireWorker();
+        fail();
+    }
+
+    private Result fail() {
+        if (retired) return Result.FAILED;
+        retired = true;
+        Lease abandoned = lease;
+        lease = null;
+        try {
+            backend.retire();
+        } finally {
+            if (abandoned != null) abandoned.finishAcknowledged(false);
+        }
+        return Result.FAILED;
+    }
+
+    private void requireWorker() {
+        if (Thread.currentThread() != worker) throw new IllegalStateException("Foreign Vulkan worker");
+    }
+}
