@@ -160,6 +160,15 @@ jobs:
           "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
           rustup toolchain install 1.85.1 --profile minimal
           rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: Install shader compiler for packaged Vulkan backend
+        if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/build-native-vulkan.sh ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+          fi
       - name: Gate / native-preflight
         if: matrix.task == 'native-preflight'
         shell: bash
@@ -451,6 +460,8 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/check-vulkan-live-texture.sh | tee "$RUNNER_TEMP/vulkan-live-texture.log"
+          rustc +1.85.1 --edition=2021 --test native/vulkan/gpu_budget_owner.rs -o "$RUNNER_TEMP/gpu-budget-owner-test"
+          "$RUNNER_TEMP/gpu-budget-owner-test"
       - name: Gate / vulkan-live-wsi
         if: matrix.task == 'vulkan-live-wsi'
         shell: bash

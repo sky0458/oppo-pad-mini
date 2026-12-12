@@ -1,15 +1,8 @@
 {
-  "source_sha": "e78394cb97841a921fa49d11b7234237453b03b6",
+  "source_sha": "153dad4eb36e5777430e6efee06de49fe0ccbe02",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a1c2b2-live-texture"
+  "request_id": "0200-a1c3a-android-worker-apk"
 }
