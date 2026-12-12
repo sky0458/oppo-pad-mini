@@ -18,6 +18,10 @@ final class VulkanLeasePump {
         int begin(long base, long target, boolean seed);
         int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height);
         default boolean supportsFusedUpload() { return false; }
+        default boolean supportsSparseUpload() { return false; }
+        default int planSparse(long capture, int x, int y, int width, int height, long[] destination) { return -1; }
+        default int beginSparse(long capture) { return VulkanSurfaceSession.INVALID; }
+        default int advanceSparse(long capture) { return VulkanSurfaceSession.INVALID; }
         default int uploadLease(long capture, int sourceX, int sourceY, int x, int y,
                                 int width, int height, boolean finalBand) {
             return finalBand ? VulkanSurfaceSession.INVALID : uploadLease(capture, sourceX, sourceY, x, y, width, height);
@@ -38,7 +42,8 @@ final class VulkanLeasePump {
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
     private final boolean fusedUpload;
-    private final long[] plan = new long[6];
+    private final boolean sparseUpload;
+    private final long[] plan;
     private final VulkanFlightTiming timing;
     private boolean allocationReported;
     private FrameDelivery delivery;
@@ -66,6 +71,8 @@ final class VulkanLeasePump {
         }
         this.stagingBytes = stagingBytes;
         fusedUpload = backend.supportsFusedUpload();
+        sparseUpload = backend.supportsSparseUpload();
+        plan = new long[sparseUpload ? VulkanSparsePlan.LENGTH : 6];
     }
 
     /** Borrows the capture; its scheduler always owns finishAcknowledged. */
@@ -115,8 +122,9 @@ final class VulkanLeasePump {
         long began = timing.begin();
         Result result = switch (step) {
                 case PLAN -> plan();
-                case BEGIN -> transition(backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
-                case UPLOAD -> upload();
+                case BEGIN -> transition(sparseUpload ? backend.beginSparse(capture)
+                        : backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
+                case UPLOAD -> sparseUpload ? uploadSparse() : upload();
                 case COMMIT -> transition(backend.commit(), Phase.PRESENT);
                 case PRESENT -> transition(backend.present(), Phase.ACK);
                 case ACK -> acknowledge(current);
@@ -127,6 +135,7 @@ final class VulkanLeasePump {
     }
 
     private Result plan() {
+        if (sparseUpload) return planSparse();
         kind = backend.planLease(capture, crop.x(), crop.y(), crop.width(), crop.height(), plan);
         if (kind == 0) {
             phase = Phase.ACK;
@@ -137,6 +146,23 @@ final class VulkanLeasePump {
         long rowBytes = (plan[4] - plan[2]) * 4;
         chunkRows = (int) Math.min(plan[5] - plan[3], stagingBytes / rowBytes);
         phase = Phase.BEGIN;
+        return Result.PROGRESS;
+    }
+
+    private Result planSparse() {
+        kind = backend.planSparse(capture, crop.x(), crop.y(), crop.width(), crop.height(), plan);
+        if (!VulkanSparsePlan.valid(kind, plan, crop.width(), crop.height())) return fail();
+        phase = kind == 0 ? Phase.ACK : Phase.BEGIN;
+        return Result.PROGRESS;
+    }
+
+    private Result uploadSparse() {
+        int status = backend.advanceSparse(capture);
+        if (status == VulkanSurfaceSession.BUSY) return Result.BUSY;
+        if (status == VulkanSurfaceSession.SPARSE_FINAL) {
+            timing.markFused();
+            phase = Phase.ACK;
+        } else if (status != VulkanSurfaceSession.OK) return fail();
         return Result.PROGRESS;
     }
 
@@ -175,11 +201,16 @@ final class VulkanLeasePump {
 
     private Result acknowledge(BooleanSupplier current) {
         if (!backend.acknowledgeLease(capture, timing.nativeDestination()) || !current.getAsBoolean()) return fail();
-        long bytes = kind == 0 ? 0 : (plan[4] - plan[2]) * (plan[5] - plan[3]) * 4;
+        long bytes = plannedBytes();
         FrameDelivery completed = delivery;
         delivery = null;
         if (!completed.recordGpuAcknowledgement(capture, bytes)) return fail();
         return kind == 0 ? Result.UNCHANGED : Result.APPLIED;
+    }
+
+    private long plannedBytes() {
+        if (kind == 0) return 0;
+        return sparseUpload ? plan[VulkanSparsePlan.BYTES] : (plan[4] - plan[2]) * (plan[5] - plan[3]) * 4;
     }
 
     /** Stops admission even when idle; GPU resource retirement is separate. */

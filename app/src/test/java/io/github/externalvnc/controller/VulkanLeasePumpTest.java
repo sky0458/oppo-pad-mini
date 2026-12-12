@@ -28,6 +28,10 @@ public class VulkanLeasePumpTest {
         int statsCalls;
         boolean fused;
         int busyFinal;
+        boolean sparse;
+        final long[] sparsePlan = {0, 8, 80, 1, 80};
+        final java.util.ArrayDeque<Integer> sparseSteps = new java.util.ArrayDeque<>();
+        int busySparseBegin;
         @Override public boolean stats(long[] target) {
             statsCalls++;
             target[3] = 128;
@@ -61,6 +65,32 @@ public class VulkanLeasePumpTest {
             return uploadStatus;
         }
         @Override public boolean supportsFusedUpload() { return fused; }
+        @Override public boolean supportsSparseUpload() { return sparse; }
+        @Override public int planSparse(long id, int x, int y, int w, int h, long[] target) {
+            assertEquals(42, id);
+            assertEquals(7, x);
+            assertEquals(11, y);
+            assertEquals(4, w);
+            assertEquals(5, h);
+            assertEquals(5, target.length);
+            System.arraycopy(sparsePlan, 0, target, 0, 5);
+            calls.add("sparsePlan");
+            return kind;
+        }
+        @Override public int beginSparse(long id) {
+            assertEquals(42, id);
+            calls.add("sparseBegin");
+            if (busySparseBegin > 0) {
+                busySparseBegin--;
+                return VulkanSurfaceSession.BUSY;
+            }
+            return VulkanSurfaceSession.OK;
+        }
+        @Override public int advanceSparse(long id) {
+            assertEquals(42, id);
+            calls.add("sparseAdvance");
+            return sparseSteps.remove();
+        }
         @Override public int uploadLease(long id, int sx, int sy, int x, int y, int w, int h, boolean finalBand) {
             if (!finalBand) return uploadLease(id, sx, sy, x, y, w, h);
             assertEquals(42, id);
@@ -180,6 +210,80 @@ public class VulkanLeasePumpTest {
         assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
         assertEquals(List.of("plan", "ack"), backend.calls);
         assertEquals(0, unchanged.timing[GpuPresentationTiming.FUSED_ROUTE]);
+    }
+
+    @Test public void sparseWorkerOwnsAllBatchesAndReportsActualBytes() {
+        var backend = new Backend();
+        backend.sparse = true;
+        backend.kind = 1;
+        System.arraycopy(new long[]{8, 10, 8, 2, 80}, 0, backend.sparsePlan, 0, 5);
+        backend.busySparseBegin = 1;
+        backend.sparseSteps.addAll(List.of(VulkanSurfaceSession.BUSY, VulkanSurfaceSession.SPARSE_FINAL));
+        var pump = new VulkanLeasePump(backend, CROP, 32);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        for (var expected : List.of(VulkanLeasePump.Result.PROGRESS, VulkanLeasePump.Result.BUSY,
+                VulkanLeasePump.Result.PROGRESS, VulkanLeasePump.Result.BUSY, VulkanLeasePump.Result.PROGRESS,
+                VulkanLeasePump.Result.APPLIED)) assertEquals(expected, pump.advance(() -> true));
+        assertEquals(List.of("sparsePlan", "sparseBegin", "sparseBegin", "sparseAdvance", "sparseAdvance", "ack"), backend.calls);
+        assertEquals(List.of(8L), lease.acknowledgements);
+        assertEquals(1, lease.timing[GpuPresentationTiming.CHUNKS]);
+        assertEquals(1, lease.timing[GpuPresentationTiming.FUSED_ROUTE]);
+        assertEquals(0, lease.timing[GpuPresentationTiming.COMMIT]);
+        assertEquals(0, lease.timing[GpuPresentationTiming.PRESENT]);
+        assertTrue(lease.finishes.isEmpty());
+        backend.calls.clear();
+        backend.kind = 0;
+        System.arraycopy(new long[]{10, 11, 0, 0, 0}, 0, backend.sparsePlan, 0, 5);
+        var unchanged = new Lease();
+        assertTrue(pump.start(unchanged));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
+        assertEquals(List.of("sparsePlan", "ack"), backend.calls);
+        assertEquals(List.of(0L), unchanged.acknowledgements);
+        assertEquals(0, unchanged.timing[GpuPresentationTiming.FUSED_ROUTE]);
+    }
+
+    @Test public void sparseSeedWaitsForNativeFinalAndRejectsStaleOrFailedProof() {
+        for (boolean stale : new boolean[]{false, true}) {
+            var backend = new Backend();
+            backend.sparse = true;
+            backend.sparseSteps.addAll(List.of(VulkanSurfaceSession.OK, VulkanSurfaceSession.OK,
+                    stale ? VulkanSurfaceSession.SPARSE_FINAL : VulkanSurfaceSession.BLOCKED));
+            var pump = new VulkanLeasePump(backend, CROP, 32);
+            var lease = new Lease();
+            assertTrue(pump.start(lease));
+            for (int i = 0; i < 4; i++) assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+            var result = pump.advance(() -> true);
+            if (stale) {
+                assertEquals(VulkanLeasePump.Result.PROGRESS, result);
+                result = pump.advance(() -> false);
+            }
+            assertEquals(VulkanLeasePump.Result.FAILED, result);
+            assertEquals(List.of("sparsePlan", "sparseBegin", "sparseAdvance", "sparseAdvance", "sparseAdvance", "retire"), backend.calls);
+            assertTrue(lease.acknowledgements.isEmpty());
+            assertTrue(lease.finishes.isEmpty());
+        }
+    }
+
+    @Test public void sparseMetadataRejectsInvalidSeedDeltaAndNoChange() {
+        for (int kind = 0; kind <= 2; kind++) {
+            var backend = new Backend();
+            backend.sparse = true;
+            backend.kind = kind;
+            System.arraycopy(new long[]{kind == 2 ? 0 : 8, 10, 4, 33, 80}, 0, backend.sparsePlan, 0, 5);
+            var pump = new VulkanLeasePump(backend, CROP, 80);
+            var lease = new Lease();
+            assertTrue(pump.start(lease));
+            assertEquals(VulkanLeasePump.Result.FAILED, pump.advance(() -> true));
+            assertEquals(List.of("sparsePlan", "retire"), backend.calls);
+            assertTrue(lease.acknowledgements.isEmpty());
+        }
+        assertFalse(VulkanSparsePlan.valid(2, new long[]{0, 8, 76, 1, 80}, 4, 5));
+        assertFalse(VulkanSparsePlan.valid(1, new long[]{8, 8, 4, 1, 80}, 4, 5));
+        assertFalse(VulkanSparsePlan.valid(0, new long[]{8, 10, 4, 1, 80}, 4, 5));
+        assertFalse(VulkanSparsePlan.valid(1, new long[]{8, 10, 5, 1, 80}, 4, 5));
+        assertFalse(VulkanSparsePlan.valid(1, new long[]{8, 10, 4, 1, 80}, Integer.MAX_VALUE, Integer.MAX_VALUE));
     }
 
     @Test public void staleOrBlockedFinalBandNeverAcknowledgesOrFinishesLease() {

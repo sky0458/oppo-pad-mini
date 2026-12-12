@@ -18,6 +18,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int RETIRED = 2;
     static final int BLOCKED = 3;
     static final int INVALID = 4;
+    static final int SPARSE_FINAL = 5;
     static final int STATS_COUNT = 21;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
@@ -108,6 +109,21 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
+    /** Additive V2 route. Keep V1 selected until the historical and ABI gates qualify V2. */
+    @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
+        if (!owned() || capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
+                || destination == null || destination.length != VulkanSparsePlan.LENGTH) return -1;
+        return nativePlanSparse(generation, capture, x, y, width, height, destination);
+    }
+
+    @Override public int beginSparse(long capture) {
+        return owned() && capture > 0 ? nativeBeginSparse(generation, capture) : INVALID;
+    }
+
+    @Override public int advanceSparse(long capture) {
+        return owned() && capture > 0 ? nativeAdvanceSparse(generation, capture) : INVALID;
+    }
+
     /** Actual committed/submitted versions are checked in Native. */
     @Override public boolean acknowledgeLease(long capture) {
         return acknowledgeLease(capture, null);
@@ -152,6 +168,10 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
             int sourceX, int sourceY, int x, int y, int width, int height, boolean finalBand);
     private static native int nativePlanLease(long generation, long capture,
             int x, int y, int width, int height, long[] destination);
+    private static native int nativePlanSparse(long generation, long capture,
+            int x, int y, int width, int height, long[] destination);
+    private static native int nativeBeginSparse(long generation, long capture);
+    private static native int nativeAdvanceSparse(long generation, long capture);
     private static native boolean nativeAckLease(long generation, long capture, long[] timing);
     private static native int nativeStep(long generation, int operation);
     private static native boolean nativeStats(long generation, long[] destination);
