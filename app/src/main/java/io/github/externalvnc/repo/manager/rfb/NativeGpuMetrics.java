@@ -109,6 +109,15 @@ final class NativeGpuMetrics {
         leaseAge.record(ageNs);
     }
 
+    NativeGpuSoakSummary.Counts soakCounts() {
+        return new NativeGpuSoakSummary.Counts(accepted.get(), unchanged.get(), rejected.get(), bytes.get());
+    }
+
+    String soakLatencyReport() {
+        return " gpuSoakLeaseAge=" + leaseAge.summary()
+                + " gpuSoakRecordHost=" + uploadStages[2].summary();
+    }
+
     String report(long now) {
         long submits = accepted.get(), noops = unchanged.get();
         long interval = lastReport == 0 ? 0 : now - lastReport;

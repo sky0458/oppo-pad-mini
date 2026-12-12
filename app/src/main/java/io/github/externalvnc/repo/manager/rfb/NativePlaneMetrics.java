@@ -241,7 +241,7 @@ final class NativePlaneMetrics {
                 + lifecycleReport() + rateReport(now) + gpuReport(now) + pipelineEvidence(geometry, pipeline, now));
         soak.report(listener, pipeline.snapshot(now), now, finalReport, surfacePosts.get(), commits,
                 noDamageSkipped, surfaceBytes.get(), surfaceFailures.get(), peakReserved, peakOutstanding.get(),
-                recent[6], recent[8]);
+                recent[6], recent[8], gpu);
         listener.onDiagnostic(LogLevel.INFO, "INPUT_FEEDBACK", "schemaVersion=1 transportEpoch=" + epoch
                 + " frameGeneration=" + geometry.generation() + " sampledAtNs=" + now + " " + pipeline.inputFeedbackSummary());
     }

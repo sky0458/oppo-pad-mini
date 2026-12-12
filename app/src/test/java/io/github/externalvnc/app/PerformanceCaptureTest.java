@@ -108,7 +108,7 @@ public class PerformanceCaptureTest {
         capture.start(7200, 1, "", Instant.EPOCH, 0);
         for (int i = 0; i < 240; i++) {
             clock.set(2 + i * 30_000_000_000L);
-            capture.record("NATIVE_SOAK", SESSION, bytes("soak-" + i + ":" + "x".repeat(840) + "\n"));
+            capture.record("NATIVE_SOAK", SESSION, bytes("soak-" + i + ":" + "x".repeat(1128) + "\n"));
             capture.record("FRAME_RECOVERY_TIMING", SESSION, bytes("event-" + i + ":" + "x".repeat(4096) + "\n"));
             capture.record("NATIVE_MVS", SESSION, bytes("sample-" + i + ":" + "x".repeat(4096) + "\n"));
         }
