@@ -34,6 +34,7 @@ PRE_MATCH_64 = "952c1bc9112e5370d9298cf1d3e5d8cf32c963d6"
 PRE_FULL_PREFIX = "84980b4cd0997209d4973cb4c7e1c3c9e90b656b"
 FULL_PREFIX_EXPERIMENT = "19b823d5f5182ba98239335439818559db03b933"
 FULL_SCALAR_CHROMA_EXPERIMENT = "beaa6a6f98e58e49adbdd9df0ae4202fd1513be6"
+PRE_0201_NEON = "f43ea93f86cc8db4cc3988ecb451ce8b20002e93"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -42,7 +43,7 @@ def main():
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0192": gate.BASES["0192"], "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
                  "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
-                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "full-scalar-chroma-experiment": FULL_SCALAR_CHROMA_EXPERIMENT, "candidate": head}
+                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "full-scalar-chroma-experiment": FULL_SCALAR_CHROMA_EXPERIMENT, "pre-0201-neon": PRE_0201_NEON, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -73,6 +74,11 @@ def main():
                     "dct-long": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
                     "conflict": ("0190", "0191", "0192", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-match-64", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
                 }[scene]
+                # Exact parent attribution for the #314 hot/mixed/match failures;
+                # NEON is ARM-only, and the later damage visitor is GPU-only.
+                # Do not conflate any host binary layout changes with ARM speed.
+                if scene in ("hot", "mixed", "match", "dct-short", "dct-long"):
+                    references += ("pre-0201-neon",)
                 for baseline in references:
                     pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)
                     print(f"diagnostic baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)

@@ -455,6 +455,26 @@ jobs:
                   raise
               print("Independent diagnostic:", result)
           PY
+      - name: Diagnostic / 0193 dense exact pre-NEON source attribution
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0193' && github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=f43ea93f86cc8db4cc3988ecb451ce8b20002e93
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-pre-0201-neon.log" >&2) | tee "$RUNNER_TEMP/dense-pre-0201-neon.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-pre-0201-neon.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Timing attribution only; invalid rows or CRC still fail.
+              # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
       - name: Gate / arm64-idct
         if: matrix.task == 'arm64-idct'
         shell: bash
