@@ -1057,6 +1057,10 @@ impl Lease {
         for ty in crop.y / g.th..=(crop.y + crop.h - 1) / g.th {
             if v.row_versions[ty] <= since { continue; }
             let base = ty * g.cols;
+            // Consecutive rectangles with identical vertical extent form one
+            // exact horizontal run. Reduce the planner's bounded merge scans,
+            // especially dense 4K rows, without uploading any extra pixels.
+            let mut run: Option<Rect> = None;
             for tx in first_col..=last_col {
                 let index = base + tx;
                 let entry = &v.entries[index];
@@ -1068,9 +1072,17 @@ impl Lease {
                 let right = (r.x + r.w).min(crop.x + crop.w);
                 let bottom = (r.y + r.h).min(crop.y + crop.h);
                 if x < right && y < bottom {
-                    visit(Rect { x, y, w: right - x, h: bottom - y });
+                    let next = Rect { x, y, w: right - x, h: bottom - y };
+                    if let Some(last) = run.as_mut() {
+                        if last.y == next.y && last.h == next.h && last.x + last.w == next.x {
+                            last.w += next.w;
+                            continue;
+                        }
+                    }
+                    if let Some(last) = run.replace(next) { visit(last); }
                 }
             }
+            if let Some(last) = run { visit(last); }
         }
         Ok(token)
     }
@@ -1547,6 +1559,43 @@ mod tests {
             latest.visit_gpu_damage(Some(next),10,crop,|r| stale.push(r)).unwrap();
             assert_eq!(stale,vec![crop]);
         }
+    }
+
+    #[test]
+    fn gpu_damage_dense_runs_keep_exact_crop_and_sparse_holes() {
+        let (w,h)=(513,129);
+        let mut store=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        let reader=store.reader();
+        let full=rect(0,0,w,h);
+        let crop=rect(3,5,w-4,h-6);
+        store.begin().unwrap();
+        store.write_rect(full,&vec![1;w*h],w).unwrap();
+        store.commit(true).unwrap();
+        let first=reader.acquire().unwrap();
+        let baseline=first.visit_gpu_damage(None,9,crop,|r| assert_eq!(r,crop)).unwrap();
+        drop(first);
+        store.begin().unwrap();
+        store.write_rect(full,&vec![2;w*h],w).unwrap();
+        store.commit(true).unwrap();
+        let dense=reader.acquire().unwrap();
+        let mut runs=Vec::new();
+        let next=dense.visit_gpu_damage(Some(baseline),9,crop,|r|runs.push(r)).unwrap();
+        assert_eq!(runs,vec![rect(3,5,w-4,27),rect(3,32,w-4,32),
+            rect(3,64,w-4,32),rect(3,96,w-4,32)]);
+        drop(dense);
+        store.begin().unwrap();
+        for r in [rect(56,40,8,8),rect(64,40,8,8),rect(192,40,8,8),rect(248,48,8,8),rect(256,56,8,8)] {
+            store.write_rect(r,&[3;64],8).unwrap();
+        }
+        store.commit(true).unwrap();
+        let sparse=reader.acquire().unwrap();
+        runs.clear();
+        sparse.visit_gpu_damage(Some(next),9,crop,|r|runs.push(r)).unwrap();
+        // Adjacent equal-height rectangles coalesce; gaps and unequal vertical
+        // extents never get filled by the exact-run pass.
+        assert_eq!(runs,vec![rect(56,40,16,8),rect(192,40,64,16),rect(256,56,8,8)]);
+        // The middle block's band envelope already includes both writes.
+        // The coalescer must not extend that envelope into the next tile.
     }
 
     #[test]
