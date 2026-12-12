@@ -1142,7 +1142,12 @@ impl Lease {
         let bottom = region.y + region.h;
         let first_col = region.x / g.tw;
         let last_col = (right - 1) / g.tw;
-        let row_x = first_col * g.tw;
+        let first_x = first_col * g.tw;
+        let last_x = last_col * g.tw;
+        let left_offset = region.x - first_x;
+        let first_width = g.tw - left_offset;
+        let last_tile_w = g.tw.min(g.width - last_x);
+        let last_width = right - last_x;
         let mut copied = 0;
         for ty in region.y / g.th..=(bottom - 1) / g.th {
             let tile_y = ty * g.th;
@@ -1150,27 +1155,41 @@ impl Lease {
             let top = region.y.max(tile_y);
             let rows = bottom.min(tile_y + tile_h) - top;
             let source_row = top - tile_y;
-            let target_row = (top - region.y) * region.w;
             let base = ty * g.cols;
             let entries = &v.entries[base + first_col..=base + last_col];
-            for (column, entry) in entries.iter().enumerate() {
-                let tile_x = row_x + column * g.tw;
-                let tile_w = g.tw.min(g.width - tile_x);
-                let left = region.x.max(tile_x);
-                let width = right.min(tile_x + tile_w) - left;
-                let source = source_row * tile_w + left - tile_x;
-                let target = target_row + left - region.x;
-                // All spans lie in this immutable tile. Clip the final row
-                // before forming the slice; partial columns never overread.
-                let span = &entry.block.pixels[source..source + (rows - 1)*tile_w + width];
-                if width == tile_w && width == region.w {
-                    visit(target, span);
+            if first_col == last_col {
+                // A single column retains the original contiguous fast path.
+                let source = source_row * last_tile_w + left_offset;
+                let span = &entries[0].block.pixels[
+                    source..source + (rows - 1)*last_tile_w + region.w];
+                if region.w == last_tile_w {
+                    visit(copied, span);
+                    copied += span.len();
                 } else {
-                    for (row, pixels) in span.chunks(tile_w).enumerate() {
-                        visit(target + row*region.w, &pixels[..width]);
+                    for pixels in span.chunks(last_tile_w) {
+                        visit(copied, &pixels[..region.w]);
+                        copied += region.w;
                     }
                 }
-                copied += width*rows;
+            } else {
+                // Destination row-major order keeps writes to mapped staging
+                // monotonically adjacent. Only the two edge columns are clipped.
+                let first = &entries[0].block.pixels;
+                let last = &entries[entries.len()-1].block.pixels;
+                let middle = &entries[1..entries.len()-1];
+                for row in source_row..source_row+rows {
+                    let source = row*g.tw;
+                    let start = source + left_offset;
+                    visit(copied, &first[start..start+first_width]);
+                    copied += first_width;
+                    for entry in middle {
+                        visit(copied, &entry.block.pixels[source..source+g.tw]);
+                        copied += g.tw;
+                    }
+                    let tail = row*last_tile_w;
+                    visit(copied, &last[tail..tail+last_width]);
+                    copied += last_width;
+                }
             }
         }
         Ok(copied)
@@ -1696,14 +1715,19 @@ mod tests {
                     let sentinel = 0xdead_beef;
                     let mut target = vec![sentinel;len+2];
                     let mut seen = vec![false;len];
+                    let mut next = 0;
                     let copied = old.visit_gpu_copy_spans(region, |offset,span| {
+                        // The mapped target is written once in strictly contiguous order.
+                        assert_eq!(offset,next);
                         let end = offset+span.len();
+                        next = end;
                         assert!(end <= len);
                         assert!(seen[offset..end].iter().all(|&v| !v));
                         seen[offset..end].fill(true);
                         target[offset+1..end+1].copy_from_slice(span);
                     }).unwrap();
                     assert_eq!(copied,len);
+                    assert_eq!(next,len);
                     assert!(seen.iter().all(|&v| v));
                     assert_eq!(target[0],sentinel);
                     assert_eq!(target[len+1],sentinel);
