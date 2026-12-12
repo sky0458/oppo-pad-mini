@@ -54,6 +54,15 @@ final class DesktopOutput extends FrameLayout {
         image.nativeFrame = false;
     }
 
+    /** Pause is an intentional producer transition, not a failed experiment.
+     * Retire before the service cancels its flight; a fresh View also fences
+     * any failure notification already queued on the UI thread. */
+    boolean retireGpuForPause() {
+        if (!nativeOutput.gpuMode()) return false;
+        replaceSurfaceOutput();
+        return true;
+    }
+
     private void gpuFailed(NativeSurfaceOutput source, String reason) {
         if (source != nativeOutput || !isShown()) return;
         image.vulkan.disable();

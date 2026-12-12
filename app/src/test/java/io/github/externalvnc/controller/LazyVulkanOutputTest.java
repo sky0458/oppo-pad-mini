@@ -88,6 +88,21 @@ public class LazyVulkanOutputTest {
         assertTrue(failures.isEmpty());
     }
 
+    @Test public void retirementBeforePendingFlightCancellationNeverSignalsFallback() {
+        var backend = new Backend();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> VulkanOpenResult.ready(backend), failures::add);
+        assertTrue(lazy.prepare(Runnable::run, () -> true));
+        var continuation = lazy.start(lease(), () -> true);
+        lazy.retire();
+        continuation.cancel();
+        assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+        assertEquals(VulkanOutputOwner.State.CLOSED, lazy.state());
+        assertEquals(1, backend.retire);
+        assertEquals(1, backend.close);
+        assertTrue(failures.isEmpty());
+    }
+
     @Test public void busyAdmissionDoesNotPermanentlyDisableGpu() {
         var opens = new AtomicInteger();
         var backend = new Backend();

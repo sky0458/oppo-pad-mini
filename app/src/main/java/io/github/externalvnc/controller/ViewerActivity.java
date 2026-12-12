@@ -486,6 +486,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override protected void onPause() {
         resumed = false;
+        framePresenter.suspendGpu();
         if (controlOverlay != null) controlOverlay.reset();
         if (surface != null) surface.cancelPending();
         ui.removeCallbacks(hideSwitchNotice);

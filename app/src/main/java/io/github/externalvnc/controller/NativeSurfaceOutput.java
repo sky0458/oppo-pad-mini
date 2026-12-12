@@ -22,7 +22,6 @@ import java.util.function.Consumer;
  */
 final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Callback {
     private NativeSurfaceGeometry geometry;
-    private static final long STAGING_BYTES = 8L * 1024 * 1024;
     private int bufferWidth, bufferHeight, bufferFormat;
     private boolean ready, published;
     private NativeSurfaceTarget target;
@@ -115,8 +114,9 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         Handler ui = new Handler(Looper.getMainLooper());
         displayIdentity = VulkanDisplayIdentity.capture(getDisplay());
         Consumer<String> log = geometryLogger(crop, displayIdentity);
-        var producer = new LazyVulkanOutput(crop, STAGING_BYTES,
-                () -> VulkanSurfaceSession.open(output, crop.width(), crop.height(), STAGING_BYTES, log),
+        long stagingBytes = VulkanOpenPolicy.requestedCapacity(crop.width(), crop.height());
+        var producer = new LazyVulkanOutput(crop, stagingBytes,
+                () -> VulkanSurfaceSession.open(output, crop.width(), crop.height(), stagingBytes, log),
                 reason -> ui.post(() -> failed.accept(this, reason)));
         return new NativeSurfaceTarget(output, crop, producer);
     }

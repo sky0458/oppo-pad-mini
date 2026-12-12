@@ -40,6 +40,12 @@ final class ViewerFramePresenter {
         this.failure = failure;
     }
 
+    /** Called on UI before the session suspends its presentation scheduler. */
+    void suspendGpu() {
+        DesktopOutput target = output.get();
+        if (target != null && target.retireGpuForPause()) binding = null;
+    }
+
     /** UI callback for the output identity established by this presenter. */
     void nativeSurfaceChanged(SessionService.Observer observer, boolean destroyed) {
         if (sessions != null && !destroyed) sessions.nativeOutputChanged(observer);

@@ -20,6 +20,21 @@ public class VulkanOpenPolicyTest {
         assertFalse(result.rolledBack());
     }
 
+    @Test public void fourKRequestsSixteenMiBButActualNativeBudgetCanDowngrade() {
+        assertEquals(16 * MIB, VulkanOpenPolicy.requestedCapacity(3840, 2160));
+        assertEquals(16 * MIB, VulkanOpenPolicy.requestedCapacity(2160, 3840));
+        assertEquals(8 * MIB, VulkanOpenPolicy.requestedCapacity(4740, 2160));
+        assertEquals(8 * MIB, VulkanOpenPolicy.requestedCapacity(1920, 1080));
+        var attempts = new ArrayList<Long>();
+        var result = VulkanOpenPolicy.open(3840, VulkanOpenPolicy.requestedCapacity(3840, 2160), capacity -> {
+            attempts.add(capacity);
+            return capacity == 8 * MIB ? 7 : -210;
+        });
+        assertEquals(List.of(16 * MIB, 8 * MIB), attempts);
+        assertEquals(8 * MIB, result.capacity());
+        assertEquals(7, result.result());
+    }
+
     @Test public void ambiguousOrUnsupportedStatusNeverRetries() {
         for (long status : new long[]{-110, -109, -205, -214, -999}) {
             var attempts = new ArrayList<Long>();

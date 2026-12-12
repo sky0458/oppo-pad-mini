@@ -39,6 +39,34 @@ public class VulkanSurfaceOutputTest {
         }
     }
 
+    @Test public void pauseReplacesGpuSurfaceWithoutDisablingExperimentAndLeavesCpuAlone() {
+        var app = (VncApplication) RuntimeEnvironment.getApplication();
+        boolean previous = app.experimentalVulkan();
+        try {
+            app.setExperimentalVulkan(true);
+            var image = new DesktopImage();
+            var output = new DesktopOutput(app, image, error -> { throw new AssertionError(error); },
+                    (view, sequence) -> { });
+            var first = (NativeSurfaceOutput) output.getChildAt(0);
+            assertTrue(output.retireGpuForPause());
+            var next = (NativeSurfaceOutput) output.getChildAt(0);
+            assertNotSame(first, next);
+            assertTrue(next.gpuMode());
+            assertTrue(image.vulkan.enabled());
+            assertSame(output.frame, output.getChildAt(1));
+            assertSame(output.cursor, output.getChildAt(2));
+
+            app.setExperimentalVulkan(false);
+            var cpu = new DesktopOutput(app, new DesktopImage(), error -> { throw new AssertionError(error); },
+                    (view, sequence) -> { });
+            var cpuView = cpu.getChildAt(0);
+            assertFalse(cpu.retireGpuForPause());
+            assertSame(cpuView, cpu.getChildAt(0));
+        } finally {
+            app.setExperimentalVulkan(previous);
+        }
+    }
+
     @Test public void freshGpuViewRejectsModeChangeBeforeAnyNativeCall() {
         Context context = RuntimeEnvironment.getApplication();
         var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });

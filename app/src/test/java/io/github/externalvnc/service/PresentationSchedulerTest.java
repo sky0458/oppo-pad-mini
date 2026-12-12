@@ -756,6 +756,31 @@ public class PresentationSchedulerTest {
         assertEquals(2, h.target.released);
     }
 
+    @Test public void continuedWorkerConsumesItsOwnFrameIntervalWithoutAnExtraWait() {
+        for (long finishMs : new long[]{5, 30}) {
+            Harness h = new Harness();
+            h.scheduler.limit(60);
+            h.target.direct = true;
+            var continuation = new Continuation();
+            h.target.continuation = continuation;
+            h.offer(1, false);
+            h.drain();
+            h.offer(2, false);
+            continuation.outcome = PresentationContinuation.Step.APPLIED;
+            h.target.continuation = null;
+            h.timeNs = TimeUnit.MILLISECONDS.toNanos(finishMs);
+            h.drain();
+            h.advanceTo(60);
+            assertEquals(2, h.target.captures);
+            assertEquals(2, h.target.released);
+            assertEquals(0, continuation.cancelled);
+            var first = h.target.observations.get(0);
+            var second = h.target.observations.get(1);
+            assertEquals(Math.max(first.appliedAt(), first.appliedFrom() + first.interval()), second.appliedFrom());
+            assertTrue(h.ui.isEmpty());
+        }
+    }
+
     @Test public void continuedWorkerResetWaitsForOwningWorkerBeforeRelease() {
         Harness h = new Harness();
         h.target.direct = true;

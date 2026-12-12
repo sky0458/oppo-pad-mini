@@ -96,7 +96,6 @@ final class PresentationScheduler<T> {
         boolean retired;
         boolean resetPacing;
         boolean directWorker;
-        boolean continuedWorker;
         T batch;
 
         Flight(Slot slot) { this.slot = slot; }
@@ -305,7 +304,6 @@ final class PresentationScheduler<T> {
                     flight.appliedFrom = clock.getAsLong();
                     PresentationContinuation continuation = target.workerContinuation(batch);
                     if (continuation != null) {
-                        flight.continuedWorker = true;
                         var delivery = new ContinuedDelivery(flight, batch, continuation);
                         continued = true;
                         delivery.run();
@@ -559,7 +557,10 @@ final class PresentationScheduler<T> {
     private synchronized long complete(Flight<T> flight, boolean applied, boolean paced, long retryDelay) {
         if (active != flight) return UNSET;
         if (applied && !flight.resetPacing) {
-            if (paced) lastApplied = flight.continuedWorker ? flight.appliedAt.get() : flight.appliedFrom;
+            // Both synchronous and resumable flights are paced by admission.
+            // active is retained until final ACK/release, so a long GPU flight
+            // already consumes its interval; never add another full interval.
+            if (paced) lastApplied = flight.appliedFrom;
             if (flight.directWorker) {
                 // Include timer dispatch and worker queue, not only capture service time.
                 // Bounded lead retains strict apply spacing and exactly one lease.
