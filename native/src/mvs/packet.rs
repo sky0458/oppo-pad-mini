@@ -294,13 +294,38 @@ fn full_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;19
         coeff[offset]=if dc_mode==0{((old/2-entropy::dc(bs)?)*2) as i16}else{previous[offset]};
     }
     coeff[0]=(i32::from(previous[0])-entropy::dc(bs)?) as i16;
+    full_ac::<ENTROPY>(bs,threshold,&mut coeff[..64])?;
+    Ok((threshold,coeff))
+}
+
+// The tuned Full DCT route owns a single packet-local coefficient array.
+// Chroma AC is always zero; only the previous three DC values survive a
+// new block. Decode errors retire the packet, so no partial array escapes.
+fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut [i16;192])->Result<u8,Error>{
+    debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
+    let dc_mode=bs.bit()?;
+    let threshold=if bs.bit()?!=0{t2}else{t1};
+    if dc_mode==0{
+        for offset in [64,128]{
+            let old=i32::from(coeff[offset]);
+            coeff[offset]=((old/2-entropy::dc(bs)?)*2) as i16;
+        }
+    }
+    coeff[0]=(i32::from(coeff[0])-entropy::dc(bs)?) as i16;
+    coeff[1..64].fill(0);
+    full_ac::<ENTROPY>(bs,threshold,&mut coeff[..64])?;
+    Ok(threshold)
+}
+
+#[inline]
+fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16])->Result<(),Error>{
     let mut pos=1;
     while pos<64{
         match if ENTROPY{entropy::ac_fast(bs,pos,threshold as usize)?}else{entropy::ac(bs,pos,threshold as usize)?}{
             Ac::End=>break,Ac::Skip(n)=>pos+=n,Ac::Value(v)=>{coeff[pos]=v as i16;pos+=1;}
         }
     }
-    Ok((threshold,coeff))
+    Ok(())
 }
 #[allow(clippy::too_many_arguments)]
 fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
@@ -355,8 +380,13 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                         let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
                         // The previous Full DCT has only luma AC and two chroma DCs.
                     }else{
-                        let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(&mut body,data[1],data[2],&dpcm))?;
-                        dpcm=coeff;slab.descriptors[slot].record_dct(threshold,&dpcm);
+                        let threshold=if COMPUTE{
+                            profile.measure(sampled,Stage::Coefficients,||full_coeff_update::<ENTROPY>(&mut body,data[1],data[2],&mut dpcm))?
+                        }else{
+                            let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(&mut body,data[1],data[2],&dpcm))?;
+                            dpcm=coeff;threshold
+                        };
+                        slab.descriptors[slot].record_dct(threshold,&dpcm);
                         last_dct_pixels=profile.measure(sampled,Stage::Render,||{
                             if COMPUTE{quant.render_full_with::<COLOR>(&dpcm,optimized)}else{quant.render_with::<COLOR>(&dpcm,optimized)}
                         });
@@ -528,6 +558,34 @@ mod cache_policy_tests{
         assert_eq!(reference.decode(&[1,0,0,255,255,255],rect,&mut a),
                    candidate.decode(&[1,0,0,255,255,255],rect,&mut b));
         assert!(candidate.retired());assert!(reference.retired());
+    }
+    #[test]
+    fn reused_full_coefficients_match_reference_with_truncated_and_complete_streams(){
+        fn check<const E:bool>(){
+            let mut rng=0x84b79c31u32;
+            let mut previous=[0i16;192];
+            for n in 0..8192{
+                let mut bytes=[0u8;32];
+                for b in &mut bytes{
+                    rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b=(rng>>24) as u8;
+                }
+                let len=n%33;
+                previous[0]=(rng>>16) as i16;
+                previous[64]=rng as i16;
+                previous[128]=rng.rotate_left(9) as i16;
+                // Every stale luma AC must be discarded, including after EOB.
+                previous[1..64].fill((rng as i16)|1);
+                let mut actual=previous;
+                let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
+                let expected=full_coeff::<E>(&mut a,15,6,&previous);
+                let got=full_coeff_update::<E>(&mut b,15,6,&mut actual);
+                assert_eq!(got,expected.as_ref().map(|v|v.0).map_err(|e|*e));
+                assert_eq!(a.remaining(),b.remaining());
+                if let Ok((_,expected))=expected{assert_eq!(actual,expected);}
+            }
+        }
+        check::<false>();check::<true>();
     }
     #[test]
     fn full_tile_cursor_matches_reference_for_all_phases_and_edges(){
