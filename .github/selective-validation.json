@@ -1,8 +1,17 @@
 {
   "source_sha": "00fe2c6452b5f7357f56cd48302b747b31a84919",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2d2a-prepared-gpu-android"
+  "request_id": "0200-a2d2a-prepared-gpu-native"
 }
