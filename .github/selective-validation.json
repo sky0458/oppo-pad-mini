@@ -1,18 +1,8 @@
 {
-  "source_sha": "c27aafb9202533f794406957fa3ae0b03fdedb87",
+  "source_sha": "4ea08af266abb7ff1d66bc9cd9cd043cef73d353",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle",
-    "native-preflight",
-    "native-release",
-    "native-release-diagnostic"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2d2b2-experimental-surface-native"
+  "request_id": "0200-a2d2b2-apt-isolation-android"
 }
