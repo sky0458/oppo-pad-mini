@@ -21,7 +21,10 @@ impl Rect {
 
     fn right(self) -> u32 { self.x + self.w }
     fn bottom(self) -> u32 { self.y + self.h }
-    fn bytes(self) -> u64 { u64::from(self.w) * u64::from(self.h) * 4 }
+    // Planner admission bounds the entire crop to MAX_PIXELS. Every
+    // rectangle and union lies inside it; even two areas fit in u32.
+    fn area(self) -> u32 { self.w * self.h }
+    fn bytes(self) -> u64 { u64::from(self.area()) * 4 }
 
     fn overlaps(self, other: Self) -> bool {
         self.x < other.right() && other.x < self.right()
@@ -38,8 +41,8 @@ impl Rect {
         }
     }
 
-    fn merge_extra(self, other: Self) -> u64 {
-        self.union(other).bytes().saturating_sub(self.bytes() + other.bytes())
+    fn merge_extra_pixels(self, other: Self) -> u32 {
+        self.union(other).area().saturating_sub(self.area() + other.area())
     }
 }
 
@@ -98,7 +101,7 @@ impl Planner {
             // This is an intentionally bounded streaming heuristic, not a
             // globally optimal partition. Recheck overlaps after expansion.
             let index = (0..self.plan.len)
-                .min_by_key(|&i| candidate.merge_extra(self.plan.regions[i]))
+                .min_by_key(|&i| candidate.merge_extra_pixels(self.plan.regions[i]))
                 .expect("nonempty full region array");
             candidate = candidate.union(self.remove(index));
             candidate = self.coalesce(candidate);
@@ -117,10 +120,19 @@ impl Planner {
 
     fn coalesce(&mut self, mut candidate: Rect) -> Rect {
         let mut index = 0;
+        let mut area = candidate.area();
+        // Extra bytes are always a multiple of four, so flooring the byte
+        // threshold preserves the original comparison even for odd costs.
+        let cost_pixels = (self.region_cost / 4) as u32;
         while index < self.plan.len {
             let other = self.plan.regions[index];
-            if candidate.overlaps(other) || candidate.merge_extra(other) <= self.region_cost {
-                candidate = candidate.union(self.remove(index));
+            let merged = candidate.union(other);
+            let merged_area = merged.area();
+            if candidate.overlaps(other)
+                || merged_area.saturating_sub(area + other.area()) <= cost_pixels {
+                self.remove(index);
+                candidate = merged;
+                area = merged_area;
                 // A larger union may now intersect an earlier region. Every
                 // restart removes one descriptor, so progress is bounded.
                 index = 0;
@@ -156,7 +168,46 @@ mod tests {
         planner.finish()
     }
 
+    // Frozen byte-based merge reference for exact descriptor comparison,
+    // including capacity pressure, first minimum tie and restart order.
+    fn byte_reference(width: u32, height: u32, cost: u32, input: &[Rect]) -> Plan {
+        let mut p = Planner::new(width, height, cost).unwrap();
+        let bytes = |r: Rect| u64::from(r.w) * u64::from(r.h) * 4;
+        let extra = |a: Rect, b: Rect| bytes(a.union(b)).saturating_sub(bytes(a) + bytes(b));
+        let coalesce = |p: &mut Planner, mut candidate: Rect| {
+            let mut index = 0;
+            while index < p.plan.len {
+                let other = p.plan.regions[index];
+                if candidate.overlaps(other) || extra(candidate, other) <= u64::from(cost) {
+                    candidate = candidate.union(p.remove(index));
+                    index = 0;
+                } else {
+                    index += 1;
+                }
+            }
+            candidate
+        };
+        for &r in input {
+            assert!(r.valid(width, height));
+            p.plan.bounds = Some(p.plan.bounds.map_or(r, |b| b.union(r)));
+            let mut candidate = coalesce(&mut p, r);
+            if p.plan.len == MAX_REGIONS {
+                let index = (0..p.plan.len)
+                    .min_by_key(|&i| extra(candidate, p.plan.regions[i])).unwrap();
+                candidate = candidate.union(p.remove(index));
+                candidate = coalesce(&mut p, candidate);
+            }
+            p.plan.regions[p.plan.len] = candidate;
+            p.plan.len += 1;
+        }
+        p.finish()
+    }
+
     fn oracle(width: u32, height: u32, cost: u32, input: &[Rect], output: &Plan) {
+        let reference = byte_reference(width, height, cost, input);
+        assert_eq!(output.regions(), reference.regions());
+        assert_eq!(output.bounding_rect(), reference.bounding_rect());
+        assert_eq!(output.bytes(), reference.bytes());
         let mut required = vec![false; (width * height) as usize];
         let mut covered = vec![false; required.len()];
         for r in input {
@@ -233,6 +284,20 @@ mod tests {
     }
 
     #[test]
+    fn max_area_and_odd_cost_preserve_byte_reference() {
+        // 4096^2 is the largest admitted area. No huge pixel allocation
+        // is needed to verify the arithmetic or exact merge decisions.
+        let input = [rect(0, 0, 4096, 2048), rect(0, 2049, 4096, 2047)];
+        for cost in [0, 16383, 16384, 16385, u32::MAX] {
+            let result = plan(4096, 4096, cost, &input);
+            let reference = byte_reference(4096, 4096, cost, &input);
+            assert_eq!(result.regions(), reference.regions());
+            assert_eq!(result.bytes(), reference.bytes());
+            assert_eq!(result.bounding_bytes(), 67_108_864);
+        }
+    }
+
+    #[test]
     fn invalid_geometry_and_overflow_do_not_mutate_existing_plan() {
         assert!(Planner::new(0, 4, 0).is_none());
         assert!(Planner::new(u32::MAX, u32::MAX, 0).is_none());
@@ -252,7 +317,7 @@ mod tests {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             random >> 16
         };
-        for cost in [0, 16, 256, 4096, u32::MAX] {
+        for cost in [0, 1, 3, 4, 15, 16, 17, 255, 256, 4096, u32::MAX] {
             for _ in 0..32 {
                 let mut input = Vec::new();
                 for _ in 0..(next() % 128 + 1) {
