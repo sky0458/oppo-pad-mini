@@ -52,9 +52,25 @@ impl Quant{
     pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
         let y=plane(&coeff[..64],&self.luma,optimized);
-        let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
-        let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
-        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
+        let cb_dc=i32::from(coeff[64])*i32::from(self.chroma[0]);
+        let cr_dc=i32::from(coeff[128])*i32::from(self.chroma[0]);
+        if COLOR{
+            // Full DCT has two scalar chroma samples, never spatial chroma
+            // planes. Do not construct two zero-filled 64-lane Plane values
+            // or rediscover their flatness in the generic packed renderer.
+            let cb=flat_sample(cb_dc);
+            let cr=flat_sample(cr_dc);
+            if let Some(y)=y.flat{return [argb(y,cb,cr);64];}
+            #[cfg(target_arch="aarch64")]
+            if optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+                // SAFETY: checked NEON; non-flat luma is a complete plane.
+                return unsafe{color_neon_flat_chroma(&y.values,cb,cr)};
+            }
+            return color_scalar_flat_chroma(&y.values,cb,cr);
+        }
+        let cb=flat(cb_dc);
+        let cr=flat(cr_dc);
+        finish_packed::<false>(&y,&cb,&cr,optimized)
     }
 
     /// The Partial decoder retains complete i16 coefficients, including
@@ -112,8 +128,12 @@ fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
 #[inline]
+fn flat_sample(dc:i32)->i32{
+    range_limit(dc.wrapping_add(4)>>3)
+}
+#[inline]
 fn flat(dc:i32)->Plane{
-    Plane{flat:Some(range_limit(dc.wrapping_add(4)>>3)),values:[0;64]}
+    Plane{flat:Some(flat_sample(dc)),values:[0;64]}
 }
 
 fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
@@ -153,20 +173,25 @@ fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)-
 /// gives the compiler fixed contiguous arrays without per-pixel Option tests.
 fn color_scalar(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
     if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
-        let cb=cb-128;let cr=cr-128;
-        let r=(91881*cr+32768)>>16;
-        let g=(-22554*cb+32768-46802*cr)>>16;
-        let b=(116130*cb+32768)>>16;
         // All-flat is normally handled by finish_packed; retain exactness
         // even if this helper is called independently.
-        if let Some(y)=y.flat{return [pack_offsets(y,r,g,b);64];}
-        return y.values.map(|v|pack_offsets(v,r,g,b));
+        if let Some(y)=y.flat{return [argb(y,cb,cr);64];}
+        return color_scalar_flat_chroma(&y.values,cb,cr);
     }
     let yf;let cbf;let crf;
     let y=match y.flat{Some(v)=>{yf=[v;64];&yf},None=>&y.values};
     let cb=match cb.flat{Some(v)=>{cbf=[v;64];&cbf},None=>&cb.values};
     let cr=match cr.flat{Some(v)=>{crf=[v;64];&crf},None=>&cr.values};
     std::array::from_fn(|i|argb(y[i],cb[i],cr[i]))
+}
+
+#[inline]
+fn color_scalar_flat_chroma(y:&[i32;64],cb:i32,cr:i32)->[u32;64]{
+    let cb=cb-128;let cr=cr-128;
+    let r=(91881*cr+32768)>>16;
+    let g=(-22554*cb+32768-46802*cr)>>16;
+    let b=(116130*cb+32768)>>16;
+    y.map(|v|pack_offsets(v,r,g,b))
 }
 
 #[inline]
@@ -342,6 +367,32 @@ mod tests{
             assert_eq!(q.render_full_with::<false>(&coeff,true),q.render(&coeff,false));
         }
     }
+    #[test]
+    fn full_scalar_chroma_exact_for_short_long_and_extreme_quant(){
+        let mut q=Quant::default();let mut seed=0x8963d41au32;
+        for generation in 0..16{
+            let mut packet=[0u8;129];packet[0]=2;
+            for (i,v) in packet[1..].iter_mut().enumerate(){
+                *v=match generation{0=>0,1=>255,_=>(i*37+generation*53) as u8};
+            }
+            assert!(q.update(&packet));
+            for extent in 1..=64{
+                for variant in 0..16{
+                    let mut coeff=[0i16;192];
+                    for v in &mut coeff[..extent]{
+                        seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *v=seed as i16;
+                    }
+                    coeff[64]=match variant%4{0=>i16::MIN,1=>i16::MAX,_=>(seed>>16) as i16};
+                    coeff[128]=match variant%4{0=>i16::MAX,1=>i16::MIN,_=>seed.rotate_left(13) as i16};
+                    let expected=q.render(&coeff,false);
+                    assert_eq!(q.render_full_with::<true>(&coeff,false),expected);
+                    assert_eq!(q.render_full_with::<true>(&coeff,true),expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn scalar_and_optimized_render_match(){
         let mut q=Quant::default();
