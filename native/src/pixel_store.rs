@@ -822,6 +822,22 @@ impl Store {
             (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8])
         };
         if unchanged { return Ok(()); }
+        let sequence=v.sequence;
+        if st==dt && sb.w==64 {
+            // Distinct aligned 8x8 spans within the same block never overlap.
+            // A first write may move to a different COW block, but writable
+            // preserves every source pixel (this cannot be a whole-block write).
+            let block=self.writable(dt,false)?;
+            let (column,row)=Self::mvs_64_bands(d0);
+            block.bands[column]=sequence;
+            block.bands[row]=sequence;
+            for y in 0..8 {
+                let from=s0+y*64;
+                block.pixels.copy_within(from..from+8,d0+y*64);
+            }
+            self.traffic.written_bytes+=256;
+            return Ok(());
+        }
         let mut pixels=[0u32;64];
         if sb.w==64 {
             Self::snapshot_mvs_64(src,s0,&mut pixels);
@@ -830,7 +846,6 @@ impl Store {
                 row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
             }
         }
-        let sequence=v.sequence;
         self.write_changed_mvs(dt,db,dst,d0,&pixels,sequence)
     }
 
@@ -1967,6 +1982,57 @@ mod tests {
         }
         snapshot(&s.reader().acquire().unwrap(),&mut actual,None,1);
         assert_eq!(actual,expected);
+    }
+
+    #[test]
+    fn mvs_same_block_copy_first_cow_matches_snapshot_oracle() {
+        let (w,h)=(128,32);
+        let initial:Vec<u32>=(0..w*h).map(|i| (i as u32).wrapping_mul(7919)).collect();
+        let mut fast=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        let mut oracle=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        for s in [&mut fast,&mut oracle] {
+            s.begin().unwrap();
+            s.write_rect(rect(0,0,w,h),&initial,w).unwrap();
+            s.commit(true).unwrap();
+        }
+        let old_fast=fast.reader().acquire().unwrap();
+        let old_oracle=oracle.reader().acquire().unwrap();
+        for frame in 0..4 {
+            fast.begin().unwrap();oracle.begin().unwrap();
+            let moves=if frame%2==0 {
+                [(0,0,8,0),(16,0,8,0),(0,0,0,8),(0,16,0,8),(56,0,64,0)]
+            }else{
+                [(8,0,0,0),(8,0,16,0),(0,8,0,0),(0,8,0,16),(64,0,56,0)]
+            };
+            for (sx,sy,dx,dy) in moves {
+                let dst=rect(dx,dy,8,8);
+                fast.copy_mvs_tile(sx,sy,dst).unwrap();
+                oracle.copy_rect(sx,sy,dst).unwrap();
+                assert_eq!(fast.traffic(),oracle.traffic());
+                // Repeating an already equal copy must not publish another change.
+                let before=fast.traffic();
+                fast.copy_mvs_tile(sx,sy,dst).unwrap();
+                oracle.copy_rect(sx,sy,dst).unwrap();
+                assert_eq!(fast.traffic(),before);
+                assert_eq!(fast.traffic(),oracle.traffic());
+            }
+            if frame==1 {
+                fast.abort().unwrap();oracle.abort().unwrap();
+            }else{
+                assert_eq!(fast.commit(true),oracle.commit(true));
+            }
+        }
+        let mut a=vec![0;w*h];let mut b=a.clone();
+        let ta=snapshot(&old_fast,&mut a,None,1);
+        let tb=snapshot(&old_oracle,&mut b,None,1);
+        assert_eq!(a,initial);assert_eq!(a,b);
+        drop(old_fast);drop(old_oracle);
+        let fa=fast.reader().acquire().unwrap();let fb=oracle.reader().acquire().unwrap();
+        let mut da=Vec::new();let mut db=Vec::new();
+        assert_eq!(fa.visit_damage(Some(ta),1,|r|da.push(r)),fb.visit_damage(Some(tb),1,|r|db.push(r)));
+        assert_eq!(da,db);
+        snapshot(&fa,&mut a,Some(ta),1);snapshot(&fb,&mut b,Some(tb),1);
+        assert_eq!(a,b);
     }
 
     #[test]
