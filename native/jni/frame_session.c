@@ -61,6 +61,31 @@ int64_t evnc_gpu_lease_ack_v1(uint64_t capture,uint64_t epoch,uint64_t committed
     return evnc_frame_gpu_ack(capture,epoch,committed,submitted);
 }
 
+_Static_assert(sizeof(struct evnc_gpu_chunk_v2)==5*sizeof(uint32_t),"GPU v2 descriptor ABI");
+extern int64_t evnc_frame_gpu_plan_v2(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *,size_t);
+extern int64_t evnc_frame_gpu_peek_v2(uint64_t,uint64_t,uint64_t,uint32_t,struct evnc_gpu_chunk_v2 *,size_t,uint32_t *,size_t);
+extern int64_t evnc_frame_gpu_copy_v2(uint64_t,uint64_t,uint64_t,uint32_t,const struct evnc_gpu_chunk_v2 *,size_t,uint32_t *,size_t,uint32_t);
+extern int64_t evnc_frame_gpu_ack_v2(uint64_t,uint64_t,uint64_t,uint64_t);
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_plan_v2(uint64_t capture,uint64_t epoch,uint64_t base,uint32_t x,uint32_t y,
+        uint32_t w,uint32_t h,uint32_t cost,int64_t *out,size_t len){
+    return evnc_frame_gpu_plan_v2(capture,epoch,base,x,y,w,h,cost,out,len);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_peek_v2(uint64_t capture,uint64_t epoch,uint64_t target,uint32_t capacity,
+        struct evnc_gpu_chunk_v2 *out,size_t n,uint32_t *meta,size_t meta_len){
+    return evnc_frame_gpu_peek_v2(capture,epoch,target,capacity,out,n,meta,meta_len);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_copy_v2(uint64_t capture,uint64_t epoch,uint64_t target,uint32_t capacity,
+        const struct evnc_gpu_chunk_v2 *in,size_t count,uint32_t *dst,size_t len,uint32_t format){
+    return evnc_frame_gpu_copy_v2(capture,epoch,target,capacity,in,count,dst,len,format);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_ack_v2(uint64_t capture,uint64_t epoch,uint64_t committed,uint64_t submitted){
+    return evnc_frame_gpu_ack_v2(capture,epoch,committed,submitted);
+}
+
 #define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
 #define UNUSED (void)env; (void)type
 #define BAD (-1)

@@ -1006,11 +1006,11 @@ impl Lease {
         Ok((damage, token))
     }
 
-    /// GPU crop-relative region enumeration prototype. Keep the measured CPU
+    /// GPU clipped region enumeration. Keep the measured CPU
     /// damage_bounds fast path unchanged until a shared traversal is qualified.
     /// The callback receives absolute clipped rectangles from the immutable
     /// version, including skipped commits. A missing identity forces full seed.
-    #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn visit_gpu_damage(&self, previous: Option<Applied>, output: u64, crop: Rect,
                                   mut visit: impl FnMut(Rect)) -> Result<Applied, Error> {
         let g = self.owner.geometry;

@@ -7,6 +7,8 @@ use crate::pixels::{self,Format};
 use std::sync::{Arc,Weak,Mutex,OnceLock,atomic::{AtomicBool,Ordering}};
 use std::panic::{catch_unwind,AssertUnwindSafe};
 
+mod gpu_sparse;
+
 const RAW_BYTES:usize=256*1024;
 const RAW_PIXELS:usize=RAW_BYTES/2;
 const MAX_PACKET:usize=16*1024*1024;
@@ -23,13 +25,15 @@ struct Owner{
     writer:Mutex<Writer>,geometry:Mutex<Geometry>,applied:Mutex<Option<Applied>>,
     closed:AtomicBool,
     gpu_applied:Mutex<Option<GpuBaseline>>,
+    // One reusable, fixed-size transaction slot; no per-frame allocation.
+    gpu_sparse:Mutex<Option<gpu_sparse::State>>,
 }
 #[derive(Clone,Copy)]
 struct SurfacePlan{crop:Rect,damage:Option<Rect>,token:Applied}
 #[derive(Clone,Copy)]
 struct GpuBaseline{identity:Identity,crop:Rect,output:u64,epoch:u64,sequence:u64,token:Applied}
 #[derive(Clone,Copy)]
-struct GpuPlan{baseline:GpuBaseline,previous:Option<GpuBaseline>,damage:Option<Rect>,rows:usize,confirmed:bool}
+struct GpuPlan{baseline:GpuBaseline,previous:Option<GpuBaseline>,damage:Option<Rect>,rows:usize,confirmed:bool,sparse:bool}
 struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool,plan:Option<SurfacePlan>,gpu:Option<GpuPlan>}
 struct Capture{owner:Arc<Owner>,held:Mutex<Held>,identity:Identity,output:u64,width:usize,height:usize,output_stride:usize}
 #[derive(Default)]
@@ -127,7 +131,8 @@ pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64
         let o=Arc::new(Owner{writer:Mutex::new(Writer{session:s,scratch}),
             geometry:Mutex::new(Geometry{identity:Identity{session,transport,geometry},reader,
                 width:w,height:h,output_stride:stride}),
-            applied:Mutex::new(None),closed:AtomicBool::new(false),gpu_applied:Mutex::new(None)});
+            applied:Mutex::new(None),closed:AtomicBool::new(false),gpu_applied:Mutex::new(None),
+            gpu_sparse:Mutex::new(None)});
         let Ok(mut r)=registry().lock() else{return FAILED;};
         let Some(id)=r.id() else{return FAILED;};
         r.reserved=Arc::downgrade(&o);
@@ -551,7 +556,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
             [if previous.is_some(){base as i64}else{0},target as i64,
              (r.x-crop.x) as i64,(r.y-crop.y) as i64,
              (r.x+r.w-crop.x) as i64,(r.y+r.h-crop.y) as i64]);
-        held.gpu=Some(GpuPlan{baseline,previous,damage,rows:0,confirmed:false});
+        held.gpu=Some(GpuPlan{baseline,previous,damage,rows:0,confirmed:false,sparse:false});
         unsafe{std::ptr::copy_nonoverlapping(values.as_ptr(),out,6);}
         if previous.is_none(){2}else if damage.is_some(){1}else{0}
     })
@@ -565,7 +570,7 @@ pub extern "C" fn evnc_frame_gpu_ack(id:u64,epoch:u64,committed:u64,submitted:u6
         let Ok(mut held)=c.held.lock() else{return FAILED;};
         if held.finished||held.attempted||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let Some(mut plan)=held.gpu else{return INVALID;};
-        if plan.baseline.epoch!=epoch||plan.confirmed{return INVALID;}
+        if plan.sparse||plan.baseline.epoch!=epoch||plan.confirmed{return INVALID;}
         let expected=if let Some(damage)=plan.damage{
             if plan.rows!=damage.h{return INVALID;}
             plan.baseline.sequence
@@ -600,44 +605,53 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         if let Some(plan)=held.gpu{
             let Some(damage)=plan.damage else{return INVALID;};
-            if plan.confirmed||region.x!=damage.x||region.w!=damage.w
+            if plan.sparse||plan.confirmed||region.x!=damage.x||region.w!=damage.w
                 ||region.y!=damage.y+plan.rows||region.h>damage.h-plan.rows{return INVALID;}
         }
-        let mut copied=0u64;
-        let result=held.lease.apply_region(region,c.output,|tile,src|{
-            // SAFETY: apply_region visits immutable intersecting tiles.
-            // Destination is tightly packed, independently validated and
-            // owned exclusively by the caller until this function returns.
-            if format==1{
-                copied+=unsafe{copy_surface_tile(tile,src,region,region,dst,region.w)};
-            }else if let Some(r)=intersection(tile,region){
-                let first=(r.y-tile.y)*tile.w+r.x-tile.x;
-                let to=(r.y-region.y)*region.w+r.x-region.x;
-                if r.w==tile.w&&r.w==region.w{
-                    unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first),dst.add(to),r.w*r.h);}
-                }else{
-                    for row in 0..r.h{
-                        unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first+row*tile.w),
-                            dst.add(to+row*region.w),r.w);}
-                    }
-                }
-                copied+=(r.w*r.h*4) as u64;
-            }
-        });
-        if result.is_err()||copied!=bytes as u64{return FAILED;}
+        let Ok(copied)=(unsafe{copy_gpu_pixels(&c,&held.lease,region,dst,format)}) else{return FAILED;};
+        if copied!=bytes as u64{return FAILED;}
         if let Some(plan)=held.gpu.as_mut(){plan.rows+=region.h;}
         bytes as i64
     })
 }
 
+/// SAFETY: region is validated and dst is an exclusive tightly packed
+/// allocation for region.w * region.h u32 pixels. Format is 0 or 1.
+unsafe fn copy_gpu_pixels(c:&Capture,lease:&Lease,region:Rect,dst:*mut u32,format:u32)->Result<u64,i64>{
+    let mut copied=0u64;
+    let result=lease.apply_region(region,c.output,|tile,src|{
+        // SAFETY: apply_region visits immutable intersecting tiles.
+        // Destination is tightly packed, independently validated and
+        // owned exclusively by the caller until this function returns.
+        if format==1{
+            copied+=unsafe{copy_surface_tile(tile,src,region,region,dst,region.w)};
+        }else if let Some(r)=intersection(tile,region){
+            let first=(r.y-tile.y)*tile.w+r.x-tile.x;
+            let to=(r.y-region.y)*region.w+r.x-region.x;
+            if r.w==tile.w&&r.w==region.w{
+                unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first),dst.add(to),r.w*r.h);}
+            }else{
+                for row in 0..r.h{
+                    unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first+row*tile.w),
+                        dst.add(to+row*region.w),r.w);}
+                }
+            }
+            copied+=(r.w*r.h*4) as u64;
+        }
+    });
+    if result.is_err(){return Err(FAILED);}
+    Ok(copied)
+}
+
 // The optional GPU retirement proof must not bloat the CPU finish path.
 #[inline(never)]
-fn finish_gpu(c:&Capture,plan:GpuPlan,applied:i32)->i64{
+fn finish_gpu(c:&Capture,plan:GpuPlan,applied:i32,id:u64)->i64{
     // GPU acknowledgement never certifies a CPU output buffer.
     let Ok(mut cpu)=c.owner.applied.lock() else{return FAILED;};
     *cpu=None;
     let Ok(mut gpu)=c.owner.gpu_applied.lock() else{return FAILED;};
-    let confirmed=applied!=0&&plan.confirmed&&!c.owner.closed.load(Ordering::Acquire);
+    let sparse_proof=!plan.sparse||gpu_sparse::finish(c,id);
+    let confirmed=applied!=0&&plan.confirmed&&sparse_proof&&!c.owner.closed.load(Ordering::Acquire);
     *gpu=if confirmed{
         if plan.damage.is_some(){Some(plan.baseline)}else{plan.previous}
     }else{None};
@@ -655,7 +669,7 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
         let Ok(mut h)=c.held.lock() else{return FAILED;};
         h.finished=true;
         if let Some(plan)=h.gpu{
-            return finish_gpu(&c,plan,applied);
+            return finish_gpu(&c,plan,applied,id);
         }
         if applied!=0{
             let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
@@ -872,5 +886,7 @@ mod surface_tests {
         assert_eq!(plan,[0,1,0,0,w as i64,h as i64]);
         assert_eq!(evnc_frame_finish(cap,0),0);
         assert_eq!(evnc_frame_close(id),0);
+        // All registry fixtures run serially in the same test.
+        gpu_sparse::fixture();
     }
 }

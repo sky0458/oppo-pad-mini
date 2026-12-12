@@ -60,6 +60,8 @@ impl Plan {
     pub fn bounding_bytes(&self) -> u64 {
         self.bounds.map_or(0, Rect::bytes)
     }
+
+    pub fn bounding_rect(&self) -> Option<Rect> { self.bounds }
 }
 
 /// Fixed memory (32 * 16-byte descriptors plus small scalar state).
