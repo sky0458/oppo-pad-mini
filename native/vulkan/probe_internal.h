@@ -11,6 +11,7 @@
  * A callback that binds memory must destroy its bound objects and clear
  * their handles before freeing memory; it must drain submitted work before
  * returning. This is not a public renderer interface. */
+struct evnc_vk_surface_context;
 struct evnc_vk_resources {
     VkDevice device;
     VkQueue queue;
@@ -21,6 +22,7 @@ struct evnc_vk_resources {
     uint32_t height;
     uint64_t staging_capacity;
     const struct evnc_vk_report *report;
+    const struct evnc_vk_surface_context *surface;
 };
 
 typedef enum evnc_vk_status (*evnc_vk_resource_action)(
@@ -55,4 +57,7 @@ struct evnc_vk_surface_request {
 };
 enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
         const struct evnc_vk_surface_request *request, int32_t *vk_result);
+enum evnc_vk_status evnc_vk_with_surface_resources(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, const struct evnc_vk_surface_request *request,
+        evnc_vk_resource_action action, void *context, int32_t *vk_result);
 #endif

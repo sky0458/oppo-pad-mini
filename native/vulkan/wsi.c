@@ -19,7 +19,7 @@ struct slot {
     VkFence presented;
     bool pending, seen;
 };
-struct diagnostic { uint32_t frames; struct evnc_vk_wsi_report *report; };
+struct diagnostic { uint32_t frames; struct evnc_vk_wsi_report *report; const struct evnc_vk_wsi_draw *draw; };
 
 static VkCompositeAlphaFlagBitsKHR choose_alpha(VkCompositeAlphaFlagsKHR flags) {
     const VkCompositeAlphaFlagBitsKHR choices[] = {
@@ -65,6 +65,8 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
     VkSemaphore acquired = VK_NULL_HANDLE;
     struct slot slots[MAX_IMAGES] = {0};
     uint32_t count = 0;
+    const struct evnc_vk_wsi_draw *draw = request->draw;
+    bool draw_started = false;
 
 #define D(type, name) PFN_##type name = (PFN_##type)get(device, #type); if (!name) return status
 #define I(type, name) PFN_##type name = (PFN_##type)instance(c->instance, #type); if (!name) return status
@@ -101,7 +103,8 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
 #define CHECK(call) do { *result = (call); if (*result != VK_SUCCESS) {status = EVNC_VK_DRIVER_FAILURE; goto cleanup;} } while (0)
     VkSurfaceCapabilitiesKHR caps;
     CHECK(capabilities(c->physical, c->surface, &caps));
-    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (draw ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+    if ((caps.supportedUsageFlags & usage) != usage
             || !caps.minImageCount || caps.minImageCount > MAX_IMAGES || !caps.maxImageArrayLayers)
         return EVNC_VK_SURFACE_UNSUPPORTED;
     VkExtent2D extent = caps.currentExtent;
@@ -124,7 +127,7 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
         .surface = c->surface, .minImageCount = requested,
         .imageFormat = selected.format, .imageColorSpace = selected.colorSpace,
         .imageExtent = extent, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = alpha,
         .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE
@@ -145,26 +148,37 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
         .format = selected.format, .samples = VK_SAMPLE_COUNT_1_BIT,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .finalLayout = draw ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
     };
     const VkAttachmentReference reference = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     const VkSubpassDescription subpass = {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
         .colorAttachmentCount = 1, .pColorAttachments = &reference
     };
-    const VkSubpassDependency dependency = {
-        .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
-        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+    const VkSubpassDependency dependencies[] = {
+        {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
+        {.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT}
     };
     const VkRenderPassCreateInfo render_info = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &attachment,
         .subpassCount = 1, .pSubpasses = &subpass,
-        .dependencyCount = 1, .pDependencies = &dependency
+        .dependencyCount = draw ? 2u : 1u, .pDependencies = dependencies
     };
     CHECK(create_renderpass(device, &render_info, NULL, &renderpass));
+    if (draw) {
+        draw_started = true;
+        status = draw->setup(draw->context, c, renderpass, selected.format, extent, result);
+        if (status != EVNC_VK_OK) goto cleanup;
+    }
     const VkSemaphoreCreateInfo sem_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     CHECK(create_semaphore(device, &sem_info, NULL, &acquired));
@@ -230,8 +244,11 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
             .renderPass = renderpass, .framebuffer = s->framebuffer,
             .renderArea = {{0, 0}, extent}, .clearValueCount = 1, .pClearValues = &color
         };
+        if (draw) draw->prepare(draw->context, command);
         begin_pass(command, &pass, VK_SUBPASS_CONTENTS_INLINE);
+        if (draw) draw->record(draw->context, command, frame);
         end_pass(command);
+        if (draw) draw->readback(draw->context, command, images[index]);
         ACTIVE(end(command));
         const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         const VkSubmitInfo submit_info = {
@@ -257,6 +274,10 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
         ++report->presented;
         /* Protect command pool/acquire semaphore reuse, not WSI completion. */
         ACTIVE(wait(device, 1, &submitted, VK_TRUE, WAIT_NS));
+        if (draw) {
+            status = draw->verify(draw->context, result);
+            if (status != EVNC_VK_OK) goto cleanup;
+        }
         if (changed) { status = EVNC_VK_SURFACE_CHANGED; goto cleanup; }
 #undef ACTIVE
     }
@@ -281,6 +302,7 @@ cleanup:
     }
     if (submitted != VK_NULL_HANDLE) destroy_fence(device, submitted, NULL);
     if (acquired != VK_NULL_HANDLE) destroy_semaphore(device, acquired, NULL);
+    if (draw_started) draw->destroy(draw->context);
     if (renderpass != VK_NULL_HANDLE) destroy_renderpass(device, renderpass, NULL);
     if (swapchain != VK_NULL_HANDLE) destroy_swapchain(device, swapchain, NULL);
     return status;
@@ -293,10 +315,21 @@ enum evnc_vk_status evnc_vk_wsi_diagnostic(uint32_t width, uint32_t height,
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!frames || frames > MAX_FRAMES) return EVNC_VK_INVALID_ARGUMENT;
-    struct diagnostic diagnostic = {frames, report};
+    struct diagnostic diagnostic = {.frames = frames, .report = report};
     const struct evnc_vk_surface_request request = {
         .extension = extension, .create = create, .platform = platform,
         .action = execute, .context = &diagnostic
     };
     return evnc_vk_with_surface(width, height, &request, &report->vk_result);
+}
+
+enum evnc_vk_status evnc_vk_wsi_draw_diagnostic(const struct evnc_vk_surface_context *c,
+        uint32_t frames, const struct evnc_vk_wsi_draw *draw, struct evnc_vk_wsi_report *report,
+        VkResult *result) {
+    if (!c || !draw || !draw->setup || !draw->prepare || !draw->record || !draw->readback || !draw->verify
+            || !draw->destroy || !report || !result || !frames || frames > MAX_FRAMES)
+        return EVNC_VK_INVALID_ARGUMENT;
+    memset(report, 0, sizeof(*report));
+    struct diagnostic request = {.frames = frames, .report = report, .draw = draw};
+    return execute(c, &request, result);
 }

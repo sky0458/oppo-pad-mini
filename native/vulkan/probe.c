@@ -314,13 +314,13 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     VkQueue queue = VK_NULL_HANDLE;
     get_queue(device, choice.family, 0, &queue);
     if (queue == VK_NULL_HANDLE) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
-    if (wsi) {
-        const struct evnc_vk_surface_context surface_context = {
+    const struct evnc_vk_surface_context surface_context = {
             .instance = instance, .physical = choice.physical, .device = device,
             .queue = queue, .family = choice.family, .surface = surface,
             .get_instance = get_instance, .get_device = get_device,
             .width = width, .height = height
-        };
+    };
+    if (wsi && !action) {
         status = wsi->action(&surface_context, wsi->context, &result);
         goto cleanup;
     }
@@ -424,7 +424,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
             .device = device, .queue = queue, .get_device = get_device,
             .image = &image, .staging = &staging,
             .width = width, .height = height, .staging_capacity = staging_bytes,
-            .report = report
+            .report = report, .surface = wsi ? &surface_context : NULL
         };
         status = action(&resources, context, &result);
     }
@@ -462,6 +462,21 @@ enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
             || !request->platform || !request->context) return EVNC_VK_INVALID_ARGUMENT;
     struct evnc_vk_report report;
     enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request);
+    *vk_result = report.vk_result;
+    return status;
+}
+
+/* Diagnostic combined texture+WSI path. The resources callback must finish
+ * every GPU/WSI use before returning, just as the separate diagnostics do. */
+enum evnc_vk_status evnc_vk_with_surface_resources(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, const struct evnc_vk_surface_request *request,
+        evnc_vk_resource_action action, void *context, int32_t *vk_result) {
+    if (!vk_result) return EVNC_VK_INVALID_ARGUMENT;
+    *vk_result = VK_SUCCESS;
+    if (!request || !request->extension || !request->create || !request->platform
+            || !action || !context) return EVNC_VK_INVALID_ARGUMENT;
+    struct evnc_vk_report report;
+    enum evnc_vk_status status = run(width, height, staging_bytes, &report, action, context, request);
     *vk_result = report.vk_result;
     return status;
 }

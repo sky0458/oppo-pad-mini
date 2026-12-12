@@ -13,6 +13,10 @@ const BUDGET_REJECTED: i32 = 10;
 const INJECTED: i32 = 12;
 
 extern "C" {
+    #[cfg(evnc_sample)]
+    fn evnc_vk_sample_xcb(width: u32, height: u32, staging: u64,
+        admit: extern "C" fn(*mut c_void, u64, u64) -> i32,
+        context: *mut c_void, vk_result: *mut i32) -> i32;
     fn evnc_vk_verify_texture(
         width: u32, height: u32, staging: u64, fail_after: u32,
         admit: extern "C" fn(*mut c_void, u64, u64) -> i32,
@@ -74,7 +78,32 @@ fn run(width: u32, height: u32, staging: u64, cpu: u64, injection: u32, expected
     if expected == INVALID { assert_eq!(owner.calls, 0); }
 }
 
+#[cfg(evnc_sample)]
+fn sample_run(width: u32, height: u32, cpu: u64, expected: i32) {
+    let mut owner = Admission { cpu, ..Admission::default() };
+    let mut vk_result = 0;
+    // SAFETY: same synchronous diagnostic contract as the texture oracle.
+    let status = unsafe { evnc_vk_sample_xcb(width, height, 8 * MIB, admit,
+        (&mut owner as *mut Admission).cast(), &mut vk_result) };
+    assert_eq!(status, expected, "sample {width}x{height}: vk_result={vk_result}");
+    assert_eq!(owner.calls, 1);
+    if expected == OK {
+        let (ledger, texture, staging) = owner.resources.take().expect("admission");
+        assert_eq!(ledger.usage().unwrap().0, owner.required);
+        drop(staging); drop(texture);
+        assert_eq!(ledger.usage().unwrap(), (0, owner.required));
+    } else { assert!(owner.resources.is_none()); }
+}
+
 fn main() {
+    #[cfg(evnc_sample)]
+    {
+        sample_run(637, 371, CPU_LIMIT, OK);
+        sample_run(1280, 720, CPU_LIMIT, OK);
+        sample_run(637, 371, CPU_LIMIT + 1, BUDGET_REJECTED);
+        sample_run(637, 371, CPU_LIMIT, OK);
+        println!("PASS admitted single texture -> shader -> swapchain pixel oracle");
+    }
     // CPU_LIMIT is a conservative synthetic reservation; no CPU framebuffer
     // is allocated by this oracle. Actual runtime CPU Store admission comes later.
     run(637, 371, 64 * 1024, CPU_LIMIT, 0, OK, true);

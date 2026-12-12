@@ -5,6 +5,8 @@
  */
 #include "probe_internal.h"
 #include "verify.h"
+#include "verify_surface.h"
+#include "pattern.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -14,6 +16,8 @@ struct verify_request {
     evnc_vk_admit admit;
     void *context;
     uint32_t fail_after;
+    evnc_vk_verify_draw draw;
+    void *draw_context;
 };
 
 struct transfer {
@@ -36,23 +40,6 @@ struct transfer {
     PFN_vkQueueSubmit submit;
     PFN_vkWaitForFences wait;
 };
-
-struct region { uint32_t x, y, w, h; };
-
-static void pixel(uint32_t x, uint32_t y, bool updated, uint32_t format, uint8_t out[4]) {
-    uint8_t red = (uint8_t)(x * 17u + y * 13u + (updated ? 91u : 0u));
-    uint8_t green = (uint8_t)(x * 3u + y * 29u + (updated ? 47u : 0u));
-    uint8_t blue = (uint8_t)(x * 11u + y * 7u + (updated ? 183u : 0u));
-    bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM;
-    out[0] = bgra ? blue : red;
-    out[1] = green;
-    out[2] = bgra ? red : blue;
-    out[3] = 255;
-}
-
-static bool contains(struct region area, uint32_t x, uint32_t y) {
-    return x >= area.x && x - area.x < area.w && y >= area.y && y - area.y < area.h;
-}
 
 /* All geometry is bounded by the checked probe and the region/chunk planner.
  * No pointer escapes mapped memory. For diagnostic coverage always flush and
@@ -274,6 +261,9 @@ static enum evnc_vk_status verify_resources(struct evnc_vk_resources *r, void *c
     if (status != EVNC_VK_OK) goto cleanup;
     /* Verify every pixel, including all untouched areas and odd/clipped edges. */
     status = copy_region(&t, full, false, true, changed, 0, result);
+    if (status == EVNC_VK_OK && request->draw) {
+        status = request->draw(r, t.memory, t.mapped, t.layout, request->draw_context, result);
+    }
 
 cleanup:
     /* Every successful submit has completed or the device is lost; ambiguous
@@ -296,10 +286,24 @@ int32_t evnc_vk_verify_texture(uint32_t width, uint32_t height,
     if (!vk_result) return EVNC_VK_INVALID_ARGUMENT;
     *vk_result = VK_SUCCESS;
     if (!admit || !context || fail_after > 9) return EVNC_VK_INVALID_ARGUMENT;
-    struct verify_request request = {admit, context, fail_after};
+    struct verify_request request = {.admit = admit, .context = context, .fail_after = fail_after};
     struct evnc_vk_report report;
     enum evnc_vk_status status = evnc_vk_with_resources(width, height, staging_bytes,
         &report, verify_resources, &request);
     *vk_result = report.vk_result;
     return (int32_t)status;
+}
+
+int32_t evnc_vk_verify_surface(uint32_t width, uint32_t height, uint64_t staging,
+        evnc_vk_admit admit, void *context, const struct evnc_vk_surface_request *surface,
+        evnc_vk_verify_draw draw, void *draw_context, int32_t *vk_result) {
+    if (!vk_result) return EVNC_VK_INVALID_ARGUMENT;
+    *vk_result = VK_SUCCESS;
+    if (!admit || !context || !surface || !draw || !draw_context)
+        return EVNC_VK_INVALID_ARGUMENT;
+    struct verify_request request = {
+        .admit = admit, .context = context, .draw = draw, .draw_context = draw_context
+    };
+    return evnc_vk_with_surface_resources(width, height, staging, surface,
+        verify_resources, &request, vk_result);
 }
