@@ -1,18 +1,8 @@
 {
   "source_sha": "4587c4a20695591186f56aadde2a6adda75a857a",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle",
-    "native-preflight",
-    "native-release",
-    "native-release-diagnostic"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a4b-conflict-boundary-native"
+  "request_id": "0200-a4b-conflict-boundary-android"
 }
