@@ -519,8 +519,19 @@ static uint32_t sparse_upload(struct evnc_vk_live_wsi *o, uint64_t capture, uint
     if(!seed) require(batches==1,"two distant regions share a single Vulkan submit");
     return batches;
 }
+static uint32_t worker_peeks,worker_copies;
+static int64_t worker_peek(uint64_t capture,uint64_t epoch,uint64_t target,uint32_t capacity,
+        struct evnc_gpu_chunk_v2 *out,size_t count,uint32_t *meta,size_t fields) {
+    ++worker_peeks;
+    return evnc_gpu_lease_peek_v2(capture,epoch,target,capacity,out,count,meta,fields);
+}
+static int64_t worker_copy(uint64_t capture,uint64_t epoch,uint64_t target,uint32_t capacity,
+        const struct evnc_gpu_chunk_v2 *in,size_t count,uint32_t *dst,size_t len,uint32_t format) {
+    ++worker_copies;
+    return evnc_gpu_lease_copy_v2(capture,epoch,target,capacity,in,count,dst,len,format);
+}
 static const struct evnc_sparse_bridge worker_bridge={
-    evnc_gpu_lease_plan_v2,evnc_gpu_lease_peek_v2,evnc_gpu_lease_copy_v2,evnc_gpu_lease_ack_v2};
+    evnc_gpu_lease_plan_v2,worker_peek,worker_copy,evnc_gpu_lease_ack_v2};
 static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_sparse_lease *s,uint64_t capture) {
     require(!evnc_sparse_ack(s,&worker_bridge,o,capture),"worker rejects early ACK");
     require(evnc_sparse_advance(s,&worker_bridge,o,capture)==EVNC_LIVE_INVALID,"worker rejects upload before begin");
@@ -531,6 +542,16 @@ static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_spar
     }
     require(r==EVNC_LIVE_OK,"worker begin");
     require(evnc_sparse_begin(s,o,capture)==EVNC_LIVE_INVALID,"worker rejects duplicate begin");
+    worker_peeks=0;worker_copies=0;
+    evnc_vk_live_test_busy_batches(o,3);
+    uint64_t original=s->remaining;
+    for(int i=0;i<3;++i){
+        require(evnc_sparse_advance(s,&worker_bridge,o,capture)==EVNC_LIVE_BUSY,"injected batch BUSY");
+        require(s->remaining==original && s->batch.count && worker_peeks==1 && !worker_copies,
+            "BUSY reuses preview and never consumes copy proof");
+        require(evnc_sparse_advance(s,&worker_bridge,o,capture+1)==EVNC_LIVE_INVALID,
+            "foreign capture never consumes cached preview");
+    }
     uint32_t batches=0;
     for(int i=0;i<10000;++i){
         uint64_t before=s->remaining;
@@ -541,7 +562,8 @@ static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_spar
         ++batches;
         if(r==EVNC_SPARSE_FINAL)break;
     }
-    require(r==EVNC_SPARSE_FINAL && !s->remaining && s->phase==EVNC_SPARSE_ACK,"worker complete");
+    require(r==EVNC_SPARSE_FINAL && !s->remaining && !s->batch.count && s->phase==EVNC_SPARSE_ACK,"worker complete");
+    require(worker_peeks==batches && worker_copies==batches,"exactly one peek and copy per accepted batch");
     require(evnc_sparse_advance(s,&worker_bridge,o,capture)==EVNC_LIVE_INVALID,"worker rejects replay");
     struct evnc_vk_upload_timing timing;
     evnc_vk_live_upload_timing(o,&timing);

@@ -19,11 +19,20 @@ enum evnc_sparse_phase {
 };
 /* Existing WSI statuses 0..4 are preserved; 5 denotes accepted final upload. */
 #define EVNC_SPARSE_FINAL 5
+/* One bounded preview owned by the current Capture. Retain it across BUSY;
+ * no staging mapping or borrowed pointer survives a call. */
+struct evnc_sparse_batch_cache {
+    struct evnc_gpu_chunk_v2 chunks[EVNC_GPU_MAX_CHUNKS_V2];
+    struct evnc_vk_batch_region regions[EVNC_VK_MAX_BATCH_REGIONS];
+    uint32_t count, bytes;
+    bool final;
+};
 struct evnc_sparse_lease {
     uint64_t capture, epoch, base, target, remaining;
     uint32_t capacity;
     int32_t kind;
     enum evnc_sparse_phase phase;
+    struct evnc_sparse_batch_cache batch;
 };
 int evnc_sparse_plan(struct evnc_sparse_lease *, const struct evnc_sparse_bridge *,
     struct evnc_vk_live_wsi *, uint64_t capture, uint64_t epoch, uint32_t capacity,

@@ -22,6 +22,7 @@ struct evnc_vk_live_wsi {
 #ifdef EVNC_LIVE_TEST
     uint32_t readback_y, readback_height, next_readback_y;
     bool readback_pending;
+    uint32_t test_busy_batches;
 #endif
     void *window;
     evnc_vk_release_platform release_window;
@@ -387,6 +388,9 @@ enum evnc_vk_live_result evnc_vk_live_finish_fill(struct evnc_vk_live_wsi *o,
 enum evnc_vk_live_result evnc_vk_live_finish_batch_fill(struct evnc_vk_live_wsi *o,
         const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
     if (!batch) return EVNC_LIVE_INVALID;
+#ifdef EVNC_LIVE_TEST
+    if (o && o->test_busy_batches) {--o->test_busy_batches; return EVNC_LIVE_BUSY;}
+#endif
     return draw(o, 0, NULL, batch, fill, context);
 }
 void evnc_vk_live_retire(struct evnc_vk_live_wsi *o) {
@@ -492,6 +496,9 @@ enum evnc_vk_live_result evnc_vk_live_begin_batch(struct evnc_vk_live_wsi *o,
 }
 enum evnc_vk_live_result evnc_vk_live_upload_batch_fill(struct evnc_vk_live_wsi *o,
         const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
+#ifdef EVNC_LIVE_TEST
+    if (o && o->test_busy_batches) {--o->test_busy_batches; return EVNC_LIVE_BUSY;}
+#endif
     enum evnc_vk_live_result ready = texture_ready(o);
     if (ready != EVNC_LIVE_OK) return ready;
     struct evnc_live_texture *t = &o->texture;
@@ -562,6 +569,9 @@ void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk
 }
 
 #ifdef EVNC_LIVE_TEST
+void evnc_vk_live_test_busy_batches(struct evnc_vk_live_wsi *o, uint32_t count) {
+    if (o) o->test_busy_batches=count;
+}
 VkImageLayout evnc_vk_live_test_texture_layout(const struct evnc_vk_live_wsi *o) {
     return o && o->textured ? o->texture.layout : VK_IMAGE_LAYOUT_UNDEFINED;
 }

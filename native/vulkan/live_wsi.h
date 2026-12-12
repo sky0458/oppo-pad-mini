@@ -102,6 +102,8 @@ void evnc_vk_live_stats(const struct evnc_vk_live_wsi *, struct evnc_vk_live_sta
 /* Hold an acquired image without submitting; test the real cancel/release
  * path. Not exported in the future production build. */
 #ifdef EVNC_LIVE_TEST
+/* Deterministically exercise retry-before-fill on the real worker. */
+void evnc_vk_live_test_busy_batches(struct evnc_vk_live_wsi *, uint32_t);
 VkImageLayout evnc_vk_live_test_texture_layout(const struct evnc_vk_live_wsi *);
 enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t, uint32_t, uint64_t,
         const char *, evnc_vk_create_surface, void *, const struct evnc_vk_memory_owner *,
