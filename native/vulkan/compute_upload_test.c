@@ -150,8 +150,14 @@ static enum evnc_vk_status oracle(struct evnc_vk_resources *r,void *budget,VkRes
         for(uint32_t i=0;i<16;++i){struct evnc_vk_batch_region z=q[i];q[i]=q[31-i];q[31-i]=z;}
         bytes=0;for(uint32_t i=0;i<32;++i){q[i].offset=bytes;bytes+=q[i].width*q[i].height*4;}
         upload(&t,&b,0);verify(&t,NULL,0,0);
+        q[0]=(struct evnc_vk_batch_region){3,5,9,9,0};
+        b.count=1;b.bytes=9*9*4;upload(&t,&b,2);verify(&t,q,1,2);
+        upload(&t,&b,0);verify(&t,NULL,0,0);
+        q[0]=(struct evnc_vk_batch_region){r->width-1,r->height-17,1,17,0};
+        b.bytes=17*4;upload(&t,&b,3);verify(&t,q,1,3);
+        upload(&t,&b,0);verify(&t,NULL,0,0);
         q[0]=(struct evnc_vk_batch_region){0,r->height-1,r->width,1,0};
-        b.count=1;b.bytes=r->width*4;upload(&t,&b,2);verify(&t,q,1,2);
+        b.bytes=r->width*4;upload(&t,&b,2);verify(&t,q,1,2);
     }
     destroy_fence(r->device,t.fence,NULL);destroy_pool(r->device,t.pool,NULL);
     evnc_compute_upload_destroy(&t.upload);unmap(r->device,t.staging_mem);
