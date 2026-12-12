@@ -38,6 +38,11 @@ final class ViewerFramePresenter {
         this.failure = failure;
     }
 
+    /** UI callback for the output identity established by this presenter. */
+    void nativeSurfaceChanged(SessionService.Observer observer, boolean destroyed) {
+        if (sessions != null && !destroyed) sessions.nativeOutputChanged(observer);
+    }
+
     void present(Frame frame) {
         if (!sessions.acceptsFrame(frame)) return;
         binding = null;

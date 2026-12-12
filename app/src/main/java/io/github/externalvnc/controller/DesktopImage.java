@@ -3,6 +3,7 @@ package io.github.externalvnc.controller;
 import android.graphics.Bitmap;
 import io.github.externalvnc.common.DesktopViewport;
 import io.github.externalvnc.common.FrameRegion;
+import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.service.SessionService.Frame;
 
 /** Main-thread image shared by the Pad and its optional Presentation. */
@@ -20,6 +21,15 @@ final class DesktopImage {
     DesktopViewport viewport(int width, int height) {
         return new DesktopViewport(width(), height(), width, height,
                 cropX, cropY, cropWidth, cropHeight, scaleMode);
+    }
+
+    /** Preserve the existing overlay while a refresh is in progress. */
+    boolean updateRefreshState(FrameRefreshState state) {
+        if (state == FrameRefreshState.REFRESHING) return false;
+        boolean stalled = state == FrameRefreshState.STALLED;
+        if (frameStalled == stalled) return false;
+        frameStalled = stalled;
+        return true;
     }
 
     boolean hasFrame() { return nativeMode ? nativeFrame : bitmap != null; }

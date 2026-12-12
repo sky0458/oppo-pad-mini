@@ -832,7 +832,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void nativeSurfaceChanged() {
-        if (sessions != null && !isDestroyed()) sessions.nativeOutputChanged(this);
+        framePresenter.nativeSurfaceChanged(this, isDestroyed());
     }
 
     @Override public void onFrame(SessionService.Frame frame) {
@@ -905,11 +905,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onFrameRefreshState(FrameRefreshState state) {
-        if (state == FrameRefreshState.REFRESHING) return;
-        boolean stalled = state == FrameRefreshState.STALLED;
-        if (image.frameStalled == stalled) return;
-        image.frameStalled = stalled;
-        updateOverlay(sessions.transportStatus());
+        if (image.updateRefreshState(state)) updateOverlay(sessions.transportStatus());
     }
 
     private void updateOverlay(SessionService.TransportStatus info) {
