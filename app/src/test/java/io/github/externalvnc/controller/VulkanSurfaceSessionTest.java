@@ -34,6 +34,9 @@ public class VulkanSurfaceSessionTest {
             assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, 0, 0, 0, 0, 1, 1));
             assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, 0, 0, 0, 0, 1, 1, true));
             assertEquals(-1, owned.planLease(1, 0, 0, 1, 1, new long[6]));
+            assertEquals(-1, owned.planSparse(1, 0, 0, 1, 1, new long[5]));
+            assertEquals(VulkanSurfaceSession.INVALID, owned.beginSparse(1));
+            assertEquals(VulkanSurfaceSession.INVALID, owned.advanceSparse(1));
             assertFalse(owned.acknowledgeLease(1));
             assertEquals(VulkanSurfaceSession.INVALID, owned.poll());
             assertEquals(VulkanSurfaceSession.INVALID, owned.commit());
@@ -47,6 +50,23 @@ public class VulkanSurfaceSessionTest {
         Thread worker = new Thread(task, "foreign-vulkan-worker-test");
         worker.start();
         assertEquals(Boolean.TRUE, task.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test public void invalidSparseArgumentsNeverEnterNative() throws Exception {
+        var owned = session(7);
+        assertEquals(-1, owned.planSparse(0, 0, 0, 1, 1, new long[5]));
+        assertEquals(-1, owned.planSparse(1, -1, 0, 1, 1, new long[5]));
+        assertEquals(-1, owned.planSparse(1, 0, -1, 1, 1, new long[5]));
+        assertEquals(-1, owned.planSparse(1, 0, 0, 0, 1, new long[5]));
+        assertEquals(-1, owned.planSparse(1, 0, 0, 1, 0, new long[5]));
+        assertEquals(-1, owned.planSparse(1, 0, 0, 1, 1, null));
+        assertEquals(-1, owned.planSparse(1, 0, 0, 1, 1, new long[6]));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.beginSparse(0));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.advanceSparse(-1));
+        var closed = session(0);
+        assertEquals(-1, closed.planSparse(1, 0, 0, 1, 1, new long[5]));
+        assertEquals(VulkanSurfaceSession.INVALID, closed.beginSparse(1));
+        assertEquals(VulkanSurfaceSession.INVALID, closed.advanceSparse(1));
     }
 
     @Test public void invalidInputBufferNeverEntersNative() throws Exception {

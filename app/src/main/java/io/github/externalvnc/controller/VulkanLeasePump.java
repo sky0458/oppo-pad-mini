@@ -141,7 +141,7 @@ final class VulkanLeasePump {
             phase = Phase.ACK;
             return Result.PROGRESS;
         }
-        if ((kind != 1 && kind != 2) || !validDamage()) return fail();
+        if ((kind != 1 && kind != 2) || !VulkanBandPlan.valid(kind, plan, crop.width(), crop.height())) return fail();
         nextRow = (int) plan[3];
         long rowBytes = (plan[4] - plan[2]) * 4;
         chunkRows = (int) Math.min(plan[5] - plan[3], stagingBytes / rowBytes);
@@ -164,16 +164,6 @@ final class VulkanLeasePump {
             phase = Phase.ACK;
         } else if (status != VulkanSurfaceSession.OK) return fail();
         return Result.PROGRESS;
-    }
-
-    private boolean validDamage() {
-        if (plan[0] < 0 || plan[1] <= plan[0] || plan[2] < 0 || plan[3] < 0
-                || plan[4] <= plan[2] || plan[5] <= plan[3]
-                || plan[4] > crop.width() || plan[5] > crop.height()) return false;
-        return kind == 2
-                ? plan[0] == 0 && plan[2] == 0 && plan[3] == 0
-                    && plan[4] == crop.width() && plan[5] == crop.height()
-                : plan[0] > 0;
     }
 
     private Result upload() {

@@ -97,22 +97,20 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
 
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y,
                                      int width, int height, boolean finalBand) {
-        if (!owned() || capture <= 0 || sourceX < 0 || sourceY < 0 || x < 0 || y < 0
-                || width <= 0 || height <= 0) return INVALID;
+        if (!owned() || !VulkanLeaseArguments.band(capture, sourceX, sourceY, x, y, width, height)) return INVALID;
         return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height, finalBand);
     }
 
     /** Fixed schema: base, target, crop-relative left/top/right/bottom. */
     @Override public int planLease(long capture, int x, int y, int width, int height, long[] destination) {
-        if (!owned() || capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
-                || destination == null || destination.length != 6) return -1;
+        if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height, destination, 6)) return -1;
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
     /** Additive V2 route. Keep V1 selected until the historical and ABI gates qualify V2. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
-        if (!owned() || capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
-                || destination == null || destination.length != VulkanSparsePlan.LENGTH) return -1;
+        if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
+                destination, VulkanSparsePlan.LENGTH)) return -1;
         return nativePlanSparse(generation, capture, x, y, width, height, destination);
     }
 
