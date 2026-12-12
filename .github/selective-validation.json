@@ -1,8 +1,18 @@
 {
-  "source_sha": "3ef402f98abc3d5b77326f11393d7eecf319c0de",
+  "source_sha": "d6bc619b0f5f4b369243a6051e29f2775c7c702d",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release",
+    "native-release-diagnostic"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a3a2-bounded-staging-android"
+  "request_id": "0200-a3a3-identity-allocation-native"
 }
