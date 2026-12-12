@@ -13,6 +13,14 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 class ReleaseGateTest(unittest.TestCase):
+    def test_0200_keeps_every_frozen_baseline_and_adds_exact_released_0195(self):
+        self.assertEqual(
+            ["0190", "0191", "0192", "0193", "0194", "0195"], list(gate.BASES))
+        self.assertEqual("1a7855ed8e328200a903e18ba8eabd8ad488dc50", gate.BASES["0195"])
+        self.assertEqual(126, len(gate.BASES) * len(gate.SCENES) * len(gate.LIMITS))
+        self.assertEqual({"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}, gate.LIMITS)
+        self.assertEqual(20, gate.PAIRS)
+
     def test_direct_threshold_and_insufficient_pairs(self):
         baseline = {"cpu_ns": 1000, "p95_ns": 1000, "p99_ns": 1000}
         candidate = {"cpu_ns": 1020, "p95_ns": 1030, "p99_ns": 1050}

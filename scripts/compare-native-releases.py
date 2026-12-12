@@ -19,7 +19,8 @@ BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
          "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb",
          "0192": "5ada6773e508d7055f05465fc2d9645267bd7f91",
          "0193": "1e505fd1d354537443871ebb01238e25db4c04f3",
-         "0194": "4a123f120360db02a096afc533f502d33512a641"}
+         "0194": "4a123f120360db02a096afc533f502d33512a641",
+         "0195": "1a7855ed8e328200a903e18ba8eabd8ad488dc50"}
 SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
 FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
           "hits", "misses", "packets", "decoded", "written_bytes", "cow_bytes", "changed_blocks")
