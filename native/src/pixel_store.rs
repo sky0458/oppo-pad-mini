@@ -1052,25 +1052,30 @@ impl Lease {
             && p.sequence <= v.sequence).map(|p| p.sequence);
         let Some(since) = since else { visit(crop); return Ok(token); };
         if since == v.sequence { return Ok(token); }
+        let crop_right = crop.x + crop.w;
+        let crop_bottom = crop.y + crop.h;
         let first_col = crop.x / g.tw;
-        let last_col = (crop.x + crop.w - 1) / g.tw;
-        for ty in crop.y / g.th..=(crop.y + crop.h - 1) / g.th {
+        let last_col = (crop_right - 1) / g.tw;
+        let row_x = first_col * g.tw;
+        for ty in crop.y / g.th..=(crop_bottom - 1) / g.th {
             if v.row_versions[ty] <= since { continue; }
             let base = ty * g.cols;
+            let y = ty * g.th;
+            let h = g.th.min(g.height - y);
+            let entries = &v.entries[base + first_col..=base + last_col];
             // Consecutive rectangles with identical vertical extent form one
-            // exact horizontal run. Reduce the planner's bounded merge scans,
-            // especially dense 4K rows, without uploading any extra pixels.
+            // exact horizontal run. Walk the validated row slice instead of
+            // recovering row/column by division for every changed tile.
             let mut run: Option<Rect> = None;
-            for tx in first_col..=last_col {
-                let index = base + tx;
-                let entry = &v.entries[index];
+            for (offset, entry) in entries.iter().enumerate() {
                 if entry.version <= since { continue; }
-                let tile = g.rect(index);
+                let x = row_x + offset * g.tw;
+                let tile = Rect { x, y, w: g.tw.min(g.width - x), h };
                 let r = entry.block.damage(tile, since).unwrap_or(tile);
                 let x = r.x.max(crop.x);
                 let y = r.y.max(crop.y);
-                let right = (r.x + r.w).min(crop.x + crop.w);
-                let bottom = (r.y + r.h).min(crop.y + crop.h);
+                let right = (r.x + r.w).min(crop_right);
+                let bottom = (r.y + r.h).min(crop_bottom);
                 if x < right && y < bottom {
                     let next = Rect { x, y, w: right - x, h: bottom - y };
                     if let Some(last) = run.as_mut() {
@@ -1596,6 +1601,71 @@ mod tests {
         assert_eq!(runs,vec![rect(56,40,16,8),rect(192,40,64,16),rect(256,56,8,8)]);
         // The middle block's band envelope already includes both writes.
         // The coalescer must not extend that envelope into the next tile.
+    }
+
+    #[test]
+    fn gpu_row_walk_matches_reference_for_odd_crops_and_skipped_versions() {
+        let mut state = 0x54a8_1bd3_u32;
+        let mut random = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as usize) % limit
+        };
+        for (tw, th) in [(8, 8), (16, 32), (64, 32), (128, 64)] {
+            for incremental in [false, true] {
+                let (w, h) = (259, 133);
+                let full = rect(0, 0, w, h);
+                let mut store = Store::new_with_refresh(id(), w, h, tw, th, PIXEL_BUDGET, incremental).unwrap();
+                let reader = store.reader();
+                store.begin().unwrap();
+                store.write_rect(full, &vec![1; w*h], w).unwrap();
+                store.commit(true).unwrap();
+                let old = reader.acquire().unwrap();
+                let baseline = old.visit_gpu_damage(None, 9, full, |_| {}).unwrap();
+                // Retain the old lease while several committed/aborted
+                // transactions build newer band versions.
+                for step in 0..16 {
+                    let x = random(w);
+                    let y = random(h);
+                    let rw = 1 + random((w-x).min(49));
+                    let rh = 1 + random((h-y).min(37));
+                    store.begin().unwrap();
+                    store.write_rect(rect(x,y,rw,rh), &vec![step+2; rw*rh], rw).unwrap();
+                    if step % 5 == 2 { store.abort().unwrap(); }
+                    else { store.commit(true).unwrap(); }
+                }
+                drop(old);
+                let lease = reader.acquire().unwrap();
+                for trial in 0..64 {
+                    let x = random(w);
+                    let y = random(h);
+                    let crop = if trial == 0 { full } else {
+                        rect(x, y, 1+random(w-x), 1+random(h-y))
+                    };
+                    let mut expected: Vec<Rect> = Vec::new();
+                    // Independent whole-table visitor uses Geometry::rect and
+                    // no row skip; clip and coalesce its exact output.
+                    let reference = lease.visit_damage(Some(baseline), 9, |r| {
+                        let x = r.x.max(crop.x);
+                        let y = r.y.max(crop.y);
+                        let right = (r.x+r.w).min(crop.x+crop.w);
+                        let bottom = (r.y+r.h).min(crop.y+crop.h);
+                        if x >= right || y >= bottom { return; }
+                        let next = rect(x,y,right-x,bottom-y);
+                        if let Some(last) = expected.last_mut() {
+                            if last.y == next.y && last.h == next.h && last.x+last.w == next.x {
+                                last.w += next.w;
+                                return;
+                            }
+                        }
+                        expected.push(next);
+                    });
+                    let mut actual = Vec::new();
+                    let token = lease.visit_gpu_damage(Some(baseline), 9, crop, |r| actual.push(r)).unwrap();
+                    assert_eq!(token, reference);
+                    assert_eq!(actual, expected, "geometry {tw}x{th}, crop {crop:?}");
+                }
+            }
+        }
     }
 
     #[test]
