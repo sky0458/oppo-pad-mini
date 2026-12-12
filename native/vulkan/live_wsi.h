@@ -50,11 +50,19 @@ struct evnc_vk_live_geometry {
 void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *, struct evnc_vk_live_geometry *);
 /* Per texture transaction, host monotonic time only. Fence-observed latency
  * includes scheduling and driver polling; never interpreted as GPU execution. */
+/* Only actual driver recording calls, not replayed commands or GPU execution.
+ * Counts are per accepted texture transaction; zero calls is not zero latency. */
+struct evnc_vk_transfer_record_timing {
+    uint64_t to_transfer_ns, copy_ns, to_sample_ns;
+    uint64_t to_transfer_calls, copy_calls, to_sample_calls;
+    uint32_t valid;
+};
 struct evnc_vk_upload_timing {
     uint64_t fill_ns, flush_ns, record_ns, submit_ns, fence_observed_ns, chunks, fences;
     uint32_t valid, fused;
     uint64_t record_reset_ns, record_begin_ns, record_transfer_ns, record_draw_ns, record_end_ns, record_cpu_ns;
     uint64_t record_cache_hits, record_cache_builds;
+    struct evnc_vk_transfer_record_timing transfer_api;
 };
 void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *, struct evnc_vk_upload_timing *);
 struct evnc_vk_texture_stats {

@@ -736,6 +736,10 @@ static void run_cache_keys(struct evnc_vk_live_wsi *owner, uint32_t w, uint32_t 
                 timing.record_cache_builds,builds,timing.record_cache_hits,hits);
         require(timing.valid && timing.record_cache_builds==builds
             && timing.record_cache_hits==hits,"cache keys exact order/layout counters");
+        require(timing.transfer_api.valid && timing.transfer_api.copy_calls==timing.chunks-hits
+            && timing.transfer_api.to_transfer_calls==timing.transfer_api.copy_calls
+            && timing.transfer_api.to_sample_calls==(phase==12||phase==14||phase==17||phase==20?0u:1u),
+            "multi-region actual recording call attribution");
         require(verify_regions(owner,w,h,changes,prefixed?3u:2u,updated,true)==(uint64_t)w*h,
             "cache key ordered multi-region pixel oracle");
     }
@@ -791,6 +795,10 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
                 timing.record_cache_builds,builds,timing.record_cache_hits,hits);
         require(timing.valid && timing.record_cache_builds==builds
             && timing.record_cache_hits==hits,"transfer cache exact cold/promotion/reuse/miss counters");
+        require(timing.transfer_api.valid && timing.transfer_api.copy_calls==timing.chunks-hits
+            && timing.transfer_api.to_transfer_calls==timing.transfer_api.copy_calls
+            && timing.transfer_api.to_sample_calls==(phase==2||phase==5||phase==7||phase==9?0u:1u),
+            "dense/sparse actual recording call attribution");
         /* B is already unmodified, so phase 6 must preserve changed A. */
         struct region expected=phase==6?a:changed;
         require(verify_regions(owner,w,h,&expected,1,updated||phase==6,true)==(uint64_t)w*h,"transfer replay pixels");

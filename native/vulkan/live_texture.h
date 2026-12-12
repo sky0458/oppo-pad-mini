@@ -16,6 +16,7 @@ struct evnc_live_texture {
     uint32_t next_row;
     bool admitted, transaction, seed, valid, changed, batch_mode;
     VkImageLayout layout;
+    struct evnc_vk_transfer_record_timing transfer_api;
     PFN_vkFreeMemory free_memory;
     PFN_vkUnmapMemory unmap;
     PFN_vkFlushMappedMemoryRanges flush;
@@ -41,7 +42,7 @@ void evnc_live_texture_record(struct evnc_live_texture *, VkCommandBuffer, const
 void evnc_live_texture_record_batch(struct evnc_live_texture *, VkCommandBuffer, const struct evnc_vk_upload_batch *);
 /* Only a committed texture may be sampled. Record the final transition
  * before the render pass; publish the layout only after queue acceptance. */
-void evnc_live_texture_record_sample(const struct evnc_live_texture *, VkCommandBuffer, bool after_upload);
+void evnc_live_texture_record_sample(struct evnc_live_texture *, VkCommandBuffer, bool after_upload);
 void evnc_live_texture_uploaded(struct evnc_live_texture *, const struct evnc_vk_upload *);
 void evnc_live_texture_uploaded_batch(struct evnc_live_texture *, const struct evnc_vk_upload_batch *);
 bool evnc_live_texture_commit(struct evnc_live_texture *);

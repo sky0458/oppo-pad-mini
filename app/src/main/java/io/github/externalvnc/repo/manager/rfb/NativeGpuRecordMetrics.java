@@ -3,9 +3,10 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.GpuPresentationTiming;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Bounded ABI-10 record attribution, only for validated changed proofs. */
+/** Bounded record attribution, only for validated changed proofs. */
 final class NativeGpuRecordMetrics {
     private final NativeLatencySamples[] stages = new NativeLatencySamples[6];
+    private final NativeGpuTransferMetrics transfer = new NativeGpuTransferMetrics();
     private final AtomicLong hits = new AtomicLong(), builds = new AtomicLong();
 
     NativeGpuRecordMetrics() {
@@ -20,6 +21,7 @@ final class NativeGpuRecordMetrics {
         if (h <= chunks && b <= chunks - h) {
             hits.addAndGet(h);
             builds.addAndGet(b);
+            transfer.record(values);
         }
     }
 
@@ -30,6 +32,6 @@ final class NativeGpuRecordMetrics {
                 + " gpuRecordDrawHost=" + stages[3].summary()
                 + " gpuRecordEndHost=" + stages[4].summary()
                 + " gpuRecordThreadCpu=" + stages[5].summary()
-                + " gpuRecordCacheHits=" + hits.get() + " gpuRecordCacheBuilds=" + builds.get();
+                + " gpuRecordCacheHits=" + hits.get() + " gpuRecordCacheBuilds=" + builds.get() + transfer.report();
     }
 }

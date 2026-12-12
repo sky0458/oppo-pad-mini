@@ -18,5 +18,9 @@ public final class GpuPresentationTiming {
     public static final int RECORD_RESET = 21, RECORD_BEGIN = 22, RECORD_TRANSFER = 23,
             RECORD_DRAW = 24, RECORD_END = 25, RECORD_CPU = 26;
     // ABI 10 appends accepted transaction cache reuse/build counts.
-    public static final int RECORD_CACHE_HITS = 27, RECORD_CACHE_BUILDS = 28, LENGTH = 29;
+    public static final int RECORD_CACHE_HITS = 27, RECORD_CACHE_BUILDS = 28;
+    // ABI 11 appends actual driver API durations and call counts per transaction.
+    public static final int API_TO_TRANSFER = 29, API_COPY = 30, API_TO_SAMPLE = 31,
+            API_TO_TRANSFER_CALLS = 32, API_COPY_CALLS = 33, API_TO_SAMPLE_CALLS = 34,
+            API_VALID = 35, LENGTH = 36;
 }

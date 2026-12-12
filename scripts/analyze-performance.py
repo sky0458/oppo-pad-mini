@@ -31,6 +31,7 @@ COUNTERS = (
     "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
     "gpuBusyPolls", "gpuFusedUploadProofs", "gpuRecordCacheHits", "gpuRecordCacheBuilds",
+    "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls",
 ) + tuple(stage + suffix for stage in ("fullPacket", "partialPacket", "quantPacket", "invalidPacket",
     "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
@@ -60,6 +61,7 @@ TIMINGS = (
     "gpuUploadNativeFlushHost", "gpuUploadNativeRecordHost", "gpuUploadNativeSubmitHost",
     "gpuUploadFenceObservedElapsed", "gpuRecordResetHost", "gpuRecordBeginHost", "gpuRecordTransferHost",
     "gpuRecordDrawHost", "gpuRecordEndHost", "gpuRecordThreadCpu", "gpuSoakLeaseAge", "gpuSoakRecordHost",
+    "gpuApiToTransferHost", "gpuApiCopyHost", "gpuApiToSampleHost",
 )
 INPUT_STAGES = ("CAPTURE_AGE", "CONVERSION", "ADMISSION", "WRITER_WAIT", "WRITE", "FLUSH", "CURSOR_CALLBACK")
 INPUT_FIELDS = tuple(stage + suffix for stage in INPUT_STAGES

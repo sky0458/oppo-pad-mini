@@ -24,8 +24,9 @@ public class VulkanSurfaceSessionTest {
         assertFalse(VulkanSurfaceSession.acceptsAbi(7));
         assertFalse(VulkanSurfaceSession.acceptsAbi(8));
         assertFalse(VulkanSurfaceSession.acceptsAbi(9));
-        assertTrue(VulkanSurfaceSession.acceptsAbi(10));
-        assertFalse(VulkanSurfaceSession.acceptsAbi(11));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(10));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(11));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(12));
         assertTrue(session(7).supportsSparseUpload());
     }
 

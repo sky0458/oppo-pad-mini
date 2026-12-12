@@ -1,7 +1,24 @@
 /* SPDX-License-Identifier: MIT */
+#define _POSIX_C_SOURCE 200809L
 #include "live_texture.h"
 #include <string.h>
 #include <stddef.h>
+#include <time.h>
+
+static uint64_t record_clock(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+static void record_api(struct evnc_live_texture *t, uint64_t *total, uint64_t *calls, uint64_t start) {
+    uint64_t end = record_clock();
+    if (!start || end < start || UINT64_MAX - *total < end - start || *calls == UINT64_MAX) {
+        t->transfer_api.valid = 0;
+        return;
+    }
+    *total += end - start;
+    ++*calls;
+}
 
 enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *t, struct evnc_vk_platform *p,
         uint64_t capacity, const struct evnc_vk_memory_owner *owner,
@@ -83,6 +100,7 @@ bool evnc_live_texture_begin(struct evnc_live_texture *t, uint64_t base, uint64_
     if (!t->admitted || t->transaction || !target || target <= t->committed
             || (seed ? base != 0 : (!t->valid || base != t->committed))) return false;
     t->transaction = true; t->seed = seed; t->target = target;
+    t->transfer_api = (struct evnc_vk_transfer_record_timing){.valid = 1};
     t->next_row = 0; t->changed = false;
     t->batch_mode = false; t->batch_remaining = 0;
     /* No partial transaction may be sampled, even if the previous texture
@@ -183,13 +201,17 @@ static void record_transfer_barrier(struct evnc_live_texture *t, VkCommandBuffer
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = t->platform->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    uint64_t start = record_clock();
     t->barrier(cmd, source_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image);
+    record_api(t, &t->transfer_api.to_transfer_ns, &t->transfer_api.to_transfer_calls, start);
 }
 void evnc_live_texture_record(struct evnc_live_texture *t, VkCommandBuffer cmd, const struct evnc_vk_upload *u) {
     record_transfer_barrier(t, cmd);
     const VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageOffset = {(int32_t)u->x, (int32_t)u->y, 0}, .imageExtent = {u->width, u->height, 1}};
+    uint64_t start = record_clock();
     t->copy(cmd, t->platform->staging, t->platform->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    record_api(t, &t->transfer_api.copy_ns, &t->transfer_api.copy_calls, start);
 }
 void evnc_live_texture_record_batch(struct evnc_live_texture *t, VkCommandBuffer cmd,
         const struct evnc_vk_upload_batch *batch) {
@@ -202,18 +224,24 @@ void evnc_live_texture_record_batch(struct evnc_live_texture *t, VkCommandBuffer
             .imageOffset = {(int32_t)r->x, (int32_t)r->y, 0}, .imageExtent = {r->width, r->height, 1}};
     }
     record_transfer_barrier(t, cmd);
+    uint64_t start = record_clock();
     t->copy(cmd, t->platform->staging, t->platform->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         batch->count, regions);
+    record_api(t, &t->transfer_api.copy_ns, &t->transfer_api.copy_calls, start);
 }
-void evnc_live_texture_record_sample(const struct evnc_live_texture *t, VkCommandBuffer cmd, bool after_upload) {
+void evnc_live_texture_record_sample(struct evnc_live_texture *t, VkCommandBuffer cmd, bool after_upload) {
     if (!after_upload && t->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
     const VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = t->platform->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    /* Ordinary redraw after commit must not mutate the accepted upload sample. */
+    uint64_t start = t->transaction ? record_clock() : 0;
     t->barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         0, 0, NULL, 0, NULL, 1, &image);
+    if (t->transaction)
+        record_api(t, &t->transfer_api.to_sample_ns, &t->transfer_api.to_sample_calls, start);
 }
 void evnc_live_texture_uploaded(struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
     t->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;

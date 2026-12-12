@@ -719,6 +719,7 @@ void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *o, struct evnc_vk
     if (!o || !o->textured || o->texture.transaction || !o->texture.valid
             || o->upload_pending || o->upload_timing.chunks != o->upload_timing.fences + o->upload_timing.fused) return;
     *timing = o->upload_timing;
+    timing->transfer_api = o->texture.transfer_api;
 }
 void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_geometry *geometry) {
     if (!geometry) return;

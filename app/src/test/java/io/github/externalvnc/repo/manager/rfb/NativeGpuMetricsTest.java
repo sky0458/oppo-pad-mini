@@ -86,6 +86,37 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuUploadFenceScope=standaloneOnly"));
     }
 
+    @Test public void transferApiMeasuresOnlyActualCallsAndRejectsInconsistentProofs() {
+        var metrics = new NativeGpuMetrics();
+        long[] sample = new long[GpuPresentationTiming.LENGTH];
+        sample[GpuPresentationTiming.KIND] = 1;
+        sample[GpuPresentationTiming.CHUNKS] = 2;
+        sample[GpuPresentationTiming.NATIVE_CHUNKS] = 2;
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 1;
+        sample[GpuPresentationTiming.FUSED_ROUTE] = 1;
+        sample[GpuPresentationTiming.NATIVE_FUSED] = 1;
+        sample[GpuPresentationTiming.NATIVE_VALID] = 1;
+        sample[GpuPresentationTiming.API_VALID] = 1;
+        sample[GpuPresentationTiming.RECORD_CACHE_HITS] = 1;
+        sample[GpuPresentationTiming.API_TO_TRANSFER_CALLS] = 1;
+        sample[GpuPresentationTiming.API_COPY_CALLS] = 1;
+        sample[GpuPresentationTiming.API_TO_SAMPLE_CALLS] = 1;
+        sample[GpuPresentationTiming.API_TO_TRANSFER] = 3000;
+        sample[GpuPresentationTiming.API_COPY] = 120000;
+        sample[GpuPresentationTiming.API_TO_SAMPLE] = 5000;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.API_COPY_CALLS] = 2; // inconsistent
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.RECORD_CACHE_HITS] = 2;
+        for (int i = GpuPresentationTiming.API_TO_TRANSFER; i <= GpuPresentationTiming.API_TO_SAMPLE_CALLS; i++)
+            sample[i] = 0; // replay: no new call
+        metrics.proof(sample);
+        String report = metrics.report(1);
+        assertTrue(report.contains("gpuApiToTransferHost=1/3/3/3 gpuApiToTransferCalls=1"));
+        assertTrue(report.contains("gpuApiCopyHost=1/120/120/120 gpuApiCopyCalls=1"));
+        assertTrue(report.contains("gpuApiToSampleHost=1/5/5/5 gpuApiToSampleCalls=1"));
+    }
+
     @Test public void actualAllocationIsSeparateFromDriverMemoryAndInvalidSampleDoesNotReplaceIt() {
         var metrics = new NativeGpuMetrics();
         metrics.allocation(33_177_600, 8_388_608, 8_388_608, 44);

@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -83,7 +83,7 @@ jobs:
               if event in ("push", "workflow_dispatch"):
                   if ref == "refs/heads/feat/native-network-rfb-v0.19.5":
                       mode = "release"
-                  elif ref == "refs/heads/feat/gpu-pipeline-v0.20.0":
+                  elif ref in ("refs/heads/feat/gpu-pipeline-v0.20.0", "refs/heads/feat/gpu-performance-v0.20.1"):
                       mode = "candidate"
               build = Path("app/build.gradle").read_text()
               names = re.findall(r"(?m)^\s*versionName\s+'([^']+)'\s*$", build)
@@ -91,12 +91,14 @@ jobs:
               if len(names) != 1 or len(codes) != 1:
                   raise SystemExit("Expected exact tracked version identity")
               version_name, version_code = names[0], codes[0]
-              if (version_name, version_code) not in {("0.19.5", "36"), ("0.20.0", "37")}:
+              if (version_name, version_code) not in {("0.19.5", "36"), ("0.20.0", "37"), ("0.20.1", "38")}:
                   raise SystemExit("Unapproved candidate version")
               if mode == "release" and (version_name, version_code) != ("0.19.5", "36"):
                   raise SystemExit("0195 publication identity mismatch")
-              if mode == "candidate" and (version_name, version_code) != ("0.20.0", "37"):
-                  raise SystemExit("0200 test candidate identity mismatch")
+              if mode == "candidate":
+                  expected = ("0.20.1", "38") if ref == "refs/heads/feat/gpu-performance-v0.20.1" else ("0.20.0", "37")
+                  if (version_name, version_code) != expected:
+                      raise SystemExit("GPU test candidate identity mismatch")
               if mode == "candidate":
                   tasks = tasks + ["native-release-diagnostic"]
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -412,7 +414,7 @@ jobs:
           test -s "$RUNNER_TEMP/0194-release-fragmented.csv"
           test -s "$RUNNER_TEMP/0194-release-dense.csv"
       - name: Diagnostic / exact-source dense loopback attribution
-        if: ${{ !cancelled() && matrix.task == 'release-loopback-0194' && github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' }}
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0194' && (github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' || github.ref == 'refs/heads/feat/gpu-performance-v0.20.1') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -696,7 +698,7 @@ jobs:
         if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
+          name: ${{ needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           overwrite: true
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
@@ -760,7 +762,7 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.selected.result == 'success' &&
       ((needs.plan.outputs.mode == 'release' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') ||
-      (needs.plan.outputs.mode == 'candidate' && github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0'))
+      (needs.plan.outputs.mode == 'candidate' && (github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' || github.ref == 'refs/heads/feat/gpu-performance-v0.20.1')))
     runs-on: ubuntu-latest
     environment: android-test-signing
     env:
@@ -830,7 +832,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
+          name: ${{ needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           path: build/candidate-input
       - name: Verify unsigned Release provenance before signing
         shell: bash
