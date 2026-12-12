@@ -1,8 +1,18 @@
 {
-  "source_sha": "4ea08af266abb7ff1d66bc9cd9cd043cef73d353",
+  "source_sha": "511ad707f1acad25b6c3fc0b404e1b08867bba39",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release",
+    "native-release-diagnostic"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2d2b2-apt-isolation-android"
+  "request_id": "0200-a3a1-gpu-telemetry-native"
 }
