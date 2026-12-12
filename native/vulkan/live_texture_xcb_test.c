@@ -192,6 +192,26 @@ static void raw_region(uint64_t session,struct region a,uint32_t offset_x,uint32
     }
     free(raw);
 }
+/* Independently verify both byte orders, exact region clipping and bounds
+ * before using the same ABI as a GPU staging writer. */
+static void verify_lease_copy(uint64_t capture,uint32_t ox,uint32_t oy) {
+    uint32_t guarded[2+7*5];
+    uint8_t *bytes=(uint8_t *)(guarded+1);
+    for(uint32_t fmt=0;fmt<=1;++fmt){
+        for(size_t i=0;i<sizeof(guarded)/sizeof(guarded[0]);++i)guarded[i]=0xdeadbeefu;
+        require(evnc_gpu_lease_copy_v1(capture,1,ox+29,oy+30,7,5,guarded+1,7*5*4,fmt)==7*5*4,
+            "cross-tile region with both channel orders");
+        for(uint32_t y=0;y<5;++y)for(uint32_t x=0;x<7;++x){
+            uint8_t expected[4];
+            pixel(29+x,30+y,false,fmt==0?VK_FORMAT_B8G8R8A8_UNORM:VK_FORMAT_R8G8B8A8_UNORM,expected);
+            require(memcmp(bytes+((size_t)y*7+x)*4,expected,4)==0,"region exact channels");
+        }
+        require(guarded[0]==0xdeadbeefu && guarded[36]==0xdeadbeefu,"guard bytes intact");
+        require(evnc_gpu_lease_copy_v1(capture,2,ox+29,oy+30,7,5,guarded+1,7*5*4,fmt)<0,"wrong sequence");
+        require(evnc_gpu_lease_copy_v1(capture,1,ox+29,oy+30,7,5,guarded+1,7*5*4-1,fmt)<0,"short mapping");
+        require(evnc_gpu_lease_copy_v1(capture,1,ox+29,oy+30,7,5,guarded+1,7*5*4,2)<0,"unknown format");
+    }
+}
 static void lease_upload(struct evnc_vk_live_wsi *o,uint64_t capture,struct region area,uint32_t ox,uint32_t oy) {
     ready(o);
     struct lease_chunk chunk={capture,area.x+ox,area.y+oy,area.w,area.h};
@@ -214,6 +234,7 @@ static void run_lease(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16
     require(evnc_frame_commit_auto(session)==1,"source seed commit");
     int64_t capture=evnc_frame_acquire(session,71);
     require(capture>0,"source seed lease");
+    verify_lease_copy((uint64_t)capture,ox,oy);
     struct evnc_vk_live_wsi *owner=NULL;
     int32_t vk=0;
     void *budget=evnc_test_budget_new(1);

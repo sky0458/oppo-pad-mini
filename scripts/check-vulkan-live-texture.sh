@@ -12,9 +12,24 @@ rustc +1.85.1 --edition=2021 --crate-type staticlib -C opt-level=3 native/vulkan
 # Test DSO exposes fixture creation functions too; shipping core hides Rust.
 cargo +1.85.1 build --locked --release --lib --manifest-path native/Cargo.toml
 java_home="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
+cat > "$work/core.exports" <<'MAP'
+{
+    global:
+        evnc_gpu_lease_copy_v1;
+        evnc_frame_required;
+        evnc_frame_create;
+        evnc_frame_begin;
+        evnc_frame_raw;
+        evnc_frame_commit_auto;
+        evnc_frame_acquire;
+        evnc_frame_finish;
+        evnc_frame_close;
+    local: *;
+};
+MAP
 cc -D_DEFAULT_SOURCE -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror \
     -I"$java_home/include" -I"$java_home/include/linux" native/jni/frame_session.c \
-    native/target/release/libmvs_idct_prototype.a -Wl,--no-undefined -ldl -lpthread -lm -lrt -lutil \
+    native/target/release/libmvs_idct_prototype.a -Wl,--no-undefined -Wl,--version-script="$work/core.exports" -ldl -lpthread -lm -lrt -lutil \
     -o "$work/libexternal_vnc_core.so"
 cc "$work"/*.o "$work/libbudget.a" -L"$work" -lexternal_vnc_core -ldl -lxcb -lpthread -lm -o "$work/live"
 icd=$(find /usr/share/vulkan/icd.d -name '*lvp*json' -print -quit)

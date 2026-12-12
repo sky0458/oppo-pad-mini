@@ -29,6 +29,7 @@ public class VulkanSurfaceSessionTest {
             assertEquals(VulkanSurfaceSession.INVALID, owned.begin(0, 1, true));
             assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4,
                     ByteBuffer.allocateDirect(4), 4));
+            assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, 0, 0, 0, 0, 1, 1));
             assertEquals(VulkanSurfaceSession.INVALID, owned.poll());
             assertEquals(VulkanSurfaceSession.INVALID, owned.commit());
             assertEquals(VulkanSurfaceSession.INVALID, owned.abort());
@@ -53,6 +54,9 @@ public class VulkanSurfaceSessionTest {
         assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4, offset, 4));
         assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4,
                 ByteBuffer.allocateDirect(4), 8));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(0, 0, 0, 0, 0, 1, 1));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, -1, 0, 0, 0, 1, 1));
+        assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, 0, 0, 0, 0, 0, 1));
         assertFalse(owned.stats(new long[1]));
     }
 }
