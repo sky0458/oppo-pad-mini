@@ -37,8 +37,6 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     done
     if grep -E 'evnc_vk_live_test_|evnc_vk_wsi_diagnostic|evnc_vk_verify_texture' "$work/symbols-$abi.txt"; then exit 1; fi
     "$toolchain/llvm-readelf" --dyn-syms -W "$output/$abi/libexternal_vnc_core.so" > "$work/core-$abi.txt"
-    grep -E 'GLOBAL +DEFAULT +[0-9]+ +evnc_gpu_lease_copy_v1
-done
- "$work/core-$abi.txt" >/dev/null
+    awk '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == "evnc_gpu_lease_copy_v1" {found=1} END {exit !found}' "$work/core-$abi.txt"
     echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, versioned CPU lease bridge, no diagnostic entry points"
 done
