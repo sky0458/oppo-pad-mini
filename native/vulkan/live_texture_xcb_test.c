@@ -428,9 +428,27 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     checked(c,xcb_destroy_window_checked(c,window.id));
 }
 
+struct rotation_fill {
+    struct region area;
+    uint64_t version;
+    bool updated;
+    unsigned calls;
+};
+static int64_t fill_rotation(void *context, uint64_t version, uint32_t format, void *destination, size_t length) {
+    struct rotation_fill *f=context;
+    struct region a=f->area;
+    require(++f->calls==1 && version==f->version && length==(size_t)a.w*a.h*4,
+        "rotation final fill exactly once with target version and extent");
+    uint8_t *dst=destination;
+    for(uint32_t y=0;y<a.h;++y) for(uint32_t x=0;x<a.w;++x)
+        pixel(a.x+x,a.y+y,f->updated,format,dst+((size_t)y*a.w+x)*4);
+    return (int64_t)length;
+}
+
 /* Real shader readback; independent forward coordinate oracle for an
- * asymmetric, non-square texture and a subsequent partial update. */
-static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTransformFlagBitsKHR transform) {
+ * asymmetric, non-square texture and a subsequent partial update.
+ * Exercise the first fused frame itself, not a later corrective redraw. */
+static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTransformFlagBitsKHR transform, bool fused) {
     const uint32_t w=127, h=73;
     bool quarter=transform==VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || transform==VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
     uint32_t dw=quarter?h:w, dh=quarter?w:h;
@@ -457,22 +475,49 @@ static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTra
         && geometry.swapchain_width==dw && geometry.swapchain_height==dh
         && geometry.current_transform==geometry.pre_transform
         && geometry.shader_transform==(uint32_t)transform,"exact rotation geometry evidence");
-    seed(owner,scratch,capacity,w,h,stats.format,1);
+    if (!fused) seed(owner,scratch,capacity,w,h,stats.format,1);
+    else {
+        require(evnc_vk_live_begin(owner,0,1,1)==EVNC_LIVE_OK,"rotation fused seed begin");
+        struct rotation_fill incomplete={.area={0,0,w,h/2},.version=1};
+        require(evnc_vk_live_finish_fill(owner,0,0,w,h/2,fill_rotation,&incomplete)==EVNC_LIVE_INVALID
+            && !incomplete.calls,"rotation incomplete final rejected before fill");
+        upload(owner,scratch,capacity,incomplete.area,stats.format,false);
+    }
     for (unsigned phase=0;phase<2;++phase) {
         const struct region changed={11,19,23,17};
         if (phase) {
             require(evnc_vk_live_begin(owner,1,2,0)==EVNC_LIVE_OK,"rotation delta begin");
-            upload(owner,scratch,capacity,changed,stats.format,true);
-            require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"rotation delta commit");
+            if (!fused) {
+                upload(owner,scratch,capacity,changed,stats.format,true);
+                require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"rotation delta commit");
+            }
+        }
+        enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
+        if (fused) {
+            struct rotation_fill f={.area=phase?changed:(struct region){0,h/2,w,h-h/2},
+                .version=phase+1,.updated=phase!=0};
+            for (int i=0;r==EVNC_LIVE_BUSY && i<10000;++i) {
+                r=evnc_vk_live_finish_fill(owner,f.area.x,f.area.y,f.area.w,f.area.h,fill_rotation,&f);
+                if (r==EVNC_LIVE_BUSY) {
+                    require(!f.calls,"rotation BUSY cannot fill staging");
+                    pause_poll();
+                }
+            }
+            require(r==EVNC_LIVE_OK && f.calls==1,"rotation fused first submit");
+            evnc_vk_live_texture_stats(owner,&stats);
+            require(stats.committed_version==phase+1 && stats.submitted_version==phase+1
+                && evnc_vk_live_test_texture_layout(owner)==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                "rotation fused versions and layout published");
         }
         struct evnc_vk_upload_timing timing;
         evnc_vk_live_upload_timing(owner,&timing);
-        require(timing.valid && timing.chunks==1 && timing.fences==1,"transaction-scoped upload timing");
+        require(timing.valid && timing.fused==(uint32_t)fused
+            && timing.chunks==(fused && !phase?2u:1u)
+            && timing.fences==timing.chunks-(uint32_t)fused,"transaction-scoped upload timing");
         printf("PASS upload attribution chunks=%" PRIu64 " fences=%" PRIu64
             " fill=%" PRIu64 " flush=%" PRIu64 " record=%" PRIu64 " submit=%" PRIu64
             " fenceObserved=%" PRIu64 " ns\n",timing.chunks,timing.fences,
             timing.fill_ns,timing.flush_ns,timing.record_ns,timing.submit_ns,timing.fence_observed_ns);
-        enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
         for (int i=0;r==EVNC_LIVE_BUSY && i<10000;++i) {
             r=evnc_vk_live_frame(owner,0);
             if (r==EVNC_LIVE_BUSY) pause_poll();
@@ -505,8 +550,8 @@ static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTra
     require(r==EVNC_LIVE_OK && !owner,"rotation close");
     require(evnc_test_budget_finish(budget,1)==0,"rotation budget released");
     checked(c,xcb_destroy_window_checked(c,window.id));
-    printf("PASS GPU pre-rotation transform=%u logical=%ux%u swapchain=%ux%u seed+delta\n",
-        (unsigned)transform,w,h,dw,dh);
+    printf("PASS GPU pre-rotation transform=%u logical=%ux%u swapchain=%ux%u seed+delta fused=%u\n",
+        (unsigned)transform,w,h,dw,dh,(unsigned)fused);
 }
 
 int main(void) {
@@ -515,10 +560,12 @@ int main(void) {
     xcb_screen_iterator_t it=xcb_setup_roots_iterator(xcb_get_setup(c));
     for(int i=0;i<index && it.rem;++i)xcb_screen_next(&it);
     require(it.rem && it.data,"screen");
-    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
-    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR);
-    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR);
-    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+    for (unsigned fused=0;fused<2;++fused) {
+        run_rotation(c,it.data,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,fused!=0);
+        run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,fused!=0);
+        run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR,fused!=0);
+        run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR,fused!=0);
+    }
     run(c,it.data,637,371,64*1024);
     run(c,it.data,3840,2160,8*MIB);
     run_lease(c,it.data,637,371,64*1024,8,8);
