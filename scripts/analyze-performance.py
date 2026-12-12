@@ -274,6 +274,60 @@ def soak_window_evidence(records):
     }
 
 
+def gpu_replay_evidence(records):
+    """Descriptive transport-counter proxy; independently sampled, not exact hit rate."""
+    keys = ("gpuUploadChunks", "gpuRecordCacheHits", "gpuRecordCacheBuilds")
+    counts = {"eligibleWindows": 0, "idleWindows": 0, "missingWindows": 0,
+              "inconsistentWindows": 0, "gapWindows": 0, "nonMonotonicReports": 0}
+    totals = [0, 0, 0]
+    previous = None
+    high_water = -1
+    known_identity = "UNKNOWN" not in records[0]["identity"].values()
+    for record in records:
+        values = record["metrics"]
+        now = values.get("sampledAtNs")
+        if not isinstance(now, int):
+            previous = None
+            counts["missingWindows"] += 1
+            continue
+        if now <= high_water:
+            counts["nonMonotonicReports"] += 1
+            continue
+        high_water = now
+        before, previous = previous, values
+        if before is None:
+            continue
+        if now - before["sampledAtNs"] > MAX_GAP_NS:
+            counts["gapWindows"] += 1
+            continue
+        if not known_identity or any(not isinstance(v.get(k), int)
+                                     for v in (before, values) for k in keys):
+            counts["missingWindows"] += 1
+            continue
+        chunks, hits, builds = (values[k] - before[k] for k in keys)
+        # Counters are separately read, so a racing snapshot can violate
+        # this relationship. Preserve the rejection; never clamp to 100%.
+        if min(chunks, hits, builds) < 0 or hits + builds > chunks:
+            counts["inconsistentWindows"] += 1
+            continue
+        if chunks == 0:
+            counts["idleWindows"] += 1
+            continue
+        counts["eligibleWindows"] += 1
+        for i, delta in enumerate((chunks, hits, builds)):
+            totals[i] += delta
+    chunks, hits, builds = totals
+    return {
+        **counts, "reportedProofChunks": chunks, "reportedCacheHits": hits,
+        "reportedCacheBuilds": builds,
+        "hitsPerReportedProofChunk": hits / chunks if chunks else None,
+        "buildsPerReportedProofChunk": builds / chunks if chunks else None,
+        "scope": "adjacent retained transport snapshots; numerator validated native timing proofs; "
+                 "denominator all renderer proof chunks; independently read, not exact cache-hit rate "
+                 "or physical presentation evidence",
+    }
+
+
 def summarize_group(records, sparse=False):
     flags = set()
     identity = records[0]["identity"]
@@ -392,6 +446,8 @@ def summarize_group(records, sparse=False):
             result["sampledSoakPhases"] = {"status": "INELIGIBLE_IDENTITY_OR_RESET", "phases": {}}
         else:
             result["sampledSoakPhases"] = sampled_soak_phases(records)
+    if result["category"] == "NATIVE_PLANE":
+        result["gpuReplayEvidence"] = gpu_replay_evidence(records)
     if result["category"] == "NATIVE_SOAK":
         result["soakWindows"] = soak_window_evidence(records)
     if result["category"] == "PRESENTER_CPU":
@@ -538,6 +594,8 @@ def markdown(summary, out):
         if group["sampledGpuSubmitRateReports"]:
             print(f"- Sampled GPU accepted submission median: {group['sampledGpuSubmitFpsMedian']:.2f} FPS "
                   f"({group['sampledGpuSubmitRateReports']} reports; not active-renderer or physical display FPS)", file=out)
+        if "gpuReplayEvidence" in group:
+            print("- GPU transfer replay evidence: " + json.dumps(group["gpuReplayEvidence"], sort_keys=True), file=out)
         if "soakWindows" in group:
             print("- Soak transport window evidence: " + json.dumps(group["soakWindows"], sort_keys=True), file=out)
         if group["category"] == "FRAME_PERFORMANCE":

@@ -278,6 +278,42 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual("INSUFFICIENT_EVIDENCE",
                          analysis.compare(analysis.report(rows + [soak]), baseline, "A", "A")["status"])
 
+    def test_gpu_replay_proxy_uses_weighted_nonoverlapping_deltas(self):
+        def row(t, chunks, hits, builds):
+            return analysis.parse_line(line(0, t, extra=f"gpuUploadChunks={chunks} "
+                f"gpuRecordCacheHits={hits} gpuRecordCacheBuilds={builds}"))
+        rows = [row(1, 100, 40, 10), row(2, 120, 50, 12),
+                row(2, 120, 50, 12), row(3, 150, 80, 12),
+                row(2, 120, 50, 12), row(4, 150, 80, 12)]
+        evidence = analysis.report(rows)["groups"][0]["gpuReplayEvidence"]
+        self.assertEqual(2, evidence["eligibleWindows"])
+        self.assertEqual(2, evidence["nonMonotonicReports"])
+        self.assertEqual(1, evidence["idleWindows"])
+        self.assertEqual(50, evidence["reportedProofChunks"])
+        self.assertEqual(40, evidence["reportedCacheHits"])
+        self.assertEqual(0.8, evidence["hitsPerReportedProofChunk"])
+        self.assertEqual(0.04, evidence["buildsPerReportedProofChunk"])
+
+    def test_gpu_replay_proxy_rejects_missing_reset_race_and_gap(self):
+        def row(t, extra):
+            return analysis.parse_line(line(0, t, extra=extra))
+        rows = [row(1, "gpuUploadChunks=100 gpuRecordCacheHits=40 gpuRecordCacheBuilds=10"),
+                row(2, "gpuUploadChunks=101 gpuRecordCacheHits=42 gpuRecordCacheBuilds=10"),
+                row(3, "gpuUploadChunks=1 gpuRecordCacheHits=0 gpuRecordCacheBuilds=0"),
+                row(4, "gpuUploadChunks=2"),
+                row(5, "gpuUploadChunks=3 gpuRecordCacheHits=1 gpuRecordCacheBuilds=0"),
+                row(8_000_000_005, "gpuUploadChunks=30 gpuRecordCacheHits=20 gpuRecordCacheBuilds=1")]
+        evidence = analysis.report(rows)["groups"][0]["gpuReplayEvidence"]
+        self.assertEqual(0, evidence["eligibleWindows"])
+        self.assertEqual(2, evidence["inconsistentWindows"])
+        self.assertEqual(2, evidence["missingWindows"])
+        self.assertEqual(1, evidence["gapWindows"])
+        self.assertIsNone(evidence["hitsPerReportedProofChunk"])
+        self.assertIsNone(evidence["buildsPerReportedProofChunk"])
+        legacy = analysis.report([row(1, ""), row(2, "")])["groups"][0]["gpuReplayEvidence"]
+        self.assertIsNone(legacy["hitsPerReportedProofChunk"])
+        self.assertEqual(1, legacy["missingWindows"])
+
     def test_retention_and_pending_lease_are_not_leak_claims(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "log.txt"
