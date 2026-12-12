@@ -11,6 +11,7 @@ import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.common.TransportClose;
 import io.github.externalvnc.common.TransportCloseReason;
+import io.github.externalvnc.repo.manager.rfb.codec.NativeSocketIo;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.SocketException;
@@ -57,6 +58,18 @@ public class TransportCloseDiagnosticsTest {
                 TransportCloseDiagnostics.protocolFailure(new BusinessException(Code.PROTOCOL_ERROR)));
         assertEquals(TransportCloseReason.UNKNOWN,
                 TransportCloseDiagnostics.protocolFailure(new BusinessException(Code.INTERNAL_ERROR)));
+    }
+
+    @Test public void preservesNativeReceiveCategoriesWithoutReclassifyingCloseReason() {
+        for (var category : NativeSocketIo.FailureReason.values()) {
+            var error = new NativeSocketIo.ReceiveFailure(category);
+            TransportCloseDiagnostics.record(observer, progress, new BusinessException(Code.CONNECTION_FAILED, error),
+                    TransportCloseReason.READER_IO, TransportCloseReason.UNKNOWN);
+            assertEquals(category.name(), lastClose.detail());
+            assertEquals("ReceiveFailure", lastClose.exceptionType());
+            assertEquals(TransportCloseReason.READER_IO, lastClose.reason());
+            assertEquals(TransportCloseReason.UNKNOWN, lastClose.requested());
+        }
     }
 
     private void detail(IOException error, String expected) {

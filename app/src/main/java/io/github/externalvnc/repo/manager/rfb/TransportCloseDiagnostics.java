@@ -4,6 +4,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.TransportClose;
 import io.github.externalvnc.common.TransportCloseReason;
+import io.github.externalvnc.repo.manager.rfb.codec.NativeSocketIo;
 import java.io.EOFException;
 import java.net.SocketTimeoutException;
 import java.util.Locale;
@@ -35,6 +36,7 @@ final class TransportCloseDiagnostics {
 
     private static String detail(Throwable cause) {
         if (cause == null) return "NONE";
+        if (cause instanceof NativeSocketIo.ReceiveFailure failure) return failure.reason().name();
         if (cause instanceof EOFException) return "END_OF_STREAM";
         if (cause instanceof SocketTimeoutException) return "TIMEOUT";
         String message = cause.getMessage();

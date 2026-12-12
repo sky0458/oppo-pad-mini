@@ -17,6 +17,18 @@ int main(void) {
     assert(close(pair[1]) == 0);
     assert(receive_chunk(pair[0], dst, sizeof dst) == -1);
     assert(close(pair[0]) == 0);
-    assert(receive_chunk(pair[0], dst, sizeof dst) == -2);
+    assert(receive_chunk(pair[0], dst, sizeof dst) == RECEIVE_INVALID_FD);
+    int pipes[2];
+    assert(pipe(pipes) == 0);
+    assert(write(pipes[1], "x", 1) == 1);
+    assert(receive_chunk(pipes[0], dst, sizeof dst) == RECEIVE_INVALID_FD);
+    assert(close(pipes[0]) == 0 && close(pipes[1]) == 0);
+    assert(receive_error(ECONNRESET) == RECEIVE_RESET);
+    assert(receive_error(ETIMEDOUT) == RECEIVE_TIMEOUT);
+    assert(receive_error(ENETUNREACH) == RECEIVE_NETWORK_UNREACHABLE);
+    assert(receive_error(ECONNABORTED) == RECEIVE_ABORTED);
+    assert(receive_error(ENOTCONN) == RECEIVE_NOT_CONNECTED);
+    assert(receive_error(EPIPE) == RECEIVE_BROKEN_PIPE);
+    assert(receive_error(EIO) == RECEIVE_FAILED);
     return 0;
 }
