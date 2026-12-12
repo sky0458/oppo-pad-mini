@@ -106,6 +106,35 @@ impl Block {
         self.bands[cols+y/DAMAGE_BAND..=cols+(y+r.h-1)/DAMAGE_BAND].fill(sequence);
     }
 
+    /// Reconcile a private slot whose last complete commit is known. Both
+    /// blocks represent the same logical tile; source bands conservatively
+    /// contain every intervening write, including complete replacements.
+    /// Unknown (aborted) provenance must always copy the whole source.
+    /// Returns actual pixel bytes copied, excluding the small band metadata.
+    fn reconcile(&mut self, source: &Self, tile: Rect, source_version: u64) -> u64 {
+        if self.committed_version == Some(source_version) {
+            return 0;
+        }
+        let damage = self.committed_version.filter(|&v| v < source_version)
+            .and_then(|since| source.damage(tile, since));
+        let copied = if let Some(r) = damage.filter(|r| r.w * r.h * 2 <= tile.w * tile.h) {
+            let start = (r.y - tile.y) * tile.w + r.x - tile.x;
+            let end = start + (r.h - 1) * tile.w + r.w;
+            for (dst, src) in self.pixels[start..end].chunks_mut(tile.w)
+                .zip(source.pixels[start..end].chunks(tile.w)) {
+                dst[..r.w].copy_from_slice(&src[..r.w]);
+            }
+            r.w * r.h
+        } else {
+            // Dense copies retain contiguous memcpy; do not trade almost
+            // full bandwidth for many tiny copies or trust missing bands.
+            self.pixels.copy_from_slice(&source.pixels);
+            self.pixels.len()
+        };
+        self.bands.copy_from_slice(&source.bands);
+        (copied * size_of::<u32>()) as u64
+    }
+
     fn damage(&self, tile: Rect, since: u64) -> Option<Rect> {
         let cols = tile.w.div_ceil(DAMAGE_BAND);
         let (xs, ys) = self.bands.split_at(cols);
@@ -553,7 +582,7 @@ impl Store {
         Ok(())
     }
 
-    fn writable(&mut self, tile: usize, overwrite: bool) -> Result<&mut Block, Error> {
+    fn writable(&mut self, tile: usize, bounds: Rect, overwrite: bool) -> Result<&mut Block, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
         let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
         let entry = &mut v.entries[tile];
@@ -576,10 +605,8 @@ impl Store {
         self.dirty.push(tile);
         self.traffic.changed_tiles += 1;
         let next = Arc::get_mut(&mut entry.block).expect("exclusive free block");
-        if !overwrite && next.committed_version != Some(previous.version) {
-            next.pixels.copy_from_slice(&previous.block.pixels);
-            next.bands.copy_from_slice(&previous.block.bands);
-            self.traffic.cow_bytes += (next.pixels.len() * size_of::<u32>()) as u64;
+        if !overwrite {
+            self.traffic.cow_bytes += next.reconcile(&previous.block, bounds, previous.version);
         }
         next.committed_version = None;
         Ok(next)
@@ -673,7 +700,7 @@ impl Store {
 
     #[inline]
     fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32;64],sequence:u64)->Result<(),Error> {
-        let block = self.writable(tile, b == r)?;
+        let block = self.writable(tile, b, b == r)?;
         // Aligned 8x8 changes exactly one column and one row damage band.
         if b.w==64 {
             let (column,row)=Self::mvs_64_bands(d0);
@@ -711,7 +738,7 @@ impl Store {
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
                 let sequence = self.versions[i].sequence;
                 let write = Rect { x, y, w, h };
-                let block = self.writable(tile, b == write)?;
+                let block = self.writable(tile, b, b == write)?;
                 // Full overwrite marks every band; partial COW preserves the
                 // preceding versions for bands outside the actual write span.
                 block.mark(b, write, sequence);
@@ -1841,7 +1868,9 @@ mod tests {
             s.begin().unwrap();
             s.write_mvs_tile(rect(8,0,8,8),&[3;64],8).unwrap();
             s.commit(true).unwrap();
-            assert_eq!(s.traffic().cow_bytes-start,(w*h*4) as u64);
+            // Slot 1 retains the first full commit; only the first 8x8
+            // changed before this write, so its reconciliation is 256B.
+            assert_eq!(s.traffic().cow_bytes-start,256);
             for y in 0..8 {expected[y*w+8..y*w+16].fill(3);}
             let old=reader.acquire().unwrap();
             let old_expected=expected.clone();
@@ -1877,6 +1906,74 @@ mod tests {
             s.commit(true).unwrap();
             assert_eq!(s.traffic().cow_bytes,before);
         }
+    }
+
+    #[test]
+    fn reconcile_preserves_exact_pixels_and_band_history_for_stale_or_aborted_slots() {
+        let mut rng = 0x4f57_e13d_u32;
+        let mut random = |limit: usize| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((rng >> 8) as usize) % limit
+        };
+        for (w,h) in [(64,32),(3,5),(67,39),(8,8),(16,32),(128,64)] {
+            let tile = rect(17,23,w,h);
+            for _ in 0..16 {
+                let mut source = Block::new(tile).unwrap();
+                let mut target = Block::new(tile).unwrap();
+                let mut expected = vec![0;w*h];
+                for seq in 1..=48u64 {
+                    let x = random(w);
+                    let y = random(h);
+                    let r = if seq%11 == 0 { tile } else {
+                        rect(tile.x+x,tile.y+y,1+random((w-x).min(16)),
+                            1+random((h-y).min(16)))
+                    };
+                    for row in r.y-tile.y..r.y-tile.y+r.h {
+                        let start = row*w+r.x-tile.x;
+                        expected[start..start+r.w].fill(seq as u32);
+                        source.pixels[start..start+r.w].fill(seq as u32);
+                    }
+                    source.mark(tile,r,seq);
+                    source.committed_version = Some(seq);
+                    if seq%5 == 0 || seq%11 == 0 {
+                        if seq%15 == 0 {
+                            target.pixels.fill(0xdead_beef);
+                            target.bands.fill(seq);
+                            target.committed_version = None;
+                        }
+                        let unknown = target.committed_version.is_none();
+                        let copied = target.reconcile(&source,tile,seq);
+                        assert_eq!(&*target.pixels,&expected);
+                        assert_eq!(target.bands,source.bands);
+                        assert!(copied <= (w*h*4) as u64);
+                        if unknown { assert_eq!(copied,(w*h*4) as u64); }
+                        target.committed_version = Some(seq);
+                        assert_eq!(target.reconcile(&source,tile,seq),0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_disjoint_history_uses_contiguous_dense_copy_and_sparse_rect_bytes() {
+        let tile=rect(0,0,64,32);
+        let mut source=Block::new(tile).unwrap();
+        let mut target=Block::new(tile).unwrap();
+        for y in 8..16 {source.pixels[y*64+16..y*64+24].fill(1);}
+        source.mark(tile,rect(16,8,8,8),1);
+        source.committed_version=Some(1);
+        assert_eq!(target.reconcile(&source,tile,1),256);
+        assert_eq!(target.pixels,source.pixels);
+        target.committed_version=Some(1);
+        for (i,r) in [rect(0,0,8,8),rect(56,24,8,8)].into_iter().enumerate(){
+            for y in r.y..r.y+r.h {source.pixels[y*64+r.x..y*64+r.x+r.w].fill(2+i as u32);}
+            source.mark(tile,r,2+i as u64);
+        }
+        source.committed_version=Some(3);
+        assert_eq!(target.reconcile(&source,tile,3),8192);
+        assert_eq!(target.pixels,source.pixels);
+        assert_eq!(target.bands,source.bands);
     }
 
     #[test]
