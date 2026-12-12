@@ -189,30 +189,39 @@ pub fn argb(y:i32,cb:i32,cr:i32)->u32{
 #[target_feature(enable="neon")]
 unsafe fn color_neon(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
     use std::arch::aarch64::*;
-    // SAFETY: complete groups of four i32 lanes in fixed arrays; no aliasing.
+    // SAFETY: NEON feature checked by caller, complete four-lane loads
+    // and eight-pixel stores in distinct fixed-size arrays.
     unsafe{
         let y=y.materialize();
         let cb=cb.materialize();
         let cr=cr.materialize();
+        debug_assert!(y.iter().chain(&cb).chain(&cr).all(|v|(0..=255).contains(v)));
         let mut out=[0u32;64];
-        let zero=vdupq_n_s32(0);
-        let max=vdupq_n_s32(255);
         let round=vdupq_n_s32(32768);
         let bias=vdupq_n_s32(128);
-        let alpha=vdupq_n_u32(0xff000000);
-        for i in (0..64).step_by(4){
+        let alpha=vdup_n_u8(255);
+        // Keep the existing signed fixed-point products and arithmetic shifts.
+        // Each result is within -256..511 before channel clamping.
+        let channels=|i:usize|{
             let y=vld1q_s32(y.as_ptr().add(i));
             let cb=vsubq_s32(vld1q_s32(cb.as_ptr().add(i)),bias);
             let cr=vsubq_s32(vld1q_s32(cr.as_ptr().add(i)),bias);
             let r=vaddq_s32(y,vshrq_n_s32::<16>(vmlaq_n_s32(round,cr,91881)));
             let g=vaddq_s32(y,vshrq_n_s32::<16>(vmlaq_n_s32(vmlaq_n_s32(round,cb,-22554),cr,-46802)));
             let b=vaddq_s32(y,vshrq_n_s32::<16>(vmlaq_n_s32(round,cb,116130)));
-            let clamp=|v|vreinterpretq_u32_s32(vminq_s32(max,vmaxq_s32(zero,v)));
-            let packed=vorrq_u32(alpha,vorrq_u32(vshlq_n_u32::<16>(clamp(r)),
-                vorrq_u32(vshlq_n_u32::<8>(clamp(g)),clamp(b))));
-            vst1q_u32(out.as_mut_ptr().add(i),packed);
+            (r,g,b)
+        };
+        let saturate8=|lo,hi|vqmovun_s16(vcombine_s16(vmovn_s32(lo),vmovn_s32(hi)));
+        for i in (0..64).step_by(8){
+            let (r0,g0,b0)=channels(i);
+            let (r1,g1,b1)=channels(i+4);
+            let r=saturate8(r0,r1);
+            let g=saturate8(g0,g1);
+            let b=saturate8(b0,b1);
+            vst4_u8(out.as_mut_ptr().add(i).cast::<u8>(),uint8x8x4_t(b,g,r,alpha));
         }
-        out
+        // BGRA bytes form the native ARGB u32 value on little-endian Android.
+        out.map(u32::from_le)
     }
 }
 
@@ -269,6 +278,26 @@ mod tests{
                     // SAFETY: NEON checked above, y is complete and in range.
                     let actual=unsafe{color_neon_flat_chroma(&y,cb,cr)};
                     assert_eq!(actual,expected);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch="aarch64")]
+    #[test]
+    fn general_neon_color_matches_all_ycbcr_triples(){
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        // For each Y lane, offset permutations span every possible Cb/Cr
+        // pair while also exercising distinct neighboring chroma samples.
+        for base in [0,64,128,192]{
+            let y=Plane{flat:None,values:std::array::from_fn(|i|base+i as i32)};
+            for cb0 in 0..=255{
+                let cb=Plane{flat:None,values:std::array::from_fn(|i|(cb0+73*i as i32)&255)};
+                for cr0 in 0..=255{
+                    let cr=Plane{flat:None,values:std::array::from_fn(|i|(cr0+151*i as i32)&255)};
+                    let expected:[u32;64]=std::array::from_fn(|i|argb(y.at(i),cb.at(i),cr.at(i)));
+                    // SAFETY: feature checked; every lane is in range.
+                    assert_eq!(unsafe{color_neon(&y,&cb,&cr)},expected);
                 }
             }
         }
