@@ -20,6 +20,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int INVALID = 4;
     static final int SPARSE_FINAL = 5;
     static final int STATS_COUNT = 21;
+    private static final int SPARSE_ABI = 8;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
@@ -42,12 +43,14 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 7;
+                return acceptsAbi(nativeVersion());
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
         }
     }
+
+    static boolean acceptsAbi(int version) { return version == SPARSE_ABI; }
 
     static boolean available() { return Loader.AVAILABLE; }
 
@@ -91,6 +94,9 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
     @Override public boolean supportsFusedUpload() { return true; }
 
+    /** Successful ABI-8 admission proves the complete V2 bridge before allocating. */
+    @Override public boolean supportsSparseUpload() { return true; }
+
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
         return uploadLease(capture, sourceX, sourceY, x, y, width, height, false);
     }
@@ -107,7 +113,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
-    /** Additive V2 route. Keep V1 selected until the historical and ABI gates qualify V2. */
+    /** ABI-8 experimental route. No mid-capture downgrade to V1. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
                 destination, VulkanSparsePlan.LENGTH)) return -1;
@@ -153,7 +159,8 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     @Override public boolean stats(long[] destination) {
         if (!owned() || destination == null || destination.length != STATS_COUNT
                 || !nativeStats(generation, destination)) return false;
-        geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination));
+        geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination)
+                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V2");
         return true;
     }
 

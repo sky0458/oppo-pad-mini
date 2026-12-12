@@ -95,7 +95,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 7;
+    return 8;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -107,6 +107,10 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
+    /* ABI 8 selects V2 for the entire experimental owner lifetime. Resolve
+     * the exact Core bridge before acquiring a window or any budget ticket.
+     * Missing symbols certify no GPU/window allocation, not a driver failure. */
+    if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
     if (!window) {answer = -201; goto done;}
     if (ANativeWindow_getWidth(window) != width || ANativeWindow_getHeight(window) != height) {
@@ -231,7 +235,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     pthread_mutex_unlock(&gate);
     return answer;
 }
-/* Additive V2 worker calls. The Java selector stays V1 in this increment.
+/* ABI-8 V2 worker calls. The Java selector uses V2 for an admitted owner.
  * Only five metadata longs cross JNI; descriptors stay on worker stack. */
 JNIEXPORT jint JNICALL JNI_NAME(nativePlanSparse)(JNIEnv *env,jclass type,jlong id,jlong capture,
         jint x,jint y,jint width,jint height,jlongArray destination) {

@@ -411,6 +411,26 @@ jobs:
           test -s "$RUNNER_TEMP/0194-release-sparse.csv"
           test -s "$RUNNER_TEMP/0194-release-fragmented.csv"
           test -s "$RUNNER_TEMP/0194-release-dense.csv"
+      - name: Diagnostic / exact-source dense loopback attribution
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0194' && github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=47db0c3ab9f910a8638cbe6829620afc5dcd1212
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-exact-source.log" >&2) | tee "$RUNNER_TEMP/dense-exact-source.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-exact-source.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Timing attribution only; invalid rows or CRC still fail.
+              # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
       - name: Gate / arm64-idct
         if: matrix.task == 'arm64-idct'
         shell: bash

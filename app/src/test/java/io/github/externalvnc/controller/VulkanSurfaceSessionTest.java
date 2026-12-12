@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class VulkanSurfaceSessionTest {
     private static VulkanSurfaceSession session(long generation) throws Exception {
@@ -16,6 +17,14 @@ public class VulkanSurfaceSessionTest {
         constructor.setAccessible(true);
         return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim(), 8L * 1024 * 1024,
                 (java.util.function.Consumer<String>) ignored -> { });
+    }
+
+    @Test public void experimentalOwnerRequiresExactSparseAbi() throws Exception {
+        assertFalse(VulkanSurfaceSession.acceptsAbi(0));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(7));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(8));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(9));
+        assertTrue(session(7).supportsSparseUpload());
     }
 
     @Test public void closedGenerationNeverEntersNative() throws Exception {
