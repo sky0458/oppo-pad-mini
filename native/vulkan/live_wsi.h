@@ -2,6 +2,7 @@
 #ifndef EVNC_VULKAN_LIVE_WSI_H
 #define EVNC_VULKAN_LIVE_WSI_H
 #include "wsi.h"
+#include <stddef.h>
 
 /* Worker-confined, process-wide single active or retiring owner. No calls
  * on UI/input/reader threads. Native handle is never freed by a timeout.
@@ -19,6 +20,31 @@ struct evnc_vk_live_stats {
     int32_t vk_result;
 };
 typedef void (*evnc_vk_release_platform)(void *);
+/* Caller must retain context until release; reserve is synchronous, returns
+ * zero only after reserving both actual allocation sizes. No Rust unwind. */
+struct evnc_vk_memory_owner {
+    void *context;
+    int32_t (*reserve)(void *, uint64_t, uint64_t);
+    void (*release)(void *);
+};
+struct evnc_vk_upload {
+    uint32_t x, y, width, height;
+    size_t stride, length;
+    const void *pixels; /* tightly packed or strided native texture format */
+};
+struct evnc_vk_texture_stats {
+    uint64_t committed_version, submitted_version, uploaded_bytes, image_bytes, staging_bytes;
+    uint32_t format, valid, transaction;
+};
+enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, uint64_t staging,
+        const char *extension, evnc_vk_create_surface create, void *platform,
+        evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *,
+        struct evnc_vk_live_wsi **out, int32_t *vk_result);
+enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *, uint64_t base, uint64_t target, uint32_t seed);
+enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *, const struct evnc_vk_upload *);
+enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *);
+enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *);
+void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *, struct evnc_vk_texture_stats *);
 enum evnc_vk_status evnc_vk_live_open(uint32_t width, uint32_t height,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, struct evnc_vk_live_wsi **out, int32_t *vk_result);

@@ -3,8 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cc -std=c11 -O2 -Wall -Wextra -Werror -DEVNC_LIVE_TEST -Inative/vulkan \
- native/vulkan/probe.c native/vulkan/wsi_resources.c native/vulkan/live_wsi.c native/vulkan/live_wsi_xcb_test.c \
+bash scripts/build-vulkan-shaders.sh "$work"
+cc -I"$work" -std=c11 -O2 -Wall -Wextra -Werror -DEVNC_LIVE_TEST -Inative/vulkan \
+ native/vulkan/probe.c native/vulkan/wsi_resources.c native/vulkan/desktop_pipeline.c native/vulkan/live_texture.c native/vulkan/live_wsi.c native/vulkan/live_wsi_xcb_test.c \
  -ldl -lxcb -o "$work/live"
 icd=$(find /usr/share/vulkan/icd.d -name '*lvp*json' -print -quit)
 test -n "$icd" && test -f "$icd"

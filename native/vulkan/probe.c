@@ -81,7 +81,7 @@ static bool choose_memory(const VkPhysicalDeviceMemoryProperties *memory,
 static enum evnc_vk_status run(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context,
-        const struct evnc_vk_surface_request *wsi, struct evnc_vk_platform *owned) {
+        const struct evnc_vk_surface_request *wsi, struct evnc_vk_platform *owned, bool with_texture) {
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!width || !height || (uint64_t)width * height > MAX_PIXELS
@@ -320,7 +320,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
             .get_instance = get_instance, .get_device = get_device,
             .width = width, .height = height
     };
-    if (owned) {
+    if (owned && !with_texture) {
         *owned = (struct evnc_vk_platform){
             .surface = surface_context, .loader = loader,
             .destroy_device = destroy_device, .destroy_surface = destroy_surface,
@@ -329,7 +329,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         free(extensions);
         return EVNC_VK_OK;
     }
-    if (wsi && !action) {
+    if (wsi && !action && !with_texture) {
         status = wsi->action(&surface_context, wsi->context, &result);
         goto cleanup;
     }
@@ -424,6 +424,18 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     report->image_heap_index = choice.memory.memoryTypes[report->image_memory_type].heapIndex;
     report->staging_heap_index = choice.memory.memoryTypes[report->staging_memory_type].heapIndex;
     status = EVNC_VK_OK;
+    if (owned && with_texture) {
+        *owned = (struct evnc_vk_platform){
+            .surface = surface_context, .loader = loader,
+            .destroy_device = destroy_device, .destroy_surface = destroy_surface,
+            .destroy_instance = destroy_instance,
+            .image = image, .staging = staging,
+            .destroy_image = destroy_image, .destroy_buffer = destroy_buffer,
+            .requirements = *report
+        };
+        free(extensions);
+        return EVNC_VK_OK;
+    }
     if (action) {
         /* Callback owns any memory it binds, and must destroy the bound
          * objects before freeing memory. Clear transferred handles so the
@@ -455,7 +467,7 @@ cleanup:
 enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context) {
-    return run(width, height, staging_bytes, report, action, context, NULL, NULL);
+    return run(width, height, staging_bytes, report, action, context, NULL, NULL, false);
 }
 
 enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
@@ -470,7 +482,7 @@ enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
     if (!request || !request->extension || !request->create || !request->action
             || !request->platform || !request->context) return EVNC_VK_INVALID_ARGUMENT;
     struct evnc_vk_report report;
-    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, NULL);
+    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, NULL, false);
     *vk_result = report.vk_result;
     return status;
 }
@@ -485,7 +497,7 @@ enum evnc_vk_status evnc_vk_with_surface_resources(uint32_t width, uint32_t heig
     if (!request || !request->extension || !request->create || !request->platform
             || !action || !context) return EVNC_VK_INVALID_ARGUMENT;
     struct evnc_vk_report report;
-    enum evnc_vk_status status = run(width, height, staging_bytes, &report, action, context, request, NULL);
+    enum evnc_vk_status status = run(width, height, staging_bytes, &report, action, context, request, NULL, false);
     *vk_result = report.vk_result;
     return status;
 }
@@ -499,16 +511,33 @@ enum evnc_vk_status evnc_vk_platform_open(uint32_t width, uint32_t height,
         return EVNC_VK_INVALID_ARGUMENT;
     memset(owned, 0, sizeof(*owned));
     struct evnc_vk_report report;
-    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, owned);
+    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request, owned, false);
     *vk_result = report.vk_result;
     return status;
 }
 /* Caller must establish all submission and WSI retirement proofs first. */
 void evnc_vk_platform_close(struct evnc_vk_platform *owned) {
     if (!owned || !owned->loader) return;
+    if (owned->staging) owned->destroy_buffer(owned->surface.device, owned->staging, NULL);
+    if (owned->image) owned->destroy_image(owned->surface.device, owned->image, NULL);
     owned->destroy_device(owned->surface.device, NULL);
     owned->destroy_surface(owned->surface.instance, owned->surface.surface, NULL);
     owned->destroy_instance(owned->surface.instance, NULL);
     dlclose(owned->loader);
     memset(owned, 0, sizeof(*owned));
+}
+
+enum evnc_vk_status evnc_vk_platform_open_texture(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, const struct evnc_vk_surface_request *request,
+        struct evnc_vk_platform *owned, int32_t *vk_result) {
+    if (!vk_result) return EVNC_VK_INVALID_ARGUMENT;
+    *vk_result = VK_SUCCESS;
+    if (!request || !request->extension || !request->create || !request->platform || !owned
+            || staging_bytes < (uint64_t)width * 4) return EVNC_VK_INVALID_ARGUMENT;
+    memset(owned, 0, sizeof(*owned));
+    struct evnc_vk_report report;
+    enum evnc_vk_status status = run(width, height, staging_bytes, &report,
+        NULL, NULL, request, owned, true);
+    *vk_result = report.vk_result;
+    return status;
 }

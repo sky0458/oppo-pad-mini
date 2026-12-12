@@ -67,8 +67,15 @@ struct evnc_vk_platform {
     PFN_vkDestroyDevice destroy_device;
     PFN_vkDestroySurfaceKHR destroy_surface;
     PFN_vkDestroyInstance destroy_instance;
+    VkImage image;
+    VkBuffer staging;
+    PFN_vkDestroyImage destroy_image;
+    PFN_vkDestroyBuffer destroy_buffer;
+    struct evnc_vk_report requirements;
 };
 enum evnc_vk_status evnc_vk_platform_open(uint32_t width, uint32_t height,
         const struct evnc_vk_surface_request *, struct evnc_vk_platform *, int32_t *);
+enum evnc_vk_status evnc_vk_platform_open_texture(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, const struct evnc_vk_surface_request *, struct evnc_vk_platform *, int32_t *);
 void evnc_vk_platform_close(struct evnc_vk_platform *);
 #endif

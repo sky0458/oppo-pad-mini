@@ -12,7 +12,7 @@ for entry in 'arm64-v8a aarch64-linux-android' 'armeabi-v7a armv7a-linux-android
   read -r abi target <<< "$entry"
   lib="$work/$abi.so"
   "$toolchain/${target}26-clang" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -I"$work" \
-    native/vulkan/probe.c native/vulkan/verify.c native/vulkan/wsi_resources.c native/vulkan/wsi.c native/vulkan/wsi_android.c native/vulkan/sample.c native/vulkan/live_wsi.c native/vulkan/live_wsi_android.c -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    native/vulkan/probe.c native/vulkan/verify.c native/vulkan/wsi_resources.c native/vulkan/wsi.c native/vulkan/wsi_android.c native/vulkan/desktop_pipeline.c native/vulkan/sample.c native/vulkan/live_texture.c native/vulkan/live_wsi.c native/vulkan/live_wsi_android.c -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
     -Wl,-z,common-page-size=16384 -ldl -landroid -o "$lib"
   "$toolchain/llvm-readelf" -h -l -d -W "$lib"
   # The Vulkan loader remains optional at runtime. A DT_NEEDED dependency
