@@ -164,7 +164,8 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         if (!owned() || destination == null || destination.length != STATS_COUNT
                 || !nativeStats(generation, destination)) return false;
         geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination)
-                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V2 uploadRoute=" + (compute ? "COMPUTE" : "TRANSFER"));
+                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V2 uploadRoute=" + (compute ? "COMPUTE" : "TRANSFER")
+                + " stagingPixelOrder=" + (compute ? "NATIVE_BGRA" : "TEXTURE_FORMAT"));
         return true;
     }
 

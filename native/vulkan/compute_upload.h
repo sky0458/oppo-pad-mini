@@ -5,7 +5,8 @@
 #include <stdbool.h>
 
 #define EVNC_COMPUTE_META_BYTES 1024u
-/* std430 uint array layout, shared by the shader and indirect command.
+/* Pixel words are native little-endian BGRA8; shader stores RGBA8.
+ * std430 uint array layout, shared by the shader and indirect command.
  * The fixed tail of the existing mapped staging allocation holds metadata. */
 struct evnc_compute_region {
     uint32_t x, y, width, height, pixel_word, end_group;

@@ -28,5 +28,6 @@ void main() {
     if (x >= w || y >= h) return;
     uint at = input_data.words[region_word + 4] + y * w + x;
     ivec2 dest = ivec2(input_data.words[region_word] + x, input_data.words[region_word + 1] + y);
-    imageStore(output_image, dest, unpackUnorm4x8(input_data.words[at]));
+    // Native ARGB u32 is BGRA in little-endian staging. Convert once on GPU.
+    imageStore(output_image, dest, unpackUnorm4x8(input_data.words[at]).bgra);
 }

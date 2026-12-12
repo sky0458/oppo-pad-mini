@@ -49,8 +49,11 @@ static void upload(struct test *t,const struct evnc_vk_upload_batch *b,uint32_t 
     require(evnc_compute_meta_build(t->r->width,t->r->height,t->r->staging_capacity,b,&meta),"metadata");
     for(uint32_t i=0;i<b->count;++i) {
         const struct evnc_vk_batch_region *r=&b->regions[i];
-        for(uint32_t y=0;y<r->height;++y) for(uint32_t x=0;x<r->width;++x)
-            pixel(t->mapped+r->offset+((size_t)y*r->width+x)*4,r->x+x,r->y+y,v);
+        for(uint32_t y=0;y<r->height;++y) for(uint32_t x=0;x<r->width;++x) {
+            unsigned char *dst=t->mapped+r->offset+((size_t)y*r->width+x)*4;
+            unsigned char rgba[4];pixel(rgba,r->x+x,r->y+y,v);
+            dst[0]=rgba[2];dst[1]=rgba[1];dst[2]=rgba[0];dst[3]=rgba[3];
+        }
     }
     memcpy(t->mapped+t->r->staging_capacity-EVNC_COMPUTE_META_BYTES,&meta,sizeof(meta));
     VkMappedMemoryRange ranges[2];

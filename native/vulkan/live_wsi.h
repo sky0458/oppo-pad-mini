@@ -83,6 +83,8 @@ enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *, uint64_t 
 enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *, const struct evnc_vk_upload *);
 /* Fill exclusively mapped staging after readiness proof. Return exact
  * bytes written; anything else rejects the chunk before submission.
+ * Format describes staging bytes, not necessarily the image format:
+ * compute requests BGRA8 (shader converts to RGBA8); transfer uses image format.
  * Callback must not reenter the owner or retain its pointer. */
 typedef int64_t (*evnc_vk_fill_staging)(void *, uint64_t version, uint32_t format,
     void *destination, size_t length);

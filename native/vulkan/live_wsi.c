@@ -438,7 +438,11 @@ static enum evnc_vk_live_result stage_batch(struct evnc_vk_live_wsi *o,
     if (t->compute && !evnc_compute_meta_build(o->platform.surface.width, o->platform.surface.height,
             t->capacity + EVNC_COMPUTE_META_BYTES, batch, &meta))
         return retire_error(o, VK_ERROR_UNKNOWN);
-    if (fill(context, t->target, o->platform.requirements.format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
+    /* Compute reads native little-endian BGRA words and swizzles in the
+     * existing shader. Avoid CPU RGBA conversion on every staging fill.
+     * Transfer still copies bytes in the actual texture format. */
+    uint32_t staging_format = t->compute ? VK_FORMAT_B8G8R8A8_UNORM : o->platform.requirements.format;
+    if (fill(context, t->target, staging_format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
         return retire_error(o, VK_ERROR_UNKNOWN);
     uint64_t filled = monotonic_ns();
     record_interval(o, &o->upload_timing.fill_ns, started, filled);
