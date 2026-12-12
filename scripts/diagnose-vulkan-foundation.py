@@ -37,6 +37,9 @@ FULL_SCALAR_CHROMA_EXPERIMENT = "beaa6a6f98e58e49adbdd9df0ae4202fd1513be6"
 PRE_0201_NEON = "f43ea93f86cc8db4cc3988ecb451ce8b20002e93"
 PASS_0201_FORMAL = "9ea3d0e049433616f6b99929a8ecbb5c3febef06"
 PASS_0201_NEON = "afad8d53d10a135a2aca6907fd1307c606ff6822"
+PRE_COUNTER = "5bc2157b643e672b8c5ff1a69715d1d0be81e542"
+COUNTER_ONLY = "8c71e1c939b083f3cb1a5e65cda8b235ea8f80f9"
+COW_RECT = "78f6e0583d6f27342277b54a949bd4cc66a86d8a"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -45,7 +48,9 @@ def main():
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0192": gate.BASES["0192"], "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
                  "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
-                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "full-scalar-chroma-experiment": FULL_SCALAR_CHROMA_EXPERIMENT, "pre-0201-neon": PRE_0201_NEON, "pass-0201-formal": PASS_0201_FORMAL, "pass-0201-neon": PASS_0201_NEON, "candidate": head}
+                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "full-scalar-chroma-experiment": FULL_SCALAR_CHROMA_EXPERIMENT, "pre-0201-neon": PRE_0201_NEON, "pass-0201-formal": PASS_0201_FORMAL, "pass-0201-neon": PASS_0201_NEON,
+                 "pre-counter": PRE_COUNTER, "counter-only": COUNTER_ONLY,
+                 "cow-rect": COW_RECT, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -66,6 +71,24 @@ def main():
         writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *gate.FIELDS])
         writer.writeheader()
         with gate.pinned_cpu():
+            # Isolate exact successive Native changes on the same runner.
+            # Do not infer the counter cost from a different historical binary.
+            # Every raw pair retains both immutable revisions in the CSV.
+            for before, after in (("pre-counter", "counter-only"),
+                                  ("counter-only", "cow-rect"),
+                                  ("pre-counter", "candidate")):
+                stage = f"{before}-to-{after}"
+                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
+                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
+                for scene in ("mixed", "dense", "conflict", "hot"):
+                    print(f"exact_stage before={before} after={after} scene={scene} "
+                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
+                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
+                    gate.compare(pairs)
+                    for name in (before, after):
+                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
+                                                         text=True).strip()
+                        print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
             for scene in ("hot", *SCENES, "dense", "dct-short", "dct-long"):
                 references = {
                     "hot": ("0195", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "pre-match-64", "pre-full-prefix"),
