@@ -106,7 +106,17 @@ pub fn huffman_ac(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Er
     huffman_ac_with::<false>(bs,coeff,limit)
 }
 pub(crate) fn huffman_ac_with<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Error>{
+    huffman_ac_inner::<FAST,false>(bs,coeff,limit).map(|_|())
+}
+/// Exact written prefix (including DC) for a freshly zeroed AC plane.
+/// Runs may cross the nominal limit; preserve the original clamped index.
+pub(crate) fn huffman_ac_extent<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<usize,Error>{
+    huffman_ac_inner::<FAST,true>(bs,coeff,limit)
+}
+#[inline]
+fn huffman_ac_inner<const FAST:bool,const TRACK:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<usize,Error>{
     let mut k=0;
+    let mut extent=1;
     while k<limit.min(64){
         let sym=if FAST{symbol_fast(bs)?}else{symbol(bs)?};
         let run=usize::from(sym>>4);
@@ -119,10 +129,12 @@ pub(crate) fn huffman_ac_with<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;6
         k+=run;
         let raw=bs.read(n)? as i32;
         let value=if raw<1<<(n-1){raw-(1<<n)+1}else{raw};
-        coeff[(k+1).min(63)]=value as i16;
+        let pos=(k+1).min(63);
+        coeff[pos]=value as i16;
+        if TRACK{extent=pos+1;}
         k+=1;
     }
-    Ok(())
+    Ok(extent)
 }
 
 fn signed(bs:&mut Bits<'_>,mag:i32)->Result<i32,Error>{

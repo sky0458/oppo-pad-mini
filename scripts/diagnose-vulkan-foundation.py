@@ -22,6 +22,7 @@ FAILED_CANDIDATE = "5692f941940486a19aab81ba14af901aa660e9a3"
 PRE_OPTIMIZATION = "e783f9fb1f5421c4ebfd065eba95910b1f0d49fb"
 PACKED_CANDIDATE = "d4c817735280676b031033b00b59dc1bf1d440fc"
 PRE_DCT = "fd74abc50df8e9823f8cf225dae93306d9d0e9f7"
+PRE_PARTIAL = "93455846cf18ad17af3ec1115c76211dc5486ea3"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -30,7 +31,7 @@ def main():
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
                  "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
-                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "candidate": head}
+                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -45,11 +46,11 @@ def main():
         with gate.pinned_cpu():
             for scene in (*SCENES, "dense", "dct-short", "dct-long"):
                 references = {
-                    "mixed": ("0195", "prior-a0", "prior-passed", "0190", "pre-dct"),
+                    "mixed": ("0195", "prior-a0", "prior-passed", "0190", "pre-dct", "pre-partial"),
                     "match": ("0195", "prior-a0"),
-                    "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct"),
-                    "dct-short": ("pre-dct",),
-                    "dct-long": ("pre-dct",),
+                    "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct", "pre-partial"),
+                    "dct-short": ("pre-dct", "pre-partial"),
+                    "dct-long": ("pre-dct", "pre-partial"),
                     "conflict": ("0191", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate"),
                 }[scene]
                 for baseline in references:

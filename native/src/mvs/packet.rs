@@ -430,8 +430,14 @@ fn chroma_dc(bs:&mut Bits<'_>,base:i8)->Result<i16,Error>{
     if base!=0{return Ok(((i32::from(base)+if base>=0{bit}else{-bit}) as i8) as i16);}
     Ok(if bit==0{0}else if bs.bit()?!=0{-1}else{1})
 }
-fn partial_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
-    ->Result<([i16;192],[i8;ENTRY]),Error>{
+struct PartialCoefficients{
+    values:[i16;192],
+    entry:[i8;ENTRY],
+    // Y, Cb, Cr valid prefixes, each includes DC.
+    extent:[usize;3],
+}
+fn partial_coeff<const ENTROPY:bool,const PREFIX:bool>(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
+    ->Result<PartialCoefficients,Error>{
     let mut c=[0i16;192];let mut entry=[0i8;ENTRY];
     c[0]=i16::from(d.y[0]);entry[0]=d.y[0];
     let count=bs.read(6)? as usize;let end=count+1;let threshold=usize::from(d.threshold);
@@ -449,12 +455,17 @@ fn partial_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usi
         }
     }
     c[128]=chroma_dc(bs,d.cr)?;
-    entropy::huffman_ac_with::<ENTROPY>(bs,(&mut c[128..192]).try_into().unwrap(),cr_limit)?;
+    let cr=partial_chroma_ac::<ENTROPY,PREFIX>(bs,(&mut c[128..192]).try_into().unwrap(),cr_limit)?;
     for i in 0..15{entry[64+i]=c[128+i] as i8;}
     c[64]=chroma_dc(bs,d.cb)?;
-    entropy::huffman_ac_with::<ENTROPY>(bs,(&mut c[64..128]).try_into().unwrap(),cb_limit)?;
+    let cb=partial_chroma_ac::<ENTROPY,PREFIX>(bs,(&mut c[64..128]).try_into().unwrap(),cb_limit)?;
     for i in 0..20{entry[79+i]=c[64+i] as i8;}
-    Ok((c,entry))
+    Ok(PartialCoefficients{values:c,entry,extent:if PREFIX{[end,cb,cr]}else{[64;3]}})
+}
+#[inline]
+fn partial_chroma_ac<const ENTROPY:bool,const PREFIX:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<usize,Error>{
+    if PREFIX{Ok(entropy::huffman_ac_extent::<ENTROPY>(bs,coeff,limit)?)}
+    else{entropy::huffman_ac_with::<ENTROPY>(bs,coeff,limit)?;Ok(64)}
 }
 #[allow(clippy::too_many_arguments)]
 fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
@@ -478,9 +489,11 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 let s=slab.ok_or(Error::Invalid)?;
                 let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
                 let desc=&s.descriptors[slot];if !desc.dct(layout){return Err(Error::Invalid);}
-                let (coeff,entry)=profile.measure(sampled,Stage::Coefficients,||partial_coeff::<ENTROPY>(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
-                let pixels=profile.measure(sampled,Stage::Render,||quant.render_with::<COLOR>(&coeff,optimized));
-                profile.measure(sampled,Stage::CacheInsert,||cache.insert(entry,budget))?;
+                let coeff=profile.measure(sampled,Stage::Coefficients,||partial_coeff::<ENTROPY,COMPUTE>(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
+                let pixels=profile.measure(sampled,Stage::Render,||if COMPUTE{
+                    quant.render_partial_with::<COLOR>(&coeff.values,coeff.extent,optimized)
+                }else{quant.render_with::<COLOR>(&coeff.values,optimized)});
+                profile.measure(sampled,Stage::CacheInsert,||cache.insert(coeff.entry,budget))?;
                 profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;o.dct+=1;true
             }
             2=>{
@@ -584,6 +597,69 @@ mod cache_policy_tests{
                 assert_eq!(a.remaining(),b.remaining());
                 if let Ok((_,expected))=expected{assert_eq!(actual,expected);}
             }
+        }
+        check::<false>();check::<true>();
+    }
+    #[test]
+    fn partial_prefix_matches_full_coefficients_and_pixels(){
+        fn check<const E:bool>(){
+            let mut rng=0xa75f9831u32;
+            let quant=Quant::default();
+            let mut complete=0;
+            for n in 0..8192{
+                let mut bytes=[0u8;128];
+                let mut desc=Descriptor::default();
+                for b in &mut bytes{
+                    rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b=(rng>>24) as u8;
+                }
+                for (i,v) in desc.y.iter_mut().enumerate(){*v=bytes[i] as i8;}
+                desc.threshold=[0,1,6,14,15,63,64,255][n%8];
+                desc.cb=bytes[64] as i8;desc.cr=bytes[65] as i8;
+                let len=n%129;
+                let cr=[0,1,15,20,63,64][n%6];
+                let cb=[64,63,20,15,1,0][n%6];
+                let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
+                let expected=partial_coeff::<E,false>(&mut a,&desc,cr,cb);
+                let actual=partial_coeff::<E,true>(&mut b,&desc,cr,cb);
+                assert_eq!(a.remaining(),b.remaining());
+                match(expected,actual){
+                    (Ok(x),Ok(y))=>{
+                        complete+=1;
+                        assert_eq!(x.values,y.values);assert_eq!(x.entry,y.entry);
+                        for p in 0..3{
+                            assert!((1..=64).contains(&y.extent[p]));
+                            assert!(y.values[p*64+y.extent[p]..(p+1)*64].iter().all(|&v|v==0));
+                        }
+                        let pixels=quant.render(&x.values,false);
+                        assert_eq!(quant.render_partial_with::<false>(&y.values,y.extent,false),pixels);
+                        assert_eq!(quant.render_partial_with::<true>(&y.values,y.extent,true),pixels);
+                    }
+                    (Err(x),Err(y))=>assert_eq!(x,y),
+                    _=>panic!("partial prefix changed acceptance"),
+                }
+            }
+            assert!(complete>100);
+            // Three ZRLs then a 9-bit amplitude at position 49: outside
+            // the cached chroma prefix and i8 range, but not the live render.
+            let mut bits=Vec::new();let mut count=0;
+            let mut put=|value:u32,width:usize|{
+                for i in (0..width).rev(){
+                    if count%8==0{bits.push(0u8);}
+                    bits[count/8]|=(((value>>i)&1) as u8)<<(7-count%8);
+                    count+=1;
+                }
+            };
+            put(0,6);put(0,1);
+            for _ in 0..3{put(0x7f9,11);}
+            put(0xff82,16);put(511,9);put(0xa,4);
+            put(0,1);put(0xa,4);
+            let mut desc=Descriptor::default();desc.threshold=6;
+            let x=partial_coeff::<E,false>(&mut Bits::new(&bits),&desc,64,64).unwrap();
+            let y=partial_coeff::<E,true>(&mut Bits::new(&bits),&desc,64,64).unwrap();
+            assert_eq!(y.extent,[1,1,50]);assert_eq!(y.values[128+49],511);
+            assert_eq!(x.values,y.values);assert_eq!(x.entry,y.entry);
+            assert_eq!(quant.render_partial_with::<true>(&y.values,y.extent,true),quant.render(&x.values,false));
         }
         check::<false>();check::<true>();
     }

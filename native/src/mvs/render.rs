@@ -62,6 +62,18 @@ impl Quant{
         finish_packed::<false>(&y,&flat(cb),&flat(cr),optimized)
     }
 
+    /// The Partial decoder retains complete i16 coefficients, including
+    /// chroma values outside the lossy cache representation. Prefixes omit
+    /// only untouched zero AC values, not coefficients outside cache limits.
+    pub(crate) fn render_partial_with<const COLOR:bool>(&self,coeff:&[i16;192],extent:[usize;3],optimized:bool)->[u32;64]{
+        debug_assert!(extent.iter().all(|&n|(1..=64).contains(&n)));
+        debug_assert!((0..3).all(|p|coeff[p*64+extent[p]..(p+1)*64].iter().all(|&v|v==0)));
+        let y=plane(&coeff[..extent[0]],&self.luma,optimized);
+        let cb=plane(&coeff[64..64+extent[1]],&self.chroma,optimized);
+        let cr=plane(&coeff[128..128+extent[2]],&self.chroma,optimized);
+        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
+    }
+
     pub(crate) fn render_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         if !COLOR{return self.render(coeff,optimized);}
         let y=plane(&coeff[..64],&self.luma,optimized);
