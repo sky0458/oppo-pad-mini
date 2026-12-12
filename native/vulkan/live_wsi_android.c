@@ -2,6 +2,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/native_window.h>
 #include "live_wsi.h"
+#include <stdbool.h>
 static VkResult create_android(VkInstance instance, PFN_vkGetInstanceProcAddr get,
         void *window, VkSurfaceKHR *surface) {
     PFN_vkCreateAndroidSurfaceKHR create = (PFN_vkCreateAndroidSurfaceKHR)get(instance, "vkCreateAndroidSurfaceKHR");
@@ -28,14 +29,14 @@ enum evnc_vk_status evnc_vk_live_android_open(ANativeWindow *window,
 
 /* Worker-only persistent textured owner. The caller retains budget context
  * until the owner proves safe retirement and invokes its release callback. */
-enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *window, uint64_t staging,
+enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *window, uint64_t staging, bool compute,
         const struct evnc_vk_memory_owner *budget, struct evnc_vk_live_wsi **owner, int32_t *vk_result) {
     if (!window || !owner || *owner || !vk_result) return EVNC_VK_INVALID_ARGUMENT;
     ANativeWindow_acquire(window);
     int32_t width = ANativeWindow_getWidth(window), height = ANativeWindow_getHeight(window);
     enum evnc_vk_status status = EVNC_VK_INVALID_ARGUMENT;
     if (width > 0 && height > 0)
-        status = evnc_vk_live_open_texture((uint32_t)width, (uint32_t)height, staging,
+        status = (compute ? evnc_vk_live_open_compute_texture : evnc_vk_live_open_texture)((uint32_t)width, (uint32_t)height, staging,
             VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, create_android, window, release_window,
             budget, owner, vk_result);
     if (status != EVNC_VK_OK) ANativeWindow_release(window);

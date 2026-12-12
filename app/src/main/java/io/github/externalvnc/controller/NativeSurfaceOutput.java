@@ -33,14 +33,15 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
             return epoch == nextEpoch && generation == nextGeneration && revision == nextRevision;
         }
     }
-    private final boolean gpu;
+    private final boolean gpu, compute;
     private final Consumer<NativeSurfaceOutput> changed;
     private final BiConsumer<NativeSurfaceOutput, String> failed;
 
-    NativeSurfaceOutput(Context context, boolean gpu, Consumer<NativeSurfaceOutput> changed,
+    NativeSurfaceOutput(Context context, boolean gpu, boolean compute, Consumer<NativeSurfaceOutput> changed,
                         BiConsumer<NativeSurfaceOutput, String> failed) {
         super(context);
         this.gpu = gpu;
+        this.compute = gpu && compute;
         this.changed = changed;
         this.failed = failed;
         setVisibility(GONE);
@@ -116,7 +117,7 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         Consumer<String> log = geometryLogger(crop, displayIdentity);
         long stagingBytes = VulkanOpenPolicy.requestedCapacity(crop.width(), crop.height());
         var producer = new LazyVulkanOutput(crop, stagingBytes,
-                () -> VulkanSurfaceSession.open(output, crop.width(), crop.height(), stagingBytes, log),
+                () -> VulkanSurfaceSession.open(output, crop.width(), crop.height(), stagingBytes, compute, log),
                 reason -> ui.post(() -> failed.accept(this, reason)));
         return new NativeSurfaceTarget(output, crop, producer);
     }

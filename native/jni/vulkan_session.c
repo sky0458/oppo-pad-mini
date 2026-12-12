@@ -11,13 +11,14 @@
 #include <dlfcn.h>
 #include "gpu_lease_bridge.h"
 #include "../vulkan/live_wsi.h"
+#include "../vulkan/compute_upload.h"
 #include "../vulkan/sparse_lease.h"
 
 extern void *evnc_gpu_budget_new(void);
 extern int32_t evnc_gpu_budget_reserve(void *, uint64_t, uint64_t);
 extern void evnc_gpu_budget_release(void *);
 extern int32_t evnc_gpu_budget_dispose(void *);
-extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, uint64_t,
+extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, uint64_t, bool,
     const struct evnc_vk_memory_owner *, struct evnc_vk_live_wsi **, int32_t *);
 
 #define JNI_NAME(name) Java_io_github_externalvnc_controller_VulkanSurfaceSession_##name
@@ -95,12 +96,12 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 11;
+    return 12;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
-        jint width, jint height, jlong staging) {
+        jint width, jint height, jlong staging, jboolean compute) {
     (void)type;
     if (!surface || width <= 0 || height <= 0 || staging <= 0 || staging > 16 * MIB
             || (uint64_t)width * height > 16777216ull) return -101;
@@ -122,7 +123,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
     const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
     int32_t vk_result = 0;
-    enum evnc_vk_status status = evnc_vk_live_android_open_texture(window, (uint64_t)staging,
+    enum evnc_vk_status status = evnc_vk_live_android_open_texture(window, (uint64_t)staging, compute != 0,
         &admission, &owner, &vk_result);
     ANativeWindow_release(window);
     if (status != EVNC_VK_OK) {
@@ -140,7 +141,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     output_width = (uint32_t)width; output_height = (uint32_t)height;
     planned = (struct planned_lease){0};
     sparse = (struct evnc_sparse_lease){0};
-    sparse_capacity = (uint32_t)staging;
+    sparse_capacity = (uint32_t)staging - (compute ? EVNC_COMPUTE_META_BYTES : 0);
     answer = (jlong)++generation;
 done:
     pthread_mutex_unlock(&gate);
@@ -275,7 +276,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlo
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jlongArray timing) {
     (void)type;
-    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 36) || !enter(id))
+    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 37) || !enter(id))
         return JNI_FALSE;
     struct evnc_vk_texture_stats stats;
     struct evnc_vk_live_stats live;
@@ -301,10 +302,10 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
                 (jlong)sample.record_end_ns, (jlong)sample.record_cpu_ns};
             (*env)->SetLongArrayRegion(env, timing, 21, 6, record);
             const struct evnc_vk_transfer_record_timing *api = &sample.transfer_api;
-            const jlong record_detail[9] = {(jlong)sample.record_cache_hits, (jlong)sample.record_cache_builds,
+            const jlong record_detail[10] = {(jlong)sample.record_cache_hits, (jlong)sample.record_cache_builds,
                 (jlong)api->to_transfer_ns, (jlong)api->copy_ns, (jlong)api->to_sample_ns,
-                (jlong)api->to_transfer_calls, (jlong)api->copy_calls, (jlong)api->to_sample_calls, (jlong)api->valid};
-            (*env)->SetLongArrayRegion(env, timing, 27, 9, record_detail);
+                (jlong)api->to_transfer_calls, (jlong)api->copy_calls, (jlong)api->to_sample_calls, (jlong)api->valid, (jlong)sample.compute_chunks};
+            (*env)->SetLongArrayRegion(env, timing, 27, 10, record_detail);
         }
         planned = (struct planned_lease){0};
     }

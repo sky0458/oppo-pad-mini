@@ -8,6 +8,7 @@ final class NativeGpuRecordMetrics {
     private final NativeLatencySamples[] stages = new NativeLatencySamples[6];
     private final NativeGpuTransferMetrics transfer = new NativeGpuTransferMetrics();
     private final AtomicLong hits = new AtomicLong(), builds = new AtomicLong();
+    private final AtomicLong computeChunks = new AtomicLong();
 
     NativeGpuRecordMetrics() {
         for (int i = 0; i < stages.length; i++) stages[i] = new NativeLatencySamples();
@@ -18,7 +19,9 @@ final class NativeGpuRecordMetrics {
             stages[i].record(values[GpuPresentationTiming.RECORD_RESET + i]);
         long h = values[GpuPresentationTiming.RECORD_CACHE_HITS], b = values[GpuPresentationTiming.RECORD_CACHE_BUILDS];
         long chunks = values[GpuPresentationTiming.NATIVE_CHUNKS];
-        if (h <= chunks && b <= chunks - h) {
+        long compute = values[GpuPresentationTiming.COMPUTE_CHUNKS];
+        if (compute == chunks && h == 0 && b == 0) computeChunks.addAndGet(compute);
+        if (compute == 0 && h <= chunks && b <= chunks - h) {
             hits.addAndGet(h);
             builds.addAndGet(b);
             transfer.record(values);
@@ -32,6 +35,6 @@ final class NativeGpuRecordMetrics {
                 + " gpuRecordDrawHost=" + stages[3].summary()
                 + " gpuRecordEndHost=" + stages[4].summary()
                 + " gpuRecordThreadCpu=" + stages[5].summary()
-                + " gpuRecordCacheHits=" + hits.get() + " gpuRecordCacheBuilds=" + builds.get() + transfer.report();
+                + " gpuComputeChunks=" + computeChunks.get() + " gpuRecordCacheHits=" + hits.get() + " gpuRecordCacheBuilds=" + builds.get() + transfer.report();
     }
 }

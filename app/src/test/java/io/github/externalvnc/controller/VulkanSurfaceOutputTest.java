@@ -69,7 +69,7 @@ public class VulkanSurfaceOutputTest {
 
     @Test public void freshGpuViewRejectsModeChangeBeforeAnyNativeCall() {
         Context context = RuntimeEnvironment.getApplication();
-        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });
+        var view = new NativeSurfaceOutput(context, true, false, source -> { }, (source, reason) -> { });
         var geometry = new NativeSurfaceGeometry(0, 0, 4, 5, 0, 0, 4, 5);
         assertFalse(view.requiresFresh(true, geometry));
         assertTrue(view.requiresFresh(false, geometry));
@@ -78,7 +78,7 @@ public class VulkanSurfaceOutputTest {
 
     @Test public void gpuTextureIdentityDoesNotSurviveEpochGenerationOrRevisionChange() {
         Context context = RuntimeEnvironment.getApplication();
-        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });
+        var view = new NativeSurfaceOutput(context, true, false, source -> { }, (source, reason) -> { });
         assertFalse(view.requiresFreshFrame(7, 2, 10));
         view.bindFrame(7, 2, 10);
         assertFalse(view.requiresFreshFrame(7, 2, 10));
@@ -88,7 +88,7 @@ public class VulkanSurfaceOutputTest {
         view.bindFrame(8, 3, 11);
         assertTrue(view.requiresFreshFrame(8, 3, 11));
         view.dispose();
-        var cpu = new NativeSurfaceOutput(context, false, source -> { }, (source, reason) -> { });
+        var cpu = new NativeSurfaceOutput(context, false, false, source -> { }, (source, reason) -> { });
         cpu.bindFrame(7, 2, 10);
         assertFalse(cpu.requiresFreshFrame(8, 3, 11));
         cpu.dispose();

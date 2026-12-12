@@ -477,5 +477,6 @@
     <string name="pixel_backend_title">Pixel backend (takes effect on next connection)</string>
     <string name="vulkan_experimental_title">实验性 Vulkan 呈现（下次打开远程画面生效）</string>
     <string name="vulkan_experimental_hint">默认关闭；仅用于 Native 像素后端。设备不支持或资源无法安全确认时，自动创建新 Surface 并回退 CPU 呈现，不改变远程分辨率。</string>
+    <string name="vulkan_compute_title">Vulkan 固定 Compute 命令（实验 A/B，下次远程生效）</string>
     <string name="vulkan_fallback">Vulkan 不可用，已切换 CPU 呈现</string>
 </resources>

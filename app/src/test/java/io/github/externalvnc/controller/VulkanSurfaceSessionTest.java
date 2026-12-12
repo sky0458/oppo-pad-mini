@@ -13,9 +13,9 @@ public class VulkanSurfaceSessionTest {
     private static VulkanSurfaceSession session(long generation) throws Exception {
         Constructor<VulkanSurfaceSession> constructor =
                 VulkanSurfaceSession.class.getDeclaredConstructor(
-                        long.class, VulkanSurfaceAdmission.Ticket.class, long.class, java.util.function.Consumer.class);
+                        long.class, VulkanSurfaceAdmission.Ticket.class, long.class, boolean.class, java.util.function.Consumer.class);
         constructor.setAccessible(true);
-        return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim(), 8L * 1024 * 1024,
+        return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim(), 8L * 1024 * 1024, false,
                 (java.util.function.Consumer<String>) ignored -> { });
     }
 
@@ -25,8 +25,11 @@ public class VulkanSurfaceSessionTest {
         assertFalse(VulkanSurfaceSession.acceptsAbi(8));
         assertFalse(VulkanSurfaceSession.acceptsAbi(9));
         assertFalse(VulkanSurfaceSession.acceptsAbi(10));
-        assertTrue(VulkanSurfaceSession.acceptsAbi(11));
-        assertFalse(VulkanSurfaceSession.acceptsAbi(12));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(11));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(12));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(13));
+        assertEquals(16777216, VulkanSurfaceSession.payloadCapacity(16777216, false));
+        assertEquals(16776192, VulkanSurfaceSession.payloadCapacity(16777216, true));
         assertTrue(session(7).supportsSparseUpload());
     }
 

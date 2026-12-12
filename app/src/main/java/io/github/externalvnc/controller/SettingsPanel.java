@@ -121,8 +121,18 @@ final class SettingsPanel extends ScrollView {
         control.setText(R.string.vulkan_experimental_title);
         control.setChecked(application.experimentalVulkan());
         control.setMinHeight(Ui.dp(context, 48));
-        control.setOnCheckedChangeListener((view, checked) -> application.setExperimentalVulkan(checked));
         settings.addView(control);
+        MaterialSwitch compute = new MaterialSwitch(context);
+        compute.setText(R.string.vulkan_compute_title);
+        compute.setChecked(application.experimentalCompute());
+        compute.setEnabled(control.isChecked());
+        compute.setMinHeight(Ui.dp(context, 48));
+        compute.setOnCheckedChangeListener((view, checked) -> application.setExperimentalCompute(checked));
+        control.setOnCheckedChangeListener((view, checked) -> {
+            application.setExperimentalVulkan(checked);
+            compute.setEnabled(checked);
+        });
+        settings.addView(compute);
         settings.addView(Ui.text(context, context.getText(R.string.vulkan_experimental_hint),
                 com.google.android.material.R.style.TextAppearance_Material3_BodySmall));
     }

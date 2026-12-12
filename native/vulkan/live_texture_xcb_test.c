@@ -636,6 +636,7 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
         struct evnc_vk_upload_timing timing;
         evnc_vk_live_upload_timing(owner,&timing);
         require(evnc_vk_live_test_texture_layout(owner)==VK_IMAGE_LAYOUT_GENERAL
+            && timing.compute_chunks==timing.chunks
             && !timing.transfer_api.valid && !timing.record_cache_hits && !timing.record_cache_builds,
             "compute uses immutable dispatch, not transfer cache");
     }

@@ -533,6 +533,7 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         record_interval(o, &o->upload_timing.record_ns, record_started, recorded);
         record_interval(o, &o->upload_timing.submit_ns, recorded, monotonic_ns());
         ++o->upload_timing.chunks;
+        if (o->texture.compute) ++o->upload_timing.compute_chunks;
         o->upload_timing.fused = 1;
         if (batch) evnc_live_texture_uploaded_batch(&o->texture, batch);
         else evnc_live_texture_uploaded(&o->texture, final);
@@ -669,6 +670,7 @@ static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
     o->upload_submitted_at = submitted;
     o->upload_pending = true;
     ++o->upload_timing.chunks;
+    if (t->compute) ++o->upload_timing.compute_chunks;
     o->flight = true;
     if (batch) evnc_live_texture_uploaded_batch(t, batch);
     else evnc_live_texture_uploaded(t, u);

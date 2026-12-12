@@ -20,20 +20,22 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int INVALID = 4;
     static final int SPARSE_FINAL = 5;
     static final int STATS_COUNT = 21;
-    private static final int SPARSE_ABI = 11;
+    private static final int SPARSE_ABI = 12;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
     private final VulkanSurfaceAdmission.Ticket ticket;
     private final long stagingCapacity;
+    private final boolean compute;
     private final Consumer<String> geometryLog;
     private long generation;
 
-    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity,
+    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity, boolean compute,
                                  Consumer<String> geometryLog) {
         this.generation = generation;
         this.ticket = ticket;
         this.stagingCapacity = stagingCapacity;
+        this.compute = compute;
         this.geometryLog = geometryLog;
     }
 
@@ -55,23 +57,25 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static boolean available() { return Loader.AVAILABLE; }
 
     /** The caller must exclusively own this Surface producer and be off UI. */
-    static VulkanOpenResult open(Surface surface, int width, int height, long stagingBytes,
+    static VulkanOpenResult open(Surface surface, int width, int height, long stagingBytes, boolean compute,
                                      Consumer<String> geometryLog) {
         if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
                 || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return VulkanOpenResult.UNAVAILABLE;
         var ticket = ADMISSION.tryClaim();
         if (ticket == null) return VulkanOpenResult.BUSY;
         var attempt = VulkanOpenPolicy.open(width, stagingBytes,
-                capacity -> nativeOpen(surface, width, height, capacity));
+                capacity -> nativeOpen(surface, width, height, capacity, compute));
         if (attempt.result() <= 0) {
             // Only the Native rollback code can release the exact ticket.
             // An exception or ambiguous negative keeps admission locked.
             if (attempt.rolledBack()) ticket.releaseProven();
             throw new IllegalStateException("Vulkan nativeOpen rejected: " + attempt.result()
-                    + " stagingCapacity=" + attempt.capacity());
+                    + " stagingCapacity=" + attempt.capacity() + " compute=" + compute);
         }
-        return VulkanOpenResult.ready(new VulkanSurfaceSession(attempt.result(), ticket, attempt.capacity(), geometryLog));
+        return VulkanOpenResult.ready(new VulkanSurfaceSession(attempt.result(), ticket, payloadCapacity(attempt.capacity(), compute), compute, geometryLog));
     }
+
+    static long payloadCapacity(long allocation, boolean compute) { return allocation - (compute ? 1024 : 0); }
 
     @Override public long stagingCapacity(long requested) { return stagingCapacity; }
 
@@ -94,7 +98,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
     @Override public boolean supportsFusedUpload() { return true; }
 
-    /** Successful ABI-11 admission proves the complete V2 bridge before allocating. */
+    /** Successful ABI-12 admission proves the complete V2 bridge before allocating. */
     @Override public boolean supportsSparseUpload() { return true; }
 
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
@@ -113,7 +117,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
-    /** ABI-11 experimental route. No mid-capture downgrade to V1. */
+    /** ABI-12 experimental route. No mid-capture downgrade to V1. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
                 destination, VulkanSparsePlan.LENGTH)) return -1;
@@ -160,12 +164,12 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         if (!owned() || destination == null || destination.length != STATS_COUNT
                 || !nativeStats(generation, destination)) return false;
         geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination)
-                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V2");
+                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V2 uploadRoute=" + (compute ? "COMPUTE" : "TRANSFER"));
         return true;
     }
 
     private static native int nativeVersion();
-    private static native long nativeOpen(Surface surface, int width, int height, long stagingBytes);
+    private static native long nativeOpen(Surface surface, int width, int height, long stagingBytes, boolean compute);
     private static native int nativeBegin(long generation, long base, long target, boolean seed);
     private static native int nativeUpload(long generation, int x, int y, int width, int height,
                                            int stride, ByteBuffer pixels, int length);

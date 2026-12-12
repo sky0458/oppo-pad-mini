@@ -26,7 +26,9 @@ final class DesktopOutput extends FrameLayout {
         super(context);
         this.image = image;
         this.nativeChanged = nativeChanged;
-        image.vulkan.initialize(context.getApplicationContext() instanceof VncApplication app && app.experimentalVulkan());
+        if (context.getApplicationContext() instanceof VncApplication app) {
+            image.vulkan.initialize(app.experimentalVulkan(), app.experimentalCompute());
+        } else image.vulkan.initialize(false, false);
         nativeOutput = createSurfaceOutput();
         addView(nativeOutput, new LayoutParams(-1, -1));
         frame = new RemoteFrameView(context, image, errors, drawn);
@@ -36,7 +38,7 @@ final class DesktopOutput extends FrameLayout {
     }
 
     private NativeSurfaceOutput createSurfaceOutput() {
-        return new NativeSurfaceOutput(getContext(), image.vulkan.enabled(), this::surfaceChanged, this::gpuFailed);
+        return new NativeSurfaceOutput(getContext(), image.vulkan.enabled(), image.vulkan.compute(), this::surfaceChanged, this::gpuFailed);
     }
 
     private void surfaceChanged(NativeSurfaceOutput source) {

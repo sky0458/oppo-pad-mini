@@ -31,7 +31,7 @@ COUNTERS = (
     "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
     "gpuBusyPolls", "gpuFusedUploadProofs", "gpuRecordCacheHits", "gpuRecordCacheBuilds",
-    "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls",
+    "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls", "gpuComputeChunks",
 ) + tuple(stage + suffix for stage in ("fullPacket", "partialPacket", "quantPacket", "invalidPacket",
     "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
