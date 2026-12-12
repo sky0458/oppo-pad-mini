@@ -1,8 +1,8 @@
 {
-  "source_sha": "6bb98e1a57d54cbf48d1114ea83ec411727a8b71",
+  "source_sha": "1d169ac7a58c405c337d80cb3d53ab930cb42e55",
   "tasks": [
     "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2c1-lease-pump-android"
+  "request_id": "0200-a2c2a-continuation-android"
 }
