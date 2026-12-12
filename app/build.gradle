@@ -90,7 +90,8 @@ if (providers.gradleProperty('nativeCandidate').orElse('false').get().toBoolean(
         inputs.files(rootProject.fileTree('native') {
             exclude 'target/**', 'build/**'
         })
-        inputs.file(rootProject.file('scripts/build-native-core.sh'))
+        inputs.files(rootProject.file('scripts/build-native-core.sh'),
+                rootProject.file('scripts/build-native-vulkan.sh'), rootProject.file('scripts/build-vulkan-shaders.sh'))
         inputs.property('ndkVersion', '27.2.12479018')
         outputs.dir(nativeOutput)
         commandLine 'bash', 'scripts/build-native-core.sh', nativeOutput.get().asFile.absolutePath

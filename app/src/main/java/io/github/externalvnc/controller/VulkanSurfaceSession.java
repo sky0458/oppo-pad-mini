@@ -1,0 +1,94 @@
+package io.github.externalvnc.controller;
+
+import android.os.Looper;
+import android.view.Surface;
+import java.nio.ByteBuffer;
+
+/**
+ * Worker-confined JNI boundary for the experimental Vulkan output owner.
+ * No UI, decoder or network dependency; no native pointer escapes into Java.
+ * A busy close must be polled by the same worker. A blocked owner is retained.
+ * Not selected by NativeSurfaceTarget until the canonical lease integration.
+ */
+final class VulkanSurfaceSession {
+    static final int OK = 0;
+    static final int BUSY = 1;
+    static final int RETIRED = 2;
+    static final int BLOCKED = 3;
+    static final int INVALID = 4;
+    static final int STATS_COUNT = 12;
+
+    private final Thread worker = Thread.currentThread();
+    private long generation;
+
+    private VulkanSurfaceSession(long generation) {
+        this.generation = generation;
+    }
+
+    private static final class Loader {
+        private static final boolean AVAILABLE = load();
+
+        private static boolean load() {
+            try {
+                System.loadLibrary("external_vnc_vulkan");
+                return nativeVersion() == 1;
+            } catch (LinkageError | SecurityException unavailable) {
+                return false;
+            }
+        }
+    }
+
+    static boolean available() { return Loader.AVAILABLE; }
+
+    /** The caller must exclusively own this Surface producer and be off UI. */
+    static VulkanSurfaceSession open(Surface surface, int width, int height, long stagingBytes) {
+        if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
+                || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return null;
+        long id = nativeOpen(surface, width, height, stagingBytes);
+        return id > 0 ? new VulkanSurfaceSession(id) : null;
+    }
+
+    private boolean owned() {
+        return generation > 0 && Thread.currentThread() == worker;
+    }
+
+    int begin(long base, long target, boolean seed) {
+        return owned() ? nativeBegin(generation, base, target, seed) : INVALID;
+    }
+
+    /** Synchronous copy into mapped staging. Caller owns input and may reuse it
+     * after return. Buffer offsets are explicit; JNI sees the start of buffer. */
+    int upload(int x, int y, int width, int height, int stride, ByteBuffer pixels, int length) {
+        if (!owned() || pixels == null || !pixels.isDirect() || pixels.position() != 0
+                || length <= 0 || length > pixels.remaining()) return INVALID;
+        return nativeUpload(generation, x, y, width, height, stride, pixels, length);
+    }
+
+    private int step(int operation) { return owned() ? nativeStep(generation, operation) : INVALID; }
+    int poll() { return step(0); }
+    int commit() { return step(1); }
+    int abort() { return step(2); }
+    int present() { return step(3); }
+    int retire() { return step(4); }
+
+    /** No blocking wait and no false release on BUSY/BLOCKED. */
+    int tryClose() {
+        int result = step(5);
+        if (result == OK) generation = 0;
+        return result;
+    }
+
+    /** Reuse caller-owned array: versions, bytes, format, validity, pending work. */
+    boolean stats(long[] destination) {
+        return owned() && destination != null && destination.length == STATS_COUNT
+                && nativeStats(generation, destination);
+    }
+
+    private static native int nativeVersion();
+    private static native long nativeOpen(Surface surface, int width, int height, long stagingBytes);
+    private static native int nativeBegin(long generation, long base, long target, boolean seed);
+    private static native int nativeUpload(long generation, int x, int y, int width, int height,
+                                           int stride, ByteBuffer pixels, int length);
+    private static native int nativeStep(long generation, int operation);
+    private static native boolean nativeStats(long generation, long[] destination);
+}

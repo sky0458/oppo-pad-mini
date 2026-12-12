@@ -1,0 +1,135 @@
+/* SPDX-License-Identifier: MIT
+ * Android worker-only Vulkan ABI. Integer generation handles, never pointers.
+ * A blocked owner retains the platform/window/budget until process teardown;
+ * it must never be replaced or destroyed on an unproven timeout.
+ */
+#include <jni.h>
+#include <android/native_window_jni.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "../vulkan/live_wsi.h"
+
+extern void *evnc_gpu_budget_new(void);
+extern int32_t evnc_gpu_budget_reserve(void *, uint64_t, uint64_t);
+extern void evnc_gpu_budget_release(void *);
+extern int32_t evnc_gpu_budget_dispose(void *);
+extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, uint64_t,
+    const struct evnc_vk_memory_owner *, struct evnc_vk_live_wsi **, int32_t *);
+
+#define JNI_NAME(name) Java_io_github_externalvnc_controller_VulkanSurfaceSession_##name
+#define UNUSED (void)env; (void)type
+#define INVALID EVNC_LIVE_INVALID
+#define MIB (1024ull * 1024)
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static struct evnc_vk_live_wsi *owner;
+static void *budget;
+static pthread_t worker;
+static uint64_t generation;
+static bool stranded;
+
+static bool enter(jlong id) {
+    if (pthread_mutex_trylock(&gate) != 0) return false;
+    if (!owner || id <= 0 || (uint64_t)id != generation || !pthread_equal(worker, pthread_self())) {
+        pthread_mutex_unlock(&gate);
+        return false;
+    }
+    return true;
+}
+static jint leave(enum evnc_vk_live_result result) {
+    pthread_mutex_unlock(&gate);
+    return (jint)result;
+}
+
+JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
+    UNUSED;
+    return 1;
+}
+JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
+        jint width, jint height, jlong staging) {
+    (void)type;
+    if (!surface || width <= 0 || height <= 0 || staging <= 0 || staging > 16 * MIB
+            || (uint64_t)width * height > 16777216ull) return -101;
+    if (pthread_mutex_trylock(&gate) != 0) return -110;
+    jlong answer = -110;
+    if (owner || stranded || generation >= INT64_MAX) goto done;
+    ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+    if (!window) {answer = -101; goto done;}
+    if (ANativeWindow_getWidth(window) != width || ANativeWindow_getHeight(window) != height) {
+        ANativeWindow_release(window);
+        answer = -101;
+        goto done;
+    }
+    budget = evnc_gpu_budget_new();
+    if (!budget) {ANativeWindow_release(window); answer = -108; goto done;}
+    const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
+    int32_t vk_result = 0;
+    enum evnc_vk_status status = evnc_vk_live_android_open_texture(window, (uint64_t)staging,
+        &admission, &owner, &vk_result);
+    ANativeWindow_release(window);
+    if (status != EVNC_VK_OK) {
+        if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
+        else stranded = true;
+        answer = -100 - (jlong)status;
+        goto done;
+    }
+    worker = pthread_self();
+    answer = (jlong)++generation;
+done:
+    pthread_mutex_unlock(&gate);
+    return answer;
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeBegin)(JNIEnv *env, jclass type, jlong id,
+        jlong base, jlong target, jboolean seed) {
+    UNUSED;
+    if (base < 0 || target <= 0 || !enter(id)) return INVALID;
+    return leave(evnc_vk_live_begin(owner, (uint64_t)base, (uint64_t)target, seed ? 1u : 0u));
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id,
+        jint x, jint y, jint width, jint height, jint stride, jobject pixels, jint length) {
+    (void)type;
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || stride <= 0 || length <= 0
+            || length > 16 * MIB || !pixels || !enter(id)) return INVALID;
+    const jlong capacity = (*env)->GetDirectBufferCapacity(env, pixels);
+    const void *source = (*env)->GetDirectBufferAddress(env, pixels);
+    if (!source || capacity < length) return leave(INVALID);
+    const struct evnc_vk_upload upload = {(uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height,
+        (size_t)stride, (size_t)length, source};
+    return leave(evnc_vk_live_upload(owner, &upload));
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, jint operation) {
+    UNUSED;
+    if (!enter(id)) return INVALID;
+    enum evnc_vk_live_result result;
+    switch (operation) {
+        case 0: result = evnc_vk_live_poll(owner); break;
+        case 1: result = evnc_vk_live_commit(owner); break;
+        case 2: result = evnc_vk_live_abort(owner); break;
+        case 3: result = evnc_vk_live_frame(owner, 0); break;
+        case 4: evnc_vk_live_retire(owner); result = EVNC_LIVE_OK; break;
+        case 5:
+            result = evnc_vk_live_close(&owner);
+            if (result == EVNC_LIVE_OK) {
+                if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
+                else {stranded = true; result = EVNC_LIVE_BLOCKED;}
+            }
+            break;
+        default: result = INVALID; break;
+    }
+    return leave(result);
+}
+JNIEXPORT jboolean JNICALL JNI_NAME(nativeStats)(JNIEnv *env, jclass type, jlong id, jlongArray target) {
+    (void)type;
+    if (!target || (*env)->GetArrayLength(env, target) != 12 || !enter(id)) return JNI_FALSE;
+    struct evnc_vk_live_stats live;
+    struct evnc_vk_texture_stats texture;
+    evnc_vk_live_stats(owner, &live);
+    evnc_vk_live_texture_stats(owner, &texture);
+    const jlong values[12] = {(jlong)texture.committed_version, (jlong)texture.submitted_version,
+        (jlong)texture.uploaded_bytes, (jlong)texture.image_bytes, (jlong)texture.staging_bytes,
+        (jlong)texture.format, (jlong)texture.valid, (jlong)texture.transaction,
+        (jlong)live.in_flight, (jlong)live.pending, (jlong)live.blocked, (jlong)live.vk_result};
+    (*env)->SetLongArrayRegion(env, target, 0, 12, values);
+    pthread_mutex_unlock(&gate);
+    return (*env)->ExceptionCheck(env) ? JNI_FALSE : JNI_TRUE;
+}
