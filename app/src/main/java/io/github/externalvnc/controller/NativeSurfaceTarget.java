@@ -2,6 +2,7 @@ package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.PresentationContinuation;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 
 /** Immutable output identity; retirement drains a producer before Surface destruction returns.
@@ -9,7 +10,7 @@ import java.util.function.BooleanSupplier;
 final class NativeSurfaceTarget {
     private final Object surface;
     private final NativeSurfaceGeometry crop;
-    private final VulkanOutputOwner gpu;
+    private final VulkanSurfaceProducer gpu;
     private volatile boolean retired;
     private FrameDelivery.SurfaceWindow window;
 
@@ -19,7 +20,7 @@ final class NativeSurfaceTarget {
 
     /** Only for a separately proven exclusive GPU producer. A2d owns its WSI
      * retirement; no production Surface creation selects this overload yet. */
-    NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanOutputOwner gpu) {
+    NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanSurfaceProducer gpu) {
         this.surface = surface;
         this.crop = crop;
         this.gpu = gpu;
@@ -28,6 +29,12 @@ final class NativeSurfaceTarget {
     boolean usesGpu() { return gpu != null; }
 
     VulkanOutputOwner.State gpuState() { return gpu == null ? null : gpu.state(); }
+
+    boolean prepareGpu(Executor worker, BooleanSupplier current) {
+        return gpu != null && !retired && gpu.prepare(worker, () -> !retired && current.getAsBoolean());
+    }
+
+    void failGpu() { if (gpu != null && !retired) gpu.fail(); }
 
     PresentationContinuation continueWorker(FrameDelivery delivery, BooleanSupplier current) {
         if (gpu == null) return null;

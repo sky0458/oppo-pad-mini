@@ -13,7 +13,7 @@ import java.util.function.LongSupplier;
 /** One Surface producer and its proof-based retirement, independent of any captured frame.
  * The creator must be the persistent presentation worker. UI only fences and drains
  * synchronous calls; it never polls a fence or destroys Vulkan resources. */
-final class VulkanOutputOwner {
+final class VulkanOutputOwner implements VulkanSurfaceProducer {
     interface Backend extends VulkanLeasePump.Backend {
         int tryClose();
     }
@@ -32,32 +32,32 @@ final class VulkanOutputOwner {
     private final Executor worker;
     private final Timer timer;
     private final LongSupplier clock;
+    private final Runnable failure;
     private final AtomicReference<State> state = new AtomicReference<>(State.ACTIVE);
     private final AtomicLong wake = new AtomicLong();
 
     VulkanOutputOwner(Backend backend, NativeSurfaceGeometry crop, long stagingBytes,
                       Executor worker, Timer timer, LongSupplier clock) {
+        this(backend, crop, stagingBytes, worker, timer, clock, () -> { });
+    }
+
+    VulkanOutputOwner(Backend backend, NativeSurfaceGeometry crop, long stagingBytes,
+                      Executor worker, Timer timer, LongSupplier clock, Runnable failure) {
         this.backend = Objects.requireNonNull(backend);
         this.worker = Objects.requireNonNull(worker);
         this.timer = Objects.requireNonNull(timer);
         this.clock = Objects.requireNonNull(clock);
+        this.failure = Objects.requireNonNull(failure);
         pump = new VulkanLeasePump(backend, crop, stagingBytes);
     }
 
-    State state() { return state.get(); }
+    @Override public State state() { return state.get(); }
     private boolean active() { return state.get() == State.ACTIVE; }
 
-    synchronized PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current) {
+    @Override public synchronized PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current) {
         if (!active()) return Rejected.INSTANCE;
         return new Guarded(VulkanWorkerContinuation.start(pump, delivery,
                 () -> active() && current.getAsBoolean()));
-    }
-
-    private enum Rejected implements PresentationContinuation {
-        INSTANCE;
-        @Override public Step advance() { return Step.FAILED; }
-        @Override public void cancel() { }
-        @Override public void abandon() { }
     }
 
     private final class Guarded implements PresentationContinuation {
@@ -73,27 +73,35 @@ final class VulkanOutputOwner {
                     result = delegate.advance();
                 }
             } catch (RuntimeException | LinkageError failure) {
-                retire();
+                fail();
                 throw failure;
             }
-            if (result == Step.FAILED) retire();
+            if (result == Step.FAILED) fail();
             return active() ? result : Step.FAILED;
         }
 
-        @Override public void cancel() { retire(); }
-        @Override public void abandon() { retire(); }
+        @Override public void cancel() { fail(); }
+        @Override public void abandon() { fail(); }
     }
 
     /** May be called from UI or worker. CAS fences admission before the drain.
      * The actual Native owner remains held until tryClose proves retirement. */
-    void retire() {
+    @Override public void retire() { retire(false); }
+
+    @Override public void fail() { retire(true); }
+
+    private void retire(boolean failed) {
         boolean first = state.compareAndSet(State.ACTIVE, State.RETIRING);
         synchronized (this) {
             if (!first) return;
             // Synchronous advances have exited. No borrowed Lease can be retained.
             pump.abandon();
         }
-        dispatch(this::beginRetirement);
+        try {
+            dispatch(this::beginRetirement);
+        } finally {
+            if (failed) failure.run();
+        }
     }
 
     private void dispatch(Runnable operation) {

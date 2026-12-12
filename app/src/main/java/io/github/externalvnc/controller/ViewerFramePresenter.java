@@ -154,13 +154,18 @@ final class ViewerFramePresenter {
                                  Executor worker, Consumer<NativePostResult> done) {
         PreparedVulkanDelivery task;
         try {
+            if (!prepared.surface().prepareGpu(worker, current)) {
+                done.accept(gpuPreparedResult(frame, prepared, resized, current,
+                        new PreparedVulkanDelivery.Outcome(-1, 0, null)));
+                return;
+            }
             var continuation = prepared.surface().continueWorker(frame.nativeDelivery, current);
             if (continuation == null) throw new IllegalStateException("Missing selected GPU producer");
             task = new PreparedVulkanDelivery(frame.nativeDelivery, continuation, current, worker,
                     PresentationTimer::schedule, System::nanoTime,
                     result -> done.accept(gpuPreparedResult(frame, prepared, resized, current, result)));
         } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
-            prepared.surface().retire();
+            prepared.surface().failGpu();
             done.accept(gpuPreparedResult(frame, prepared, resized, current,
                     new PreparedVulkanDelivery.Outcome(-2, 0, error)));
             return;
@@ -170,7 +175,10 @@ final class ViewerFramePresenter {
 
     private NativePostResult gpuPreparedResult(Frame frame, NativeBinding prepared, boolean resized,
             BooleanSupplier current, PreparedVulkanDelivery.Outcome result) {
-        var proof = new NativeGpuPost(result.durationNs(), prepared.surface()::retire);
+        var proof = new NativeGpuPost(result.durationNs(), () -> {
+            if (current.getAsBoolean()) prepared.surface().failGpu();
+            else prepared.surface().retire();
+        });
         Runnable status = null;
         if (result.bytes() >= 0) {
             status = () -> acknowledge(frame, prepared, resized, current, result.bytes(), result.durationNs());

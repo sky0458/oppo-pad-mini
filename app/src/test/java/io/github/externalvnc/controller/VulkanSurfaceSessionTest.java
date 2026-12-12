@@ -11,9 +11,10 @@ import static org.junit.Assert.assertFalse;
 public class VulkanSurfaceSessionTest {
     private static VulkanSurfaceSession session(long generation) throws Exception {
         Constructor<VulkanSurfaceSession> constructor =
-                VulkanSurfaceSession.class.getDeclaredConstructor(long.class);
+                VulkanSurfaceSession.class.getDeclaredConstructor(
+                        long.class, VulkanSurfaceAdmission.Ticket.class);
         constructor.setAccessible(true);
-        return constructor.newInstance(generation);
+        return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim());
     }
 
     @Test public void closedGenerationNeverEntersNative() throws Exception {

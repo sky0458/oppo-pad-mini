@@ -23,7 +23,7 @@ def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
     revisions = {"0195": RELEASE, "prior-a0": PRIOR_A0, "prior-passed": PRIOR_PASSED,
-                 "0194": DENSE_REFERENCE, "candidate": head}
+                 "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"], "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -37,7 +37,11 @@ def main():
         writer.writeheader()
         with gate.pinned_cpu():
             for scene in (*SCENES, "dense"):
-                references = ("0195", "prior-a0") if scene != "dense" else ("0195", "prior-passed", "0194")
+                references = {
+                    "mixed": ("0195", "prior-a0", "prior-passed", "0190"),
+                    "match": ("0195", "prior-a0"),
+                    "dense": ("0195", "prior-passed", "0194"),
+                }[scene]
                 for baseline in references:
                     pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)
                     print(f"diagnostic baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)

@@ -1,0 +1,88 @@
+package io.github.externalvnc.controller;
+
+import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentationTimer;
+import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/** A Surface identity selects GPU before any producer operation. The first
+ * prepared Lease opens it on the persistent worker; ordinary frames never open.
+ * Failure is one-shot and requires a fresh Surface for CPU fallback. */
+final class LazyVulkanOutput implements VulkanSurfaceProducer {
+    private final NativeSurfaceGeometry crop;
+    private final long stagingBytes;
+    private final Supplier<? extends VulkanOutputOwner.Backend> opener;
+    private final Consumer<String> fallback;
+    private final AtomicBoolean failed = new AtomicBoolean();
+    private volatile VulkanOutputOwner owner;
+    private volatile boolean retired;
+
+    LazyVulkanOutput(NativeSurfaceGeometry crop, long stagingBytes,
+                     Supplier<? extends VulkanOutputOwner.Backend> opener, Consumer<String> fallback) {
+        this.crop = Objects.requireNonNull(crop);
+        this.stagingBytes = stagingBytes;
+        this.opener = Objects.requireNonNull(opener);
+        this.fallback = Objects.requireNonNull(fallback);
+    }
+
+    @Override public synchronized boolean prepare(Executor worker, BooleanSupplier current) {
+        if (retired || failed.get() || !current.getAsBoolean()) return false;
+        if (owner != null) return owner.state() == VulkanOutputOwner.State.ACTIVE;
+        try {
+            var backend = opener.get();
+            if (backend == null) return reject("GPU unavailable or previous owner not closed");
+            owner = new VulkanOutputOwner(backend, crop, stagingBytes, worker,
+                    PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"));
+            if (retired || !current.getAsBoolean()) {
+                owner.retire();
+                return false;
+            }
+            return true;
+        } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+            return reject(error.getClass().getSimpleName() + ": " + error.getMessage());
+        }
+    }
+
+    @Override public PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current) {
+        VulkanOutputOwner selected = owner;
+        if (retired || failed.get()) return Rejected.INSTANCE;
+        if (selected == null) {
+            reject("GPU producer not prepared");
+            return Rejected.INSTANCE;
+        }
+        try {
+            return selected.start(delivery, () -> !retired && current.getAsBoolean());
+        } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+            selected.fail();
+            return Rejected.INSTANCE;
+        }
+    }
+
+    @Override public VulkanOutputOwner.State state() {
+        VulkanOutputOwner selected = owner;
+        return selected == null ? null : selected.state();
+    }
+
+    @Override public void retire() {
+        retired = true;
+        VulkanOutputOwner selected;
+        synchronized (this) { selected = owner; }
+        if (selected != null) selected.retire();
+    }
+
+    @Override public void fail() {
+        VulkanOutputOwner selected = owner;
+        if (selected != null) selected.fail();
+        reject("GPU final proof rejected");
+    }
+
+    private boolean reject(String reason) {
+        if (!retired && failed.compareAndSet(false, true)) fallback.accept(reason);
+        return false;
+    }
+}

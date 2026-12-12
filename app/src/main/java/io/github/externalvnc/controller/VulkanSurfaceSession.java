@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
  * Worker-confined JNI boundary for the experimental Vulkan output owner.
  * No UI, decoder or network dependency; no native pointer escapes into Java.
  * A busy close must be polled by the same worker. A blocked owner is retained.
- * Not selected by NativeSurfaceTarget until the canonical lease integration.
+ * Process-wide admission is retained until the same generation closes with Native proof.
  */
 final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int OK = 0;
@@ -18,11 +18,14 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int INVALID = 4;
     static final int STATS_COUNT = 12;
 
+    private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
+    private final VulkanSurfaceAdmission.Ticket ticket;
     private long generation;
 
-    private VulkanSurfaceSession(long generation) {
+    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket) {
         this.generation = generation;
+        this.ticket = ticket;
     }
 
     private static final class Loader {
@@ -44,8 +47,13 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static VulkanSurfaceSession open(Surface surface, int width, int height, long stagingBytes) {
         if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
                 || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return null;
+        var ticket = ADMISSION.tryClaim();
+        if (ticket == null) return null;
+        // A failed nativeOpen can strand driver allocations. Without an explicit
+        // rollback proof retain admission; do not retry another GPU owner.
         long id = nativeOpen(surface, width, height, stagingBytes);
-        return id > 0 ? new VulkanSurfaceSession(id) : null;
+        if (id <= 0) throw new IllegalStateException("Vulkan nativeOpen rejected: " + id);
+        return new VulkanSurfaceSession(id, ticket);
     }
 
     private boolean owned() {
@@ -93,7 +101,10 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     /** No blocking wait and no false release on BUSY/BLOCKED. */
     @Override public int tryClose() {
         int result = step(5);
-        if (result == OK) generation = 0;
+        if (result == OK) {
+            generation = 0;
+            if (!ticket.releaseProven()) return BLOCKED;
+        }
         return result;
     }
 

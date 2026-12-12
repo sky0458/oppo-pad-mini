@@ -1,0 +1,98 @@
+package io.github.externalvnc.controller;
+
+import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.PresentationContinuation;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class LazyVulkanOutputTest {
+    private static final NativeSurfaceGeometry CROP = new NativeSurfaceGeometry(0, 0, 4, 5, 0, 0, 4, 5);
+
+    private static final class Backend implements VulkanOutputOwner.Backend {
+        int retire, close;
+        @Override public int planLease(long capture, int x, int y, int width, int height, long[] plan) { return -1; }
+        @Override public int begin(long base, long target, boolean seed) { return 0; }
+        @Override public int uploadLease(long capture, int sx, int sy, int x, int y, int width, int height) { return 0; }
+        @Override public int commit() { return 0; }
+        @Override public int present() { return 0; }
+        @Override public boolean acknowledgeLease(long capture) { return false; }
+        @Override public int retire() { retire++; return 0; }
+        @Override public int tryClose() { close++; return 0; }
+    }
+
+    private static FrameDelivery lease() {
+        return (FrameDelivery) Proxy.newProxyInstance(FrameDelivery.class.getClassLoader(),
+                new Class<?>[]{FrameDelivery.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("claimGpuCapture")) return 1L;
+                    throw new AssertionError(method);
+                });
+    }
+
+    @Test public void lazyOpenOccursOnceOnPreparedRouteAndFailureIsOneShot() {
+        var opens = new AtomicInteger();
+        var backend = new Backend();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> {
+            opens.incrementAndGet();
+            return backend;
+        }, failures::add);
+        assertEquals(0, opens.get());
+        assertFalse(lazy.prepare(Runnable::run, () -> false));
+        assertEquals(0, opens.get());
+        assertTrue(lazy.prepare(Runnable::run, () -> true));
+        assertTrue(lazy.prepare(Runnable::run, () -> true));
+        assertEquals(1, opens.get());
+        var continuation = lazy.start(lease(), () -> true);
+        assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+        assertEquals(VulkanOutputOwner.State.CLOSED, lazy.state());
+        assertEquals(1, backend.retire);
+        assertEquals(1, backend.close);
+        continuation.cancel();
+        lazy.fail();
+        assertEquals(List.of("GPU flight unconfirmed"), failures);
+        assertFalse(lazy.prepare(Runnable::run, () -> true));
+        assertEquals(1, opens.get());
+    }
+
+    @Test public void unavailableOwnerNeverReopensOrUsesCpu() {
+        var opens = new AtomicInteger();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> {
+            opens.incrementAndGet();
+            return null;
+        }, failures::add);
+        var target = new NativeSurfaceTarget(new Object(), CROP, lazy);
+        assertTrue(target.usesGpu());
+        assertEquals(-1, target.post(lease(), () -> true));
+        assertFalse(target.prepareGpu(Runnable::run, () -> true));
+        assertFalse(target.prepareGpu(Runnable::run, () -> true));
+        assertEquals(PresentationContinuation.Step.FAILED, target.continueWorker(lease(), () -> true).advance());
+        assertEquals(1, opens.get());
+        assertEquals(1, failures.size());
+    }
+
+    @Test public void intentionalRetirementDoesNotReportFallbackOrReopen() {
+        var backend = new Backend();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> backend, failures::add);
+        assertTrue(lazy.prepare(Runnable::run, () -> true));
+        lazy.retire();
+        lazy.fail();
+        assertFalse(lazy.prepare(Runnable::run, () -> true));
+        assertEquals(1, backend.retire);
+        assertEquals(1, backend.close);
+        assertTrue(failures.isEmpty());
+    }
+
+    @Test public void retiredBeforePreparationNeverTouchesNative() {
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> { throw new AssertionError("unexpected open"); },
+                reason -> { throw new AssertionError(reason); });
+        lazy.retire();
+        assertFalse(lazy.prepare(Runnable::run, () -> true));
+        assertEquals(PresentationContinuation.Step.FAILED, lazy.start(lease(), () -> true).advance());
+    }
+}
