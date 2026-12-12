@@ -117,14 +117,11 @@ static VkResult dense_command(struct evnc_vk_live_wsi *o, const struct evnc_vk_u
     }
     struct evnc_wsi_resources *r = &o->r;
     const VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = o->draw_pool, .level = final ? VK_COMMAND_BUFFER_LEVEL_SECONDARY : VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1};
+        .commandPool = o->draw_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkResult result = r->allocate_command(r->device, &allocate, &cmd);
     if (result != VK_SUCCESS) return result;
-    const VkCommandBufferInheritanceInfo inherit = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
-    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pInheritanceInfo = final ? &inherit : NULL};
+    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     result = r->begin(cmd, &begin);
     if (result != VK_SUCCESS) return result;
     evnc_live_texture_record_batch(&o->texture, cmd, b);
@@ -416,10 +413,16 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
         .clearValueCount = 1, .pClearValues = &color};
+    VkCommandBuffer commands[2] = {r->command, VK_NULL_HANDLE};
+    uint32_t command_count = 1;
     if (dense_band(&o->texture, batch, true)) {
-        VkCommandBuffer transfer;
-        RECORD(dense_command(o, batch, true, &transfer));
-        o->execute(r->command, 1, &transfer);
+        /* Same submit, same queue, same fence. The cached primary ends with
+         * TRANSFER_WRITE -> FRAGMENT_SHADER_READ, whose second scope includes
+         * later commands in submission order, including the draw primary.
+         * Avoid executing/expanding a transfer secondary on the host. */
+        RECORD(dense_command(o, batch, true, &commands[0]));
+        commands[1] = r->command;
+        command_count = 2;
     } else {
         if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
         else if (final) evnc_live_texture_record(&o->texture, r->command, final);
@@ -450,7 +453,7 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &r->acquired, .pWaitDstStageMask = &stage,
-        .commandBufferCount = 1, .pCommandBuffers = &r->command,
+        .commandBufferCount = command_count, .pCommandBuffers = commands,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &s->rendered};
     uint64_t recorded = uploading ? monotonic_ns() : 0;
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);

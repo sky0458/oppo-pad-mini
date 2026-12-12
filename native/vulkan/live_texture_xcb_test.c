@@ -671,8 +671,9 @@ static int64_t fill_rotation(void *context, uint64_t version, uint32_t format, v
 
 /* Two fixed bands exercise cold recording, exact replay with different pixels,
  * then an arbitrary sparse delta. Every readback still uses the real shader. */
-static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen) {
-    const uint32_t w=637,h=371,capacity=512*1024,split=capacity/(w*4);
+static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
+        uint16_t w, uint16_t h, uint32_t capacity) {
+    const uint32_t split=capacity/(w*4u);
     struct window window={c,xcb_generate_id(c)};
     checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
@@ -714,7 +715,7 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen) {
     for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){r=evnc_vk_live_close(&owner);if(r==EVNC_LIVE_BUSY)pause_poll();}
     require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"dense cache retirement");
     checked(c,xcb_destroy_window_checked(c,window.id));
-    printf("PASS dense command cache cold/reuse/sparse pixel oracle\n");
+    printf("PASS dense command cache cold/reuse/sparse pixel oracle %ux%u\n",w,h);
 }
 
 /* Real shader readback; independent forward coordinate oracle for an
@@ -838,7 +839,8 @@ int main(void) {
         run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR,fused!=0);
         run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR,fused!=0);
     }
-    run_dense_cache(c,it.data);
+    run_dense_cache(c,it.data,637,371,512*1024);
+    run_dense_cache(c,it.data,3840,2160,16*MIB);
     run(c,it.data,637,371,64*1024);
     run(c,it.data,3840,2160,8*MIB);
     run_lease(c,it.data,637,371,64*1024,8,8);
