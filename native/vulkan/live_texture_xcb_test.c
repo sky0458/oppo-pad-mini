@@ -76,7 +76,7 @@ static void seed(struct evnc_vk_live_wsi *o, uint8_t *scratch, uint64_t capacity
         "commit does not submit a redundant shader transition");
 }
 static uint64_t verify_regions(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h,
-        const struct region *changes, size_t count, bool updated, bool already_submitted) {
+        const struct region *changes, size_t count, bool updated, bool already_submitted, bool compute) {
     uint32_t next = 0;
     while (next < h) {
         enum evnc_vk_live_result r = already_submitted ? EVNC_LIVE_OK : EVNC_LIVE_BUSY;
@@ -86,8 +86,8 @@ static uint64_t verify_regions(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t 
             if (r == EVNC_LIVE_BUSY) pause_poll();
         }
         require(r == EVNC_LIVE_OK, "sampled submit");
-        require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            || evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_GENERAL,
+        require(evnc_vk_live_test_texture_layout(o)==(compute ? VK_IMAGE_LAYOUT_GENERAL
+            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
             "accepted draw owns shader layout");
         const uint8_t *pixels = NULL;
         uint32_t y=0, rows=0, format=0;
@@ -110,7 +110,7 @@ static uint64_t verify_regions(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t 
 }
 static uint64_t verify_from(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struct region changed,
         bool updated, bool already_submitted) {
-    return verify_regions(o,w,h,&changed,1,updated,already_submitted);
+    return verify_regions(o,w,h,&changed,1,updated,already_submitted,false);
 }
 static uint64_t verify(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struct region changed, bool updated) {
     return verify_from(o,w,h,changed,updated,false);
@@ -608,7 +608,7 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
         seed_batches=sparse_upload(owner,capture,epoch,1,capacity,(uint64_t)plan[2],true,fused);
     }
     struct region changes[2]={{1,1,7,9},{w-12,h-13,7,9}};
-    uint64_t pixels=verify_regions(owner,w,h,changes,2,false,fused);
+    uint64_t pixels=verify_regions(owner,w,h,changes,2,false,fused,compute);
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner,&stats);
     require((worker_mode ? evnc_sparse_ack(&worker,&worker_bridge,owner,capture)
@@ -639,7 +639,7 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
             && !timing.transfer_api.valid && !timing.record_cache_hits && !timing.record_cache_builds,
             "compute uses immutable dispatch, not transfer cache");
     }
-    pixels+=verify_regions(owner,w,h,changes,2,true,fused);
+    pixels+=verify_regions(owner,w,h,changes,2,true,fused,compute);
     evnc_vk_live_texture_stats(owner,&stats);
     require(stats.committed_version==3 && stats.submitted_version==3 &&
         stats.uploaded_bytes==(uint64_t)w*h*4+delta,"exact V2 submitted version and bytes");
@@ -659,8 +659,8 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"V2 retirement and budget");
     checked(c,xcb_destroy_window_checked(c,window.id));
     printf("PASS V2 real sparse batch %ux%u crop=%u,%u pixels=%" PRIu64
-        " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 " fused=%u worker=%u\n",
-        w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds,(unsigned)fused,(unsigned)worker_mode);
+        " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 " fused=%u worker=%u compute=%u\n",
+        w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds,(unsigned)fused,(unsigned)worker_mode,(unsigned)compute);
 }
 
 struct rotation_fill {
@@ -751,7 +751,7 @@ static void run_cache_keys(struct evnc_vk_live_wsi *owner, uint32_t w, uint32_t 
             && timing.transfer_api.to_transfer_calls==timing.transfer_api.copy_calls
             && timing.transfer_api.to_sample_calls==(phase==12||phase==14||phase==17||phase==20?0u:1u),
             "multi-region actual recording call attribution");
-        require(verify_regions(owner,w,h,changes,prefixed?3u:2u,updated,true)==(uint64_t)w*h,
+        require(verify_regions(owner,w,h,changes,prefixed?3u:2u,updated,true,false)==(uint64_t)w*h,
             "cache key ordered multi-region pixel oracle");
     }
     printf("PASS adaptive transfer exact ordered offsets/layout keys %ux%u\n",w,h);
@@ -812,7 +812,7 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
             "dense/sparse actual recording call attribution");
         /* B is already unmodified, so phase 6 must preserve changed A. */
         struct region expected=phase==6?a:changed;
-        require(verify_regions(owner,w,h,&expected,1,updated||phase==6,true)==(uint64_t)w*h,"transfer replay pixels");
+        require(verify_regions(owner,w,h,&expected,1,updated||phase==6,true,false)==(uint64_t)w*h,"transfer replay pixels");
     }
     run_cache_keys(owner,w,h);
     evnc_vk_live_retire(owner);
