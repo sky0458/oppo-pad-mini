@@ -43,6 +43,17 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             return gpuWorker ? " backend=VULKAN uploadBytes=" + workerBytes
                     + " logicalSubmitNs=" + workerDuration : "";
         }
+
+        void prepared(SessionService.NativePostResult result) {
+            preparedPost = result;
+            if (result.gpu() != null) {
+                gpuWorker = true;
+                workerBytes = result.bytes();
+                workerDuration = result.gpu().durationNs();
+            }
+        }
+
+        boolean countsForPacing() { return (!workerOwned && !gpuWorker) || workerBytes > 0; }
     }
 
     record Trace(BooleanSupplier enabled, ObjLongConsumer<String> log, PresenterCpuSampler cpu) {
@@ -216,7 +227,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     }
 
     private void preparedResult(Batch batch, SessionService.NativePostResult result, Consumer<Boolean> done) {
-        batch.preparedPost = result;
+        batch.prepared(result);
         done.accept(result.bytes() >= 0 && valid(batch));
     }
 
@@ -296,7 +307,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
     }
 
-    @Override public boolean countsForPacing(Batch batch) { return !batch.workerOwned || batch.workerBytes > 0; }
+    @Override public boolean countsForPacing(Batch batch) { return batch.countsForPacing(); }
 
     @Override public boolean workerRelease(Batch batch) { return batch.frame.nativeDelivery != null; }
 
@@ -332,7 +343,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
         private boolean releasePrepared(Batch batch, boolean accepted) {
             SessionService.NativePostResult result = batch.preparedPost;
-            boolean acknowledged = batch.capture.finishAcknowledged(accepted && result.status() != null);
+            boolean acknowledged = finishPrepared(batch, accepted, result);
             if (result.status() == null || !valid(batch)) return false;
             if (!acknowledged && result.bytes() >= 0) return false;
             if (acknowledged) resetNativeRetry(batch);
@@ -343,6 +354,29 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             }, () -> {
                 if (pendingSpecial.compareAndSet(batch, null)) resumeAfterSpecial(acknowledged);
             });
+            return acknowledged;
+        }
+
+        private boolean finishPrepared(Batch batch, boolean accepted, SessionService.NativePostResult result) {
+            if (result.gpu() == null) return batch.capture.finishAcknowledged(accepted && result.status() != null);
+            boolean acknowledged = false;
+            try {
+                acknowledged = finishGpuProof(batch, accepted, result);
+                return acknowledged;
+            } finally {
+                if (!acknowledged) result.gpu().rejected().run();
+            }
+        }
+
+        private boolean finishGpuProof(Batch batch, boolean accepted, SessionService.NativePostResult result) {
+            boolean proof = false;
+            boolean acknowledged;
+            try {
+                proof = accepted && result.status() != null && result.bytes() >= 0
+                        && batch.capture.gpuUploadedBytes() == result.bytes();
+            } finally {
+                acknowledged = batch.capture.finishAcknowledged(proof);
+            }
             return acknowledged;
         }
 

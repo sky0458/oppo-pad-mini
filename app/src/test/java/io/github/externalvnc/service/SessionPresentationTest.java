@@ -98,13 +98,14 @@ public class SessionPresentationTest {
     private static final class GpuLease implements FrameDelivery {
         long bytes = -1;
         int finishes;
-        boolean accepted;
+        boolean accepted, finalAck = true;
         @Override public FrameMetadata metadata() { return FrameMetadata.legacy(2, 1, 2, false, NOW); }
         @Override public int width() { return 8; }
         @Override public int height() { return 4; }
         @Override public boolean nativePixels() { return true; }
         @Override public long gpuUploadedBytes() { return bytes; }
         @Override public void finish(boolean applied) { finishes++; accepted = applied; }
+        @Override public boolean finishAcknowledged(boolean applied) { finish(applied); return applied && finalAck; }
     }
 
     private static final class GpuObserver implements SessionService.Observer {
@@ -112,11 +113,20 @@ public class SessionPresentationTest {
         final long proof;
         boolean enabled = true;
         int gpuCalls, cpuCalls;
+        SessionService.NativePostResult prepared;
         GpuObserver(GpuLease lease, long proof) { this.lease = lease; this.proof = proof; }
         @Override public void onState(SessionService.State state) { }
         @Override public void onCursor(int x, int y) { }
         @Override public void onDisplaysChanged() { }
         @Override public void onFrame(SessionService.Frame frame) { throw new AssertionError("UI frame route"); }
+        @Override public boolean prepareNativeFrame(SessionService.Frame frame, long revision,
+                java.util.concurrent.Executor worker, BooleanSupplier current,
+                java.util.function.Consumer<SessionService.NativePostResult> done) {
+            if (prepared == null) return false;
+            lease.bytes = proof;
+            done.accept(prepared);
+            return true;
+        }
         @Override public boolean nativeWorkerReady(long revision) { return revision == 7; }
         @Override public boolean nativeContinuationReady(long revision) { return enabled && revision == 7; }
         @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision, BooleanSupplier current) {
@@ -210,5 +220,71 @@ public class SessionPresentationTest {
         assertEquals(1, observer.cpuCalls);
         assertEquals(0, observer.gpuCalls);
         assertEquals(1, lease.finishes);
+    }
+
+    @Test public void gpuPreparedFramePublishesUiOnlyAfterExactNativeFinish() {
+        var lease = new GpuLease();
+        var observer = new GpuObserver(lease, 32);
+        var ui = new ArrayList<Runnable>();
+        var status = new java.util.concurrent.atomic.AtomicInteger();
+        var rejected = new java.util.concurrent.atomic.AtomicInteger();
+        observer.prepared = new SessionService.NativePostResult(32, status::incrementAndGet, false,
+                new SessionService.GpuPost(15, rejected::incrementAndGet));
+        var batch = gpuBatch(observer, ui);
+        var completed = new AtomicBoolean();
+        presentation.applyAsync(batch, Runnable::run, completed::set);
+        assertTrue(completed.get());
+        assertEquals(0, lease.finishes);
+        assertTrue(ui.isEmpty());
+        assertTrue(presentation.releaseAccepted(batch, true));
+        assertEquals(1, lease.finishes);
+        assertTrue(lease.accepted);
+        assertEquals(0, status.get());
+        assertEquals(0, rejected.get());
+        assertEquals(32, batch.workerBytes);
+        assertEquals(15, batch.workerDuration);
+        assertEquals(1, ui.size());
+        ui.remove(0).run();
+        assertEquals(1, status.get());
+    }
+
+    @Test public void gpuPreparedNoChangeSkipsPacingAndRejectedFinalProofRetiresOwner() {
+        for (boolean finalAck : new boolean[]{true, false}) {
+            var lease = new GpuLease();
+            lease.finalAck = finalAck;
+            var observer = new GpuObserver(lease, 0);
+            var ui = new ArrayList<Runnable>();
+            var rejected = new java.util.concurrent.atomic.AtomicInteger();
+            observer.prepared = new SessionService.NativePostResult(0, () -> { }, false,
+                    new SessionService.GpuPost(1, rejected::incrementAndGet));
+            var batch = gpuBatch(observer, ui);
+            presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));
+            assertEquals(finalAck, presentation.releaseAccepted(batch, true));
+            assertFalse(presentation.countsForPacing(batch));
+            assertEquals(1, lease.finishes);
+            assertEquals(finalAck ? 0 : 1, rejected.get());
+            assertEquals(finalAck ? 1 : 0, ui.size());
+            if (finalAck) ui.remove(0).run();
+        }
+    }
+
+    @Test public void gpuPreparedWrongByteProofAndStaleBindingNeverAcknowledge() {
+        for (boolean stale : new boolean[]{false, true}) {
+            currentFrame.set(true);
+            var lease = new GpuLease();
+            var observer = new GpuObserver(lease, stale ? 32 : 16);
+            var ui = new ArrayList<Runnable>();
+            var rejected = new java.util.concurrent.atomic.AtomicInteger();
+            observer.prepared = new SessionService.NativePostResult(32, () -> { }, false,
+                    new SessionService.GpuPost(1, rejected::incrementAndGet));
+            var batch = gpuBatch(observer, ui);
+            presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));
+            if (stale) currentFrame.set(false);
+            assertFalse(presentation.releaseAccepted(batch, true));
+            assertEquals(1, lease.finishes);
+            assertFalse(lease.accepted);
+            assertEquals(1, rejected.get());
+            assertTrue(ui.isEmpty());
+        }
     }
 }

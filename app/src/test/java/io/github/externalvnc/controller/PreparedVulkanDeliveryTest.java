@@ -1,0 +1,120 @@
+package io.github.externalvnc.controller;
+
+import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.PresentationContinuation;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class PreparedVulkanDeliveryTest {
+    private static final class Harness implements FrameDelivery, PresentationContinuation {
+        final ArrayDeque<Runnable> worker = new ArrayDeque<>(), timers = new ArrayDeque<>();
+        final List<PreparedVulkanDelivery.Outcome> results = new ArrayList<>();
+        long now, bytes = 64, delay;
+        int steps, progress, cancelled, abandoned, finishes;
+        boolean current = true, rejectWorker, rejectTimer;
+        Step next = Step.BUSY;
+        final PreparedVulkanDelivery task = new PreparedVulkanDelivery(this, this, () -> current, job -> {
+            if (rejectWorker) throw new RejectedExecutionException();
+            worker.add(job);
+        }, (ns, wake) -> {
+            if (rejectTimer) throw new RejectedExecutionException();
+            delay = ns;
+            timers.add(wake);
+        }, () -> now, results::add);
+        @Override public FrameMetadata metadata() { return null; }
+        @Override public int width() { return 4; }
+        @Override public int height() { return 4; }
+        @Override public long gpuUploadedBytes() { return bytes; }
+        @Override public void finish(boolean applied) { finishes++; }
+        @Override public Step advance() {
+            steps++;
+            return progress-- > 0 ? Step.PROGRESS : next;
+        }
+        @Override public void cancel() { cancelled++; }
+        @Override public void abandon() { abandoned++; }
+        void resume() { timers.remove().run(); worker.remove().run(); }
+    }
+
+    @Test public void busyYieldsAndDuplicateWakeCannotDuplicateCompletion() {
+        var h = new Harness();
+        h.task.run();
+        assertEquals(250_000L, h.delay);
+        assertEquals(1, h.timers.size());
+        assertTrue(h.results.isEmpty());
+        Runnable wake = h.timers.remove();
+        wake.run();
+        wake.run();
+        assertEquals(1, h.worker.size());
+        h.next = PresentationContinuation.Step.APPLIED;
+        h.now = 400_000;
+        h.worker.remove().run();
+        assertEquals(1, h.results.size());
+        assertEquals(64, h.results.get(0).bytes());
+        assertEquals(400_000L, h.results.get(0).durationNs());
+        assertEquals(0, h.cancelled);
+        assertEquals(0, h.finishes);
+        h.task.run();
+        assertEquals(2, h.steps);
+    }
+
+    @Test public void progressBurstYieldsAndNoChangeIsSuccessful() {
+        var h = new Harness();
+        h.progress = 10;
+        h.next = PresentationContinuation.Step.APPLIED;
+        h.bytes = 0;
+        h.task.run();
+        assertEquals(8, h.steps);
+        assertEquals(0, h.delay);
+        h.resume();
+        assertEquals(11, h.steps);
+        assertEquals(0, h.results.get(0).bytes());
+        assertEquals(0, h.finishes);
+    }
+
+    @Test public void staleAndTimeoutNeverAdvanceAgainOrFinishLease() {
+        for (boolean stale : new boolean[]{true, false}) {
+            var h = new Harness();
+            h.task.run();
+            h.current = !stale;
+            h.now = 250_000_000;
+            h.resume();
+            assertEquals(1, h.steps);
+            assertEquals(stale ? -1 : -2, h.results.get(0).bytes());
+            assertEquals(1, h.cancelled);
+            assertEquals(0, h.finishes);
+        }
+    }
+
+    @Test public void rejectedDispatchAbandonsAndRejectedTimerCancels() {
+        var h = new Harness();
+        h.task.run();
+        h.rejectWorker = true;
+        h.timers.remove().run();
+        assertEquals(1, h.abandoned);
+        assertEquals(0, h.cancelled);
+        assertEquals(-2, h.results.get(0).bytes());
+        assertEquals(0, h.finishes);
+        var timer = new Harness();
+        timer.rejectTimer = true;
+        timer.task.run();
+        assertEquals(1, timer.cancelled);
+        assertEquals(0, timer.abandoned);
+        assertEquals(-2, timer.results.get(0).bytes());
+        assertEquals(0, timer.finishes);
+    }
+
+    @Test public void successfulStepWithoutNativeProofIsRejected() {
+        var h = new Harness();
+        h.next = PresentationContinuation.Step.APPLIED;
+        h.bytes = -1;
+        h.task.run();
+        assertEquals(-2, h.results.get(0).bytes());
+        assertEquals(1, h.cancelled);
+        assertEquals(0, h.finishes);
+    }
+}

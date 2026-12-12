@@ -3,8 +3,10 @@ package io.github.externalvnc.controller;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentationTimer;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
+import io.github.externalvnc.service.SessionService.GpuPost;
 import io.github.externalvnc.service.SessionService.NativePostResult;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
@@ -80,7 +82,7 @@ final class ViewerFramePresenter {
             }
             NativeBinding prepared = new NativeBinding(target, surface, revision, frame.epoch,
                     frame.generation, frame.width, frame.height);
-            worker.execute(() -> postPrepared(frame, prepared, resized, current, done));
+            worker.execute(() -> postPrepared(frame, prepared, resized, current, worker, done));
         } catch (RuntimeException | OutOfMemoryError error) {
             done.accept(failedPost(error));
         }
@@ -129,7 +131,11 @@ final class ViewerFramePresenter {
     }
 
     private void postPrepared(Frame frame, NativeBinding prepared, boolean resized, BooleanSupplier current,
-                              Consumer<NativePostResult> done) {
+                              Executor worker, Consumer<NativePostResult> done) {
+        if (prepared.surface().usesGpu()) {
+            postGpuPrepared(frame, prepared, resized, current, worker, done);
+            return;
+        }
         long started = System.nanoTime();
         long bytes;
         try {
@@ -142,6 +148,36 @@ final class ViewerFramePresenter {
         // Return ownership to the service before posting the UI status.
         done.accept(new NativePostResult(bytes, () -> acknowledge(frame, prepared, resized, current, bytes, elapsed),
                 bytes == -2));
+    }
+
+    private void postGpuPrepared(Frame frame, NativeBinding prepared, boolean resized, BooleanSupplier current,
+                                 Executor worker, Consumer<NativePostResult> done) {
+        PreparedVulkanDelivery task;
+        try {
+            var continuation = prepared.surface().continueWorker(frame.nativeDelivery, current);
+            if (continuation == null) throw new IllegalStateException("Missing selected GPU producer");
+            task = new PreparedVulkanDelivery(frame.nativeDelivery, continuation, current, worker,
+                    PresentationTimer::schedule, System::nanoTime,
+                    result -> done.accept(gpuPreparedResult(frame, prepared, resized, current, result)));
+        } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+            prepared.surface().retire();
+            done.accept(gpuPreparedResult(frame, prepared, resized, current,
+                    new PreparedVulkanDelivery.Outcome(-2, 0, error)));
+            return;
+        }
+        task.run();
+    }
+
+    private NativePostResult gpuPreparedResult(Frame frame, NativeBinding prepared, boolean resized,
+            BooleanSupplier current, PreparedVulkanDelivery.Outcome result) {
+        var proof = new GpuPost(result.durationNs(), prepared.surface()::retire);
+        Runnable status = null;
+        if (result.bytes() >= 0) {
+            status = () -> acknowledge(frame, prepared, resized, current, result.bytes(), result.durationNs());
+        } else if (result.error() != null) {
+            status = () -> failure.accept(new BusinessException(Code.RENDER_FAILED, result.error()));
+        }
+        return new NativePostResult(result.bytes(), status, false, proof);
     }
 
     private NativePostResult failedPost(Throwable error) {
