@@ -6,7 +6,7 @@ import io.github.externalvnc.common.PresentationContinuation;
 import io.github.externalvnc.common.PresentationTimer;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
-import io.github.externalvnc.service.SessionService.GpuPost;
+import io.github.externalvnc.service.NativeGpuPost;
 import io.github.externalvnc.service.SessionService.NativePostResult;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
@@ -170,7 +170,7 @@ final class ViewerFramePresenter {
 
     private NativePostResult gpuPreparedResult(Frame frame, NativeBinding prepared, boolean resized,
             BooleanSupplier current, PreparedVulkanDelivery.Outcome result) {
-        var proof = new GpuPost(result.durationNs(), prepared.surface()::retire);
+        var proof = new NativeGpuPost(result.durationNs(), prepared.surface()::retire);
         Runnable status = null;
         if (result.bytes() >= 0) {
             status = () -> acknowledge(frame, prepared, resized, current, result.bytes(), result.durationNs());

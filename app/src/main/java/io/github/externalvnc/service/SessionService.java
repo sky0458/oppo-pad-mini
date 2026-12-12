@@ -89,12 +89,8 @@ public final class SessionService {
                                   TrafficEstimate traffic,
                                   TrafficControlStatus trafficControl) { }
 
-    /** GPU logical completion, not physical scan-out. Rejection may fence an owner
-     * from any thread, but must never perform foreign-thread Vulkan operations. */
-    public record GpuPost(long durationNs, Runnable rejected) { }
-
     /** Result from the worker. The optional UI action owns only status, never a live lease. */
-    public record NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure, GpuPost gpu) {
+    public record NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure, NativeGpuPost gpu) {
         public NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure) {
             this(bytes, status, retryableSurfaceFailure, null);
         }

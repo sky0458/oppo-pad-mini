@@ -229,7 +229,7 @@ public class SessionPresentationTest {
         var status = new java.util.concurrent.atomic.AtomicInteger();
         var rejected = new java.util.concurrent.atomic.AtomicInteger();
         observer.prepared = new SessionService.NativePostResult(32, status::incrementAndGet, false,
-                new SessionService.GpuPost(15, rejected::incrementAndGet));
+                new NativeGpuPost(15, rejected::incrementAndGet));
         var batch = gpuBatch(observer, ui);
         var completed = new AtomicBoolean();
         presentation.applyAsync(batch, Runnable::run, completed::set);
@@ -256,7 +256,7 @@ public class SessionPresentationTest {
             var ui = new ArrayList<Runnable>();
             var rejected = new java.util.concurrent.atomic.AtomicInteger();
             observer.prepared = new SessionService.NativePostResult(0, () -> { }, false,
-                    new SessionService.GpuPost(1, rejected::incrementAndGet));
+                    new NativeGpuPost(1, rejected::incrementAndGet));
             var batch = gpuBatch(observer, ui);
             presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));
             assertEquals(finalAck, presentation.releaseAccepted(batch, true));
@@ -276,7 +276,7 @@ public class SessionPresentationTest {
             var ui = new ArrayList<Runnable>();
             var rejected = new java.util.concurrent.atomic.AtomicInteger();
             observer.prepared = new SessionService.NativePostResult(32, () -> { }, false,
-                    new SessionService.GpuPost(1, rejected::incrementAndGet));
+                    new NativeGpuPost(1, rejected::incrementAndGet));
             var batch = gpuBatch(observer, ui);
             presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));
             if (stale) currentFrame.set(false);

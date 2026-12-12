@@ -603,6 +603,10 @@ public class LocalOutputTest {
                     0, 0, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE, 0);
             try {
                 assertTrue(surface.onGenericMotionEvent(wheel));
+                // This test measures independent wheel gain, not key-over-wheel preemption.
+                // Drain the first gesture before the second input route is exercised.
+                idleUntil(() -> server.input.stream().filter(event -> event.startsWith("pointer 8 ")).count() >= 3);
+                assertEquals(3, server.input.stream().filter(event -> event.startsWith("pointer 8 ")).count());
                 boolean handled = ReflectionHelpers.callInstanceMethod(activity, "handleCapturedPointer",
                         ReflectionHelpers.ClassParameter.from(View.class, surface),
                         ReflectionHelpers.ClassParameter.from(MotionEvent.class, wheel));
@@ -610,6 +614,9 @@ public class LocalOutputTest {
             } finally {
                 wheel.recycle();
             }
+            // OutboundScheduler intentionally preempts queued wheel prefixes when a key
+            // has waited 8ms. A key cannot serve as a wheel-drain barrier.
+            idleUntil(() -> server.input.stream().filter(event -> event.startsWith("pointer 8 ")).count() >= 6);
             assertTrue(app.sessions().key(97, true));
             idleUntil(() -> server.input.contains("key 97 1"));
             assertEquals(6, server.input.stream().filter(event -> event.startsWith("pointer 8 ")).count());
