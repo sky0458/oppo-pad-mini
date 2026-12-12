@@ -93,6 +93,8 @@ jobs:
                   raise SystemExit("0195 publication identity mismatch")
               if mode == "candidate" and (version_name, version_code) != ("0.20.0", "37"):
                   raise SystemExit("0200 test candidate identity mismatch")
+              if mode == "candidate":
+                  tasks = tasks + ["native-release-diagnostic"]
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
           if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)) or (not tasks and not cleanup):
