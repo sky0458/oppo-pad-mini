@@ -1,6 +1,7 @@
 {
-  "source_sha": "8828376f7c8b1de53d37bc2778328ffa2465f682",
+  "source_sha": "2b67893b669f1371ac4d899e36ae835338aba094",
   "tasks": [
+    "vulkan-live-wsi",
     "vulkan-sampled-wsi",
     "vulkan-wsi",
     "vulkan-host-probe",
@@ -9,5 +10,5 @@
     "vulkan-texture-oracle"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a1c2a-sampled-wsi"
+  "request_id": "0200-a1c2b1-live-wsi"
 }
