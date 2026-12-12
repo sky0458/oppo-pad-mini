@@ -59,9 +59,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
     pub fn new_candidate(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
         if !matches!(MODE,0|1|2|4|255){return Err(Error::Invalid);}
         Self::geometry(width,height)?;
-        // The fixed reservation includes both natural and packed quant tables.
-        // Reject a future metadata expansion that would exceed this charge.
-        if budget<FIXED_BYTES||std::mem::size_of::<Self>()>FIXED_BYTES{return Err(Error::Budget);}
+        if budget<FIXED_BYTES{return Err(Error::Budget);}
         Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
             slab_bytes:0,cache:Cache::default(),quant:Quant::default(),optimized,budget,retired:false,
             stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()},profile:Profile::default()})

@@ -20,6 +20,7 @@ PRIOR_PASSED = "79931b1ff0e532f99504600dca310a0efa10e468"
 DENSE_REFERENCE = gate.BASES["0194"]
 FAILED_CANDIDATE = "5692f941940486a19aab81ba14af901aa660e9a3"
 PRE_OPTIMIZATION = "e783f9fb1f5421c4ebfd065eba95910b1f0d49fb"
+PACKED_CANDIDATE = "d4c817735280676b031033b00b59dc1bf1d440fc"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -27,7 +28,8 @@ def main():
     revisions = {"0195": RELEASE, "prior-a0": PRIOR_A0, "prior-passed": PRIOR_PASSED,
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
-                 "pre-optimization": PRE_OPTIMIZATION, "candidate": head}
+                 "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
+                 "0191": gate.BASES["0191"], "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -45,7 +47,7 @@ def main():
                     "mixed": ("0195", "prior-a0", "prior-passed", "0190"),
                     "match": ("0195", "prior-a0"),
                     "dense": ("0195", "prior-passed", "0194", "pre-optimization"),
-                    "conflict": ("0193", "0194", "0195", "failed-candidate", "pre-optimization"),
+                    "conflict": ("0191", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate"),
                 }[scene]
                 for baseline in references:
                     pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)

@@ -899,6 +899,67 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.5" \
             --notes-file docs/releases/v0.19.5.md
 
+  publish-release-0200:
+    needs: [plan, selected, sign-test-apk]
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.plan.outputs.mode == 'candidate' &&
+      needs.plan.outputs.version_name == '0.20.0' &&
+      needs.plan.outputs.version_code == '37' &&
+      needs.selected.result == 'success' &&
+      needs.sign-test-apk.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-v0.20.0
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: external-vnc-test-v0.20.0
+          path: build/release-0200
+      - name: Publish immutable verified v0.20.0 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.20.0
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (cd build/release-0200 && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/release-0200/external-vnc-v0.20.0.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.20.0" and identity["versionCode"] == 37, identity
+          assert identity["buildType"] == "release", identity
+          PY
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feat/gpu-pipeline-v0.20.0" --jq .object.sha)
+          [[ "$current" == "$SOURCE_SHA" ]] || { echo "::error::Branch HEAD changed; refusing stale publication"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$target" == "$SOURCE_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" build/release-0200/external-vnc-v0.20.0.apk build/release-0200/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "v0.20.0" \
+            --notes-file docs/releases/v0.20.0.md
+
   cleanup-obsolete:
     needs: [plan, selected]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cleanup == 'true' && needs.plan.outputs.mode == 'selective' && (needs.selected.result == 'success' || (needs.selected.result == 'skipped' && needs.plan.outputs.tasks == '[]')) && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/ci/selective-validation' && github.event_name == 'push' }}
