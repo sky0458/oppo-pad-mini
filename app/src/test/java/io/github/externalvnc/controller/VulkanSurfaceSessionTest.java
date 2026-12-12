@@ -32,6 +32,7 @@ public class VulkanSurfaceSessionTest {
             assertEquals(VulkanSurfaceSession.INVALID, owned.upload(0, 0, 1, 1, 4,
                     ByteBuffer.allocateDirect(4), 4));
             assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, 0, 0, 0, 0, 1, 1));
+            assertEquals(VulkanSurfaceSession.INVALID, owned.uploadLease(1, 0, 0, 0, 0, 1, 1, true));
             assertEquals(-1, owned.planLease(1, 0, 0, 1, 1, new long[6]));
             assertFalse(owned.acknowledgeLease(1));
             assertEquals(VulkanSurfaceSession.INVALID, owned.poll());

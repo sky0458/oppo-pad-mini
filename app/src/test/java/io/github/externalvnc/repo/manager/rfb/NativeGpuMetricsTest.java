@@ -56,6 +56,30 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuRendererProofs=3"));
     }
 
+    @Test public void fusedSingleBandDoesNotInventStandaloneFenceOrPresentTiming() {
+        var metrics = new NativeGpuMetrics();
+        long[] sample = new long[GpuPresentationTiming.LENGTH];
+        sample[GpuPresentationTiming.KIND] = 1;
+        sample[GpuPresentationTiming.CHUNKS] = 1;
+        sample[GpuPresentationTiming.FUSED_ROUTE] = 1;
+        sample[GpuPresentationTiming.NATIVE_CHUNKS] = 1;
+        sample[GpuPresentationTiming.NATIVE_FUSED] = 1;
+        sample[GpuPresentationTiming.NATIVE_VALID] = 1;
+        sample[GpuPresentationTiming.NATIVE_FILL] = 4000;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 1; // wrong: fused is not standalone
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.CHUNKS] = 2;
+        sample[GpuPresentationTiming.NATIVE_CHUNKS] = 2;
+        sample[GpuPresentationTiming.NATIVE_FENCE_OBSERVED] = 7000;
+        metrics.proof(sample);
+        String report = metrics.report(1);
+        assertTrue(report.contains("gpuFusedUploadProofs=3"));
+        assertTrue(report.contains("gpuUploadNativeFillHost=2/4/4/4"));
+        assertTrue(report.contains("gpuUploadFenceObservedElapsed=1/7/7/7"));
+        assertTrue(report.contains("gpuUploadFenceScope=standaloneOnly"));
+    }
+
     @Test public void actualAllocationIsSeparateFromDriverMemoryAndInvalidSampleDoesNotReplaceIt() {
         var metrics = new NativeGpuMetrics();
         metrics.allocation(33_177_600, 8_388_608, 8_388_608, 44);

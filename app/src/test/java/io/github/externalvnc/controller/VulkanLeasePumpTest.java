@@ -25,6 +25,8 @@ public class VulkanLeasePumpTest {
         boolean ack = true;
         int closeStatus = VulkanSurfaceSession.OK;
         int statsCalls;
+        boolean fused;
+        int busyFinal;
         @Override public boolean stats(long[] target) {
             statsCalls++;
             target[3] = 128;
@@ -53,6 +55,19 @@ public class VulkanLeasePumpTest {
             calls.add("upload:" + x + ":" + y + ":" + w + ":" + h);
             if (busyUpload > 0) {
                 busyUpload--;
+                return VulkanSurfaceSession.BUSY;
+            }
+            return uploadStatus;
+        }
+        @Override public boolean supportsFusedUpload() { return fused; }
+        @Override public int uploadLease(long id, int sx, int sy, int x, int y, int w, int h, boolean finalBand) {
+            if (!finalBand) return uploadLease(id, sx, sy, x, y, w, h);
+            assertEquals(42, id);
+            assertEquals(7 + x, sx);
+            assertEquals(11 + y, sy);
+            calls.add("fused:" + x + ":" + y + ":" + w + ":" + h);
+            if (busyFinal > 0) {
+                busyFinal--;
                 return VulkanSurfaceSession.BUSY;
             }
             return uploadStatus;
@@ -135,6 +150,58 @@ public class VulkanLeasePumpTest {
         assertEquals(List.of(80L), lease.acknowledgements);
         assertTrue(lease.finishes.isEmpty());
         assertEquals(VulkanLeasePump.Result.IDLE, pump.advance(() -> true));
+    }
+
+    @Test public void fusedFinalBandRetriesWithoutCommitOrPresentAndPreservesExactProof() {
+        var backend = new Backend();
+        backend.fused = true;
+        backend.busyFinal = 1;
+        var pump = new VulkanLeasePump(backend, CROP, 32);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        for (int i = 0; i < 4; i++) assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.BUSY, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.APPLIED, pump.advance(() -> true));
+        assertEquals(List.of("plan", "begin:0:8:true", "upload:0:0:4:2", "upload:0:2:4:2",
+                "fused:0:4:4:1", "fused:0:4:4:1", "ack"), backend.calls);
+        assertEquals(List.of(80L), lease.acknowledgements);
+        assertEquals(3, lease.timing[GpuPresentationTiming.CHUNKS]);
+        assertEquals(1, lease.timing[GpuPresentationTiming.FUSED_ROUTE]);
+        assertEquals(0, lease.timing[GpuPresentationTiming.COMMIT]);
+        assertEquals(0, lease.timing[GpuPresentationTiming.PRESENT]);
+        assertTrue(lease.finishes.isEmpty());
+        backend.calls.clear();
+        backend.kind = 0;
+        var unchanged = new Lease();
+        assertTrue(pump.start(unchanged));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
+        assertEquals(List.of("plan", "ack"), backend.calls);
+        assertEquals(0, unchanged.timing[GpuPresentationTiming.FUSED_ROUTE]);
+    }
+
+    @Test public void staleOrBlockedFinalBandNeverAcknowledgesOrFinishesLease() {
+        for (boolean stale : new boolean[]{true, false}) {
+            var backend = new Backend();
+            backend.fused = true;
+            backend.uploadStatus = stale ? VulkanSurfaceSession.OK : VulkanSurfaceSession.BLOCKED;
+            var pump = new VulkanLeasePump(backend, CROP, 80);
+            var lease = new Lease();
+            assertTrue(pump.start(lease));
+            assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+            assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+            var result = pump.advance(() -> true);
+            if (stale) {
+                assertEquals(VulkanLeasePump.Result.PROGRESS, result);
+                result = pump.advance(() -> false);
+            }
+            assertEquals(VulkanLeasePump.Result.FAILED, result);
+            assertEquals(List.of("plan", "begin:0:8:true", "fused:0:0:4:5", "retire"), backend.calls);
+            assertTrue(lease.acknowledgements.isEmpty());
+            assertTrue(lease.finishes.isEmpty());
+            assertNull(lease.timing);
+        }
     }
 
     @Test public void deltaAndUnchangedReuseOneOwnerWithoutRedundantPresent() {

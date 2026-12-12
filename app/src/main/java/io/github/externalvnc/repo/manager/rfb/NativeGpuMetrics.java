@@ -11,6 +11,7 @@ final class NativeGpuMetrics {
     private final NativeLatencySamples[] uploadStages = new NativeLatencySamples[5];
     private final NativeLatencySamples elapsed = new NativeLatencySamples(), busyGap = new NativeLatencySamples();
     private final AtomicLong proofs = new AtomicLong(), seeds = new AtomicLong(), deltas = new AtomicLong();
+    private final AtomicLong fusedProofs = new AtomicLong();
     private final AtomicLong busy = new AtomicLong(), chunks = new AtomicLong(), accepted = new AtomicLong();
     private final AtomicLong unchanged = new AtomicLong(), rejected = new AtomicLong(), bytes = new AtomicLong();
     private final NativeLatencySamples leaseAge = new NativeLatencySamples();
@@ -51,8 +52,7 @@ final class NativeGpuMetrics {
         stages[GpuPresentationTiming.PLAN].record(sample[GpuPresentationTiming.PLAN]);
         stages[GpuPresentationTiming.ACK].record(sample[GpuPresentationTiming.ACK]);
         if (kind != 0) {
-            for (int i = GpuPresentationTiming.BEGIN; i <= GpuPresentationTiming.PRESENT; i++)
-                stages[i].record(sample[i]);
+            recordChangedStages(sample);
             (kind == 2 ? seeds : deltas).incrementAndGet();
             recordUploadStages(sample);
         }
@@ -63,17 +63,31 @@ final class NativeGpuMetrics {
         proofs.incrementAndGet();
     }
 
+    private void recordChangedStages(long[] sample) {
+        boolean fused = sample[GpuPresentationTiming.FUSED_ROUTE] == 1;
+        int last = fused ? GpuPresentationTiming.UPLOAD : GpuPresentationTiming.PRESENT;
+        for (int i = GpuPresentationTiming.BEGIN; i <= last; i++) stages[i].record(sample[i]);
+        if (fused) fusedProofs.incrementAndGet();
+    }
+
     private void recordUploadStages(long[] sample) {
         long count = sample[GpuPresentationTiming.NATIVE_CHUNKS];
-        if (sample[GpuPresentationTiming.NATIVE_VALID] != 1 || count <= 0
+        long fused = sample[GpuPresentationTiming.NATIVE_FUSED];
+        if (sample[GpuPresentationTiming.NATIVE_VALID] != 1 || count <= 0 || fused > 1
+                || fused != sample[GpuPresentationTiming.FUSED_ROUTE]
                 || count != sample[GpuPresentationTiming.CHUNKS]
-                || count != sample[GpuPresentationTiming.NATIVE_FENCES]) return;
-        for (int i = 0; i < uploadStages.length; i++)
+                || count - fused != sample[GpuPresentationTiming.NATIVE_FENCES]) return;
+        // Fused record/submit includes the actual draw; its final fence was
+        // deliberately not waited before ACK. Never record a fake zero wait.
+        int observed = count == fused ? uploadStages.length - 1 : uploadStages.length;
+        for (int i = 0; i < observed; i++)
             uploadStages[i].record(sample[GpuPresentationTiming.NATIVE_FILL + i]);
     }
 
     private String uploadReport() {
-        return " gpuUploadNativeFillHost=" + uploadStages[0].summary()
+        return " gpuFusedUploadProofs=" + fusedProofs.get()
+                + " gpuUploadHostScope=includesFusedDraw gpuUploadFenceScope=standaloneOnly"
+                + " gpuUploadNativeFillHost=" + uploadStages[0].summary()
                 + " gpuUploadNativeFlushHost=" + uploadStages[1].summary()
                 + " gpuUploadNativeRecordHost=" + uploadStages[2].summary()
                 + " gpuUploadNativeSubmitHost=" + uploadStages[3].summary()

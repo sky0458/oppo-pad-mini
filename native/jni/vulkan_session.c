@@ -36,7 +36,7 @@ static evnc_gpu_lease_ack_v1_fn ack_lease;
 static uint32_t output_width, output_height;
 struct planned_lease {
     uint64_t capture, base, target;
-    uint32_t crop_x, crop_y;
+    uint32_t crop_x, crop_y, left, right, bottom, next_row;
     int32_t kind;
 };
 static struct planned_lease planned;
@@ -78,7 +78,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 6;
+    return 7;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -145,19 +145,41 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id
         (size_t)stride, (size_t)length, source};
     return leave(evnc_vk_live_upload(owner, &upload));
 }
+/* Independent native band check before a possible final combined submit.
+ * Rust copy still validates exact immutable capture, version, bytes and rows. */
+static bool planned_band(uint32_t x, uint32_t y, uint32_t width, uint32_t height, bool final) {
+    return x == planned.left && width == planned.right - planned.left
+        && y == planned.next_row && y < planned.bottom && height <= planned.bottom - y
+        && (!final || height == planned.bottom - y);
+}
 JNIEXPORT jint JNICALL JNI_NAME(nativeUploadLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
-        jint source_x, jint source_y, jint x, jint y, jint width, jint height) {
+        jint source_x, jint source_y, jint x, jint y, jint width, jint height, jboolean final) {
     UNUSED;
     if (capture <= 0 || source_x < 0 || source_y < 0 || x < 0 || y < 0
             || width <= 0 || height <= 0 || !enter(id)) return INVALID;
     if (!resolve_core() || planned.capture != (uint64_t)capture || planned.kind == 0
             || (uint64_t)source_x != (uint64_t)planned.crop_x + (uint32_t)x
-            || (uint64_t)source_y != (uint64_t)planned.crop_y + (uint32_t)y)
+            || (uint64_t)source_y != (uint64_t)planned.crop_y + (uint32_t)y
+            || !planned_band((uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, final != 0))
         return leave(INVALID);
     struct lease_chunk chunk = {(uint64_t)capture, (uint32_t)source_x, (uint32_t)source_y,
         (uint32_t)width, (uint32_t)height};
-    return leave(evnc_vk_live_upload_fill(owner, (uint32_t)x, (uint32_t)y,
-        (uint32_t)width, (uint32_t)height, fill_lease, &chunk));
+    enum evnc_vk_live_result result = final
+        ? evnc_vk_live_finish_fill(owner, (uint32_t)x, (uint32_t)y,
+            (uint32_t)width, (uint32_t)height, fill_lease, &chunk)
+        : evnc_vk_live_upload_fill(owner, (uint32_t)x, (uint32_t)y,
+            (uint32_t)width, (uint32_t)height, fill_lease, &chunk);
+    if (result == EVNC_LIVE_OK) planned.next_row += (uint32_t)height;
+    return leave(result);
+}
+static bool valid_planned_bounds(int64_t kind, const int64_t plan[6], jint width, jint height) {
+    if (kind == 0) return plan[2] == 0 && plan[3] == 0 && plan[4] == 0 && plan[5] == 0;
+    if (kind != 1 && kind != 2) return false;
+    if (plan[0] < 0 || plan[1] <= plan[0] || plan[2] < 0 || plan[3] < 0
+            || plan[4] <= plan[2] || plan[5] <= plan[3] || plan[4] > width || plan[5] > height)
+        return false;
+    return kind == 1 ? plan[0] > 0 : plan[0] == 0 && plan[2] == 0 && plan[3] == 0
+        && plan[4] == width && plan[5] == height;
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jint x, jint y, jint width, jint height, jlongArray destination) {
@@ -174,10 +196,12 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
         int64_t plan[6];
         int64_t result = plan_lease((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
             (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, plan);
-        if (result >= 0 && result <= 2) {
+        if (valid_planned_bounds(result, plan, width, height)) {
             planned = (struct planned_lease){.capture = (uint64_t)capture,
                 .base = (uint64_t)plan[0], .target = (uint64_t)plan[1],
-                .crop_x = (uint32_t)x, .crop_y = (uint32_t)y, .kind = (int32_t)result};
+                .crop_x = (uint32_t)x, .crop_y = (uint32_t)y,
+                .left = (uint32_t)plan[2], .right = (uint32_t)plan[4],
+                .next_row = (uint32_t)plan[3], .bottom = (uint32_t)plan[5], .kind = (int32_t)result};
             jlong values[6];
             for (size_t i = 0; i < 6; ++i) values[i] = (jlong)plan[i];
             (*env)->SetLongArrayRegion(env, destination, 0, 6, values);
@@ -187,18 +211,19 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     pthread_mutex_unlock(&gate);
     return answer;
 }
-/* ABI v6: append bounded native upload attribution to the existing ACK.
+/* ABI v7: append bounded native upload attribution to the existing ACK.
  * Never add a second JNI crossing or borrow a pixel buffer for diagnostics. */
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jlongArray timing) {
     (void)type;
-    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 19) || !enter(id))
+    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 21) || !enter(id))
         return JNI_FALSE;
     struct evnc_vk_texture_stats stats;
     struct evnc_vk_live_stats live;
     evnc_vk_live_texture_stats(owner, &stats);
     evnc_vk_live_stats(owner, &live);
     bool confirmed = planned.capture == (uint64_t)capture
+        && (planned.kind == 0 || planned.next_row == planned.bottom)
         && resolve_core() && stats.valid && !stats.transaction && !live.blocked
         && live.accepting && ack_lease((uint64_t)capture, generation,
             stats.committed_version, stats.submitted_version) == 0;
@@ -206,10 +231,10 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
         if (timing && planned.kind != 0) {
             struct evnc_vk_upload_timing sample;
             evnc_vk_live_upload_timing(owner, &sample);
-            const jlong values[8] = {(jlong)sample.fill_ns, (jlong)sample.flush_ns,
+            const jlong values[9] = {(jlong)sample.fill_ns, (jlong)sample.flush_ns,
                 (jlong)sample.record_ns, (jlong)sample.submit_ns, (jlong)sample.fence_observed_ns,
-                (jlong)sample.chunks, (jlong)sample.fences, (jlong)sample.valid};
-            (*env)->SetLongArrayRegion(env, timing, 11, 8, values);
+                (jlong)sample.chunks, (jlong)sample.fences, (jlong)sample.valid, (jlong)sample.fused};
+            (*env)->SetLongArrayRegion(env, timing, 11, 9, values);
         }
         planned = (struct planned_lease){0};
     }
@@ -222,7 +247,10 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
     enum evnc_vk_live_result result;
     switch (operation) {
         case 0: result = evnc_vk_live_poll(owner); break;
-        case 1: result = evnc_vk_live_commit(owner); break;
+        case 1:
+            result = planned.capture && (planned.kind == 0 || planned.next_row != planned.bottom)
+                ? EVNC_LIVE_INVALID : evnc_vk_live_commit(owner);
+            break;
         case 2:
             result = evnc_vk_live_abort(owner);
             if (result == EVNC_LIVE_OK) planned = (struct planned_lease){0};

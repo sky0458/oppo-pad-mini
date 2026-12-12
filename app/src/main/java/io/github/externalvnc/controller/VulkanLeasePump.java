@@ -17,6 +17,11 @@ final class VulkanLeasePump {
         int planLease(long capture, int x, int y, int width, int height, long[] destination);
         int begin(long base, long target, boolean seed);
         int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height);
+        default boolean supportsFusedUpload() { return false; }
+        default int uploadLease(long capture, int sourceX, int sourceY, int x, int y,
+                                int width, int height, boolean finalBand) {
+            return finalBand ? VulkanSurfaceSession.INVALID : uploadLease(capture, sourceX, sourceY, x, y, width, height);
+        }
         int commit();
         int present();
         boolean acknowledgeLease(long capture);
@@ -32,6 +37,7 @@ final class VulkanLeasePump {
     private final Backend backend;
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
+    private final boolean fusedUpload;
     private final long[] plan = new long[6];
     private final VulkanFlightTiming timing;
     private boolean allocationReported;
@@ -59,6 +65,7 @@ final class VulkanLeasePump {
             throw new IllegalArgumentException("Invalid crop or staging capacity");
         }
         this.stagingBytes = stagingBytes;
+        fusedUpload = backend.supportsFusedUpload();
     }
 
     /** Borrows the capture; its scheduler always owns finishAcknowledged. */
@@ -146,12 +153,16 @@ final class VulkanLeasePump {
     private Result upload() {
         int x = (int) plan[2];
         int rows = Math.min(chunkRows, (int) plan[5] - nextRow);
+        boolean finalBand = fusedUpload && nextRow + rows == plan[5];
         int status = backend.uploadLease(capture, crop.x() + x, crop.y() + nextRow,
-                x, nextRow, (int) (plan[4] - plan[2]), rows);
+                x, nextRow, (int) (plan[4] - plan[2]), rows, finalBand);
         if (status == VulkanSurfaceSession.BUSY) return Result.BUSY;
         if (status != VulkanSurfaceSession.OK) return fail();
         nextRow += rows;
-        if (nextRow == plan[5]) phase = Phase.COMMIT;
+        if (finalBand) {
+            timing.markFused();
+            phase = Phase.ACK;
+        } else if (nextRow == plan[5]) phase = Phase.COMMIT;
         return Result.PROGRESS;
     }
 

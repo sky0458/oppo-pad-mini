@@ -39,6 +39,8 @@ final class VulkanFlightTiming {
         values[GpuPresentationTiming.ELAPSED] = Math.max(0, now - started);
     }
 
+    void markFused() { values[GpuPresentationTiming.FUSED_ROUTE] = 1; }
+
     long[] nativeDestination() { return values; }
 
     long[] sample(int kind) {

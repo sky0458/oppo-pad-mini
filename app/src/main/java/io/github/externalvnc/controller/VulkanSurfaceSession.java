@@ -41,7 +41,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 6;
+                return nativeVersion() == 7;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -88,10 +88,17 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     }
 
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
+    @Override public boolean supportsFusedUpload() { return true; }
+
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
+        return uploadLease(capture, sourceX, sourceY, x, y, width, height, false);
+    }
+
+    @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y,
+                                     int width, int height, boolean finalBand) {
         if (!owned() || capture <= 0 || sourceX < 0 || sourceY < 0 || x < 0 || y < 0
                 || width <= 0 || height <= 0) return INVALID;
-        return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height);
+        return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height, finalBand);
     }
 
     /** Fixed schema: base, target, crop-relative left/top/right/bottom. */
@@ -142,7 +149,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     private static native int nativeUpload(long generation, int x, int y, int width, int height,
                                            int stride, ByteBuffer pixels, int length);
     private static native int nativeUploadLease(long generation, long capture,
-            int sourceX, int sourceY, int x, int y, int width, int height);
+            int sourceX, int sourceY, int x, int y, int width, int height, boolean finalBand);
     private static native int nativePlanLease(long generation, long capture,
             int x, int y, int width, int height, long[] destination);
     private static native boolean nativeAckLease(long generation, long capture, long[] timing);
