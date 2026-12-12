@@ -20,7 +20,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int INVALID = 4;
     static final int SPARSE_FINAL = 5;
     static final int STATS_COUNT = 21;
-    private static final int SPARSE_ABI = 12;
+    private static final int SPARSE_ABI = 13;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
@@ -98,7 +98,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
     @Override public boolean supportsFusedUpload() { return true; }
 
-    /** Successful ABI-12 admission proves the complete V2 bridge before allocating. */
+    /** Successful ABI-13 admission proves the complete V2 bridge before allocating. */
     @Override public boolean supportsSparseUpload() { return true; }
 
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
@@ -117,7 +117,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
-    /** ABI-12 experimental route. No mid-capture downgrade to V1. */
+    /** ABI-13 experimental route. No mid-capture downgrade to V1. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
                 destination, VulkanSparsePlan.LENGTH)) return -1;

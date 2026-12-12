@@ -36,6 +36,7 @@ struct evnc_vk_live_wsi {
      * after each completed submission without invalidating the static draw. */
     VkCommandPool draw_pool;
     VkCommandBuffer draw_command;
+    VkCommandBuffer compute_draws[EVNC_WSI_MAX_IMAGES];
     /* At most two reusable transfer commands, one per submission role. */
     struct transfer_cache transfers[2];
     PFN_vkCmdExecuteCommands execute;
@@ -81,6 +82,34 @@ static void record_boundary(struct evnc_vk_live_wsi *o, uint64_t *total, uint64_
 static VkResult prepare_static_draw(struct evnc_vk_live_wsi *o) {
     struct evnc_wsi_resources *r = &o->r;
     const struct evnc_vk_surface_context *surface = &o->platform.surface;
+    if (o->texture.compute) {
+        /* Each framebuffer has one immutable primary. Acquired index and the
+         * existing single Flight proof select it; no per-frame draw recording. */
+        const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .queueFamilyIndex = surface->family};
+        VkResult result = r->create_pool(r->device, &pool, NULL, &o->draw_pool);
+        if (result != VK_SUCCESS) return result;
+        const VkCommandBufferAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = o->draw_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = r->count};
+        result = r->allocate_command(r->device, &allocation, o->compute_draws);
+        if (result != VK_SUCCESS) return result;
+        const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        const VkClearValue clear = {0};
+        for (uint32_t i = 0; i < r->count; ++i) {
+            VkCommandBuffer cmd = o->compute_draws[i];
+            result = r->begin(cmd, &begin);
+            if (result != VK_SUCCESS) return result;
+            const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = r->renderpass, .framebuffer = r->slots[i].framebuffer,
+                .renderArea = {{0, 0}, r->extent}, .clearValueCount = 1, .pClearValues = &clear};
+            r->begin_pass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
+            evnc_desktop_pipeline_record(&o->texture.pipeline, cmd);
+            r->end_pass(cmd);
+            result = r->end(cmd);
+            if (result != VK_SUCCESS) return result;
+        }
+        return VK_SUCCESS;
+    }
     o->execute = (PFN_vkCmdExecuteCommands)surface->get_device(r->device, "vkCmdExecuteCommands");
     if (!o->execute) return VK_ERROR_EXTENSION_NOT_PRESENT;
     const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -459,65 +488,95 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     /* Acquired semaphore provides device dependency; no CPU fence wait here. */
     VkResult result;
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
-    RECORD(r->reset_pool(r->device, r->pool, 0));
-    RECORD(r->reset_fences(r->device, 1, &r->submitted));
-    RECORD(r->reset_fences(r->device, 1, &s->presented));
-    uint64_t boundary = record_started;
-    record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
-    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    RECORD(r->begin(r->command, &begin));
-    record_boundary(o, &o->upload_timing.record_begin_ns, &boundary);
-    VkClearValue color = {.color = {.float32 = {
-        (float)((rgba >> 24) & 255u) / 255.f, (float)((rgba >> 16) & 255u) / 255.f,
-        (float)((rgba >> 8) & 255u) / 255.f, (float)(rgba & 255u) / 255.f}}};
-    const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
-        .clearValueCount = 1, .pClearValues = &color};
-    VkCommandBuffer commands[2] = {r->command, VK_NULL_HANDLE};
-    uint32_t command_count = 1;
-    /* A redraw without uploads has no transfer geometry. In particular,
-     * partial readback/redraw must not erase the probationary shape. */
-    struct transfer_cache *cache = batch && !o->texture.compute ? select_transfer(o, batch, true) : NULL;
-    if (batch && o->texture.compute) {
-        commands[0] = o->texture.compute_upload.commands[o->texture.layout != VK_IMAGE_LAYOUT_UNDEFINED];
-        commands[1] = r->command;
-        command_count = 2;
-    } else if (cache) {
-        /* Same submit, same queue, same fence. The cached primary ends with
-         * TRANSFER_WRITE -> FRAGMENT_SHADER_READ, whose second scope includes
-         * later commands in submission order, including the draw primary.
-         * Avoid executing/expanding a transfer secondary on the host. */
-        RECORD(cached_transfer(o, cache, batch, true, &commands[0]));
-        commands[1] = r->command;
-        command_count = 2;
-    } else {
-        if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
-        else if (final) evnc_live_texture_record(&o->texture, r->command, final);
-        if (o->textured && !o->texture.compute) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
-    }
-    record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
-    r->begin_pass(r->command, &pass, o->textured ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
-    if (o->textured) o->execute(r->command, 1, &o->draw_command);
-    r->end_pass(r->command);
+    VkCommandBuffer commands[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint32_t command_count = 0;
+    if (o->texture.compute) {
+        /* No reset/begin/record/end of upload or graphics commands here.
+         * The acquired semaphore gates color output, and the immutable
+         * compute command's image barrier orders fragment sampling. */
+        RECORD(r->reset_fences(r->device, 1, &r->submitted));
+        RECORD(r->reset_fences(r->device, 1, &s->presented));
+        uint64_t boundary = record_started;
+        record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
+        if (batch) commands[command_count++] =
+            o->texture.compute_upload.commands[o->texture.layout != VK_IMAGE_LAYOUT_UNDEFINED];
+        commands[command_count++] = o->compute_draws[o->index];
+        record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
 #ifdef EVNC_LIVE_TEST
-    if (uploading) {
-        /* The diagnostic readback reuses the upload buffer. Order the copy's
-         * buffer reads before the readback writes; not present in Android. */
-        const VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .srcAccessMask = o->texture.compute ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
-                : VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .buffer = o->platform.staging, .offset = 0, .size = VK_WHOLE_SIZE};
-        o->texture.barrier(r->command, o->texture.compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
-            : VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0, 0, NULL, 1, &reuse, 0, NULL);
-    }
-    if (o->textured) record_readback(o, r->images[o->index]);
+        /* Only the test's band readback is dynamic. It follows exactly the
+         * same immutable draw primary used by Android; no extra submit. */
+        RECORD(r->reset_pool(r->device, r->pool, 0));
+        const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        RECORD(r->begin(r->command, &begin));
+        if (uploading) {
+            const VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = o->platform.staging, .offset = 0, .size = VK_WHOLE_SIZE};
+            o->texture.barrier(r->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &reuse, 0, NULL);
+        }
+        record_readback(o, r->images[o->index]);
+        RECORD(r->end(r->command));
+        commands[command_count++] = r->command;
 #endif
-    record_boundary(o, &o->upload_timing.record_draw_ns, &boundary);
-    RECORD(r->end(r->command));
-    record_boundary(o, &o->upload_timing.record_end_ns, &boundary);
+    } else {
+        RECORD(r->reset_pool(r->device, r->pool, 0));
+        RECORD(r->reset_fences(r->device, 1, &r->submitted));
+        RECORD(r->reset_fences(r->device, 1, &s->presented));
+        uint64_t boundary = record_started;
+        record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
+        const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        RECORD(r->begin(r->command, &begin));
+        record_boundary(o, &o->upload_timing.record_begin_ns, &boundary);
+        VkClearValue color = {.color = {.float32 = {
+            (float)((rgba >> 24) & 255u) / 255.f, (float)((rgba >> 16) & 255u) / 255.f,
+            (float)((rgba >> 8) & 255u) / 255.f, (float)(rgba & 255u) / 255.f}}};
+        const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
+            .clearValueCount = 1, .pClearValues = &color};
+        commands[0] = r->command;
+        command_count = 1;
+        /* A redraw without uploads has no transfer geometry. In particular,
+         * partial readback/redraw must not erase the probationary shape. */
+        struct transfer_cache *cache = batch ? select_transfer(o, batch, true) : NULL;
+        if (cache) {
+            /* Same submit, same queue, same fence. The cached primary ends with
+             * TRANSFER_WRITE -> FRAGMENT_SHADER_READ, whose second scope includes
+             * later commands in submission order, including the draw primary.
+             * Avoid executing/expanding a transfer secondary on the host. */
+            RECORD(cached_transfer(o, cache, batch, true, &commands[0]));
+            commands[1] = r->command;
+            command_count = 2;
+        } else {
+            if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
+            else if (final) evnc_live_texture_record(&o->texture, r->command, final);
+            if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
+        }
+        record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
+        r->begin_pass(r->command, &pass, o->textured ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+        if (o->textured) o->execute(r->command, 1, &o->draw_command);
+        r->end_pass(r->command);
+#ifdef EVNC_LIVE_TEST
+        if (uploading) {
+            /* The diagnostic readback reuses the upload buffer. Order the copy's
+             * buffer reads before the readback writes; not present in Android. */
+            const VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = o->platform.staging, .offset = 0, .size = VK_WHOLE_SIZE};
+            o->texture.barrier(r->command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, NULL, 1, &reuse, 0, NULL);
+        }
+        if (o->textured) record_readback(o, r->images[o->index]);
+#endif
+        record_boundary(o, &o->upload_timing.record_draw_ns, &boundary);
+        RECORD(r->end(r->command));
+        record_boundary(o, &o->upload_timing.record_end_ns, &boundary);
+    }
     if (uploading) record_interval(o, &o->upload_timing.record_cpu_ns, record_cpu, thread_cpu_ns());
 #undef RECORD
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -533,7 +592,10 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         record_interval(o, &o->upload_timing.record_ns, record_started, recorded);
         record_interval(o, &o->upload_timing.submit_ns, recorded, monotonic_ns());
         ++o->upload_timing.chunks;
-        if (o->texture.compute) ++o->upload_timing.compute_chunks;
+        if (o->texture.compute) {
+            ++o->upload_timing.compute_chunks;
+            ++o->upload_timing.compute_fixed_draws;
+        }
         o->upload_timing.fused = 1;
         if (batch) evnc_live_texture_uploaded_batch(&o->texture, batch);
         else evnc_live_texture_uploaded(&o->texture, final);
