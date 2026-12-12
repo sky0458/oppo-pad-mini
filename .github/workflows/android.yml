@@ -25,6 +25,8 @@ jobs:
       tasks: ${{ steps.plan.outputs.tasks }}
       mode: ${{ steps.plan.outputs.mode }}
       cleanup: ${{ steps.plan.outputs.cleanup }}
+      version_name: ${{ steps.plan.outputs.version_name }}
+      version_code: ${{ steps.plan.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +46,7 @@ jobs:
           allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle","vulkan-wsi","vulkan-sampled-wsi","vulkan-live-wsi","vulkan-live-texture"])
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
+          version_name, version_code = "", ""
           if ref == "refs/heads/ci/selective-validation":
               mode = "selective"
               if event == "workflow_dispatch":
@@ -72,7 +75,24 @@ jobs:
                   tasks += ["vulkan-live-wsi"]
               if Path("native/vulkan/live_texture.c").is_file():
                   tasks += ["vulkan-live-texture"]
-              mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
+              mode = "full"
+              if event in ("push", "workflow_dispatch"):
+                  if ref == "refs/heads/feat/native-network-rfb-v0.19.5":
+                      mode = "release"
+                  elif ref == "refs/heads/feat/gpu-pipeline-v0.20.0":
+                      mode = "candidate"
+              build = Path("app/build.gradle").read_text()
+              names = re.findall(r"(?m)^\s*versionName\s+'([^']+)'\s*$", build)
+              codes = re.findall(r"(?m)^\s*versionCode\s+(\d+)\s*$", build)
+              if len(names) != 1 or len(codes) != 1:
+                  raise SystemExit("Expected exact tracked version identity")
+              version_name, version_code = names[0], codes[0]
+              if (version_name, version_code) not in {("0.19.5", "36"), ("0.20.0", "37")}:
+                  raise SystemExit("Unapproved candidate version")
+              if mode == "release" and (version_name, version_code) != ("0.19.5", "36"):
+                  raise SystemExit("0195 publication identity mismatch")
+              if mode == "candidate" and (version_name, version_code) != ("0.20.0", "37"):
+                  raise SystemExit("0200 test candidate identity mismatch")
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
           if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)) or (not tasks and not cleanup):
@@ -82,6 +102,8 @@ jobs:
               print("tasks="+json.dumps(tasks,separators=(",",":")), file=out)
               print(f"mode={mode}",file=out)
               print("cleanup="+str(cleanup).lower(),file=out)
+              print("version_name="+version_name,file=out)
+              print("version_code="+version_code,file=out)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"Mode: {mode}; source: {sha}", file=out)
               print("Tasks: "+", ".join(tasks), file=out)
@@ -98,6 +120,8 @@ jobs:
         task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     env:
       SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      EXPECTED_VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+      EXPECTED_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
       TASK: ${{ matrix.task }}
       RUSTUP_TOOLCHAIN: '1.85.1'
     steps:
@@ -619,7 +643,7 @@ jobs:
       - name: Verify required reports and APK provenance
         if: matrix.task == 'android-quality' && steps.quality.outcome == 'success'
         run: python3 scripts/verify-quality-reports.py verify-build app/build "$SOURCE_SHA" --run "$GITHUB_RUN_ID"
-      - name: Assemble and verify v0.19.5 unsigned candidate APK
+      - name: Assemble and verify unsigned candidate APK
         if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         shell: bash
         run: |
@@ -636,14 +660,15 @@ jobs:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
           assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["versionName"] == os.environ["EXPECTED_VERSION_NAME"], identity
+          assert identity["versionCode"] == int(os.environ["EXPECTED_VERSION_CODE"]), identity
           assert identity["buildType"] == "release", identity
           PY
       - name: Upload unsigned candidate for existing fixed-certificate signing
         if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-0195-unsigned
+          name: ${{ needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           overwrite: true
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
@@ -702,15 +727,28 @@ jobs:
           if-no-files-found: warn
   sign-test-apk:
     needs: [plan, selected]
-    if: needs.plan.outputs.mode == 'release' && needs.selected.result == 'success' && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.selected.result == 'success' &&
+      ((needs.plan.outputs.mode == 'release' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') ||
+      (needs.plan.outputs.mode == 'candidate' && github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0'))
     runs-on: ubuntu-latest
     environment: android-test-signing
+    env:
+      SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      EXPECTED_VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+      EXPECTED_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.source }}
           persist-credentials: false
+      - name: Verify exact signing source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -740,9 +778,10 @@ jobs:
           import json, os, zipfile
           with zipfile.ZipFile("build/test-apk-input/app-debug.apk") as apk:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
-          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["versionName"] == os.environ["EXPECTED_VERSION_NAME"], identity
+          assert identity["versionCode"] == int(os.environ["EXPECTED_VERSION_CODE"]), identity
           assert identity["buildType"] == "debug", identity
           PY
       - name: Sign and verify test APK
@@ -762,9 +801,8 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/download-artifact@v4
-        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         with:
-          name: external-vnc-0195-unsigned
+          name: ${{ needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           path: build/candidate-input
       - name: Verify unsigned Release provenance before signing
         shell: bash
@@ -774,33 +812,32 @@ jobs:
           import json, os, zipfile
           with zipfile.ZipFile("build/candidate-input/app-release-unsigned.apk") as apk:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
-          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["versionName"] == os.environ["EXPECTED_VERSION_NAME"], identity
+          assert identity["versionCode"] == int(os.environ["EXPECTED_VERSION_CODE"]), identity
           assert identity["buildType"] == "release", identity
           PY
-      - name: Sign and verify v0.19.5 test candidate with existing certificate
-        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
+      - name: Sign and verify versioned test candidate with existing certificate
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
           EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          apk=build/candidate/external-vnc-v0.19.5.apk
+          apk="build/candidate/external-vnc-v${EXPECTED_VERSION_NAME}.apk"
           bash scripts/sign-test-apk.sh build/candidate-input/app-release-unsigned.apk "$apk"
           python3 scripts/verify-native-apk.py "$apk"
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='36' versionName='0.19.5'"
-          (cd build/candidate && sha256sum external-vnc-v0.19.5.apk > SHA256SUMS.txt)
+          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc' versionCode='${EXPECTED_VERSION_CODE}' versionName='${EXPECTED_VERSION_NAME}'"
+          (cd build/candidate && sha256sum "external-vnc-v${EXPECTED_VERSION_NAME}.apk" > SHA256SUMS.txt)
       - name: Upload signed candidate APK and checksum
-        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-test-v0.19.5
+          name: external-vnc-test-v${{ needs.plan.outputs.version_name }}
           overwrite: true
           path: |
-            build/candidate/external-vnc-v0.19.5.apk
+            build/candidate/external-vnc-v${{ needs.plan.outputs.version_name }}.apk
             build/candidate/SHA256SUMS.txt
           if-no-files-found: error
   publish-release-0195:
