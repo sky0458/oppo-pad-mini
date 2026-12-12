@@ -1,10 +1,12 @@
 package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.GpuPresentationTiming;
+import java.util.concurrent.atomic.AtomicLong;
 
-/** Bounded ABI-9 record attribution, only for validated changed proofs. */
+/** Bounded ABI-10 record attribution, only for validated changed proofs. */
 final class NativeGpuRecordMetrics {
     private final NativeLatencySamples[] stages = new NativeLatencySamples[6];
+    private final AtomicLong hits = new AtomicLong(), builds = new AtomicLong();
 
     NativeGpuRecordMetrics() {
         for (int i = 0; i < stages.length; i++) stages[i] = new NativeLatencySamples();
@@ -13,6 +15,12 @@ final class NativeGpuRecordMetrics {
     void record(long[] values) {
         for (int i = 0; i < stages.length; i++)
             stages[i].record(values[GpuPresentationTiming.RECORD_RESET + i]);
+        long h = values[GpuPresentationTiming.RECORD_CACHE_HITS], b = values[GpuPresentationTiming.RECORD_CACHE_BUILDS];
+        long chunks = values[GpuPresentationTiming.NATIVE_CHUNKS];
+        if (h <= chunks && b <= chunks - h) {
+            hits.addAndGet(h);
+            builds.addAndGet(b);
+        }
     }
 
     String report() {
@@ -21,6 +29,7 @@ final class NativeGpuRecordMetrics {
                 + " gpuRecordTransferHost=" + stages[2].summary()
                 + " gpuRecordDrawHost=" + stages[3].summary()
                 + " gpuRecordEndHost=" + stages[4].summary()
-                + " gpuRecordThreadCpu=" + stages[5].summary();
+                + " gpuRecordThreadCpu=" + stages[5].summary()
+                + " gpuRecordCacheHits=" + hits.get() + " gpuRecordCacheBuilds=" + builds.get();
     }
 }

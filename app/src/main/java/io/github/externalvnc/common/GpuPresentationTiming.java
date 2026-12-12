@@ -16,5 +16,7 @@ public final class GpuPresentationTiming {
     public static final int FUSED_ROUTE = 20;
     // ABI 9 appends five wall-clock recording stages and recording thread CPU.
     public static final int RECORD_RESET = 21, RECORD_BEGIN = 22, RECORD_TRANSFER = 23,
-            RECORD_DRAW = 24, RECORD_END = 25, RECORD_CPU = 26, LENGTH = 27;
+            RECORD_DRAW = 24, RECORD_END = 25, RECORD_CPU = 26;
+    // ABI 10 appends accepted transaction cache reuse/build counts.
+    public static final int RECORD_CACHE_HITS = 27, RECORD_CACHE_BUILDS = 28, LENGTH = 29;
 }

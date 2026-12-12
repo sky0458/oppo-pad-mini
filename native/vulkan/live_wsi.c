@@ -23,6 +23,8 @@ struct evnc_vk_live_wsi {
      * after each completed submission without invalidating the static draw. */
     VkCommandPool draw_pool;
     VkCommandBuffer draw_command;
+    /* Exactly two immutable dense-band commands, no eviction or per-frame allocation. */
+    VkCommandBuffer dense_first, dense_final;
     PFN_vkCmdExecuteCommands execute;
 #ifdef EVNC_LIVE_TEST
     uint32_t readback_y, readback_height, next_readback_y;
@@ -87,6 +89,52 @@ static VkResult prepare_static_draw(struct evnc_vk_live_wsi *o) {
 }
 static void destroy_static_draw(struct evnc_vk_live_wsi *o) {
     if (o->draw_pool) o->r.destroy_pool(o->r.device, o->draw_pool, NULL);
+}
+/* Cache only the exact two-band full-width geometry fixed by this owner.
+ * No seed (undefined layout), arbitrary sparse shape, or variable offset is
+ * cached. Both buffers reference the existing staging/texture, never pixels
+ * or a Lease pointer. The existing single-flight fence proves reuse. */
+static bool dense_band(const struct evnc_live_texture *t, const struct evnc_vk_upload_batch *b, bool final) {
+    if (!b || b->count != 1 || t->seed) return false;
+    const struct evnc_vk_surface_context *s = &t->platform->surface;
+    const struct evnc_vk_batch_region *r = b->regions;
+    const uint64_t row = (uint64_t)s->width * 4;
+    if (!row || r->x || r->offset || r->width != s->width) return false;
+    const uint64_t split = t->capacity / row;
+    if (!split || split >= s->height || s->height - split > split) return false;
+    if (final) return t->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        && r->y == split && r->height == s->height - split && t->batch_remaining == b->bytes;
+    return t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !r->y && r->height == split
+        && t->batch_remaining == row * s->height;
+}
+static VkResult dense_command(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload_batch *b,
+        bool final, VkCommandBuffer *out) {
+    VkCommandBuffer *slot = final ? &o->dense_final : &o->dense_first;
+    if (*slot) {
+        ++o->upload_timing.record_cache_hits;
+        *out = *slot;
+        return VK_SUCCESS;
+    }
+    struct evnc_wsi_resources *r = &o->r;
+    const VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = o->draw_pool, .level = final ? VK_COMMAND_BUFFER_LEVEL_SECONDARY : VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1};
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkResult result = r->allocate_command(r->device, &allocate, &cmd);
+    if (result != VK_SUCCESS) return result;
+    const VkCommandBufferInheritanceInfo inherit = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .pInheritanceInfo = final ? &inherit : NULL};
+    result = r->begin(cmd, &begin);
+    if (result != VK_SUCCESS) return result;
+    evnc_live_texture_record_batch(&o->texture, cmd, b);
+    if (final) evnc_live_texture_record_sample(&o->texture, cmd, true);
+    result = r->end(cmd);
+    if (result != VK_SUCCESS) return result;
+    *slot = cmd;
+    *out = cmd;
+    ++o->upload_timing.record_cache_builds;
+    return VK_SUCCESS;
 }
 static void upload_fence_observed(struct evnc_vk_live_wsi *o) {
     if (!o->upload_pending) return;
@@ -368,9 +416,15 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
         .clearValueCount = 1, .pClearValues = &color};
-    if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
-    else if (final) evnc_live_texture_record(&o->texture, r->command, final);
-    if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
+    if (dense_band(&o->texture, batch, true)) {
+        VkCommandBuffer transfer;
+        RECORD(dense_command(o, batch, true, &transfer));
+        o->execute(r->command, 1, &transfer);
+    } else {
+        if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
+        else if (final) evnc_live_texture_record(&o->texture, r->command, final);
+        if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
+    }
     record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
     r->begin_pass(r->command, &pass, o->textured ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     if (o->textured) o->execute(r->command, 1, &o->draw_command);
@@ -505,26 +559,33 @@ static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
     struct evnc_wsi_resources *r = &o->r;
     uint64_t cpu = thread_cpu_ns();
     uint64_t flushed = monotonic_ns(), boundary = flushed;
+    const bool cached = dense_band(t, batch, false);
+    VkCommandBuffer command = r->command;
     VkResult result;
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
-    RECORD(r->reset_pool(r->device, r->pool, 0));
+    if (!cached) RECORD(r->reset_pool(r->device, r->pool, 0));
     RECORD(r->reset_fences(r->device, 1, &r->submitted));
     record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
-    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    RECORD(r->begin(r->command, &begin));
-    record_boundary(o, &o->upload_timing.record_begin_ns, &boundary);
-    if (batch) evnc_live_texture_record_batch(t, r->command, batch);
-    else evnc_live_texture_record(t, r->command, u);
-    record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
-    RECORD(r->end(r->command));
+    if (cached) {
+        RECORD(dense_command(o, batch, false, &command));
+        record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
+    } else {
+        const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        RECORD(r->begin(r->command, &begin));
+        record_boundary(o, &o->upload_timing.record_begin_ns, &boundary);
+        if (batch) evnc_live_texture_record_batch(t, r->command, batch);
+        else evnc_live_texture_record(t, r->command, u);
+        record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
+        RECORD(r->end(r->command));
+    }
     record_boundary(o, &o->upload_timing.record_end_ns, &boundary);
     record_interval(o, &o->upload_timing.record_cpu_ns, cpu, thread_cpu_ns());
 #undef RECORD
     uint64_t recorded = monotonic_ns();
     record_interval(o, &o->upload_timing.record_ns, flushed, recorded);
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1, .pCommandBuffers = &r->command};
+        .commandBufferCount = 1, .pCommandBuffers = &command};
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
     if (result != VK_SUCCESS) return blocked(o, result);
     uint64_t submitted = monotonic_ns();

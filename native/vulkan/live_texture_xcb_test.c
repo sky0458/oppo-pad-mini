@@ -669,6 +669,54 @@ static int64_t fill_rotation(void *context, uint64_t version, uint32_t format, v
     return (int64_t)length;
 }
 
+/* Two fixed bands exercise cold recording, exact replay with different pixels,
+ * then an arbitrary sparse delta. Every readback still uses the real shader. */
+static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen) {
+    const uint32_t w=637,h=371,capacity=512*1024,split=capacity/(w*4);
+    struct window window={c,xcb_generate_id(c)};
+    checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
+    checked(c,xcb_map_window_checked(c,window.id));
+    void *budget=evnc_test_budget_new(1);
+    struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
+    struct evnc_vk_live_wsi *owner=NULL;
+    int32_t vk=0;
+    require(evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,
+        &admission,&owner,&vk)==EVNC_VK_OK,"dense cache open");
+    for (unsigned phase=0;phase<4;++phase) {
+        const bool sparse=phase==3, updated=phase==1 || sparse;
+        struct region changed=sparse?(struct region){11,19,23,17}:(struct region){0,0,w,h};
+        ready(owner);
+        require(evnc_vk_live_begin_batch(owner,phase,phase+1,phase==0,(uint64_t)changed.w*changed.h*4)
+            ==EVNC_LIVE_OK,"dense cache begin");
+        for (unsigned i=0;i<(sparse?1u:2u);++i) {
+            struct region area=sparse?changed:(struct region){0,i?split:0,w,i?h-split:split};
+            struct rotation_fill f={.area=area,.version=phase+1,.updated=updated};
+            struct evnc_vk_batch_region region={area.x,area.y,area.w,area.h,0};
+            struct evnc_vk_upload_batch batch={&region,1,area.w*area.h*4};
+            enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
+            const bool final=sparse || i==1;
+            for (int n=0;r==EVNC_LIVE_BUSY && n<10000;++n) {
+                r=final?evnc_vk_live_finish_batch_fill(owner,&batch,fill_rotation,&f)
+                    :evnc_vk_live_upload_batch_fill(owner,&batch,fill_rotation,&f);
+                if(r==EVNC_LIVE_BUSY){require(!f.calls,"dense BUSY before fill");pause_poll();}
+            }
+            require(r==EVNC_LIVE_OK && f.calls==1,"dense exact submit");
+        }
+        struct evnc_vk_upload_timing timing;
+        evnc_vk_live_upload_timing(owner,&timing);
+        require(timing.valid && timing.record_cache_builds==(phase==1?2u:0u)
+            && timing.record_cache_hits==(phase==2?2u:0u),"dense cache exact cold/reuse/miss counters");
+        require(verify_regions(owner,w,h,&changed,1,updated,true)==(uint64_t)w*h,"dense replay pixels");
+    }
+    evnc_vk_live_retire(owner);
+    enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
+    for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){r=evnc_vk_live_close(&owner);if(r==EVNC_LIVE_BUSY)pause_poll();}
+    require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"dense cache retirement");
+    checked(c,xcb_destroy_window_checked(c,window.id));
+    printf("PASS dense command cache cold/reuse/sparse pixel oracle\n");
+}
+
 /* Real shader readback; independent forward coordinate oracle for an
  * asymmetric, non-square texture and a subsequent partial update.
  * Exercise the first fused frame itself, not a later corrective redraw. */
@@ -790,6 +838,7 @@ int main(void) {
         run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR,fused!=0);
         run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR,fused!=0);
     }
+    run_dense_cache(c,it.data);
     run(c,it.data,637,371,64*1024);
     run(c,it.data,3840,2160,8*MIB);
     run_lease(c,it.data,637,371,64*1024,8,8);

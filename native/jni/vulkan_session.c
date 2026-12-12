@@ -95,7 +95,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 9;
+    return 10;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -275,7 +275,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlo
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jlongArray timing) {
     (void)type;
-    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 27) || !enter(id))
+    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 29) || !enter(id))
         return JNI_FALSE;
     struct evnc_vk_texture_stats stats;
     struct evnc_vk_live_stats live;
@@ -300,6 +300,8 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
                 (jlong)sample.record_transfer_ns, (jlong)sample.record_draw_ns,
                 (jlong)sample.record_end_ns, (jlong)sample.record_cpu_ns};
             (*env)->SetLongArrayRegion(env, timing, 21, 6, record);
+            const jlong cache[2] = {(jlong)sample.record_cache_hits, (jlong)sample.record_cache_builds};
+            (*env)->SetLongArrayRegion(env, timing, 27, 2, cache);
         }
         planned = (struct planned_lease){0};
     }

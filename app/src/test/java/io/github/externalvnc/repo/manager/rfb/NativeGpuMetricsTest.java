@@ -46,6 +46,7 @@ public class NativeGpuMetricsTest {
         sample[GpuPresentationTiming.NATIVE_FENCE_OBSERVED] = 9000;
         sample[GpuPresentationTiming.RECORD_RESET] = 2000;
         sample[GpuPresentationTiming.RECORD_CPU] = 5000;
+        sample[GpuPresentationTiming.RECORD_CACHE_HITS] = 1;
         metrics.proof(sample);
         sample[GpuPresentationTiming.NATIVE_FENCES] = 2;
         metrics.proof(sample);
@@ -58,6 +59,7 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuRendererProofs=3"));
         assertTrue(report.contains("gpuRecordResetHost=1/2/2/2"));
         assertTrue(report.contains("gpuRecordThreadCpu=1/5/5/5"));
+        assertTrue(report.contains("gpuRecordCacheHits=1 gpuRecordCacheBuilds=0"));
     }
 
     @Test public void fusedSingleBandDoesNotInventStandaloneFenceOrPresentTiming() {
