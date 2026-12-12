@@ -301,7 +301,9 @@ fn full_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;19
 // The tuned Full DCT route owns a single packet-local coefficient array.
 // Chroma AC is always zero; only the previous three DC values survive a
 // new block. Decode errors retire the packet, so no partial array escapes.
-fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut [i16;192])->Result<u8,Error>{
+fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut [i16;192],prior_extent:usize)->Result<(u8,usize),Error>{
+    debug_assert!((1..=64).contains(&prior_extent));
+    debug_assert!(coeff[prior_extent..64].iter().all(|&v|v==0));
     debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
     let dc_mode=bs.bit()?;
     let threshold=if bs.bit()?!=0{t2}else{t1};
@@ -312,30 +314,33 @@ fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut
         }
     }
     coeff[0]=(i32::from(coeff[0])-entropy::dc(bs)?) as i16;
-    coeff[1..64].fill(0);
-    full_ac::<ENTROPY>(bs,threshold,&mut coeff[..64])?;
-    Ok(threshold)
+    // Previous nonzero AC values can only occur inside its proven prefix.
+    coeff[1..prior_extent].fill(0);
+    let extent=full_ac::<ENTROPY>(bs,threshold,&mut coeff[..64])?;
+    Ok((threshold,extent))
 }
 
 #[inline]
-fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16])->Result<(),Error>{
+fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16])->Result<usize,Error>{
     let mut pos=1;
+    let mut extent=1;
     while pos<64{
         match if ENTROPY{entropy::ac_fast(bs,pos,threshold as usize)?}else{entropy::ac(bs,pos,threshold as usize)?}{
-            Ac::End=>break,Ac::Skip(n)=>pos+=n,Ac::Value(v)=>{coeff[pos]=v as i16;pos+=1;}
+            Ac::End=>break,Ac::Skip(n)=>pos+=n,Ac::Value(v)=>{coeff[pos]=v as i16;pos+=1;extent=pos;}
         }
     }
-    Ok(())
+    Ok(extent)
 }
 // Packet-local DCT state is initialized only when a Full DCT tile arrives.
 // Cache-only, match and bitmap packets do not need to clear these arrays.
 struct FullDctState{
     previous:Option<usize>,
     coefficients:[i16;192],
+    luma_extent:usize,
     pixels:[u32;64],
 }
 impl FullDctState{
-    fn new()->Self{Self{previous:None,coefficients:[0;192],pixels:[0;64]}}
+    fn new()->Self{Self{previous:None,coefficients:[0;192],luma_extent:1,pixels:[0;64]}}
 
     // Keep coefficient decode and rendering outside the common tile dispatch.
     // SAMPLED remains a compile-time constant; no timing calls on the normal path.
@@ -349,15 +354,17 @@ impl FullDctState{
             let prev=self.previous.ok_or(Error::Invalid)?;
             let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
         }else{
-            let threshold=if COMPUTE{
-                profile.measure(sampled,Stage::Coefficients,||full_coeff_update::<ENTROPY>(body,t1,t2,&mut self.coefficients))?
+            let (threshold,extent)=if COMPUTE{
+                let prior_extent=self.luma_extent;
+                profile.measure(sampled,Stage::Coefficients,||full_coeff_update::<ENTROPY>(body,t1,t2,&mut self.coefficients,prior_extent))?
             }else{
                 let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(body,t1,t2,&self.coefficients))?;
-                self.coefficients=coeff;threshold
+                self.coefficients=coeff;(threshold,64)
             };
+            self.luma_extent=extent;
             slab.descriptors[slot].record_dct(threshold,&self.coefficients);
             self.pixels=profile.measure(sampled,Stage::Render,||{
-                if COMPUTE{quant.render_full_with::<COLOR>(&self.coefficients,optimized)}
+                if COMPUTE{quant.render_full_with::<COLOR>(&self.coefficients,extent,optimized)}
                 else{quant.render_with::<COLOR>(&self.coefficients,optimized)}
             });
         }
@@ -621,15 +628,25 @@ mod cache_policy_tests{
                 previous[0]=(rng>>16) as i16;
                 previous[64]=rng as i16;
                 previous[128]=rng.rotate_left(9) as i16;
-                // Every stale luma AC must be discarded, including after EOB.
-                previous[1..64].fill((rng as i16)|1);
+                // Exercise both a completely dirty old prefix and every short prefix.
+                let prior_extent=if n%2==0{64}else{1+(n/2)%64};
+                previous[1..prior_extent].fill((rng as i16)|1);
+                previous[prior_extent..64].fill(0);
                 let mut actual=previous;
                 let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
                 let expected=full_coeff::<E>(&mut a,15,6,&previous);
-                let got=full_coeff_update::<E>(&mut b,15,6,&mut actual);
-                assert_eq!(got,expected.as_ref().map(|v|v.0).map_err(|e|*e));
+                let got=full_coeff_update::<E>(&mut b,15,6,&mut actual,prior_extent);
                 assert_eq!(a.remaining(),b.remaining());
-                if let Ok((_,expected))=expected{assert_eq!(actual,expected);}
+                match(expected,got){
+                    (Ok((threshold,expected)),Ok((actual_threshold,extent)))=>{
+                        assert_eq!(actual_threshold,threshold);
+                        assert_eq!(actual,expected);
+                        assert!((1..=64).contains(&extent));
+                        assert!(actual[extent..64].iter().all(|&v|v==0));
+                    }
+                    (Err(x),Err(y))=>assert_eq!(x,y),
+                    _=>panic!("full prefix changed acceptance"),
+                }
             }
         }
         check::<false>();check::<true>();
