@@ -40,5 +40,8 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     for symbol in copy plan ack; do
         awk -v name="evnc_gpu_lease_${symbol}_v1" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
     done
-    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, versioned CPU lease bridge, no diagnostic entry points"
+    for symbol in plan peek copy ack; do
+        awk -v name="evnc_gpu_lease_${symbol}_v2" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
+    done
+    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, V1/V2 CPU lease bridges, no diagnostic entry points"
 done
