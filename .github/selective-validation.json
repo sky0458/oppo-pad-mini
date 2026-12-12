@@ -1,8 +1,17 @@
 {
   "source_sha": "6391afe95653daa297c8977b9af1116f39f59005",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2c2b2-complexity-repair-android"
+  "request_id": "0200-a2c2b2-complexity-repair-native"
 }
