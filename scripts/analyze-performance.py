@@ -31,7 +31,7 @@ COUNTERS = (
     "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
     "gpuBusyPolls", "gpuFusedUploadProofs", "gpuRecordCacheHits", "gpuRecordCacheBuilds",
-    "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls", "gpuComputeChunks", "gpuComputeFixedDraws",
+    "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls", "gpuComputeChunks", "gpuComputeFixedDraws", "gpuTransferChunks",
 ) + tuple(stage + suffix for stage in ("fullPacket", "partialPacket", "quantPacket", "invalidPacket",
     "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
@@ -330,6 +330,81 @@ def gpu_replay_evidence(records):
     }
 
 
+def gpu_route_evidence(records):
+    """Use adjacent counters and current output revision, never CPU post identity.
+    Independently sampled renderer and scheduler counters are descriptive only.
+    Missing ABI-13 proof fields must not be inferred as the transfer route.
+    """
+    keys = ("gpuUploadChunks", "gpuComputeChunks", "gpuComputeFixedDraws", "gpuTransferChunks",
+            "gpuRecordCacheHits", "gpuRecordCacheBuilds", "gpuAcceptedSubmissions", "gpuRejectedLeases")
+    rejected = defaultdict(int)
+    routes = defaultdict(lambda: {"windows": 0, "chunks": 0, "computeChunks": 0,
+                                 "fixedDraws": 0, "transferChunks": 0, "cacheHits": 0, "cacheBuilds": 0,
+                                 "submits": 0, "elapsedNs": 0, "fps": []})
+    previous, high_water = None, -1
+    known = "UNKNOWN" not in records[0]["identity"].values()
+    for record in records:
+        v = record["metrics"]
+        now = v.get("sampledAtNs")
+        if not isinstance(now, int):
+            previous = None
+            rejected["missing"] += 1
+            continue
+        if now <= high_water:
+            rejected["nonMonotonic"] += 1
+            continue
+        high_water = now
+        old, previous = previous, v
+        if old is None:
+            continue
+        elapsed = now - old["sampledAtNs"]
+        if elapsed > MAX_GAP_NS:
+            rejected["gap"] += 1
+            continue
+        revision = v.get("outputRevision")
+        if not isinstance(revision, int) or revision <= 0 or revision != old.get("outputRevision"):
+            rejected["revision"] += 1
+            continue
+        if not known or any(not isinstance(x.get(k), int) for x in (v, old) for k in keys):
+            rejected["missing"] += 1
+            continue
+        chunks, compute, fixed, transfer, hits, builds, submits, failures = (v[k] - old[k] for k in keys)
+        if min(chunks, compute, fixed, transfer, hits, builds, submits, failures) < 0 \
+                or compute + transfer > chunks or hits + builds > transfer or fixed > compute:
+            rejected["inconsistent"] += 1
+            continue
+        if failures:
+            rejected["leaseRejected"] += 1
+            continue
+        if not chunks or not submits:
+            rejected["idle"] += 1
+            continue
+        if compute == chunks and fixed > 0 and fixed == submits:
+            route = "COMPUTE"
+        elif transfer == chunks and compute == fixed == 0:
+            route = "TRANSFER"
+        else:
+            rejected["mixedOrUnconfirmed"] += 1
+            continue
+        entry = routes[(revision, route)]
+        entry["windows"] += 1
+        for name, value in (("chunks", chunks), ("computeChunks", compute), ("fixedDraws", fixed), ("transferChunks", transfer),
+                            ("cacheHits", hits), ("cacheBuilds", builds), ("submits", submits),
+                            ("elapsedNs", elapsed)):
+            entry[name] += value
+        entry["fps"].append(submits * 1e9 / elapsed)
+    result = []
+    for (revision, route), entry in sorted(routes.items()):
+        rates = entry.pop("fps")
+        result.append({"outputRevision": revision, "route": route, **entry,
+                       "medianAcceptedSubmitFps": statistics.median(rates),
+                       "weightedAcceptedSubmitFps": entry["submits"] * 1e9 / entry["elapsedNs"],
+                       "transferCacheHitProxy": entry["cacheHits"] / entry["chunks"] if route == "TRANSFER" else None})
+    return {"scope": "adjacent same-revision independently observed transport counters; "
+                     "accepted submissions, not physical display or causal latency",
+            "routes": result, "excluded": dict(rejected)}
+
+
 def summarize_group(records, sparse=False):
     flags = set()
     identity = records[0]["identity"]
@@ -450,6 +525,7 @@ def summarize_group(records, sparse=False):
             result["sampledSoakPhases"] = sampled_soak_phases(records)
     if result["category"] == "NATIVE_PLANE":
         result["gpuReplayEvidence"] = gpu_replay_evidence(records)
+        result["gpuRouteEvidence"] = gpu_route_evidence(records)
     if result["category"] == "NATIVE_SOAK":
         result["soakWindows"] = soak_window_evidence(records)
     if result["category"] == "PRESENTER_CPU":
@@ -598,6 +674,8 @@ def markdown(summary, out):
                   f"({group['sampledGpuSubmitRateReports']} reports; not active-renderer or physical display FPS)", file=out)
         if "gpuReplayEvidence" in group:
             print("- GPU transfer replay evidence: " + json.dumps(group["gpuReplayEvidence"], sort_keys=True), file=out)
+        if "gpuRouteEvidence" in group:
+            print("- GPU route evidence: " + json.dumps(group["gpuRouteEvidence"], sort_keys=True), file=out)
         if "soakWindows" in group:
             print("- Soak transport window evidence: " + json.dumps(group["soakWindows"], sort_keys=True), file=out)
         if group["category"] == "FRAME_PERFORMANCE":

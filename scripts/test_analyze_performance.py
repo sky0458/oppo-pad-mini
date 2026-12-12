@@ -314,6 +314,36 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertIsNone(legacy["hitsPerReportedProofChunk"])
         self.assertEqual(1, legacy["missingWindows"])
 
+    def test_gpu_route_proof_requires_same_revision_and_excludes_mixed_or_racing_windows(self):
+        def row(t, revision, chunks, compute, fixed, hits, builds, submits, failures=0, transfer=None):
+            if transfer is None:
+                transfer = chunks - compute
+            return analysis.parse_line(line(0, t * 2_000_000_000, extra=(
+                f"outputRevision={revision} gpuUploadChunks={chunks} gpuComputeChunks={compute} "
+                f"gpuComputeFixedDraws={fixed} gpuTransferChunks={transfer} gpuRecordCacheHits={hits} gpuRecordCacheBuilds={builds} "
+                f"gpuAcceptedSubmissions={submits} gpuRejectedLeases={failures}")))
+        rows = [row(1, 1, 10, 0, 0, 1, 1, 5),
+                row(2, 1, 30, 0, 0, 11, 1, 15),
+                row(3, 2, 30, 0, 0, 11, 1, 15),
+                row(4, 2, 50, 20, 10, 11, 1, 25),
+                row(5, 2, 70, 40, 20, 11, 1, 35),
+                row(6, 2, 90, 50, 25, 11, 1, 45),
+                row(7, 2, 91, 53, 26, 11, 1, 46, transfer=40),
+                row(8, 2, 101, 63, 31, 11, 1, 51, 1, transfer=40)]
+        evidence = analysis.report(rows)["groups"][0]["gpuRouteEvidence"]
+        transfer, compute = evidence["routes"]
+        self.assertEqual("TRANSFER", transfer["route"])
+        self.assertEqual(0.5, transfer["transferCacheHitProxy"])
+        self.assertEqual("COMPUTE", compute["route"])
+        self.assertEqual(2, compute["windows"])
+        self.assertEqual(5, compute["weightedAcceptedSubmitFps"])
+        self.assertIsNone(compute["transferCacheHitProxy"])
+        self.assertEqual({"revision": 1, "mixedOrUnconfirmed": 1, "inconsistent": 1, "leaseRejected": 1},
+                         evidence["excluded"])
+        legacy = [analysis.parse_line(line(0, i, extra="outputRevision=1 gpuUploadChunks=1"))
+                  for i in (1, 2)]
+        self.assertEqual([], analysis.report(legacy)["groups"][0]["gpuRouteEvidence"]["routes"])
+
     def test_retention_and_pending_lease_are_not_leak_claims(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "log.txt"

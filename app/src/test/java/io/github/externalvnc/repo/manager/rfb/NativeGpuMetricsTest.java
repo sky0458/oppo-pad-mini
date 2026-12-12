@@ -117,6 +117,32 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuApiToSampleHost=1/5/5/5 gpuApiToSampleCalls=1"));
     }
 
+    @Test public void computeAndTransferCountersRequireConsistentNativeRouteProof() {
+        var metrics = new NativeGpuMetrics();
+        long[] sample = new long[GpuPresentationTiming.LENGTH];
+        sample[GpuPresentationTiming.KIND] = 1;
+        sample[GpuPresentationTiming.CHUNKS] = 2;
+        sample[GpuPresentationTiming.NATIVE_CHUNKS] = 2;
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 1;
+        sample[GpuPresentationTiming.FUSED_ROUTE] = 1;
+        sample[GpuPresentationTiming.NATIVE_FUSED] = 1;
+        sample[GpuPresentationTiming.NATIVE_VALID] = 1;
+        sample[GpuPresentationTiming.COMPUTE_CHUNKS] = 2;
+        sample[GpuPresentationTiming.COMPUTE_FIXED_DRAWS] = 1;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.COMPUTE_FIXED_DRAWS] = 2;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.COMPUTE_CHUNKS] = 1;
+        sample[GpuPresentationTiming.COMPUTE_FIXED_DRAWS] = 1;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.COMPUTE_CHUNKS] = 0;
+        metrics.proof(sample); // contradictory draw proof: not transfer
+        sample[GpuPresentationTiming.COMPUTE_FIXED_DRAWS] = 0;
+        metrics.proof(sample);
+        String report = metrics.report(1);
+        assertTrue(report.contains("gpuComputeChunks=2 gpuComputeFixedDraws=1 gpuTransferChunks=2"));
+    }
+
     @Test public void actualAllocationIsSeparateFromDriverMemoryAndInvalidSampleDoesNotReplaceIt() {
         var metrics = new NativeGpuMetrics();
         metrics.allocation(33_177_600, 8_388_608, 8_388_608, 44);
