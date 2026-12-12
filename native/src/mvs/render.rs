@@ -54,9 +54,14 @@ impl Quant{
         debug_assert!(coeff[extent..64].iter().all(|&v|v==0));
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
         let y=plane(&coeff[..extent],&self.luma,optimized);
-        let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
-        let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
-        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
+        let cb_dc=i32::from(coeff[64])*i32::from(self.chroma[0]);
+        let cr_dc=i32::from(coeff[128])*i32::from(self.chroma[0]);
+        // Full packets prove that both chroma planes contain only DC.
+        // The tuned route never constructs their unused 64-lane arrays.
+        if COLOR {
+            return finish_flat_chroma(&y,flat_sample(cb_dc),flat_sample(cr_dc),optimized);
+        }
+        finish_packed::<false>(&y,&flat(cb_dc),&flat(cr_dc),optimized)
     }
 
     /// The Partial decoder retains complete i16 coefficients, including
@@ -103,7 +108,7 @@ fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{
     let dc=i32::from(coeff[0])*i32::from(quant[0]);
     if coeff[1..].iter().all(|&v|v==0){
         // Match Java idctFlat including arithmetic wrapping and range-limit table.
-        let sample=range_limit(dc.wrapping_add(4)>>3);
+        let sample=flat_sample(dc);
         return Plane{flat:Some(sample),values:[0;64]};
     }
     let mut dq=[0;64];
@@ -114,8 +119,12 @@ fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
 #[inline]
+fn flat_sample(dc:i32)->i32{
+    range_limit(dc.wrapping_add(4)>>3)
+}
+#[inline]
 fn flat(dc:i32)->Plane{
-    Plane{flat:Some(range_limit(dc.wrapping_add(4)>>3)),values:[0;64]}
+    Plane{flat:Some(flat_sample(dc)),values:[0;64]}
 }
 
 fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
@@ -150,19 +159,37 @@ fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)-
     std::array::from_fn(|i|argb(y.at(i),cb.at(i),cr.at(i)))
 }
 
+/// Full DCT already proves flat chroma before rendering. Keep that proof
+/// in scalar form until the final color conversion, without dummy planes.
+#[inline]
+fn finish_flat_chroma(y:&Plane,cb:i32,cr:i32,optimized:bool)->[u32;64]{
+    if let Some(v)=y.flat{return [argb(v,cb,cr);64];}
+    #[cfg(target_arch="aarch64")]
+    if optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+        // SAFETY: feature checked, complete initialized and range-limited luma.
+        return unsafe{color_neon_flat_chroma(&y.values,cb,cr)};
+    }
+    #[cfg(not(target_arch="aarch64"))]
+    let _=optimized;
+    color_scalar_flat_chroma(&y.values,cb,cr)
+}
+
+#[inline]
+fn color_scalar_flat_chroma(y:&[i32;64],cb:i32,cr:i32)->[u32;64]{
+    let cb=cb-128;let cr=cr-128;
+    let r=(91881*cr+32768)>>16;
+    let g=(-22554*cb+32768-46802*cr)>>16;
+    let b=(116130*cb+32768)>>16;
+    y.map(|v|pack_offsets(v,r,g,b))
+}
+
 /// Match the NEON flat-chroma optimization in the scalar fallback. For
 /// non-flat chroma select each plane once, outside the pixel loop. This
 /// gives the compiler fixed contiguous arrays without per-pixel Option tests.
 fn color_scalar(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
     if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
-        let cb=cb-128;let cr=cr-128;
-        let r=(91881*cr+32768)>>16;
-        let g=(-22554*cb+32768-46802*cr)>>16;
-        let b=(116130*cb+32768)>>16;
-        // All-flat is normally handled by finish_packed; retain exactness
-        // even if this helper is called independently.
-        if let Some(y)=y.flat{return [pack_offsets(y,r,g,b);64];}
-        return y.values.map(|v|pack_offsets(v,r,g,b));
+        if let Some(v)=y.flat{return [argb(v,cb,cr);64];}
+        return color_scalar_flat_chroma(&y.values,cb,cr);
     }
     let yf;let cbf;let crf;
     let y=match y.flat{Some(v)=>{yf=[v;64];&yf},None=>&y.values};
@@ -312,7 +339,11 @@ mod tests{
             for cr in 0..=255 {
                 let a=Plane{flat:Some(cb),values:[0;64]};
                 let b=Plane{flat:Some(cr),values:[0;64]};
-                assert_eq!(color_scalar(&y,&a,&b),std::array::from_fn(|i|argb(y.values[i],cb,cr)));
+                let expected=std::array::from_fn(|i|argb(y.values[i],cb,cr));
+                assert_eq!(color_scalar(&y,&a,&b),expected);
+                assert_eq!(finish_flat_chroma(&y,cb,cr,false),expected);
+                let flat_y=Plane{flat:Some((cb+cr)&255),values:[0;64]};
+                assert_eq!(finish_flat_chroma(&flat_y,cb,cr,true),[argb((cb+cr)&255,cb,cr);64]);
             }
         }
         for mask in 0..8 {
