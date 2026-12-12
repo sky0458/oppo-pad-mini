@@ -16,6 +16,8 @@ public class VulkanLeasePumpTest {
         int kind = 2;
         int busyUpload;
         int busyPresent;
+        int busyCommit;
+        int uploadStatus = VulkanSurfaceSession.OK;
         boolean ack = true;
         @Override public int planLease(long id, int x, int y, int w, int h, long[] target) {
             assertEquals(42, id);
@@ -40,10 +42,14 @@ public class VulkanLeasePumpTest {
                 busyUpload--;
                 return VulkanSurfaceSession.BUSY;
             }
-            return VulkanSurfaceSession.OK;
+            return uploadStatus;
         }
         @Override public int commit() {
             calls.add("commit");
+            if (busyCommit > 0) {
+                busyCommit--;
+                return VulkanSurfaceSession.BUSY;
+            }
             return VulkanSurfaceSession.OK;
         }
         @Override public int present() {
@@ -157,5 +163,36 @@ public class VulkanLeasePumpTest {
             assertEquals(List.of("plan", "ack", "retire"), backend.calls);
             assertEquals(List.of(nativeAck), lease.finishes);
         }
+    }
+
+    @Test public void blockedUploadStopsAdmissionWithoutFalseConfirmation() {
+        var backend = new Backend();
+        backend.uploadStatus = VulkanSurfaceSession.BLOCKED;
+        var pump = new VulkanLeasePump(backend, CROP, 32);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.FAILED, pump.advance(() -> true));
+        assertEquals(List.of("plan", "begin:0:8:true", "upload:0:0:4:2", "retire"), backend.calls);
+        assertEquals(List.of(false), lease.finishes);
+        assertFalse(pump.start(new Lease()));
+    }
+
+    @Test public void commitFenceBusyAndStaleAfterPresentNeverFinishTrue() {
+        var backend = new Backend();
+        backend.busyCommit = 1;
+        var pump = new VulkanLeasePump(backend, CROP, 80);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        for (int i = 0; i < 3; i++) assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.BUSY, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertTrue(lease.finishes.isEmpty());
+        assertEquals(VulkanLeasePump.Result.FAILED, pump.advance(() -> false));
+        assertEquals(List.of("plan", "begin:0:8:true", "upload:0:0:4:5", "commit", "commit", "present",
+                "retire"), backend.calls);
+        assertEquals(List.of(false), lease.finishes);
     }
 }
