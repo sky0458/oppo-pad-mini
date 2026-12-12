@@ -642,7 +642,17 @@ impl Store {
     fn matches_mvs_64(old:&[u32],start:usize,src:&[u32;64])->bool {
         let span:&[u32;Self::MVS_64_SPAN]=old[start..start+Self::MVS_64_SPAN]
             .try_into().expect("validated aligned tile span");
-        (0..8).all(|y|span[y*64..y*64+8]==src[y*8..y*8+8])
+        // A changed first row still exits immediately. In the common unchanged
+        // case, compare fixed rows in two groups to reduce dependent branches.
+        // Bitwise AND combines booleans only; every slice is within the checked span.
+        span[0..8]==src[0..8]
+            && ((span[64..72]==src[8..16])
+                & (span[128..136]==src[16..24])
+                & (span[192..200]==src[24..32]))
+            && ((span[256..264]==src[32..40])
+                & (span[320..328]==src[40..48])
+                & (span[384..392]==src[48..56])
+                & (span[448..456]==src[56..64]))
     }
 
     #[inline]
@@ -1683,6 +1693,13 @@ mod tests {
                     let start=y*64+x;
                     let original:[u32;64]=std::array::from_fn(|i|initial[start+i/8*64+i%8]);
                     assert!(Store::matches_mvs_64(&initial,start,&original));
+                    // Independent mismatch in every position, including the last
+                    // row of the last legal span, not cumulative mutations.
+                    for i in 0..64 {
+                        let mut changed=original;
+                        changed[i]^=0xffffffff;
+                        assert!(!Store::matches_mvs_64(&initial,start,&changed));
+                    }
                     let mut changed=original;
                     for i in [0,7,56,63] {
                         changed[i]^=0xffffffff;

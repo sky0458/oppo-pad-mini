@@ -25,6 +25,7 @@ PRE_DCT = "fd74abc50df8e9823f8cf225dae93306d9d0e9f7"
 PRE_PARTIAL = "93455846cf18ad17af3ec1115c76211dc5486ea3"
 PRE_ISOLATION = "e1792b6b68dde4a12967c57e516e4bdaedc5faa0"
 PRE_COLOR_RESTORE = "c676b99711382316e035a70a870995561e17c99f"
+PRE_HOT_COMPARE = "68e9521918d51ab09900818354f8c0df002e3fe3"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -33,7 +34,7 @@ def main():
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
                  "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
-                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "candidate": head}
+                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -52,14 +53,15 @@ def main():
         writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *gate.FIELDS])
         writer.writeheader()
         with gate.pinned_cpu():
-            for scene in (*SCENES, "dense", "dct-short", "dct-long"):
+            for scene in ("hot", *SCENES, "dense", "dct-short", "dct-long"):
                 references = {
-                    "mixed": ("0195", "prior-a0", "prior-passed", "0190", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore"),
+                    "hot": ("0195", "pre-color-restore", "pre-hot-compare"),
+                    "mixed": ("0195", "prior-a0", "prior-passed", "0190", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare"),
                     "match": ("0195", "prior-a0"),
-                    "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct", "pre-partial"),
+                    "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct", "pre-partial", "pre-hot-compare"),
                     "dct-short": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore"),
                     "dct-long": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore"),
-                    "conflict": ("0191", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore"),
+                    "conflict": ("0191", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare"),
                 }[scene]
                 for baseline in references:
                     pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)
