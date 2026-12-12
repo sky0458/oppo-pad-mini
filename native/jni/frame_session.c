@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <time.h>
+#include "gpu_lease_bridge.h"
 #ifdef __ANDROID__
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
@@ -37,6 +38,16 @@ extern int64_t evnc_frame_finish(uint64_t,int32_t);
 extern int64_t evnc_frame_surface_plan(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t*);
 extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
         uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*,size_t,size_t);
+
+extern int64_t evnc_frame_gpu_copy_region(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
+        uint32_t*,size_t,uint32_t);
+/* Explicit C export: the Rust archive itself stays hidden. */
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_copy_v1(uint64_t capture,uint64_t sequence,
+        uint32_t x,uint32_t y,uint32_t width,uint32_t height,uint32_t *destination,
+        size_t length,uint32_t format) {
+    return evnc_frame_gpu_copy_region(capture,sequence,x,y,width,height,destination,length,format);
+}
 
 #define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
 #define UNUSED (void)env; (void)type

@@ -34,6 +34,7 @@ void evnc_live_texture_destroy(struct evnc_live_texture *);
 bool evnc_live_texture_begin(struct evnc_live_texture *, uint64_t base, uint64_t target, bool seed);
 bool evnc_live_texture_check(const struct evnc_live_texture *, const struct evnc_vk_upload *);
 VkResult evnc_live_texture_stage(struct evnc_live_texture *, const struct evnc_vk_upload *);
+VkResult evnc_live_texture_flush(struct evnc_live_texture *, uint64_t bytes);
 void evnc_live_texture_record(struct evnc_live_texture *, VkCommandBuffer, const struct evnc_vk_upload *);
 void evnc_live_texture_uploaded(struct evnc_live_texture *, const struct evnc_vk_upload *);
 bool evnc_live_texture_commit(struct evnc_live_texture *);

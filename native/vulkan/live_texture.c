@@ -89,7 +89,7 @@ bool evnc_live_texture_begin(struct evnc_live_texture *t, uint64_t base, uint64_
     return true;
 }
 bool evnc_live_texture_check(const struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
-    if (!t->transaction || !u || !u->pixels || !u->width || !u->height) return false;
+    if (!t->transaction || !u || !u->width || !u->height) return false;
     const struct evnc_vk_surface_context *s = &t->platform->surface;
     if (u->x >= s->width || u->y >= s->height || u->width > s->width - u->x
             || u->height > s->height - u->y) return false;
@@ -105,9 +105,12 @@ VkResult evnc_live_texture_stage(struct evnc_live_texture *t, const struct evnc_
     if (u->stride == row) memcpy(t->mapped, src, row * u->height);
     else for (uint32_t y = 0; y < u->height; ++y)
         memcpy(t->mapped + (size_t)y * row, src + (size_t)y * u->stride, row);
+    return evnc_live_texture_flush(t, (uint64_t)row * u->height);
+}
+VkResult evnc_live_texture_flush(struct evnc_live_texture *t, uint64_t bytes) {
+    if (!bytes || bytes > t->capacity) return VK_ERROR_UNKNOWN;
     if (t->platform->requirements.staging_host_coherent) return VK_SUCCESS;
     /* Round used bytes up to atom; VK_WHOLE_SIZE handles a non-aligned tail. */
-    uint64_t bytes = (uint64_t)row * u->height;
     uint64_t atom = t->platform->requirements.non_coherent_atom_size;
     uint64_t rem = bytes % atom;
     uint64_t padded = rem ? bytes + atom - rem : bytes;

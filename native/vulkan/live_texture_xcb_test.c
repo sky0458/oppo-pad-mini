@@ -158,6 +158,116 @@ static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t w, uint16_t 
         w,h,pixels,reservation,stats.uploaded_bytes);
     checked(c,xcb_destroy_window_checked(c,window.id));
 }
+/* SPDX-License-Identifier: MIT
+ * Real Rust frame registry / RFB RAW -> immutable lease -> mapped staging.
+ * Linked only in the isolated software WSI oracle. */
+#include "../jni/gpu_lease_bridge.h"
+extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t);
+extern int64_t evnc_frame_begin(uint64_t);
+extern int64_t evnc_frame_raw(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,size_t);
+extern int64_t evnc_frame_commit_auto(uint64_t);
+extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
+extern int64_t evnc_frame_finish(uint64_t,int32_t);
+extern int64_t evnc_frame_close(uint64_t);
+struct lease_chunk {uint64_t capture; uint32_t x,y,w,h;};
+static int64_t fill_lease(void *context,uint64_t version,uint32_t format,void *destination,size_t length) {
+    const struct lease_chunk *c=context;
+    if(format!=VK_FORMAT_B8G8R8A8_UNORM && format!=VK_FORMAT_R8G8B8A8_UNORM)return -1;
+    return evnc_gpu_lease_copy_v1(c->capture,version,c->x,c->y,c->w,c->h,destination,length,
+        format==VK_FORMAT_B8G8R8A8_UNORM?0u:1u);
+}
+static void raw_region(uint64_t session,struct region a,uint32_t offset_x,uint32_t offset_y,bool updated) {
+    /* A single bounded RFB packet fixture, not a second framebuffer. */
+    uint8_t *raw=malloc(256*1024);
+    require(raw!=NULL && a.w && a.w<=65536,"bounded raw fixture");
+    uint32_t rows=65536/a.w;
+    for(uint32_t y=0;y<a.h;) {
+        uint32_t n=rows<a.h-y?rows:a.h-y;
+        for(uint32_t dy=0;dy<n;++dy)for(uint32_t x=0;x<a.w;++x)
+            pixel(a.x+x-offset_x,a.y+y+dy-offset_y,updated,VK_FORMAT_B8G8R8A8_UNORM,
+                raw+((size_t)dy*a.w+x)*4);
+        require(evnc_frame_raw(session,a.x,a.y+y,a.w,n,4,raw,(size_t)a.w*n*4)==0,"real RFB RAW");
+        y+=n;
+    }
+    free(raw);
+}
+static void lease_upload(struct evnc_vk_live_wsi *o,uint64_t capture,struct region area,uint32_t ox,uint32_t oy) {
+    ready(o);
+    struct lease_chunk chunk={capture,area.x+ox,area.y+oy,area.w,area.h};
+    require(evnc_vk_live_upload_fill(o,area.x,area.y,area.w,area.h,fill_lease,&chunk)==EVNC_LIVE_OK,
+        "real immutable lease directly into GPU mapping");
+    ready(o);
+}
+static void run_lease(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint64_t capacity,uint32_t ox,uint32_t oy) {
+    struct window window={c,xcb_generate_id(c)};
+    checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
+    checked(c,xcb_map_window_checked(c,window.id));
+    uint32_t sw=w+ox,sh=h+oy;
+    int64_t required=evnc_frame_required(sw,sh,32,32,0);
+    require(required>0 && required<=160ll*MIB,"actual CPU reservation");
+    int64_t session=evnc_frame_create(41,1,1,sw,sh,32,32,0,(size_t)required,64*MIB,1);
+    require(session>0,"real Native Pixel Store");
+    require(evnc_frame_begin(session)==0,"begin source seed");
+    raw_region(session,(struct region){0,0,sw,sh},ox,oy,false);
+    require(evnc_frame_commit_auto(session)==1,"source seed commit");
+    int64_t capture=evnc_frame_acquire(session,71);
+    require(capture>0,"source seed lease");
+    struct evnc_vk_live_wsi *owner=NULL;
+    int32_t vk=0;
+    void *budget=evnc_test_budget_new(1);
+    struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
+    enum evnc_vk_status status=evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,&admission,&owner,&vk);
+    require(status==EVNC_VK_OK && owner,"real lease textured owner");
+    struct region changed={w/3,h/3,19,17};
+    require(evnc_vk_live_begin(owner,0,1,1)==EVNC_LIVE_OK,"seed transaction");
+    struct lease_chunk bad={(uint64_t)capture+1,ox,oy,w,1};
+    require(evnc_vk_live_upload_fill(owner,0,0,w,1,fill_lease,&bad)==EVNC_LIVE_INVALID,"stale capture rejected");
+    uint32_t rows=(uint32_t)(capacity/((uint64_t)w*4));
+    for(uint32_t y=0;y<h;) {
+        uint32_t n=rows<h-y?rows:h-y;
+        lease_upload(owner,capture,(struct region){0,y,w,n},ox,oy);
+        y+=n;
+    }
+    /* All source bytes have been copied; GPU reads staging, not the store.
+     * This bridge deliberately does not acknowledge the source applied token. */
+    require(evnc_frame_finish(capture,0)==0,"release source after copy");
+    require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"seed GPU commit");
+    uint64_t pixels=verify(owner,w,h,changed,false);
+    require(evnc_frame_begin(session)==0,"source delta 1");
+    raw_region(session,(struct region){changed.x+ox,changed.y+oy,changed.w,8},ox,oy,true);
+    require(evnc_frame_commit_auto(session)==2,"source version 2");
+    require(evnc_frame_begin(session)==0,"source delta 2");
+    raw_region(session,(struct region){changed.x+ox,changed.y+oy+8,changed.w,9},ox,oy,true);
+    require(evnc_frame_commit_auto(session)==3,"source version 3");
+    capture=evnc_frame_acquire(session,71);
+    require(capture>0,"latest source lease");
+    require(evnc_vk_live_begin(owner,1,3,0)==EVNC_LIVE_OK,"skip version delta");
+    bad=(struct lease_chunk){(uint64_t)capture,sw,0,changed.w,changed.h};
+    require(evnc_vk_live_upload_fill(owner,changed.x,changed.y,changed.w,changed.h,fill_lease,&bad)==EVNC_LIVE_INVALID,"out of bounds source");
+    lease_upload(owner,capture,changed,ox,oy);
+    require(evnc_frame_finish(capture,0)==0,"release latest lease");
+    require(evnc_frame_close(session)==0,"close CPU owner before GPU present");
+    require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"delta GPU commit");
+    pixels+=verify(owner,w,h,changed,true);
+    struct evnc_vk_texture_stats stats;
+    evnc_vk_live_texture_stats(owner,&stats);
+    require(stats.committed_version==3 && stats.submitted_version==3
+        && stats.uploaded_bytes==(uint64_t)w*h*4+(uint64_t)changed.w*changed.h*4,"exact direct upload bytes");
+    evnc_vk_live_retire(owner);
+    enum evnc_vk_live_result result=EVNC_LIVE_BUSY;
+    for(int i=0;result==EVNC_LIVE_BUSY && i<10000;++i){
+        result=evnc_vk_live_close(&owner);
+        if(result==EVNC_LIVE_BUSY)pause_poll();
+    }
+    require(result==EVNC_LIVE_OK && !owner,"lease GPU close");
+    require(evnc_test_budget_finish(budget,1)==0,"GPU tickets returned");
+    printf("PASS real CPU lease -> mapped staging -> Vulkan WSI %ux%u crop=%u,%u pixels=%" PRIu64
+        " bytes=%" PRIu64 " cpu_reserved=%" PRId64 "\n",w,h,ox,oy,pixels,stats.uploaded_bytes,required);
+    checked(c,xcb_destroy_window_checked(c,window.id));
+}
+
 int main(void) {
     int index=0; xcb_connection_t *c=xcb_connect(NULL,&index);
     require(c && !xcb_connection_has_error(c),"XCB connection");
@@ -166,6 +276,8 @@ int main(void) {
     require(it.rem && it.data,"screen");
     run(c,it.data,637,371,64*1024);
     run(c,it.data,3840,2160,8*MIB);
+    run_lease(c,it.data,637,371,64*1024,8,8);
+    run_lease(c,it.data,3840,2160,8*MIB,0,0);
     xcb_disconnect(c);
     return 0;
 }

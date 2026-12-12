@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <dlfcn.h>
+#include "gpu_lease_bridge.h"
 #include "../vulkan/live_wsi.h"
 
 extern void *evnc_gpu_budget_new(void);
@@ -27,6 +29,8 @@ static void *budget;
 static pthread_t worker;
 static uint64_t generation;
 static bool stranded;
+static void *core_library;
+static evnc_gpu_lease_copy_v1_fn copy_lease;
 
 static bool enter(jlong id) {
     if (pthread_mutex_trylock(&gate) != 0) return false;
@@ -41,9 +45,26 @@ static jint leave(enum evnc_vk_live_result result) {
     return (jint)result;
 }
 
+/* Resolve only the versioned bridge, not hidden Rust symbols. Retain the
+ * library reference while this process can use the callback. */
+static bool resolve_core(void) {
+    if (copy_lease) return true;
+    if (!core_library) core_library = dlopen("libexternal_vnc_core.so", RTLD_NOW | RTLD_LOCAL);
+    if (!core_library) return false;
+    copy_lease = (evnc_gpu_lease_copy_v1_fn)dlsym(core_library, "evnc_gpu_lease_copy_v1");
+    if (!copy_lease) {dlclose(core_library); core_library = NULL;}
+    return copy_lease != NULL;
+}
+struct lease_chunk {uint64_t capture; uint32_t x, y, width, height;};
+static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void *destination, size_t length) {
+    const struct lease_chunk *c = context;
+    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_R8G8B8A8_UNORM) return -1;
+    return copy_lease(c->capture, version, c->x, c->y, c->width, c->height,
+        destination, length, format == VK_FORMAT_B8G8R8A8_UNORM ? 0u : 1u);
+}
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 1;
+    return 2;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
         jint width, jint height, jlong staging) {
@@ -96,6 +117,17 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id
     const struct evnc_vk_upload upload = {(uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height,
         (size_t)stride, (size_t)length, source};
     return leave(evnc_vk_live_upload(owner, &upload));
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeUploadLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
+        jint source_x, jint source_y, jint x, jint y, jint width, jint height) {
+    UNUSED;
+    if (capture <= 0 || source_x < 0 || source_y < 0 || x < 0 || y < 0
+            || width <= 0 || height <= 0 || !enter(id)) return INVALID;
+    if (!resolve_core()) return leave(INVALID);
+    struct lease_chunk chunk = {(uint64_t)capture, (uint32_t)source_x, (uint32_t)source_y,
+        (uint32_t)width, (uint32_t)height};
+    return leave(evnc_vk_live_upload_fill(owner, (uint32_t)x, (uint32_t)y,
+        (uint32_t)width, (uint32_t)height, fill_lease, &chunk));
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, jint operation) {
     UNUSED;

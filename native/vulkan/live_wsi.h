@@ -42,6 +42,13 @@ enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, u
         struct evnc_vk_live_wsi **out, int32_t *vk_result);
 enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *, uint64_t base, uint64_t target, uint32_t seed);
 enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *, const struct evnc_vk_upload *);
+/* Fill exclusively mapped staging after readiness proof. Return exact
+ * bytes written; anything else rejects the chunk before submission.
+ * Callback must not reenter the owner or retain its pointer. */
+typedef int64_t (*evnc_vk_fill_staging)(void *, uint64_t version, uint32_t format,
+    void *destination, size_t length);
+enum evnc_vk_live_result evnc_vk_live_upload_fill(struct evnc_vk_live_wsi *,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height, evnc_vk_fill_staging, void *context);
 enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *);
 void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *, struct evnc_vk_texture_stats *);

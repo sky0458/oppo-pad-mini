@@ -300,16 +300,25 @@ enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *o, uint64_t
     return seed <= 1 && evnc_live_texture_begin(&o->texture, base, target, seed != 0)
         ? EVNC_LIVE_OK : EVNC_LIVE_INVALID;
 }
-enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u) {
+static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u,
+        evnc_vk_fill_staging fill, void *context) {
     enum evnc_vk_live_result ready = texture_ready(o);
     if (ready != EVNC_LIVE_OK) return ready;
     struct evnc_live_texture *t = &o->texture;
     struct evnc_wsi_resources *r = &o->r;
-    if (!evnc_live_texture_check(t, u)) return EVNC_LIVE_INVALID;
+    if (!evnc_live_texture_check(t, u) || (!fill && !u->pixels)) return EVNC_LIVE_INVALID;
 #ifdef EVNC_LIVE_TEST
     o->readback_pending = false;
 #endif
-    VkResult result = evnc_live_texture_stage(t, u);
+    VkResult result;
+    if (fill) {
+        size_t bytes = (size_t)u->width * u->height * 4;
+        if (fill(context, t->target, o->platform.requirements.format, t->mapped, bytes) != (int64_t)bytes)
+            return EVNC_LIVE_INVALID;
+        result = evnc_live_texture_flush(t, bytes);
+    } else {
+        result = evnc_live_texture_stage(t, u);
+    }
     if (result != VK_SUCCESS) return retire_error(o, result);
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
     RECORD(r->reset_pool(r->device, r->pool, 0));
@@ -327,6 +336,18 @@ enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const s
     o->flight = true;
     evnc_live_texture_uploaded(t, u);
     return EVNC_LIVE_OK;
+}
+enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u) {
+    return upload(o, u, NULL, NULL);
+}
+enum evnc_vk_live_result evnc_vk_live_upload_fill(struct evnc_vk_live_wsi *o,
+        uint32_t x, uint32_t y, uint32_t width, uint32_t height, evnc_vk_fill_staging fill, void *context) {
+    uint64_t row = (uint64_t)width * 4;
+    if (!fill || !context || !row || row > SIZE_MAX || !height || height > SIZE_MAX / row)
+        return EVNC_LIVE_INVALID;
+    const struct evnc_vk_upload region = {.x = x, .y = y, .width = width, .height = height,
+        .stride = (size_t)row, .length = (size_t)(row * height)};
+    return upload(o, &region, fill, context);
 }
 enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *o) {
     enum evnc_vk_live_result ready = texture_ready(o);

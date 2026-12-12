@@ -32,9 +32,13 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     "$toolchain/llvm-readelf" -d -W "$lib" > "$work/dynamic-$abi.txt"
     if grep -F 'libvulkan' "$work/dynamic-$abi.txt"; then exit 1; fi
     "$toolchain/llvm-readelf" -Ws "$lib" > "$work/symbols-$abi.txt"
-    for symbol in Version Open Begin Upload Step Stats; do
+    for symbol in Version Open Begin Upload UploadLease Step Stats; do
         grep -F "Java_io_github_externalvnc_controller_VulkanSurfaceSession_native$symbol" "$work/symbols-$abi.txt" >/dev/null
     done
     if grep -E 'evnc_vk_live_test_|evnc_vk_wsi_diagnostic|evnc_vk_verify_texture' "$work/symbols-$abi.txt"; then exit 1; fi
-    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, no diagnostic entry points"
+    "$toolchain/llvm-readelf" --dyn-syms -W "$output/$abi/libexternal_vnc_core.so" > "$work/core-$abi.txt"
+    grep -E 'GLOBAL +DEFAULT +[0-9]+ +evnc_gpu_lease_copy_v1
+done
+ "$work/core-$abi.txt" >/dev/null
+    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, versioned CPU lease bridge, no diagnostic entry points"
 done

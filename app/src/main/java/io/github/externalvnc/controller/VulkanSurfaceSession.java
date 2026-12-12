@@ -31,7 +31,7 @@ final class VulkanSurfaceSession {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 1;
+                return nativeVersion() == 2;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -64,6 +64,13 @@ final class VulkanSurfaceSession {
         return nativeUpload(generation, x, y, width, height, stride, pixels, length);
     }
 
+    /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
+    int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
+        if (!owned() || capture <= 0 || sourceX < 0 || sourceY < 0 || x < 0 || y < 0
+                || width <= 0 || height <= 0) return INVALID;
+        return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height);
+    }
+
     private int step(int operation) { return owned() ? nativeStep(generation, operation) : INVALID; }
     int poll() { return step(0); }
     int commit() { return step(1); }
@@ -89,6 +96,8 @@ final class VulkanSurfaceSession {
     private static native int nativeBegin(long generation, long base, long target, boolean seed);
     private static native int nativeUpload(long generation, int x, int y, int width, int height,
                                            int stride, ByteBuffer pixels, int length);
+    private static native int nativeUploadLease(long generation, long capture,
+            int sourceX, int sourceY, int x, int y, int width, int height);
     private static native int nativeStep(long generation, int operation);
     private static native boolean nativeStats(long generation, long[] destination);
 }

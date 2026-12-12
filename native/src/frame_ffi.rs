@@ -516,6 +516,52 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         bytes as i64
     })
 }
+
+/* GPU staging ABI: read-only immutable capture; no token or lease retirement.
+ * A later producer may only acknowledge after independently proving that the
+ * complete version reached its output. No changes to the CPU copy contract. */
+/// SAFETY: destination is exclusive mapped writable memory, disjoint from
+/// the store, for at least len bytes. No reference to uninitialized memory.
+/// Format 0 = BGRA bytes (native little-endian ARGB); 1 = RGBA bytes.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:u32,w:u32,h:u32,
+    dst:*mut u32,len:usize,format:u32)->i64{
+    boundary(||{
+        if !cfg!(target_endian="little")||dst.is_null()||!dst.is_aligned()
+            ||format>1||sequence==0{return INVALID;}
+        let Some(c)=capture(id) else{return INVALID;};
+        let Some(region)=surface_crop(&c,x,y,w,h) else{return INVALID;};
+        let Some(bytes)=region.w.checked_mul(region.h).and_then(|n|n.checked_mul(4)) else{return INVALID;};
+        if bytes>len||len>16*1024*1024{return INVALID;}
+        let Ok(held)=c.held.lock() else{return FAILED;};
+        if held.attempted||held.finished||held.lease.sequence()!=sequence
+            ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
+        let mut copied=0u64;
+        let result=held.lease.apply_region(region,c.output,|tile,src|{
+            // SAFETY: apply_region visits immutable intersecting tiles.
+            // Destination is tightly packed, independently validated and
+            // owned exclusively by the caller until this function returns.
+            if format==1{
+                copied+=unsafe{copy_surface_tile(tile,src,region,region,dst,region.w)};
+            }else if let Some(r)=intersection(tile,region){
+                let first=(r.y-tile.y)*tile.w+r.x-tile.x;
+                let to=(r.y-region.y)*region.w+r.x-region.x;
+                if r.w==tile.w&&r.w==region.w{
+                    unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first),dst.add(to),r.w*r.h);}
+                }else{
+                    for row in 0..r.h{
+                        unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first+row*tile.w),
+                            dst.add(to+row*region.w),r.w);}
+                    }
+                }
+                copied+=(r.w*r.h*4) as u64;
+            }
+        });
+        if result.is_err()||copied!=bytes as u64{return FAILED;}
+        bytes as i64
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
     boundary(||{
