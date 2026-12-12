@@ -52,14 +52,9 @@ impl Quant{
     pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
         let y=plane(&coeff[..64],&self.luma,optimized);
-        let cb=i32::from(coeff[64])*i32::from(self.chroma[0]);
-        let cr=i32::from(coeff[128])*i32::from(self.chroma[0]);
-        if COLOR{
-            // Full DCT has no chroma AC. Avoid constructing two 64-element
-            // zero planes solely to recover their single flat sample.
-            return finish_flat_chroma(&y,flat_sample(cb),flat_sample(cr),optimized);
-        }
-        finish_packed::<false>(&y,&flat(cb),&flat(cr),optimized)
+        let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
+        let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
+        finish_packed::<COLOR>(&y,&cb,&cr,optimized)
     }
 
     /// The Partial decoder retains complete i16 coefficients, including
@@ -117,10 +112,8 @@ fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
 #[inline]
-fn flat_sample(dc:i32)->i32{range_limit(dc.wrapping_add(4)>>3)}
-#[inline]
 fn flat(dc:i32)->Plane{
-    Plane{flat:Some(flat_sample(dc)),values:[0;64]}
+    Plane{flat:Some(range_limit(dc.wrapping_add(4)>>3)),values:[0;64]}
 }
 
 fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
@@ -133,26 +126,19 @@ fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
     Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
 }
 
-#[inline]
-fn finish_flat_chroma(y:&Plane,cb:i32,cr:i32,optimized:bool)->[u32;64]{
-    if let Some(y)=y.flat{return [argb(y,cb,cr);64];}
-    #[cfg(target_arch="aarch64")]
-    if optimized&&std::arch::is_aarch64_feature_detected!("neon"){
-        // SAFETY: checked NEON feature and complete non-flat luma array.
-        return unsafe{color_neon_flat_chroma(&y.values,cb,cr)};
-    }
-    #[cfg(not(target_arch="aarch64"))]
-    let _=optimized;
-    color_scalar_flat_chroma(y,cb,cr)
-}
-
 fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)->[u32;64]{
-    if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
-        if COLOR{return finish_flat_chroma(y,cb,cr,optimized);}
-        if let Some(y)=y.flat{return [argb(y,cb,cr);64];}
+    if let (Some(y),Some(cb),Some(cr))=(y.flat,cb.flat,cr.flat){
+        return [argb(y,cb,cr);64];
     }
     #[cfg(target_arch="aarch64")]
     if optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+        // All-flat is handled above; both-flat chroma leaves non-flat luma.
+        if COLOR{
+            if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
+                // SAFETY: checked NEON feature and complete fixed-size luma.
+                return unsafe{color_neon_flat_chroma(&y.values,cb,cr)};
+            }
+        }
         // SAFETY: same fixed arrays and checked feature as reference.
         return unsafe{color_neon(y,cb,cr)};
     }
@@ -167,23 +153,20 @@ fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)-
 /// gives the compiler fixed contiguous arrays without per-pixel Option tests.
 fn color_scalar(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
     if let (Some(cb),Some(cr))=(cb.flat,cr.flat){
-        return color_scalar_flat_chroma(y,cb,cr);
+        let cb=cb-128;let cr=cr-128;
+        let r=(91881*cr+32768)>>16;
+        let g=(-22554*cb+32768-46802*cr)>>16;
+        let b=(116130*cb+32768)>>16;
+        // All-flat is normally handled by finish_packed; retain exactness
+        // even if this helper is called independently.
+        if let Some(y)=y.flat{return [pack_offsets(y,r,g,b);64];}
+        return y.values.map(|v|pack_offsets(v,r,g,b));
     }
     let yf;let cbf;let crf;
     let y=match y.flat{Some(v)=>{yf=[v;64];&yf},None=>&y.values};
     let cb=match cb.flat{Some(v)=>{cbf=[v;64];&cbf},None=>&cb.values};
     let cr=match cr.flat{Some(v)=>{crf=[v;64];&crf},None=>&cr.values};
     std::array::from_fn(|i|argb(y[i],cb[i],cr[i]))
-}
-
-#[inline]
-fn color_scalar_flat_chroma(y:&Plane,cb:i32,cr:i32)->[u32;64]{
-    let cb=cb-128;let cr=cr-128;
-    let r=(91881*cr+32768)>>16;
-    let g=(-22554*cb+32768-46802*cr)>>16;
-    let b=(116130*cb+32768)>>16;
-    if let Some(y)=y.flat{return [pack_offsets(y,r,g,b);64];}
-    y.values.map(|v|pack_offsets(v,r,g,b))
 }
 
 #[inline]
