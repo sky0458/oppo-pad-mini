@@ -114,10 +114,12 @@ public final class MvsHuffmanDecoder {
     /**
      * Decodes AC coefficients using JPEG K.5 Huffman table into {@code coeffs[offset + 1 .. offset + 63]}.
      * Preserves exact libjpeg/noVNC-ARD semantics when a run crosses {@code limit} or lands past 63.
+     * Returns the last written AC index (zero for no AC), including a clamped overshoot.
      */
-    public static void decodeHuffmanAC(MvsBitStream bs, short[] coeffs, int offset, int limit)
+    public static int decodeHuffmanAC(MvsBitStream bs, short[] coeffs, int offset, int limit)
             throws DecodeException {
         int k = 0;
+        int last = 0;
         while (k < limit) {
             int symbol = decodeSymbol(bs);
             int runLength = (symbol >>> 4) & 0x0f;
@@ -134,8 +136,10 @@ public final class MvsHuffmanDecoder {
             // Always consume value bits even if run crossed limit; positions past 63 clamp to 63.
             int raw = bs.readBits(valueBits);
             int value = raw < (1 << (valueBits - 1)) ? raw - (1 << valueBits) + 1 : raw;
-            coeffs[offset + Math.min(k + 1, 63)] = (short) value;
+            last = Math.min(k + 1, 63);
+            coeffs[offset + last] = (short) value;
             k++;
         }
+        return last;
     }
 }
