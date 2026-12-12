@@ -34,10 +34,11 @@ static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t width, uint1
     enum evnc_vk_status status = evnc_vk_live_open(width, height, VK_KHR_XCB_SURFACE_EXTENSION_NAME,
         create_xcb, &window, NULL, &owner, &vk_result);
     printf("live open status=%d vk_result=%d\n", status, vk_result);
-    require(status == EVNC_VK_OK && owner, "persistent owner");
+    require(status == EVNC_VK_OK && owner && !evnc_vk_live_unoccupied(), "persistent owner");
     require(evnc_vk_live_open(width, height, VK_KHR_XCB_SURFACE_EXTENSION_NAME,
         create_xcb, &window, NULL, &second, &vk_result) == EVNC_VK_BUDGET_REJECTED && !second,
         "single active/retiring owner");
+    require(!evnc_vk_live_unoccupied(), "rejected competing open cannot clear occupancy");
     require(evnc_vk_live_close(&owner) == EVNC_LIVE_INVALID && owner, "cannot close active owner");
     uint32_t frames = 0;
     for (uint32_t tries = 0; frames < 32 && tries < 10000; ++tries) {
@@ -74,7 +75,7 @@ static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t width, uint1
         && stats.retired == 32 && stats.released == (uint32_t)cancel && !stats.held_image
         && !stats.in_flight && !stats.pending && !stats.blocked, "actual retirement evidence");
     require(evnc_vk_live_frame(owner, 0) == EVNC_LIVE_RETIRED, "no new acquire after retirement");
-    require(evnc_vk_live_close(&owner) == EVNC_LIVE_OK && !owner, "safe close");
+    require(evnc_vk_live_close(&owner) == EVNC_LIVE_OK && !owner && evnc_vk_live_unoccupied(), "safe close");
     checked(c, xcb_destroy_window_checked(c, window.id));
 }
 int main(void) {

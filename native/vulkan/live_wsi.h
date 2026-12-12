@@ -9,6 +9,8 @@
  * Call close only after retire; BUSY/BLOCKED leave the handle owned.
  */
 struct evnc_vk_live_wsi;
+/* Snapshot under caller's exclusive admission gate; not itself a reservation. */
+int evnc_vk_live_unoccupied(void);
 enum evnc_vk_live_result {
     EVNC_LIVE_OK = 0, EVNC_LIVE_BUSY = 1, EVNC_LIVE_RETIRED = 2,
     EVNC_LIVE_BLOCKED = 3, EVNC_LIVE_INVALID = 4

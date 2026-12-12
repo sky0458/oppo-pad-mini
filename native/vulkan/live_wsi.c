@@ -10,6 +10,7 @@
 #include <string.h>
 
 static atomic_bool occupied = ATOMIC_VAR_INIT(false);
+int evnc_vk_live_unoccupied(void) { return !atomic_load(&occupied); }
 struct evnc_vk_live_wsi {
     struct evnc_vk_platform platform;
     struct evnc_wsi_resources r;

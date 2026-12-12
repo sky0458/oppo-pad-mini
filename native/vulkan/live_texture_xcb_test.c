@@ -108,12 +108,13 @@ static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t w, uint16_t 
     struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
     require(evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,
         &admission,&owner,&vk)==EVNC_VK_BUDGET_REJECTED && !owner, "CPU budget rejection");
+    require(evnc_vk_live_unoccupied(), "failed open released WSI occupancy");
     require(evnc_test_budget_finish(budget,0)==0, "rejection without leaked tickets");
     budget=evnc_test_budget_new(1); admission.context=budget;
     enum evnc_vk_status status=evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,
         create_xcb,&window,NULL,&admission,&owner,&vk);
     printf("textured open %ux%u status=%d vk=%d\n",w,h,status,vk);
-    require(status==EVNC_VK_OK && owner,"textured open");
+    require(status==EVNC_VK_OK && owner && !evnc_vk_live_unoccupied(),"textured open");
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner,&stats);
     uint64_t reservation=stats.image_bytes+stats.staging_bytes;
@@ -152,7 +153,7 @@ static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t w, uint16_t 
         result=evnc_vk_live_close(&owner);
         if (result==EVNC_LIVE_BUSY) pause_poll();
     }
-    require(result==EVNC_LIVE_OK && !owner,"safe close");
+    require(result==EVNC_LIVE_OK && !owner && evnc_vk_live_unoccupied(),"safe close");
     require(evnc_test_budget_usage(budget)==0 && evnc_test_budget_finish(budget,1)==0,"release only after GPU destruction");
     printf("PASS live texture %ux%u verified_pixels=%" PRIu64 " admitted_bytes=%" PRIu64 " uploaded_bytes=%" PRIu64 "\n",
         w,h,pixels,reservation,stats.uploaded_bytes);

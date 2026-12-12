@@ -78,8 +78,10 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 3;
+    return 4;
 }
+/* -200-status certifies rollback of this open, including WSI occupancy and
+ * budget tickets. -100-status is ambiguous and must retain Java admission. */
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
         jint width, jint height, jlong staging) {
     (void)type;
@@ -87,16 +89,16 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
             || (uint64_t)width * height > 16777216ull) return -101;
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
-    if (owner || stranded || generation >= (uint64_t)INT64_MAX) goto done;
+    if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
-    if (!window) {answer = -101; goto done;}
+    if (!window) {answer = -201; goto done;}
     if (ANativeWindow_getWidth(window) != width || ANativeWindow_getHeight(window) != height) {
         ANativeWindow_release(window);
-        answer = -101;
+        answer = -201;
         goto done;
     }
     budget = evnc_gpu_budget_new();
-    if (!budget) {ANativeWindow_release(window); answer = -108; goto done;}
+    if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
     const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
     int32_t vk_result = 0;
     enum evnc_vk_status status = evnc_vk_live_android_open_texture(window, (uint64_t)staging,
@@ -105,7 +107,12 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (status != EVNC_VK_OK) {
         if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
         else stranded = true;
-        answer = -100 - (jlong)status;
+        if (!budget && !owner && evnc_vk_live_unoccupied() && !stranded) {
+            answer = -200 - (jlong)status;
+        } else {
+            stranded = true;
+            answer = -100 - (jlong)status;
+        }
         goto done;
     }
     worker = pthread_self();

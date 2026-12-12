@@ -16,6 +16,7 @@ import java.util.function.LongSupplier;
 final class VulkanOutputOwner implements VulkanSurfaceProducer {
     interface Backend extends VulkanLeasePump.Backend {
         int tryClose();
+        default long stagingCapacity(long requested) { return requested; }
     }
 
     @FunctionalInterface interface Timer {

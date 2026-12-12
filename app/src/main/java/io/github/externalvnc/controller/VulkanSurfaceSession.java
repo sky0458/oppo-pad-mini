@@ -21,11 +21,13 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
     private final VulkanSurfaceAdmission.Ticket ticket;
+    private final long stagingCapacity;
     private long generation;
 
-    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket) {
+    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity) {
         this.generation = generation;
         this.ticket = ticket;
+        this.stagingCapacity = stagingCapacity;
     }
 
     private static final class Loader {
@@ -34,7 +36,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 3;
+                return nativeVersion() == 4;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -49,12 +51,19 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
                 || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return null;
         var ticket = ADMISSION.tryClaim();
         if (ticket == null) return null;
-        // A failed nativeOpen can strand driver allocations. Without an explicit
-        // rollback proof retain admission; do not retry another GPU owner.
-        long id = nativeOpen(surface, width, height, stagingBytes);
-        if (id <= 0) throw new IllegalStateException("Vulkan nativeOpen rejected: " + id);
-        return new VulkanSurfaceSession(id, ticket);
+        var attempt = VulkanOpenPolicy.open(width, stagingBytes,
+                capacity -> nativeOpen(surface, width, height, capacity));
+        if (attempt.result() <= 0) {
+            // Only the Native rollback code can release the exact ticket.
+            // An exception or ambiguous negative keeps admission locked.
+            if (attempt.rolledBack()) ticket.releaseProven();
+            throw new IllegalStateException("Vulkan nativeOpen rejected: " + attempt.result()
+                    + " stagingCapacity=" + attempt.capacity());
+        }
+        return new VulkanSurfaceSession(attempt.result(), ticket, attempt.capacity());
     }
+
+    @Override public long stagingCapacity(long requested) { return stagingCapacity; }
 
     private boolean owned() {
         return Thread.currentThread() == worker && generation > 0;

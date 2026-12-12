@@ -36,7 +36,7 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         try {
             var backend = opener.get();
             if (backend == null) return reject("GPU unavailable or previous owner not closed");
-            owner = new VulkanOutputOwner(backend, crop, stagingBytes, worker,
+            owner = new VulkanOutputOwner(backend, crop, backend.stagingCapacity(stagingBytes), worker,
                     PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"));
             if (retired || !current.getAsBoolean()) {
                 owner.retire();
