@@ -123,7 +123,7 @@ void evnc_vk_live_test_busy_batches(struct evnc_vk_live_wsi *, uint32_t);
 VkImageLayout evnc_vk_live_test_texture_layout(const struct evnc_vk_live_wsi *);
 enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t, uint32_t, uint64_t,
         const char *, evnc_vk_create_surface, void *, const struct evnc_vk_memory_owner *,
-        VkSurfaceTransformFlagBitsKHR, struct evnc_vk_live_wsi **, int32_t *);
+        VkSurfaceTransformFlagBitsKHR, uint32_t compute, struct evnc_vk_live_wsi **, int32_t *);
 enum evnc_vk_live_result evnc_vk_live_test_acquire(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_test_readback(struct evnc_vk_live_wsi *,
         const uint8_t **pixels, uint32_t *y, uint32_t *height, uint32_t *format);

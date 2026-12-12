@@ -311,11 +311,11 @@ enum evnc_vk_status evnc_vk_live_open_compute_texture(uint32_t width, uint32_t h
 #ifdef EVNC_LIVE_TEST
 enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
-        const struct evnc_vk_memory_owner *budget, VkSurfaceTransformFlagBitsKHR transform,
+        const struct evnc_vk_memory_owner *budget, VkSurfaceTransformFlagBitsKHR transform, uint32_t compute,
         struct evnc_vk_live_wsi **out, int32_t *vk_result) {
-    if (!budget || !budget->context || !budget->reserve || !budget->release || !transform)
+    if (!budget || !budget->context || !budget->reserve || !budget->release || !transform || compute > 1)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, NULL, budget, transform, false, out, vk_result);
+    return open_owner(width, height, staging, extension, create, platform, NULL, budget, transform, compute != 0, out, vk_result);
 }
 #endif
 enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {

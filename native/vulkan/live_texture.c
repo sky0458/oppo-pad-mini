@@ -186,10 +186,11 @@ VkResult evnc_live_texture_flush(struct evnc_live_texture *t, uint64_t bytes) {
     /* Round used bytes up to atom; VK_WHOLE_SIZE handles a non-aligned tail. */
     uint64_t atom = t->platform->requirements.non_coherent_atom_size;
     if (t->compute) {
-        /* Both disjoint mapped payload and metadata tail are visible. */
-        const VkMappedMemoryRange all = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = t->staging_memory, .size = VK_WHOLE_SIZE};
-        return t->flush(t->platform->surface.device, 1, &all);
+        VkMappedMemoryRange ranges[2];
+        uint32_t count = evnc_compute_flush_ranges(t->capacity + EVNC_COMPUTE_META_BYTES,
+            t->platform->requirements.staging_bytes, bytes, atom, t->staging_memory, ranges);
+        if (!count) return VK_ERROR_UNKNOWN;
+        return t->flush(t->platform->surface.device, count, ranges);
     }
     uint64_t rem = bytes % atom;
     uint64_t padded = rem ? bytes + atom - rem : bytes;

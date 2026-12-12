@@ -48,6 +48,32 @@ bool evnc_compute_meta_build(uint32_t width, uint32_t height, uint64_t staging_b
     return true;
 }
 
+static uint64_t aligned_end(uint64_t used, uint64_t allocation, uint64_t atom) {
+    uint64_t rem = used % atom;
+    uint64_t pad = rem ? atom - rem : 0;
+    return pad > allocation - used ? allocation : used + pad;
+}
+uint32_t evnc_compute_flush_ranges(uint64_t staging, uint64_t allocation, uint64_t bytes,
+        uint64_t atom, VkDeviceMemory memory, VkMappedMemoryRange out[2]) {
+    if (!out || !memory || !atom || atom > allocation || staging > allocation
+            || staging <= EVNC_COMPUTE_META_BYTES || !bytes || bytes > staging - EVNC_COMPUTE_META_BYTES)
+        return 0;
+    uint64_t first_end = aligned_end(bytes, allocation, atom);
+    uint64_t tail_start = staging - EVNC_COMPUTE_META_BYTES;
+    tail_start -= tail_start % atom;
+    uint64_t tail_end = aligned_end(staging, allocation, atom);
+    out[0] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = memory, .offset = 0, .size = first_end == allocation ? VK_WHOLE_SIZE : first_end};
+    if (first_end >= tail_start) {
+        out[0].size = tail_end == allocation ? VK_WHOLE_SIZE : tail_end;
+        return 1;
+    }
+    out[1] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = memory, .offset = tail_start,
+        .size = tail_end == allocation ? VK_WHOLE_SIZE : tail_end - tail_start};
+    return 2;
+}
+
 enum evnc_vk_status evnc_compute_upload_create(struct evnc_compute_upload *c,
         VkDevice device, uint32_t family, PFN_vkGetDeviceProcAddr get, VkImage image, VkBuffer staging,
         uint64_t staging_bytes, VkResult *result) {

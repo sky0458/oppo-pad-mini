@@ -53,8 +53,11 @@ static void upload(struct test *t,const struct evnc_vk_upload_batch *b,uint32_t 
             pixel(t->mapped+r->offset+((size_t)y*r->width+x)*4,r->x+x,r->y+y,v);
     }
     memcpy(t->mapped+t->r->staging_capacity-EVNC_COMPUTE_META_BYTES,&meta,sizeof(meta));
-    const VkMappedMemoryRange range={.sType=VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,.memory=t->staging_mem,.size=VK_WHOLE_SIZE};
-    OK(t->flush(t->r->device,1,&range));
+    VkMappedMemoryRange ranges[2];
+    uint32_t count=evnc_compute_flush_ranges(t->r->staging_capacity,t->r->report->staging_bytes,
+        b->bytes,t->r->report->non_coherent_atom_size,t->staging_mem,ranges);
+    require(count>0,"valid exact mapped flush ranges");
+    OK(t->flush(t->r->device,count,ranges));
     execute(t,t->upload.commands[t->seeded?1:0]);t->seeded=true;
 }
 static void verify(struct test *t,const struct evnc_vk_batch_region *changed,uint32_t count,uint32_t version) {
@@ -161,7 +164,22 @@ static void run(uint32_t w,uint32_t h,uint64_t bytes,bool admit) {
     require(evnc_test_budget_finish(budget,admit)==0,"budget release");
     printf("PASS compute %ux%u staging=%llu admitted=%u\n",w,h,(unsigned long long)bytes,(unsigned)admit);
 }
+static void flush_range_tests(void) {
+    VkMappedMemoryRange ranges[2];
+    VkDeviceMemory mem=(VkDeviceMemory)(uintptr_t)1;
+    require(evnc_compute_flush_ranges(16384,16384,64,256,mem,ranges)==2
+        && ranges[0].offset==0 && ranges[0].size==256
+        && ranges[1].offset==15360 && ranges[1].size==VK_WHOLE_SIZE,"sparse disjoint atom ranges");
+    require(evnc_compute_flush_ranges(16384,16384,15360,4096,mem,ranges)==1
+        && ranges[0].size==VK_WHOLE_SIZE,"dense ranges merge");
+    require(evnc_compute_flush_ranges(16000,16500,100,256,mem,ranges)==2
+        && ranges[0].size==256 && ranges[1].offset==14848 && ranges[1].size==1280,"padded allocation");
+    require(evnc_compute_flush_ranges(16384,16384,15361,256,mem,ranges)==0,"reject metadata overlap");
+    require(evnc_compute_flush_ranges(16384,16384,64,0,mem,ranges)==0,"reject zero atom");
+    require(evnc_compute_flush_ranges(16384,16000,64,256,mem,ranges)==0,"reject truncated allocation");
+}
 int main(void) {
+    flush_range_tests();
     struct evnc_compute_meta m;
     struct evnc_vk_batch_region q[]={{0,0,9,9,0},{20,20,1,17,324}};
     struct evnc_vk_upload_batch b={q,2,392};

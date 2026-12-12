@@ -36,6 +36,11 @@ struct evnc_compute_upload {
  * The caller may publish output only after success and staging-reuse proof. */
 bool evnc_compute_meta_build(uint32_t width, uint32_t height, uint64_t staging_bytes,
         const struct evnc_vk_upload_batch *, struct evnc_compute_meta *);
+/* Atom-aligned, non-overlapping payload and metadata flush ranges.
+ * Return zero for invalid geometry; merge adjacent/overlapping atom ranges.
+ * Size VK_WHOLE_SIZE is used only for a tail reaching the allocation end. */
+uint32_t evnc_compute_flush_ranges(uint64_t staging_bytes, uint64_t allocation_bytes,
+        uint64_t payload_bytes, uint64_t atom, VkDeviceMemory memory, VkMappedMemoryRange out[2]);
 /* Create two immutable primary commands once; no pixel allocation.
  * Staging buffer must have STORAGE_BUFFER|INDIRECT_BUFFER usage and image
  * must be R8G8B8A8_UNORM, STORAGE|SAMPLED, on graphics+compute queue.
