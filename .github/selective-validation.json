@@ -1,8 +1,17 @@
 {
   "source_sha": "81691ee8c40db0b3312c615dd9fcab04a8b7bc8e",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2c2b2-session-route-android"
+  "request_id": "0200-a2c2b2-session-route-native"
 }
