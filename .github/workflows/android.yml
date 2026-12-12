@@ -112,6 +112,13 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           printf 'source=%s\ncontrol=%s\ntask=%s\nrun=%s\nattempt=%s\n' "$SOURCE_SHA" "$GITHUB_SHA" "$TASK" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/task-identity.txt"
+      - name: Check tracked Bash script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' script; do
+            bash -n "$script"
+          done < <(git ls-files -z -- 'scripts/*.sh')
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

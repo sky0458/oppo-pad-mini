@@ -1,17 +1,8 @@
 {
-  "source_sha": "97f3a2f211f12d617c07ecd1f7437b07441df62f",
+  "source_sha": "a1dc477da12017383faa8c134cf3efc8824d0c73",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle",
-    "native-preflight",
-    "native-release"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2a-direct-lease-native"
+  "request_id": "0200-a2a-android-shell-repair"
 }
