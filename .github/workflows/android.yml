@@ -127,13 +127,22 @@ jobs:
         if: matrix.task != 'benchmark-harness' && matrix.task != 'presentation-smoke' && matrix.task != 'frozen-loopback' && matrix.task != 'zlib-damage' && !startsWith(matrix.task, 'release-loopback-')
         shell: bash
         run: rustup toolchain install 1.85.1 --profile minimal
+      # All packages below come from the signed Ubuntu archive. Do not let
+      # an unrelated preinstalled third-party feed fail or alter dependencies.
+      - name: Verify official Ubuntu package source
+        if: startsWith(matrix.task, 'arm64-') || startsWith(matrix.task, 'vulkan-') || contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          cat /etc/apt/sources.list.d/ubuntu.sources
       - name: Install isolated ARM64 runner
         if: startsWith(matrix.task, 'arm64-')
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
           rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
           echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
           echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu' >> "$GITHUB_ENV"
@@ -173,8 +182,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -f scripts/build-native-vulkan.sh ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools spirv-tools
           fi
       - name: Gate / native-preflight
         if: matrix.task == 'native-preflight'
@@ -434,8 +443,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
       - name: Gate / vulkan-host-probe
         if: matrix.task == 'vulkan-host-probe'
         shell: bash
@@ -453,8 +462,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libxcb1-dev xvfb xauth glslang-tools spirv-tools
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libxcb1-dev xvfb xauth glslang-tools spirv-tools
       - name: Gate / vulkan-wsi
         if: matrix.task == 'vulkan-wsi'
         shell: bash
@@ -488,8 +497,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools spirv-tools
       - name: Install NDK for Vulkan ABI probe
         if: matrix.task == 'vulkan-android-probe'
         shell: bash
