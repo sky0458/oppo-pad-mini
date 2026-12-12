@@ -664,15 +664,25 @@ impl Store {
         }
     }
 
+    // d0 is a validated, 8x8-aligned tile offset in a 64-wide block.
+    // Eight column bands precede the row bands, including clipped bottom blocks.
+    #[inline]
+    fn mvs_64_bands(d0:usize)->(usize,usize) {
+        ((d0 & 63) >> 3, 8 + (d0 >> 9))
+    }
+
     #[inline]
     fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32;64],sequence:u64)->Result<(),Error> {
         let block = self.writable(tile, b == r)?;
         // Aligned 8x8 changes exactly one column and one row damage band.
-        block.bands[(r.x-b.x)/8] = sequence;
-        block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
         if b.w==64 {
+            let (column,row)=Self::mvs_64_bands(d0);
+            block.bands[column]=sequence;
+            block.bands[row]=sequence;
             Self::copy_mvs_64(&mut block.pixels,d0,src);
         }else{
+            block.bands[(r.x-b.x)/8] = sequence;
+            block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
             for (row,pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)){
                 row[..8].copy_from_slice(pixels);
             }
@@ -1691,6 +1701,7 @@ mod tests {
             for y in (0..height).step_by(8) {
                 for x in (0..64).step_by(8) {
                     let start=y*64+x;
+                    assert_eq!(Store::mvs_64_bands(start),(x/8,8+y/8));
                     let original:[u32;64]=std::array::from_fn(|i|initial[start+i/8*64+i%8]);
                     assert!(Store::matches_mvs_64(&initial,start,&original));
                     // Independent mismatch in every position, including the last
