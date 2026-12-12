@@ -44,7 +44,7 @@ static enum evnc_vk_live_result retire_error(struct evnc_vk_live_wsi *o, VkResul
 static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *budget,
-        struct evnc_vk_live_wsi **out, int32_t *vk_result) {
+        VkSurfaceTransformFlagBitsKHR test_transform, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!out || *out || !vk_result || !platform) return EVNC_VK_INVALID_ARGUMENT;
     *vk_result = VK_SUCCESS;
     bool expected = false;
@@ -62,7 +62,8 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
 #ifdef EVNC_LIVE_TEST
     verify_output = budget != NULL;
 #endif
-    status = evnc_wsi_resources_create(&o->r, &o->platform.surface, verify_output, &report, &result);
+    status = evnc_wsi_resources_create(&o->r, &o->platform.surface, verify_output, budget != NULL,
+        test_transform, &report, &result);
     *vk_result = result;
     if (status != EVNC_VK_OK) goto failure;
     if (!o->r.release_images) {status = EVNC_VK_MISSING_ENTRY; goto failure;}
@@ -72,7 +73,7 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
     if (result != VK_SUCCESS) {status = EVNC_VK_DRIVER_FAILURE; goto failure;}
     if (budget) {
         status = evnc_live_texture_create(&o->texture, &o->platform, staging, budget,
-            o->r.renderpass, o->r.extent, &result);
+            o->r.renderpass, o->r.extent, o->r.texture_transform, &result);
         *vk_result = result;
         if (status != EVNC_VK_OK) goto failure;
         o->textured = true;
@@ -97,7 +98,7 @@ failure:
 enum evnc_vk_status evnc_vk_live_open(uint32_t width, uint32_t height,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
-    return open_owner(width, height, 0, extension, create, platform, release_platform, NULL, out, vk_result);
+    return open_owner(width, height, 0, extension, create, platform, release_platform, NULL, 0, out, vk_result);
 }
 enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
@@ -105,8 +106,18 @@ enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, u
         struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!budget || !budget->context || !budget->reserve || !budget->release)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, out, vk_result);
+    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, 0, out, vk_result);
 }
+#ifdef EVNC_LIVE_TEST
+enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint32_t height, uint64_t staging,
+        const char *extension, evnc_vk_create_surface create, void *platform,
+        const struct evnc_vk_memory_owner *budget, VkSurfaceTransformFlagBitsKHR transform,
+        struct evnc_vk_live_wsi **out, int32_t *vk_result) {
+    if (!budget || !budget->context || !budget->reserve || !budget->release || !transform)
+        return EVNC_VK_INVALID_ARGUMENT;
+    return open_owner(width, height, staging, extension, create, platform, NULL, budget, transform, out, vk_result);
+}
+#endif
 enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
     if (!o) return EVNC_LIVE_INVALID;
     if (o->blocked) return EVNC_LIVE_BLOCKED;

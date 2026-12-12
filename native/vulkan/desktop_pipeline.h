@@ -25,7 +25,8 @@ struct evnc_desktop_pipeline {
     PFN_vkCmdDraw draw;
 };
 enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *,
-        const struct evnc_vk_surface_context *, VkImage, VkFormat, VkRenderPass, VkExtent2D, VkResult *);
+        const struct evnc_vk_surface_context *, VkImage, VkFormat, VkRenderPass, VkExtent2D,
+        VkSurfaceTransformFlagBitsKHR, VkResult *);
 void evnc_desktop_pipeline_record(const struct evnc_desktop_pipeline *, VkCommandBuffer);
 void evnc_desktop_pipeline_destroy(struct evnc_desktop_pipeline *);
 #endif

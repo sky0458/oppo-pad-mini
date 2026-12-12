@@ -399,12 +399,83 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     checked(c,xcb_destroy_window_checked(c,window.id));
 }
 
+/* Real shader readback; independent forward coordinate oracle for an
+ * asymmetric, non-square texture and a subsequent partial update. */
+static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTransformFlagBitsKHR transform) {
+    const uint32_t w=127, h=73;
+    bool quarter=transform==VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR || transform==VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    uint32_t dw=quarter?h:w, dh=quarter?w:h;
+    struct window window={c,xcb_generate_id(c)};
+    checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,
+        (uint16_t)dw,(uint16_t)dh,0,XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
+    checked(c,xcb_map_window_checked(c,window.id));
+    const uint64_t capacity=64*1024;
+    void *budget=evnc_test_budget_new(1);
+    struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
+    struct evnc_vk_live_wsi *owner=NULL;
+    int32_t vk=0;
+    require(evnc_vk_live_test_open_rotated_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,
+        create_xcb,&window,&admission,transform,&owner,&vk)==EVNC_VK_OK,"rotated texture open");
+    uint8_t *scratch=malloc(capacity);
+    uint8_t *expected=malloc((size_t)dw*dh*4);
+    require(scratch && expected,"rotation scratch");
+    struct evnc_vk_texture_stats stats;
+    evnc_vk_live_texture_stats(owner,&stats);
+    seed(owner,scratch,capacity,w,h,stats.format,1);
+    for (unsigned phase=0;phase<2;++phase) {
+        const struct region changed={11,19,23,17};
+        if (phase) {
+            require(evnc_vk_live_begin(owner,1,2,0)==EVNC_LIVE_OK,"rotation delta begin");
+            upload(owner,scratch,capacity,changed,stats.format,true);
+            require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"rotation delta commit");
+        }
+        enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
+        for (int i=0;r==EVNC_LIVE_BUSY && i<10000;++i) {
+            r=evnc_vk_live_frame(owner,0);
+            if (r==EVNC_LIVE_BUSY) pause_poll();
+        }
+        require(r==EVNC_LIVE_OK,"rotation submit");
+        const uint8_t *pixels=NULL;
+        uint32_t y=0,rows=0,format=0;
+        r=EVNC_LIVE_BUSY;
+        for (int i=0;r==EVNC_LIVE_BUSY && i<10000;++i) {
+            r=evnc_vk_live_test_readback(owner,&pixels,&y,&rows,&format);
+            if (r==EVNC_LIVE_BUSY) pause_poll();
+        }
+        require(r==EVNC_LIVE_OK && pixels && y==0 && rows==dh,"rotated extent readback");
+        for (uint32_t sy=0;sy<h;++sy) for (uint32_t x=0;x<w;++x) {
+            uint32_t dx=x,dy=sy;
+            if (transform==VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) {dx=h-1-sy;dy=x;}
+            else if (transform==VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) {dx=w-1-x;dy=h-1-sy;}
+            else if (transform==VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {dx=sy;dy=w-1-x;}
+            pixel(x,sy,phase && contains(changed,x,sy),format,expected+((size_t)dy*dw+dx)*4);
+        }
+        require(!memcmp(pixels,expected,(size_t)dw*dh*4),"every rotated output pixel");
+    }
+    free(expected);free(scratch);
+    evnc_vk_live_retire(owner);
+    enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
+    for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){
+        r=evnc_vk_live_close(&owner);
+        if(r==EVNC_LIVE_BUSY)pause_poll();
+    }
+    require(r==EVNC_LIVE_OK && !owner,"rotation close");
+    require(evnc_test_budget_finish(budget,1)==0,"rotation budget released");
+    checked(c,xcb_destroy_window_checked(c,window.id));
+    printf("PASS GPU pre-rotation transform=%u logical=%ux%u swapchain=%ux%u seed+delta\n",
+        (unsigned)transform,w,h,dw,dh);
+}
+
 int main(void) {
     int index=0; xcb_connection_t *c=xcb_connect(NULL,&index);
     require(c && !xcb_connection_has_error(c),"XCB connection");
     xcb_screen_iterator_t it=xcb_setup_roots_iterator(xcb_get_setup(c));
     for(int i=0;i<index && it.rem;++i)xcb_screen_next(&it);
     require(it.rem && it.data,"screen");
+    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
+    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR);
+    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR);
+    run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
     run(c,it.data,637,371,64*1024);
     run(c,it.data,3840,2160,8*MIB);
     run_lease(c,it.data,637,371,64*1024,8,8);

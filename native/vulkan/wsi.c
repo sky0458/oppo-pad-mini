@@ -21,7 +21,7 @@ static enum evnc_vk_status execute(const struct evnc_vk_surface_context *c,
     const struct evnc_vk_wsi_draw *draw = request->draw;
     VkDevice device = c->device;
     struct evnc_wsi_resources r;
-    enum evnc_vk_status status = evnc_wsi_resources_create(&r, c, draw != NULL, report, result);
+    enum evnc_vk_status status = evnc_wsi_resources_create(&r, c, draw != NULL, false, 0, report, result);
     if (status != EVNC_VK_OK) return status;
     if (draw) {
         status = draw->setup(draw->context, c, r.renderpass, r.format, r.extent, result);

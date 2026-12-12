@@ -23,6 +23,7 @@ struct evnc_wsi_resources {
     struct evnc_wsi_slot slots[EVNC_WSI_MAX_IMAGES];
     uint32_t count;
     VkExtent2D extent;
+    VkSurfaceTransformFlagBitsKHR texture_transform;
     VkFormat format;
     PFN_vkCreateSwapchainKHR create_swapchain;
     PFN_vkDestroySwapchainKHR destroy_swapchain;
@@ -56,7 +57,8 @@ struct evnc_wsi_resources {
     PFN_vkReleaseSwapchainImagesEXT release_images;
 };
 enum evnc_vk_status evnc_wsi_resources_create(struct evnc_wsi_resources *,
-        const struct evnc_vk_surface_context *, bool readback, struct evnc_vk_wsi_report *, VkResult *);
+        const struct evnc_vk_surface_context *, bool readback, bool textured,
+        VkSurfaceTransformFlagBitsKHR test_transform, struct evnc_vk_wsi_report *, VkResult *);
 /* Only when all submissions/acquires/presents are proven retired. */
 void evnc_wsi_resources_destroy(struct evnc_wsi_resources *);
 #endif

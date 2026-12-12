@@ -27,7 +27,7 @@ struct evnc_live_texture {
 #endif
 };
 enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *, struct evnc_vk_platform *,
-    uint64_t, const struct evnc_vk_memory_owner *, VkRenderPass, VkExtent2D, VkResult *);
+    uint64_t, const struct evnc_vk_memory_owner *, VkRenderPass, VkExtent2D, VkSurfaceTransformFlagBitsKHR, VkResult *);
 /* Destroy child objects and allocations only after proven idle; return the
  * admission ticket after freeing both allocations. */
 void evnc_live_texture_destroy(struct evnc_live_texture *);

@@ -5,7 +5,7 @@
 
 enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *t, struct evnc_vk_platform *p,
         uint64_t capacity, const struct evnc_vk_memory_owner *owner,
-        VkRenderPass pass, VkExtent2D extent, VkResult *result) {
+        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkResult *result) {
     t->platform = p;
     t->budget = *owner;
     t->capacity = capacity;
@@ -63,7 +63,7 @@ enum evnc_vk_status evnc_live_texture_create(struct evnc_live_texture *t, struct
     t->mapped = mapped;
     if (!t->mapped) return EVNC_VK_DRIVER_FAILURE;
     return evnc_desktop_pipeline_create(&t->pipeline, &p->surface, p->image,
-        (VkFormat)r->format, pass, extent, result);
+        (VkFormat)r->format, pass, extent, transform, result);
 #undef CHECK
 }
 void evnc_live_texture_destroy(struct evnc_live_texture *t) {

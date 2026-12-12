@@ -4,7 +4,7 @@
 #include <string.h>
 enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s,
         const struct evnc_vk_surface_context *c, VkImage image, VkFormat source_format,
-        VkRenderPass pass, VkExtent2D extent, VkResult *result) {
+        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkResult *result) {
     s->device = c->device;
     VkDevice device = c->device;
     PFN_vkGetDeviceProcAddr get = c->get_device;
@@ -91,11 +91,18 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
     CHECK(create_module(device, &module, NULL, &s->vert));
     module.codeSize = sizeof(desktop_frag); module.pCode = desktop_frag;
     CHECK(create_module(device, &module, NULL, &s->frag));
+    /* Specialized once at owner creation; no per-frame uniform or CPU copy. */
+    const uint32_t rotation = (uint32_t)transform;
+    const VkSpecializationMapEntry rotation_entry = {.constantID = 0, .offset = 0, .size = sizeof(rotation)};
+    const VkSpecializationInfo specialization = {
+        .mapEntryCount = 1, .pMapEntries = &rotation_entry,
+        .dataSize = sizeof(rotation), .pData = &rotation
+    };
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = s->vert, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = s->frag, .pName = "main"}
+         .module = s->frag, .pName = "main", .pSpecializationInfo = &specialization}
     };
     const VkPipelineVertexInputStateCreateInfo vertices = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     const VkPipelineInputAssemblyStateCreateInfo assembly = {

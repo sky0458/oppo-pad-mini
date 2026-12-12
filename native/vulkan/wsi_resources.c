@@ -42,8 +42,8 @@ void evnc_wsi_resources_destroy(struct evnc_wsi_resources *r) {
     memset(r, 0, sizeof(*r));
 }
 enum evnc_vk_status evnc_wsi_resources_create(struct evnc_wsi_resources *r,
-        const struct evnc_vk_surface_context *c, bool readback,
-        struct evnc_vk_wsi_report *report, VkResult *result) {
+        const struct evnc_vk_surface_context *c, bool readback, bool textured,
+        VkSurfaceTransformFlagBitsKHR test_transform, struct evnc_vk_wsi_report *report, VkResult *result) {
     memset(r, 0, sizeof(*r));
     r->device = c->device;
     VkDevice device = c->device;
@@ -91,9 +91,29 @@ enum evnc_vk_status evnc_wsi_resources_create(struct evnc_wsi_resources *r,
     if ((caps.supportedUsageFlags & usage) != usage
             || !caps.minImageCount || caps.minImageCount > EVNC_WSI_MAX_IMAGES || !caps.maxImageArrayLayers)
         {status = EVNC_VK_SURFACE_UNSUPPORTED; goto cleanup;}
-    VkExtent2D extent = caps.currentExtent;
-    if (extent.width == UINT32_MAX) extent = (VkExtent2D){c->width, c->height};
-    if (!extent.width || !extent.height || extent.width != c->width || extent.height != c->height
+    /* Texture coordinates are logical window coordinates. Pre-rotated
+     * swapchain images are in the display's natural orientation. */
+    VkSurfaceTransformFlagBitsKHR pre_transform = caps.currentTransform;
+    VkSurfaceTransformFlagBitsKHR texture_transform = textured ? pre_transform : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#ifdef EVNC_LIVE_TEST
+    /* XCB exercises the shader and rotated extent, not Android composition. */
+    if (test_transform) texture_transform = test_transform;
+#else
+    if (test_transform) {status = EVNC_VK_INVALID_ARGUMENT; goto cleanup;}
+#endif
+    bool quarter_turn = texture_transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
+                     || texture_transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    if (!quarter_turn && texture_transform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            && texture_transform != VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR)
+        {status = EVNC_VK_SURFACE_UNSUPPORTED; goto cleanup;}
+    if (!(caps.supportedTransforms & pre_transform))
+        {status = EVNC_VK_SURFACE_UNSUPPORTED; goto cleanup;}
+    VkExtent2D extent = quarter_turn ? (VkExtent2D){c->height, c->width}
+                                    : (VkExtent2D){c->width, c->height};
+    VkExtent2D window_extent = test_transform ? extent : (VkExtent2D){c->width, c->height};
+    if (!extent.width || !extent.height
+            || (caps.currentExtent.width != UINT32_MAX
+                && (caps.currentExtent.width != window_extent.width || caps.currentExtent.height != window_extent.height))
             || extent.width < caps.minImageExtent.width || extent.height < caps.minImageExtent.height
             || extent.width > caps.maxImageExtent.width || extent.height > caps.maxImageExtent.height)
         {status = EVNC_VK_SURFACE_CHANGED; goto cleanup;}
@@ -113,7 +133,7 @@ enum evnc_vk_status evnc_wsi_resources_create(struct evnc_wsi_resources *r,
         .imageExtent = extent, .imageArrayLayers = 1,
         .imageUsage = usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = caps.currentTransform, .compositeAlpha = alpha,
+        .preTransform = pre_transform, .compositeAlpha = alpha,
         .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE
     };
     CHECK(r->create_swapchain(device, &swap_info, NULL, &r->swapchain));
@@ -190,6 +210,7 @@ enum evnc_vk_status evnc_wsi_resources_create(struct evnc_wsi_resources *r,
     CHECK(r->allocate_command(device, &cmd_info, &r->command));
 
     r->extent = extent;
+    r->texture_transform = texture_transform;
     r->format = selected.format;
     return EVNC_VK_OK;
 cleanup:

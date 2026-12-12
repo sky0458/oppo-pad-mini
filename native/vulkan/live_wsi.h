@@ -65,6 +65,9 @@ void evnc_vk_live_stats(const struct evnc_vk_live_wsi *, struct evnc_vk_live_sta
 /* Hold an acquired image without submitting; test the real cancel/release
  * path. Not exported in the future production build. */
 #ifdef EVNC_LIVE_TEST
+enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t, uint32_t, uint64_t,
+        const char *, evnc_vk_create_surface, void *, const struct evnc_vk_memory_owner *,
+        VkSurfaceTransformFlagBitsKHR, struct evnc_vk_live_wsi **, int32_t *);
 enum evnc_vk_live_result evnc_vk_live_test_acquire(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_test_readback(struct evnc_vk_live_wsi *,
         const uint8_t **pixels, uint32_t *y, uint32_t *height, uint32_t *format);
