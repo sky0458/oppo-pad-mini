@@ -1,8 +1,8 @@
 {
-  "source_sha": "b10d0de9281da649b57fae1e00f83f47fabfad32",
+  "source_sha": "8a66e978af77c07992df18c48120173a71c35a2d",
   "tasks": [
     "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2d2a-extract-post-result-android"
+  "request_id": "0200-a2d2b1-lazy-admission-android"
 }
