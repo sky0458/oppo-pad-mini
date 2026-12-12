@@ -552,6 +552,8 @@ jobs:
           test -s native/src/vulkan_budget.rs
           cargo test --locked --release --manifest-path native/Cargo.toml --test vulkan_budget
           cargo test --locked --manifest-path native/Cargo.toml --test vulkan_budget
+          cargo test --locked --release --manifest-path native/Cargo.toml --test vulkan_sparse_damage
+          cargo test --locked --manifest-path native/Cargo.toml --test vulkan_sparse_damage
       - name: Gate / rust-tests
         if: matrix.task == 'rust-tests'
         shell: bash

@@ -1,0 +1,267 @@
+//! Isolated GPU damage planner. No renderer/Lease authority and no pixels.
+//! The input must contain every changed rectangle, already clipped to the crop.
+//! Merging may upload unchanged pixels; it must never omit a changed pixel.
+const MAX_REGIONS: usize = 32;
+const MAX_PIXELS: u64 = 16_777_216;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    fn valid(self, width: u32, height: u32) -> bool {
+        self.w != 0 && self.h != 0
+            && self.x.checked_add(self.w).is_some_and(|r| r <= width)
+            && self.y.checked_add(self.h).is_some_and(|b| b <= height)
+    }
+
+    fn right(self) -> u32 { self.x + self.w }
+    fn bottom(self) -> u32 { self.y + self.h }
+    fn bytes(self) -> u64 { u64::from(self.w) * u64::from(self.h) * 4 }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.right() && other.x < self.right()
+            && self.y < other.bottom() && other.y < self.bottom()
+    }
+
+    fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x, y,
+            w: self.right().max(other.right()) - x,
+            h: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
+    fn merge_extra(self, other: Self) -> u64 {
+        self.union(other).bytes().saturating_sub(self.bytes() + other.bytes())
+    }
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    regions: [Rect; MAX_REGIONS],
+    len: usize,
+    bounds: Option<Rect>,
+}
+
+impl Plan {
+    pub fn regions(&self) -> &[Rect] { &self.regions[..self.len] }
+
+    pub fn bytes(&self) -> u64 {
+        self.regions().iter().map(|r| r.bytes()).sum()
+    }
+
+    pub fn bounding_bytes(&self) -> u64 {
+        self.bounds.map_or(0, Rect::bytes)
+    }
+}
+
+/// Fixed memory (32 * 16-byte descriptors plus small scalar state).
+/// Region cost is a caller-provided byte-equivalent heuristic, not a measured
+/// driver time. Every accepted rectangle contributes to the canonical bounds.
+/// The output is pairwise disjoint, deterministic for a given input order and
+/// never more expensive in this cost model than one bounding rectangle.
+pub struct Planner {
+    width: u32,
+    height: u32,
+    region_cost: u64,
+    plan: Plan,
+}
+
+impl Planner {
+    pub fn new(width: u32, height: u32, region_cost_bytes: u32) -> Option<Self> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || pixels > MAX_PIXELS { return None; }
+        Some(Self {
+            width, height,
+            region_cost: u64::from(region_cost_bytes),
+            plan: Plan { regions: [Rect::default(); MAX_REGIONS], len: 0, bounds: None },
+        })
+    }
+
+    /// Invalid input is rejected before any state is modified.
+    /// The caller must abort the whole transaction on false.
+    pub fn add(&mut self, rect: Rect) -> bool {
+        if !rect.valid(self.width, self.height) { return false; }
+        self.plan.bounds = Some(self.plan.bounds.map_or(rect, |r| r.union(rect)));
+        let mut candidate = self.coalesce(rect);
+        if self.plan.len == MAX_REGIONS {
+            // Capacity pressure: merge with the least additional upload bytes.
+            // This is an intentionally bounded streaming heuristic, not a
+            // globally optimal partition. Recheck overlaps after expansion.
+            let index = (0..self.plan.len)
+                .min_by_key(|&i| candidate.merge_extra(self.plan.regions[i]))
+                .expect("nonempty full region array");
+            candidate = candidate.union(self.remove(index));
+            candidate = self.coalesce(candidate);
+        }
+        self.plan.regions[self.plan.len] = candidate;
+        self.plan.len += 1;
+        true
+    }
+
+    fn remove(&mut self, index: usize) -> Rect {
+        let old = self.plan.regions[index];
+        self.plan.len -= 1;
+        self.plan.regions[index] = self.plan.regions[self.plan.len];
+        old
+    }
+
+    fn coalesce(&mut self, mut candidate: Rect) -> Rect {
+        let mut index = 0;
+        while index < self.plan.len {
+            let other = self.plan.regions[index];
+            if candidate.overlaps(other) || candidate.merge_extra(other) <= self.region_cost {
+                candidate = candidate.union(self.remove(index));
+                // A larger union may now intersect an earlier region. Every
+                // restart removes one descriptor, so progress is bounded.
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        candidate
+    }
+
+    pub fn finish(mut self) -> Plan {
+        if let Some(bounds) = self.plan.bounds {
+            let cost = self.plan.bytes() + self.plan.len as u64 * self.region_cost;
+            if cost >= bounds.bytes() + self.region_cost {
+                self.plan.regions[0] = bounds;
+                self.plan.len = 1;
+            }
+        }
+        self.plan.regions[..self.plan.len].sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
+        self.plan
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect { Rect { x, y, w, h } }
+
+    fn plan(width: u32, height: u32, cost: u32, input: &[Rect]) -> Plan {
+        let mut planner = Planner::new(width, height, cost).unwrap();
+        for &r in input { assert!(planner.add(r)); }
+        planner.finish()
+    }
+
+    fn oracle(width: u32, height: u32, cost: u32, input: &[Rect], output: &Plan) {
+        let mut required = vec![false; (width * height) as usize];
+        let mut covered = vec![false; required.len()];
+        for r in input {
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() { required[(y * width + x) as usize] = true; }
+            }
+        }
+        assert!(output.regions().len() <= MAX_REGIONS);
+        for r in output.regions() {
+            assert!(r.valid(width, height));
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() {
+                    let p = (y * width + x) as usize;
+                    assert!(!covered[p], "overlapping descriptors");
+                    covered[p] = true;
+                }
+            }
+        }
+        assert!(required.iter().zip(&covered).all(|(&a, &b)| !a || b));
+        assert_eq!(output.bytes(), covered.iter().filter(|&&p| p).count() as u64 * 4);
+        if !input.is_empty() {
+            assert!(output.bytes() + output.regions().len() as u64 * u64::from(cost)
+                <= output.bounding_bytes() + u64::from(cost));
+        }
+    }
+
+    #[test]
+    fn unchanged_and_full_seed() {
+        let empty = plan(3840, 2160, 4096, &[]);
+        assert!(empty.regions().is_empty());
+        assert_eq!(empty.bytes(), 0);
+        let full = rect(0, 0, 3840, 2160);
+        let seed = plan(3840, 2160, 4096, &[full]);
+        assert_eq!(seed.regions(), &[full]);
+        assert_eq!(seed.bytes(), 33_177_600);
+    }
+
+    #[test]
+    fn opposite_corners_do_not_upload_the_full_desktop() {
+        let input = [rect(0, 0, 16, 16), rect(3824, 2144, 16, 16)];
+        let result = plan(3840, 2160, 4096, &input);
+        assert_eq!(result.regions(), &input);
+        assert_eq!(result.bytes(), 2048);
+        assert_eq!(result.bounding_bytes(), 33_177_600);
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_rectangles_coalesce() {
+        let input = [rect(0, 0, 4, 4), rect(10, 0, 4, 4), rect(3, 0, 8, 4)];
+        let result = plan(16, 16, 0, &input);
+        assert_eq!(result.regions(), &[rect(0, 0, 14, 4)]);
+        oracle(16, 16, 0, &input, &result);
+        let adjacent = [rect(0, 0, 4, 8), rect(4, 0, 4, 8)];
+        assert_eq!(plan(16, 16, 0, &adjacent).regions(), &[rect(0, 0, 8, 8)]);
+    }
+
+    #[test]
+    fn small_gap_may_be_cheaper_than_two_descriptors() {
+        let input = [rect(0, 0, 4, 4), rect(5, 0, 4, 4)];
+        assert_eq!(plan(16, 16, 15, &input).regions().len(), 2);
+        assert_eq!(plan(16, 16, 16, &input).regions(), &[rect(0, 0, 9, 4)]);
+    }
+
+    #[test]
+    fn dense_rows_and_capacity_pressure_are_safe() {
+        let dense: Vec<_> = (0..64).map(|y| rect(0, y, 64, 1)).collect();
+        let result = plan(64, 64, 0, &dense);
+        assert_eq!(result.regions(), &[rect(0, 0, 64, 64)]);
+        let scattered: Vec<_> = (0..64).map(|i| rect((i % 8) * 16, (i / 8) * 16, 1, 1)).collect();
+        let result = plan(128, 128, 0, &scattered);
+        oracle(128, 128, 0, &scattered, &result);
+        assert!(result.regions().len() <= 32);
+        assert!(result.bytes() < result.bounding_bytes());
+    }
+
+    #[test]
+    fn invalid_geometry_and_overflow_do_not_mutate_existing_plan() {
+        assert!(Planner::new(0, 4, 0).is_none());
+        assert!(Planner::new(u32::MAX, u32::MAX, 0).is_none());
+        let mut planner = Planner::new(128, 128, 0).unwrap();
+        let valid = rect(127, 127, 1, 1);
+        assert!(planner.add(valid));
+        for invalid in [rect(0, 0, 0, 1), rect(u32::MAX, 0, 2, 1), rect(127, 127, 1, 2)] {
+            assert!(!planner.add(invalid));
+        }
+        assert_eq!(planner.finish().regions(), &[valid]);
+    }
+
+    #[test]
+    fn fixed_randomized_coverage_and_determinism() {
+        let mut random = 0x78d1_3fa2_u32;
+        let mut next = || {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            random >> 16
+        };
+        for cost in [0, 16, 256, 4096, u32::MAX] {
+            for _ in 0..32 {
+                let mut input = Vec::new();
+                for _ in 0..(next() % 128 + 1) {
+                    let x = next() % 127;
+                    let y = next() % 95;
+                    input.push(rect(x, y, 1 + next() % (127 - x), 1 + next() % (95 - y)));
+                }
+                let result = plan(127, 95, cost, &input);
+                oracle(127, 95, cost, &input, &result);
+                assert_eq!(result.regions(), plan(127, 95, cost, &input).regions());
+            }
+        }
+    }
+}
