@@ -1,0 +1,211 @@
+/* SPDX-License-Identifier: MIT
+ * Persistent, non-aborting WSI ownership. Graphics clear is a temporary
+ * renderer; the desktop sampler will replace it in the next increment.
+ */
+#include "live_wsi.h"
+#include "wsi_resources.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+static atomic_bool occupied = ATOMIC_VAR_INIT(false);
+struct evnc_vk_live_wsi {
+    struct evnc_vk_platform platform;
+    struct evnc_wsi_resources r;
+    void *window;
+    evnc_vk_release_platform release_window;
+    VkFence acquire_done;
+    uint32_t index;
+    bool accepting, blocked, held, flight, acquire_pending;
+    struct evnc_vk_live_stats stats;
+};
+
+static enum evnc_vk_live_result blocked(struct evnc_vk_live_wsi *o, VkResult result) {
+    o->accepting = false;
+    o->blocked = true;
+    o->stats.vk_result = result;
+    return EVNC_LIVE_BLOCKED;
+}
+static enum evnc_vk_live_result retire_error(struct evnc_vk_live_wsi *o, VkResult result) {
+    o->accepting = false;
+    o->stats.vk_result = result;
+    return EVNC_LIVE_RETIRED;
+}
+
+enum evnc_vk_status evnc_vk_live_open(uint32_t width, uint32_t height,
+        const char *extension, evnc_vk_create_surface create, void *platform,
+        evnc_vk_release_platform release_platform, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
+    if (!out || *out || !vk_result || !platform) return EVNC_VK_INVALID_ARGUMENT;
+    *vk_result = VK_SUCCESS;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&occupied, &expected, true)) return EVNC_VK_BUDGET_REJECTED;
+    struct evnc_vk_live_wsi *o = calloc(1, sizeof(*o));
+    enum evnc_vk_status status = EVNC_VK_DRIVER_FAILURE;
+    if (!o) goto failure;
+    const struct evnc_vk_surface_request request = {.extension = extension, .create = create, .platform = platform};
+    status = evnc_vk_platform_open(width, height, &request, &o->platform, vk_result);
+    if (status != EVNC_VK_OK) goto failure;
+    struct evnc_vk_wsi_report report = {0};
+    VkResult result = VK_SUCCESS;
+    status = evnc_wsi_resources_create(&o->r, &o->platform.surface, false, &report, &result);
+    *vk_result = result;
+    if (status != EVNC_VK_OK) goto failure;
+    if (!o->r.release_images) {status = EVNC_VK_MISSING_ENTRY; goto failure;}
+    const VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    result = o->r.create_fence(o->r.device, &info, NULL, &o->acquire_done);
+    *vk_result = result;
+    if (result != VK_SUCCESS) {status = EVNC_VK_DRIVER_FAILURE; goto failure;}
+    o->window = platform; o->release_window = release_platform;
+    o->accepting = true;
+    o->stats.image_count = o->r.count;
+    *out = o;
+    return EVNC_VK_OK;
+failure:
+    if (o) {
+        evnc_wsi_resources_destroy(&o->r);
+        evnc_vk_platform_close(&o->platform);
+        free(o);
+    }
+    atomic_store(&occupied, false);
+    return status;
+}
+
+enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
+    if (!o) return EVNC_LIVE_INVALID;
+    if (o->blocked) return EVNC_LIVE_BLOCKED;
+    struct evnc_wsi_resources *r = &o->r;
+    if (o->flight) {
+        VkResult result = r->fence_status(r->device, r->submitted);
+        if (result == VK_SUCCESS) o->flight = false;
+        else if (result != VK_NOT_READY) return blocked(o, result);
+    }
+    if (o->acquire_pending) {
+        VkResult result = r->fence_status(r->device, o->acquire_done);
+        if (result == VK_SUCCESS) o->acquire_pending = false;
+        else if (result != VK_NOT_READY) return blocked(o, result);
+    }
+    uint32_t pending = 0;
+    for (uint32_t i = 0; i < r->count; ++i) {
+        struct evnc_wsi_slot *s = &r->slots[i];
+        if (!s->pending) continue;
+        VkResult result = r->fence_status(r->device, s->presented);
+        if (result == VK_SUCCESS) {s->pending = false; ++o->stats.retired;}
+        else if (result == VK_NOT_READY) ++pending;
+        else return blocked(o, result);
+    }
+    /* A successful acquire may be cancelled before queue submission.
+     * Prove acquire fence completion and prior present retirement; release
+     * image via maintenance1. Its signaled semaphore is never reused. */
+    if (!o->accepting && o->held && !o->acquire_pending && !o->flight && !r->slots[o->index].pending) {
+        const VkReleaseSwapchainImagesInfoEXT release = {
+            .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT,
+            .swapchain = r->swapchain, .imageIndexCount = 1, .pImageIndices = &o->index
+        };
+        VkResult result = r->release_images(r->device, &release);
+        if (result != VK_SUCCESS) return blocked(o, result);
+        o->held = false;
+        ++o->stats.released;
+    }
+    if (!o->accepting)
+        return o->flight || o->held || o->acquire_pending || pending ? EVNC_LIVE_BUSY : EVNC_LIVE_RETIRED;
+    return o->flight || o->acquire_pending || (o->held && r->slots[o->index].pending)
+        ? EVNC_LIVE_BUSY : EVNC_LIVE_OK;
+}
+
+static enum evnc_vk_live_result acquire_image(struct evnc_vk_live_wsi *o) {
+    if (o->held) return EVNC_LIVE_OK;
+    struct evnc_wsi_resources *r = &o->r;
+    VkResult result = r->reset_fences(r->device, 1, &o->acquire_done);
+    if (result != VK_SUCCESS) return retire_error(o, result);
+    uint32_t index = UINT32_MAX;
+    result = r->acquire(r->device, r->swapchain, 0, r->acquired, o->acquire_done, &index);
+    if (result == VK_NOT_READY || result == VK_TIMEOUT) return EVNC_LIVE_BUSY;
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
+            return retire_error(o, result);
+        return blocked(o, result);
+    }
+    if (index >= r->count) return blocked(o, VK_ERROR_UNKNOWN);
+    o->index = index; o->held = true; o->acquire_pending = true; ++o->stats.acquired;
+    if (result == VK_SUBOPTIMAL_KHR) return retire_error(o, result);
+    return EVNC_LIVE_OK;
+}
+
+enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t rgba) {
+    enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    struct evnc_wsi_resources *r = &o->r;
+    ready = acquire_image(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    struct evnc_wsi_slot *s = &r->slots[o->index];
+    if (s->pending) return EVNC_LIVE_BUSY;
+    /* Acquired semaphore provides device dependency; no CPU fence wait here. */
+    VkResult result;
+#define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
+    RECORD(r->reset_pool(r->device, r->pool, 0));
+    RECORD(r->reset_fences(r->device, 1, &r->submitted));
+    RECORD(r->reset_fences(r->device, 1, &s->presented));
+    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    RECORD(r->begin(r->command, &begin));
+    VkClearValue color = {.color = {.float32 = {
+        (float)((rgba >> 24) & 255u) / 255.f, (float)((rgba >> 16) & 255u) / 255.f,
+        (float)((rgba >> 8) & 255u) / 255.f, (float)(rgba & 255u) / 255.f}}};
+    const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
+        .clearValueCount = 1, .pClearValues = &color};
+    r->begin_pass(r->command, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    r->end_pass(r->command);
+    RECORD(r->end(r->command));
+#undef RECORD
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &r->acquired, .pWaitDstStageMask = &stage,
+        .commandBufferCount = 1, .pCommandBuffers = &r->command,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &s->rendered};
+    result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
+    if (result != VK_SUCCESS) return blocked(o, result);
+    o->flight = true; ++o->stats.submitted;
+    const VkSwapchainPresentFenceInfoEXT fence = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+        .swapchainCount = 1, .pFences = &s->presented};
+    const VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &fence,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &s->rendered,
+        .swapchainCount = 1, .pSwapchains = &r->swapchain, .pImageIndices = &o->index};
+    result = r->present(o->platform.surface.queue, &present);
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return blocked(o, result);
+    s->pending = true; o->held = false; ++o->stats.presents;
+    if (result == VK_SUBOPTIMAL_KHR) return retire_error(o, result);
+    return EVNC_LIVE_OK;
+}
+void evnc_vk_live_retire(struct evnc_vk_live_wsi *o) {
+    if (o) o->accepting = false;
+}
+enum evnc_vk_live_result evnc_vk_live_close(struct evnc_vk_live_wsi **owner) {
+    if (!owner || !*owner) return EVNC_LIVE_INVALID;
+    struct evnc_vk_live_wsi *o = *owner;
+    if (o->accepting) return EVNC_LIVE_INVALID;
+    enum evnc_vk_live_result result = evnc_vk_live_poll(o);
+    if (result != EVNC_LIVE_RETIRED) return result;
+    o->r.destroy_fence(o->r.device, o->acquire_done, NULL);
+    evnc_wsi_resources_destroy(&o->r);
+    evnc_vk_platform_close(&o->platform);
+    if (o->release_window) o->release_window(o->window);
+    free(o); *owner = NULL;
+    atomic_store(&occupied, false);
+    return EVNC_LIVE_OK;
+}
+void evnc_vk_live_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_stats *stats) {
+    if (!stats) return;
+    memset(stats, 0, sizeof(*stats));
+    if (!o) return;
+    *stats = o->stats;
+    stats->in_flight = o->flight; stats->held_image = o->held;
+    stats->accepting = o->accepting; stats->blocked = o->blocked;
+    for (uint32_t i = 0; i < o->r.count; ++i) stats->pending += o->r.slots[i].pending;
+}
+#ifdef EVNC_LIVE_TEST
+enum evnc_vk_live_result evnc_vk_live_test_acquire(struct evnc_vk_live_wsi *o) {
+    enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
+    return ready == EVNC_LIVE_OK ? acquire_image(o) : ready;
+}
+#endif

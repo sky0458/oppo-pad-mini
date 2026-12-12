@@ -5,7 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 ulimit -c 0
 bash scripts/build-vulkan-shaders.sh "$work"
-for file in probe verify wsi sample sample_xcb; do
+for file in probe verify wsi_resources wsi sample sample_xcb; do
     cc -std=c11 -O2 -Wall -Wextra -Werror -I"$work" -c "native/vulkan/$file.c" -o "$work/$file.o"
 done
 ar rcs "$work/libevnc_vulkan_oracle.a" "$work"/*.o

@@ -5,7 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 ulimit -c 0
 cc -std=c11 -O2 -Wall -Wextra -Werror -Inative/vulkan \
-  native/vulkan/probe.c native/vulkan/wsi.c native/vulkan/wsi_xcb_test.c \
+  native/vulkan/probe.c native/vulkan/wsi_resources.c native/vulkan/wsi.c native/vulkan/wsi_xcb_test.c \
   -ldl -lxcb -o "$work/wsi"
 icd=$(find /usr/share/vulkan/icd.d -name '*lvp*json' -print -quit)
 test -n "$icd" && test -f "$icd"

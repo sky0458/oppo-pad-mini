@@ -60,4 +60,15 @@ enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
 enum evnc_vk_status evnc_vk_with_surface_resources(uint32_t width, uint32_t height,
         uint64_t staging_bytes, const struct evnc_vk_surface_request *request,
         evnc_vk_resource_action action, void *context, int32_t *vk_result);
+/* Cold-path detached platform owner, always destroyed after all child objects. */
+struct evnc_vk_platform {
+    struct evnc_vk_surface_context surface;
+    void *loader;
+    PFN_vkDestroyDevice destroy_device;
+    PFN_vkDestroySurfaceKHR destroy_surface;
+    PFN_vkDestroyInstance destroy_instance;
+};
+enum evnc_vk_status evnc_vk_platform_open(uint32_t width, uint32_t height,
+        const struct evnc_vk_surface_request *, struct evnc_vk_platform *, int32_t *);
+void evnc_vk_platform_close(struct evnc_vk_platform *);
 #endif
