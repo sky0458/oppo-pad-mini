@@ -89,32 +89,33 @@ public final class MvsQuantizationTables {
         int cbFlat = transformPlane(coeffs, CB_OFFSET, chromaQuant, cbSpatial, cbLast);
         int crFlat = transformPlane(coeffs, CR_OFFSET, chromaQuant, crSpatial, crLast);
 
-        if (yFlat >= 0 && cbFlat >= 0 && crFlat >= 0) {
-            Arrays.fill(argbTileOut, MvsTables.yCbCrToArgb(yFlat, cbFlat, crFlat));
-            return;
-        }
-
-        if (yFlat >= 0) Arrays.fill(ySpatial, yFlat);
-
         if (cbFlat >= 0 && crFlat >= 0) {
-            int rAdd = MvsTables.CR_R_TAB[crFlat];
-            int gAdd = (MvsTables.CB_G_TAB[cbFlat] + MvsTables.CR_G_TAB[crFlat]) >> 16;
-            int bAdd = MvsTables.CB_B_TAB[cbFlat];
-            for (int i = 0; i < 64; i++) {
-                int yVal = ySpatial[i];
-                int r = MvsTables.clamp255(yVal + rAdd);
-                int g = MvsTables.clamp255(yVal + gAdd);
-                int b = MvsTables.clamp255(yVal + bAdd);
-                argbTileOut[i] = MvsTables.packArgb(r, g, b);
+            if (yFlat >= 0) {
+                Arrays.fill(argbTileOut, MvsTables.yCbCrToArgb(yFlat, cbFlat, crFlat));
+            } else {
+                renderFlatChroma(cbFlat, crFlat, argbTileOut);
             }
             return;
         }
 
+        if (yFlat >= 0) Arrays.fill(ySpatial, yFlat);
         if (cbFlat >= 0) Arrays.fill(cbSpatial, cbFlat);
         if (crFlat >= 0) Arrays.fill(crSpatial, crFlat);
-
         for (int i = 0; i < 64; i++) {
             argbTileOut[i] = MvsTables.yCbCrToArgb(ySpatial[i], cbSpatial[i], crSpatial[i]);
+        }
+    }
+
+    private void renderFlatChroma(int cb, int cr, int[] argbTileOut) {
+        int rAdd = MvsTables.CR_R_TAB[cr];
+        int gAdd = (MvsTables.CB_G_TAB[cb] + MvsTables.CR_G_TAB[cr]) >> 16;
+        int bAdd = MvsTables.CB_B_TAB[cb];
+        for (int i = 0; i < 64; i++) {
+            int yVal = ySpatial[i];
+            int r = MvsTables.clamp255(yVal + rAdd);
+            int g = MvsTables.clamp255(yVal + gAdd);
+            int b = MvsTables.clamp255(yVal + bAdd);
+            argbTileOut[i] = MvsTables.packArgb(r, g, b);
         }
     }
 
