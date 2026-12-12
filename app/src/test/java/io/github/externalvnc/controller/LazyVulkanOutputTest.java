@@ -104,6 +104,36 @@ public class LazyVulkanOutputTest {
         assertTrue(failures.isEmpty());
     }
 
+    @Test public void staleIdentityDuringOpenRetiresExactlyOnceWithoutFallback() {
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var backend = new Backend();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> {
+            current.set(false);
+            return VulkanOpenResult.ready(backend);
+        }, failures::add);
+        assertEquals(VulkanSurfaceProducer.Preparation.FAILED, lazy.tryPrepare(Runnable::run, current::get));
+        assertEquals(VulkanOutputOwner.State.CLOSED, lazy.state());
+        assertEquals(1, backend.retire);
+        assertEquals(1, backend.close);
+        assertTrue(failures.isEmpty());
+        lazy.retire();
+        assertEquals(1, backend.close);
+    }
+
+    @Test public void openerExceptionLatchesFallbackAndNeverRetries() {
+        var opens = new AtomicInteger();
+        var failures = new ArrayList<String>();
+        var lazy = new LazyVulkanOutput(CROP, 80, () -> {
+            opens.incrementAndGet();
+            throw new IllegalStateException("fixture open failed");
+        }, failures::add);
+        assertFalse(lazy.prepare(Runnable::run, () -> true));
+        assertFalse(lazy.prepare(Runnable::run, () -> true));
+        assertEquals(1, opens.get());
+        assertEquals(List.of("IllegalStateException: fixture open failed"), failures);
+    }
+
     @Test public void retiredBeforePreparationNeverTouchesNative() {
         var lazy = new LazyVulkanOutput(CROP, 80, () -> { throw new AssertionError("unexpected open"); },
                 reason -> { throw new AssertionError(reason); });

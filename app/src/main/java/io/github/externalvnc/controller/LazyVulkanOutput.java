@@ -35,20 +35,25 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         if (owner != null)
             return owner.state() == VulkanOutputOwner.State.ACTIVE ? Preparation.READY : Preparation.FAILED;
         try {
-            var attempt = opener.get();
-            if (attempt.busy()) return Preparation.BUSY;
-            var backend = attempt.backend();
-            if (backend == null) return reject("GPU unavailable");
-            owner = new VulkanOutputOwner(backend, crop, backend.stagingCapacity(stagingBytes), worker,
-                    PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"));
-            if (retired || !current.getAsBoolean()) {
-                owner.retire();
-                return Preparation.FAILED;
-            }
-            return Preparation.READY;
+            return openOwner(worker, current);
         } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
             return reject(error.getClass().getSimpleName() + ": " + error.getMessage());
         }
+    }
+
+    /** Called only while tryPrepare holds the cold-path ownership monitor. */
+    private Preparation openOwner(Executor worker, BooleanSupplier current) {
+        var attempt = opener.get();
+        if (attempt.busy()) return Preparation.BUSY;
+        var backend = attempt.backend();
+        if (backend == null) return reject("GPU unavailable");
+        owner = new VulkanOutputOwner(backend, crop, backend.stagingCapacity(stagingBytes), worker,
+                PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"));
+        if (retired || !current.getAsBoolean()) {
+            owner.retire();
+            return Preparation.FAILED;
+        }
+        return Preparation.READY;
     }
 
     @Override public PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current) {
