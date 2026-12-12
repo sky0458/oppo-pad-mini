@@ -319,22 +319,22 @@ final class PresentationScheduler<T> {
                 if (!continued) finishWorker(flight, batch, applied);
             }
         }
-    }
 
-    private void finishWorker(Flight<T> flight, T batch, boolean applied) {
-        finishWorker(flight, batch, applied, null);
-    }
+        private void finishWorker(Flight<T> flight, T batch, boolean applied) {
+            finishWorker(flight, batch, applied, null);
+        }
 
-    private void finishWorker(Flight<T> flight, T batch, boolean applied, PresentationContinuation continuation) {
-        if (!flight.finishApply(clock.getAsLong())) return;
-        boolean acknowledged = false;
-        try {
-            acknowledged = target.releaseAccepted(batch, applied);
-        } finally {
+        private void finishWorker(Flight<T> flight, T batch, boolean applied, PresentationContinuation continuation) {
+            if (!flight.finishApply(clock.getAsLong())) return;
+            boolean acknowledged = false;
             try {
-                if (!acknowledged && continuation != null) continuation.cancel();
+                acknowledged = target.releaseAccepted(batch, applied);
             } finally {
-                observeCompletion(flight, batch, acknowledged);
+                try {
+                    if (!acknowledged && continuation != null) continuation.cancel();
+                } finally {
+                    observeCompletion(flight, batch, acknowledged);
+                }
             }
         }
     }
@@ -379,7 +379,7 @@ final class PresentationScheduler<T> {
                 stop(error);
                 return;
             }
-            if (outcome == PresentationContinuation.Step.APPLIED && live()) finishWorker(flight, batch, true, continuation);
+            if (outcome == PresentationContinuation.Step.APPLIED && live()) captureDelivery.finishWorker(flight, batch, true, continuation);
             else stop(null);
         }
 
@@ -399,7 +399,7 @@ final class PresentationScheduler<T> {
                     continuation.abandon();
                     target.failed(rejected);
                 } finally {
-                    finishWorker(flight, batch, false);
+                    captureDelivery.finishWorker(flight, batch, false);
                 }
             }
         }
@@ -409,7 +409,7 @@ final class PresentationScheduler<T> {
                 continuation.cancel();
                 if (error != null) target.failed(new IllegalStateException("Worker continuation failed", error));
             } finally {
-                finishWorker(flight, batch, false);
+                captureDelivery.finishWorker(flight, batch, false);
             }
         }
     }
