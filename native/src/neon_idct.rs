@@ -34,17 +34,20 @@ unsafe fn transform(v: [int32x4_t; 8], shift: int32x4_t, round: int32x4_t) -> [i
 /// Transpose four rows into four columns without spilling a scalar matrix.
 #[target_feature(enable = "neon")]
 unsafe fn transpose4(v: [int32x4_t;4]) -> [int32x4_t;4] {
-    let [a,b,c,d]=v;
-    let ab0=vtrn1q_s32(a,b);
-    let ab1=vtrn2q_s32(a,b);
-    let cd0=vtrn1q_s32(c,d);
-    let cd1=vtrn2q_s32(c,d);
-    [
-        vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(ab0),vreinterpretq_s64_s32(cd0))),
-        vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(ab1),vreinterpretq_s64_s32(cd1))),
-        vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(ab0),vreinterpretq_s64_s32(cd0))),
-        vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(ab1),vreinterpretq_s64_s32(cd1))),
-    ]
+    // SAFETY: NEON availability is established by the caller; only register operations.
+    unsafe {
+        let [a,b,c,d]=v;
+        let ab0=vtrn1q_s32(a,b);
+        let ab1=vtrn2q_s32(a,b);
+        let cd0=vtrn1q_s32(c,d);
+        let cd1=vtrn2q_s32(c,d);
+        [
+            vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(ab0),vreinterpretq_s64_s32(cd0))),
+            vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(ab1),vreinterpretq_s64_s32(cd1))),
+            vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(ab0),vreinterpretq_s64_s32(cd0))),
+            vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(ab1),vreinterpretq_s64_s32(cd1))),
+        ]
+    }
 }
 
 /// The reference table is clamp(sign_extend(value & 1023) + 128, 0, 255).
@@ -52,8 +55,11 @@ unsafe fn transpose4(v: [int32x4_t;4]) -> [int32x4_t;4] {
 /// Java wrapping range-limit contract for every possible i32 coefficient.
 #[target_feature(enable = "neon")]
 unsafe fn range4(v:int32x4_t)->int32x4_t {
-    let signed=vshrq_n_s32::<22>(vshlq_n_s32::<22>(v));
-    vminq_s32(vdupq_n_s32(255),vmaxq_s32(vdupq_n_s32(0),vaddq_s32(signed,vdupq_n_s32(128))))
+    // SAFETY: NEON availability is established by the caller; all lanes use defined shifts.
+    unsafe {
+        let signed=vshrq_n_s32::<22>(vshlq_n_s32::<22>(v));
+        vminq_s32(vdupq_n_s32(255),vmaxq_s32(vdupq_n_s32(0),vaddq_s32(signed,vdupq_n_s32(128))))
+    }
 }
 
 #[target_feature(enable = "neon")]
