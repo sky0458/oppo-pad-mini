@@ -1,18 +1,8 @@
 {
   "source_sha": "511ad707f1acad25b6c3fc0b404e1b08867bba39",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle",
-    "native-preflight",
-    "native-release",
-    "native-release-diagnostic"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a3a1-gpu-telemetry-native"
+  "request_id": "0200-a3a1-gpu-telemetry-android"
 }
