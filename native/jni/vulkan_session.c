@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include "gpu_lease_bridge.h"
 #include "../vulkan/live_wsi.h"
+#include "../vulkan/sparse_lease.h"
 
 extern void *evnc_gpu_budget_new(void);
 extern int32_t evnc_gpu_budget_reserve(void *, uint64_t, uint64_t);
@@ -40,6 +41,9 @@ struct planned_lease {
     int32_t kind;
 };
 static struct planned_lease planned;
+static struct evnc_sparse_lease sparse;
+static struct evnc_sparse_bridge sparse_bridge;
+static uint32_t sparse_capacity;
 
 static bool enter(jlong id) {
     if (pthread_mutex_trylock(&gate) != 0) return false;
@@ -68,6 +72,19 @@ static bool resolve_core(void) {
         dlclose(core_library); core_library = NULL;
     }
     return copy_lease != NULL;
+}
+/* V2 is an additive ABI extension; V1 availability is independent. */
+static bool resolve_sparse(void) {
+    if (sparse_bridge.plan) return true;
+    if (!resolve_core()) return false;
+    struct evnc_sparse_bridge candidate={
+        (evnc_gpu_lease_plan_v2_fn)dlsym(core_library,"evnc_gpu_lease_plan_v2"),
+        (evnc_gpu_lease_peek_v2_fn)dlsym(core_library,"evnc_gpu_lease_peek_v2"),
+        (evnc_gpu_lease_copy_v2_fn)dlsym(core_library,"evnc_gpu_lease_copy_v2"),
+        (evnc_gpu_lease_ack_v2_fn)dlsym(core_library,"evnc_gpu_lease_ack_v2")};
+    if (!candidate.plan || !candidate.peek || !candidate.copy || !candidate.ack) return false;
+    sparse_bridge=candidate;
+    return true;
 }
 struct lease_chunk {uint64_t capture; uint32_t x, y, width, height;};
 static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void *destination, size_t length) {
@@ -118,6 +135,8 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     worker = pthread_self();
     output_width = (uint32_t)width; output_height = (uint32_t)height;
     planned = (struct planned_lease){0};
+    sparse = (struct evnc_sparse_lease){0};
+    sparse_capacity = (uint32_t)staging;
     answer = (jlong)++generation;
 done:
     pthread_mutex_unlock(&gate);
@@ -127,6 +146,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeBegin)(JNIEnv *env, jclass type, jlong id,
         jlong base, jlong target, jboolean seed) {
     UNUSED;
     if (base < 0 || target <= 0 || !enter(id)) return INVALID;
+    if (sparse.capture) return leave(INVALID);
     if (planned.capture && (planned.kind == 0 || planned.base != (uint64_t)base
             || planned.target != (uint64_t)target || (planned.kind == 2) != (seed != 0)))
         return leave(INVALID);
@@ -137,7 +157,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id
     (void)type;
     if (x < 0 || y < 0 || width <= 0 || height <= 0 || stride <= 0 || length <= 0
             || length > 16 * MIB || !pixels || !enter(id)) return INVALID;
-    if (planned.capture) return leave(INVALID);
+    if (planned.capture || sparse.capture) return leave(INVALID);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, pixels);
     const void *source = (*env)->GetDirectBufferAddress(env, pixels);
     if (!source || capacity < length) return leave(INVALID);
@@ -191,7 +211,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     evnc_vk_live_texture_stats(owner, &stats);
     struct evnc_vk_live_stats live;
     evnc_vk_live_stats(owner, &live);
-    if (!planned.capture && resolve_core() && !stats.transaction && live.accepting && !live.blocked
+    if (!planned.capture && !sparse.capture && resolve_core() && !stats.transaction && live.accepting && !live.blocked
             && (uint32_t)width == output_width && (uint32_t)height == output_height) {
         int64_t plan[6];
         int64_t result = plan_lease((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
@@ -211,6 +231,41 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     pthread_mutex_unlock(&gate);
     return answer;
 }
+/* Additive V2 worker calls. The Java selector stays V1 in this increment.
+ * Only five metadata longs cross JNI; descriptors stay on worker stack. */
+JNIEXPORT jint JNICALL JNI_NAME(nativePlanSparse)(JNIEnv *env,jclass type,jlong id,jlong capture,
+        jint x,jint y,jint width,jint height,jlongArray destination) {
+    (void)type;
+    if (capture<=0 || x<0 || y<0 || width<=0 || height<=0 || !destination
+            || (*env)->GetArrayLength(env,destination)!=5 || !enter(id)) return -1;
+    jint answer=-1;
+    if (!planned.capture && !sparse.capture && resolve_sparse() &&
+            (uint32_t)width==output_width && (uint32_t)height==output_height) {
+        int64_t values[5];
+        // Conservative initial coefficient: merge only without extra bytes.
+        int kind=evnc_sparse_plan(&sparse,&sparse_bridge,owner,(uint64_t)capture,generation,
+            sparse_capacity,(uint32_t)x,(uint32_t)y,(uint32_t)width,(uint32_t)height,0,values);
+        if (kind>=0) {
+            jlong out[5];
+            for (size_t i=0;i<5;++i) out[i]=(jlong)values[i];
+            (*env)->SetLongArrayRegion(env,destination,0,5,out);
+            if (!(*env)->ExceptionCheck(env)) answer=(jint)kind;
+        }
+    }
+    pthread_mutex_unlock(&gate);return answer;
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeBeginSparse)(JNIEnv *env,jclass type,jlong id,jlong capture) {
+    UNUSED;
+    if (capture<=0 || !enter(id)) return INVALID;
+    int r=evnc_sparse_begin(&sparse,owner,(uint64_t)capture);
+    pthread_mutex_unlock(&gate);return (jint)r;
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlong id,jlong capture) {
+    UNUSED;
+    if (capture<=0 || !enter(id)) return INVALID;
+    int r=evnc_sparse_advance(&sparse,&sparse_bridge,owner,(uint64_t)capture);
+    pthread_mutex_unlock(&gate);return (jint)r;
+}
 /* ABI v7: append bounded native upload attribution to the existing ACK.
  * Never add a second JNI crossing or borrow a pixel buffer for diagnostics. */
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
@@ -222,13 +277,15 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
     struct evnc_vk_live_stats live;
     evnc_vk_live_texture_stats(owner, &stats);
     evnc_vk_live_stats(owner, &live);
-    bool confirmed = planned.capture == (uint64_t)capture
+    const int32_t kind=sparse.capture ? sparse.kind : planned.kind;
+    bool confirmed = sparse.capture ? evnc_sparse_ack(&sparse,&sparse_bridge,owner,(uint64_t)capture)
+        : planned.capture == (uint64_t)capture
         && (planned.kind == 0 || planned.next_row == planned.bottom)
         && resolve_core() && stats.valid && !stats.transaction && !live.blocked
         && live.accepting && ack_lease((uint64_t)capture, generation,
             stats.committed_version, stats.submitted_version) == 0;
     if (confirmed) {
-        if (timing && planned.kind != 0) {
+        if (timing && kind != 0) {
             struct evnc_vk_upload_timing sample;
             evnc_vk_live_upload_timing(owner, &sample);
             const jlong values[9] = {(jlong)sample.fill_ns, (jlong)sample.flush_ns,
@@ -248,17 +305,18 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
     switch (operation) {
         case 0: result = evnc_vk_live_poll(owner); break;
         case 1:
-            result = planned.capture && (planned.kind == 0 || planned.next_row != planned.bottom)
+            result = sparse.capture || (planned.capture && (planned.kind == 0 || planned.next_row != planned.bottom))
                 ? EVNC_LIVE_INVALID : evnc_vk_live_commit(owner);
             break;
         case 2:
-            result = evnc_vk_live_abort(owner);
+            result = sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_abort(owner);
             if (result == EVNC_LIVE_OK) planned = (struct planned_lease){0};
             break;
-        case 3: result = evnc_vk_live_frame(owner, 0); break;
+        case 3: result = sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_frame(owner, 0); break;
         case 4:
             evnc_vk_live_retire(owner);
             planned = (struct planned_lease){0};
+            sparse = (struct evnc_sparse_lease){0};
             result = EVNC_LIVE_OK;
             break;
         case 5:

@@ -180,6 +180,7 @@ static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t w, uint16_t 
  * Real Rust frame registry / RFB RAW -> immutable lease -> mapped staging.
  * Linked only in the isolated software WSI oracle. */
 #include "../jni/gpu_lease_bridge.h"
+#include "sparse_lease.h"
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t);
 extern int64_t evnc_frame_begin(uint64_t);
@@ -518,7 +519,38 @@ static uint32_t sparse_upload(struct evnc_vk_live_wsi *o, uint64_t capture, uint
     if(!seed) require(batches==1,"two distant regions share a single Vulkan submit");
     return batches;
 }
-static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint32_t capacity,uint32_t ox,uint32_t oy,bool fused) {
+static const struct evnc_sparse_bridge worker_bridge={
+    evnc_gpu_lease_plan_v2,evnc_gpu_lease_peek_v2,evnc_gpu_lease_copy_v2,evnc_gpu_lease_ack_v2};
+static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_sparse_lease *s,uint64_t capture) {
+    require(!evnc_sparse_ack(s,&worker_bridge,o,capture),"worker rejects early ACK");
+    require(evnc_sparse_advance(s,&worker_bridge,o,capture)==EVNC_LIVE_INVALID,"worker rejects upload before begin");
+    require(evnc_sparse_begin(s,o,capture+1)==EVNC_LIVE_INVALID,"worker rejects foreign capture");
+    int r=EVNC_LIVE_BUSY;
+    for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){
+        r=evnc_sparse_begin(s,o,capture);if(r==EVNC_LIVE_BUSY)pause_poll();
+    }
+    require(r==EVNC_LIVE_OK,"worker begin");
+    require(evnc_sparse_begin(s,o,capture)==EVNC_LIVE_INVALID,"worker rejects duplicate begin");
+    uint32_t batches=0;
+    for(int i=0;i<10000;++i){
+        uint64_t before=s->remaining;
+        r=evnc_sparse_advance(s,&worker_bridge,o,capture);
+        if(r==EVNC_LIVE_BUSY){require(before==s->remaining,"worker BUSY does not advance");pause_poll();continue;}
+        require(r==EVNC_LIVE_OK || r==EVNC_SPARSE_FINAL,"worker advance");
+        require(s->remaining<before,"worker advances exact bytes");
+        ++batches;
+        if(r==EVNC_SPARSE_FINAL)break;
+    }
+    require(r==EVNC_SPARSE_FINAL && !s->remaining && s->phase==EVNC_SPARSE_ACK,"worker complete");
+    require(evnc_sparse_advance(s,&worker_bridge,o,capture)==EVNC_LIVE_INVALID,"worker rejects replay");
+    struct evnc_vk_upload_timing timing;
+    evnc_vk_live_upload_timing(o,&timing);
+    require(timing.valid && timing.fused && timing.chunks==batches && timing.fences+1==batches,"worker fused timing");
+    return batches;
+}
+static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint32_t capacity,uint32_t ox,uint32_t oy,unsigned mode) {
+    const bool fused=mode!=0, worker_mode=mode==2;
+    struct evnc_sparse_lease worker={0};
     struct window window={c,xcb_generate_id(c)};
     checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
         XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
@@ -539,16 +571,22 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     const uint64_t epoch=23;
     int64_t plan[5];
     int64_t capture=evnc_frame_acquire(session,72);
-    require(capture>0 && evnc_gpu_lease_plan_v2(capture,epoch,0,ox,oy,w,h,0,plan,5)==2 &&
+    require(capture>0 && (worker_mode ? evnc_sparse_plan(&worker,&worker_bridge,owner,capture,epoch,capacity,ox,oy,w,h,0,plan)
+        : evnc_gpu_lease_plan_v2(capture,epoch,0,ox,oy,w,h,0,plan,5))==2 &&
         plan[0]==0 && plan[1]==1 && plan[2]==(int64_t)w*h*4 && plan[3]==1,"V2 exact seed");
     require(evnc_vk_live_begin_batch(owner,0,1,1,(uint64_t)plan[2]-4)==EVNC_LIVE_INVALID,"short seed budget");
-    require(evnc_vk_live_begin_batch(owner,0,1,1,(uint64_t)plan[2])==EVNC_LIVE_OK,"V2 begin seed");
-    uint32_t seed_batches=sparse_upload(owner,capture,epoch,1,capacity,(uint64_t)plan[2],true,fused);
+    uint32_t seed_batches;
+    if(worker_mode)seed_batches=sparse_worker_upload(owner,&worker,capture);
+    else {
+        require(evnc_vk_live_begin_batch(owner,0,1,1,(uint64_t)plan[2])==EVNC_LIVE_OK,"V2 begin seed");
+        seed_batches=sparse_upload(owner,capture,epoch,1,capacity,(uint64_t)plan[2],true,fused);
+    }
     struct region changes[2]={{1,1,7,9},{w-12,h-13,7,9}};
     uint64_t pixels=verify_regions(owner,w,h,changes,2,false,fused);
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner,&stats);
-    require(evnc_gpu_lease_ack_v2(capture,epoch,stats.committed_version,stats.submitted_version)==0 &&
+    require((worker_mode ? evnc_sparse_ack(&worker,&worker_bridge,owner,capture)
+        : evnc_gpu_lease_ack_v2(capture,epoch,stats.committed_version,stats.submitted_version)==0) &&
         evnc_frame_finish(capture,1)==0,"V2 seed ACK after present");
     for(uint32_t i=0;i<2;++i){
         struct region a=changes[i];a.x+=ox;a.y+=oy;
@@ -557,19 +595,28 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
         require(evnc_frame_commit_auto(session)==2+i,"V2 skipped source version");
     }
     capture=evnc_frame_acquire(session,72);
-    require(capture>0 && evnc_gpu_lease_plan_v2(capture,epoch,1,ox,oy,w,h,0,plan,5)==1 &&
+    require(capture>0 && (worker_mode ? evnc_sparse_plan(&worker,&worker_bridge,owner,capture,epoch,capacity,ox,oy,w,h,0,plan)
+        : evnc_gpu_lease_plan_v2(capture,epoch,1,ox,oy,w,h,0,plan,5))==1 &&
         plan[0]==1 && plan[1]==3 && plan[3]>=2 && plan[2]<plan[4],"V2 sparse skipped versions");
     uint64_t delta=(uint64_t)plan[2], bounds=(uint64_t)plan[4];
-    require(evnc_vk_live_begin_batch(owner,1,3,0,delta)==EVNC_LIVE_OK,"V2 begin delta");
-    uint32_t delta_batches=sparse_upload(owner,capture,epoch,3,capacity,delta,false,fused);
+    uint32_t delta_batches;
+    if(worker_mode)delta_batches=sparse_worker_upload(owner,&worker,capture);
+    else {
+        require(evnc_vk_live_begin_batch(owner,1,3,0,delta)==EVNC_LIVE_OK,"V2 begin delta");
+        delta_batches=sparse_upload(owner,capture,epoch,3,capacity,delta,false,fused);
+    }
+    require(delta_batches==1,"one sparse delta batch");
     pixels+=verify_regions(owner,w,h,changes,2,true,fused);
     evnc_vk_live_texture_stats(owner,&stats);
     require(stats.committed_version==3 && stats.submitted_version==3 &&
         stats.uploaded_bytes==(uint64_t)w*h*4+delta,"exact V2 submitted version and bytes");
-    require(evnc_gpu_lease_ack_v2(capture,epoch,3,3)==0 && evnc_frame_finish(capture,1)==0,"V2 delta ACK");
+    require((worker_mode ? evnc_sparse_ack(&worker,&worker_bridge,owner,capture)
+        : evnc_gpu_lease_ack_v2(capture,epoch,3,3)==0) && evnc_frame_finish(capture,1)==0,"V2 delta ACK");
     capture=evnc_frame_acquire(session,72);
-    require(capture>0 && evnc_gpu_lease_plan_v2(capture,epoch,3,ox,oy,w,h,0,plan,5)==0 &&
-        evnc_gpu_lease_ack_v2(capture,epoch,3,3)==0 && evnc_frame_finish(capture,1)==0,"V2 unchanged no upload");
+    require(capture>0 && (worker_mode ? evnc_sparse_plan(&worker,&worker_bridge,owner,capture,epoch,capacity,ox,oy,w,h,0,plan)
+        : evnc_gpu_lease_plan_v2(capture,epoch,3,ox,oy,w,h,0,plan,5))==0 &&
+        (worker_mode ? evnc_sparse_ack(&worker,&worker_bridge,owner,capture)
+        : evnc_gpu_lease_ack_v2(capture,epoch,3,3)==0) && evnc_frame_finish(capture,1)==0,"V2 unchanged no upload");
     require(evnc_frame_close(session)==0,"V2 source closed");
     evnc_vk_live_retire(owner);
     enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
@@ -579,8 +626,8 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"V2 retirement and budget");
     checked(c,xcb_destroy_window_checked(c,window.id));
     printf("PASS V2 real sparse batch %ux%u crop=%u,%u pixels=%" PRIu64
-        " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 " fused=%u\n",
-        w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds,(unsigned)fused);
+        " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 " fused=%u worker=%u\n",
+        w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds,(unsigned)fused,(unsigned)worker_mode);
 }
 
 struct rotation_fill {
@@ -727,9 +774,9 @@ int main(void) {
     run_lease(c,it.data,3840,2160,8*MIB,0,0);
     run_planned(c,it.data,637,371,64*1024,8,8);
     run_planned(c,it.data,3840,2160,8*MIB,0,0);
-    for (unsigned fused=0;fused<2;++fused) {
-        run_sparse(c,it.data,637,371,64*1024,8,8,fused!=0);
-        run_sparse(c,it.data,3840,2160,16*MIB,0,0,fused!=0);
+    for (unsigned mode=0;mode<3;++mode) {
+        run_sparse(c,it.data,637,371,64*1024,8,8,mode);
+        run_sparse(c,it.data,3840,2160,16*MIB,0,0,mode);
     }
     xcb_disconnect(c);
     return 0;

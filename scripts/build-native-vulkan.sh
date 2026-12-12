@@ -25,14 +25,14 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     lib="$output/$abi/libexternal_vnc_vulkan.so"
     "$clang" -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror -I"$work" \
         native/vulkan/probe.c native/vulkan/wsi_resources.c native/vulkan/desktop_pipeline.c \
-        native/vulkan/live_texture.c native/vulkan/live_wsi.c native/vulkan/live_wsi_android.c \
+        native/vulkan/live_texture.c native/vulkan/live_wsi.c native/vulkan/sparse_lease.c native/vulkan/live_wsi_android.c \
         native/jni/vulkan_session.c "$work/budget-$abi.a" \
         -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 \
         -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -landroid -o "$lib"
     "$toolchain/llvm-readelf" -d -W "$lib" > "$work/dynamic-$abi.txt"
     if grep -F 'libvulkan' "$work/dynamic-$abi.txt"; then exit 1; fi
     "$toolchain/llvm-readelf" -Ws "$lib" > "$work/symbols-$abi.txt"
-    for symbol in Version Open Begin Upload UploadLease PlanLease AckLease Step Stats; do
+    for symbol in Version Open Begin Upload UploadLease PlanLease PlanSparse BeginSparse AdvanceSparse AckLease Step Stats; do
         grep -F "Java_io_github_externalvnc_controller_VulkanSurfaceSession_native$symbol" "$work/symbols-$abi.txt" >/dev/null
     done
     if grep -E 'evnc_vk_live_test_|evnc_vk_wsi_diagnostic|evnc_vk_verify_texture' "$work/symbols-$abi.txt"; then exit 1; fi
