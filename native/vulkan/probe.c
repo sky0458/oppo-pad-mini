@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "probe.h"
+#include "probe_internal.h"
 
 #define MAX_DEVICES 32u
 #define MAX_QUEUES 128u
@@ -78,8 +78,9 @@ static bool choose_memory(const VkPhysicalDeviceMemoryProperties *memory,
     PFN_##type name = (PFN_##type)get_device(device, #type); \
     if (!name) { status = EVNC_VK_MISSING_ENTRY; goto cleanup; }
 
-enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
-        uint64_t staging_bytes, struct evnc_vk_report *report) {
+enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, struct evnc_vk_report *report,
+        evnc_vk_resource_action action, void *context) {
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!width || !height || (uint64_t)width * height > MAX_PIXELS
@@ -165,7 +166,8 @@ enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
     result = enumerate_devices(instance, &device_count, physicals);
     if (result != VK_SUCCESS) { status = EVNC_VK_ENUMERATION_FAILED; goto cleanup; }
     struct device_choice choice = {0};
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            | (action ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     for (uint32_t i = 0; i < device_count; ++i) {
         struct device_choice candidate = {.physical = physicals[i]};
         get_properties(candidate.physical, &candidate.properties);
@@ -194,7 +196,8 @@ enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
             VkFormatProperties format_properties;
             get_format(candidate.physical, formats[f], &format_properties);
             const VkFormatFeatureFlags required =
-                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                    | (action ? VK_FORMAT_FEATURE_TRANSFER_SRC_BIT : 0);
             if ((format_properties.optimalTilingFeatures & required) != required) continue;
             VkImageFormatProperties image_properties;
             VkResult supported = get_image_format(candidate.physical, formats[f],
@@ -284,7 +287,7 @@ enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
     const VkBufferCreateInfo staging_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = staging_bytes,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (action ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE
     };
     result = create_buffer(device, &staging_info, NULL, &staging);
@@ -344,7 +347,22 @@ enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
     report->staging_host_coherent = (choice.memory.memoryTypes[report->staging_memory_type].propertyFlags
                                     & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     report->non_coherent_atom_size = choice.properties.limits.nonCoherentAtomSize;
+    report->image_heap_index = choice.memory.memoryTypes[report->image_memory_type].heapIndex;
+    report->staging_heap_index = choice.memory.memoryTypes[report->staging_memory_type].heapIndex;
     status = EVNC_VK_OK;
+    if (action) {
+        /* Callback owns any memory it binds, and must destroy the bound
+         * objects before freeing memory. Clear transferred handles so the
+         * common cleanup does not destroy them again. No pending work may
+         * survive a normal callback return. */
+        struct evnc_vk_resources resources = {
+            .device = device, .queue = queue, .get_device = get_device,
+            .image = &image, .staging = &staging,
+            .width = width, .height = height, .staging_capacity = staging_bytes,
+            .report = report
+        };
+        status = action(&resources, context, &result);
+    }
 
 cleanup:
     /* No queue work was submitted: destruction needs no GPU wait. */
@@ -357,4 +375,9 @@ cleanup:
     if (status != EVNC_VK_OK) memset(report, 0, sizeof(*report));
     report->vk_result = (int32_t)result;
     return status;
+}
+
+enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, struct evnc_vk_report *report) {
+    return evnc_vk_with_resources(width, height, staging_bytes, report, NULL, NULL);
 }

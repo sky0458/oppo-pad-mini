@@ -11,7 +11,7 @@ for entry in 'arm64-v8a aarch64-linux-android' 'armeabi-v7a armv7a-linux-android
   read -r abi target <<< "$entry"
   lib="$work/$abi.so"
   "$toolchain/${target}26-clang" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror \
-    native/vulkan/probe.c -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    native/vulkan/probe.c native/vulkan/verify.c -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
     -Wl,-z,common-page-size=16384 -ldl -o "$lib"
   "$toolchain/llvm-readelf" -h -l -d -W "$lib"
   # The Vulkan loader remains optional at runtime. A DT_NEEDED dependency

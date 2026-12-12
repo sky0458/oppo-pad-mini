@@ -14,7 +14,10 @@ enum evnc_vk_status {
     EVNC_VK_ENUMERATION_FAILED,
     EVNC_VK_NO_DEVICE,
     EVNC_VK_DRIVER_FAILURE,
-    EVNC_VK_MEMORY_TYPE_UNSUPPORTED
+    EVNC_VK_MEMORY_TYPE_UNSUPPORTED,
+    EVNC_VK_BUDGET_REJECTED,
+    EVNC_VK_PIXEL_MISMATCH,
+    EVNC_VK_INJECTED_FAILURE
 };
 
 /* Cold-path capability snapshot, not a renderer or a memory reservation.
@@ -48,6 +51,8 @@ struct evnc_vk_report {
     uint64_t image_heap_bytes;
     uint64_t staging_heap_bytes;
     int32_t vk_result;
+    uint32_t image_heap_index;
+    uint32_t staging_heap_index;
 };
 
 enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
