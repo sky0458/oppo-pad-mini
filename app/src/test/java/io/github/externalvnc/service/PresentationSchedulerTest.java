@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import io.github.externalvnc.common.PresentationContinuation;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -706,7 +707,7 @@ public class PresentationSchedulerTest {
     }
 
 
-    private static final class Continuation implements PresentationScheduler.WorkerContinuation {
+    private static final class Continuation implements PresentationContinuation {
         int advances, cancelled, abandoned;
         int progress;
         Step outcome = Step.BUSY;
@@ -743,7 +744,7 @@ public class PresentationSchedulerTest {
         wake.task().run();
         wake.task().run();
         assertEquals(1, h.worker.size());
-        continuation.outcome = PresentationScheduler.WorkerContinuation.Step.APPLIED;
+        continuation.outcome = PresentationContinuation.Step.APPLIED;
         h.worker.removeFirst().run();
         assertEquals(1, h.target.released);
         assertTrue(h.target.lastAccepted);
@@ -826,7 +827,7 @@ public class PresentationSchedulerTest {
         h.target.direct = true;
         var continuation = new Continuation();
         continuation.progress = 20;
-        continuation.outcome = PresentationScheduler.WorkerContinuation.Step.APPLIED;
+        continuation.outcome = PresentationContinuation.Step.APPLIED;
         h.target.continuation = continuation;
         h.offer(1, false);
         h.runTimer();
@@ -838,6 +839,21 @@ public class PresentationSchedulerTest {
         assertEquals(21, continuation.advances);
         assertEquals(1, h.target.released);
         assertTrue(h.target.lastAccepted);
+    }
+
+    @Test public void rejectedFinalNativeAckRetiresContinuationBeforeNextCapture() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.target.rejectAck = true;
+        var continuation = new Continuation();
+        continuation.outcome = PresentationContinuation.Step.APPLIED;
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.drain();
+        assertEquals(1, h.target.released);
+        assertFalse(h.target.lastAccepted);
+        assertEquals(1, continuation.cancelled);
+        assertTrue(h.ui.isEmpty());
     }
 
     private static final class Harness {
@@ -902,7 +918,7 @@ public class PresentationSchedulerTest {
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
         boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct, rejectAck;
-        PresentationScheduler.WorkerContinuation continuation;
+        PresentationContinuation continuation;
         int latest, lastCaptured, captures, released, failures, noPost;
         long due, retryDelay;
         Runnable duringRelease = () -> { };
@@ -948,7 +964,7 @@ public class PresentationSchedulerTest {
         @Override public boolean workerReady() { return direct; }
         @Override public boolean workerEligible(Integer batch) { return direct; }
         @Override public boolean applyWorker(Integer batch) { return apply(batch); }
-        @Override public PresentationScheduler.WorkerContinuation workerContinuation(Integer batch) {
+        @Override public PresentationContinuation workerContinuation(Integer batch) {
             return continuation;
         }
         @Override public boolean countsForPacing(Integer batch) { return batch != noPost; }

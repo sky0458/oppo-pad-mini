@@ -235,7 +235,7 @@ public final class NativeFrameSession implements AutoCloseable {
     /** Output identity must change when the target allocation, stride or format changes. */
     public static final class Lease implements AutoCloseable {
         private long handle;
-        private boolean successful;
+        private boolean successful, cpuAttempted, gpuClaimed, gpuAcknowledged;
         private long surfaceBufferBytes;
         private final long[] surfaceStages;
 
@@ -246,8 +246,23 @@ public final class NativeFrameSession implements AutoCloseable {
 
         public synchronized long sequence() { return nativeSequence(handle); }
 
+        /** Claim once, before any CPU application. Native remains the final proof authority. */
+        public synchronized long claimGpuCapture() {
+            if (handle == 0 || cpuAttempted || gpuClaimed) return 0;
+            gpuClaimed = true;
+            return handle;
+        }
+
+        public synchronized boolean recordGpuAcknowledgement(long capture) {
+            if (handle == 0 || handle != capture || !gpuClaimed || gpuAcknowledged) return false;
+            gpuAcknowledged = true;
+            return true;
+        }
+
         /** Copies changed tiles into a caller-owned writable native-order ARGB direct buffer. */
         public synchronized long apply(ByteBuffer destination, int strideBytes) {
+            if (gpuClaimed) return -1;
+            cpuAttempted = true;
             try {
                 if (handle == 0 || destination == null || !destination.isDirect() || destination.isReadOnly()) {
                     return recordApply(-1);
@@ -261,6 +276,8 @@ public final class NativeFrameSession implements AutoCloseable {
 
         /** Android mutable software ARGB_8888 Bitmap, owned by the output thread. */
         public synchronized long applyBitmap(Object bitmap, int width, int height) {
+            if (gpuClaimed) return -1;
+            cpuAttempted = true;
             try {
                 return recordApply(handle == 0 ? -1 : nativeApplyBitmap(handle, bitmap, width, height));
             } catch (RuntimeException | Error failure) {
@@ -271,6 +288,8 @@ public final class NativeFrameSession implements AutoCloseable {
 
         /** Synchronous NativeWindow lock/dirty restore/post. No intermediate framebuffer. */
         public synchronized long applySurface(Object surface, int x, int y, int width, int height) {
+            if (gpuClaimed) return -1;
+            cpuAttempted = true;
             try {
                 long packed = handle == 0 ? -1 : nativeApplySurface(handle, surface, x, y, width, height, surfaceStages);
                 return recordPackedSurface(packed);
@@ -281,6 +300,8 @@ public final class NativeFrameSession implements AutoCloseable {
         }
 
         public synchronized long applyWindow(Window window, int x, int y, int width, int height) {
+            if (gpuClaimed) return -1;
+            cpuAttempted = true;
             try {
                 return recordPackedSurface(handle == 0 || window == null ? -1
                         : window.apply(handle, x, y, width, height, surfaceStages));
@@ -309,7 +330,8 @@ public final class NativeFrameSession implements AutoCloseable {
         public synchronized boolean finish(boolean applied) {
             long id = handle;
             handle = 0;
-            return id != 0 && nativeFinish(id, applied && successful) == 0 && (!applied || successful);
+            boolean confirmed = gpuClaimed ? gpuAcknowledged : successful;
+            return id != 0 && nativeFinish(id, applied && confirmed) == 0 && (!applied || confirmed);
         }
 
         @Override public void close() { finish(false); }

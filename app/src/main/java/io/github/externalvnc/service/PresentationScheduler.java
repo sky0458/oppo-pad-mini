@@ -1,5 +1,6 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.PresentationContinuation;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -19,7 +20,7 @@ final class PresentationScheduler<T> {
         default boolean workerEligible(T batch) { return false; }
         default boolean applyWorker(T batch) { return false; }
         /** Optional resumable backend; scheduler remains the sole Lease retirement owner. */
-        default WorkerContinuation workerContinuation(T batch) { return null; }
+        default PresentationContinuation workerContinuation(T batch) { return null; }
         default boolean workerRelease(T batch) { return false; }
         void release(T batch, boolean applied);
         /** Retire exactly once and return the final logical acknowledgement, not merely Post success. */
@@ -58,16 +59,6 @@ final class PresentationScheduler<T> {
         void due(long atNs);
         void failed(RuntimeException error);
         default void observed(T batch, Timing timing) { }
-    }
-
-    /** Advance only on the presentation worker. No operation may finish the Lease.
-     * abandon is a thread-safe quarantine notification, not a native GPU call:
-     * a rejected worker cannot safely destroy its resources on the timer thread. */
-    interface WorkerContinuation {
-        enum Step { PROGRESS, BUSY, APPLIED, FAILED }
-        Step advance();
-        void cancel();
-        void abandon();
     }
 
     @FunctionalInterface interface Timer {
@@ -312,7 +303,7 @@ final class PresentationScheduler<T> {
                     flight.enqueued = clock.getAsLong();
                     target.queued(batch);
                     flight.appliedFrom = clock.getAsLong();
-                    WorkerContinuation continuation = target.workerContinuation(batch);
+                    PresentationContinuation continuation = target.workerContinuation(batch);
                     if (continuation != null) {
                         flight.continuedWorker = true;
                         var delivery = new ContinuedDelivery(flight, batch, continuation);
@@ -331,12 +322,20 @@ final class PresentationScheduler<T> {
     }
 
     private void finishWorker(Flight<T> flight, T batch, boolean applied) {
+        finishWorker(flight, batch, applied, null);
+    }
+
+    private void finishWorker(Flight<T> flight, T batch, boolean applied, PresentationContinuation continuation) {
         if (!flight.finishApply(clock.getAsLong())) return;
         boolean acknowledged = false;
         try {
             acknowledged = target.releaseAccepted(batch, applied);
         } finally {
-            observeCompletion(flight, batch, acknowledged);
+            try {
+                if (!acknowledged && continuation != null) continuation.cancel();
+            } finally {
+                observeCompletion(flight, batch, acknowledged);
+            }
         }
     }
 
@@ -346,10 +345,10 @@ final class PresentationScheduler<T> {
     private final class ContinuedDelivery {
         private final Flight<T> flight;
         private final T batch;
-        private final WorkerContinuation continuation;
+        private final PresentationContinuation continuation;
         private final AtomicLong wake = new AtomicLong();
 
-        ContinuedDelivery(Flight<T> flight, T batch, WorkerContinuation continuation) {
+        ContinuedDelivery(Flight<T> flight, T batch, PresentationContinuation continuation) {
             this.flight = flight;
             this.batch = batch;
             this.continuation = continuation;
@@ -359,28 +358,28 @@ final class PresentationScheduler<T> {
             return ready(flight) && clock.getAsLong() - flight.appliedFrom < CONTINUATION_LIMIT_NS;
         }
 
-        private WorkerContinuation.Step advanceBounded() {
+        private PresentationContinuation.Step advanceBounded() {
             for (int step = 0; step < MAX_CONTINUATION_STEPS; step++) {
-                if (!live()) return WorkerContinuation.Step.FAILED;
+                if (!live()) return PresentationContinuation.Step.FAILED;
                 var outcome = continuation.advance();
-                if (outcome != WorkerContinuation.Step.PROGRESS) return outcome;
+                if (outcome != PresentationContinuation.Step.PROGRESS) return outcome;
             }
-            return WorkerContinuation.Step.PROGRESS;
+            return PresentationContinuation.Step.PROGRESS;
         }
 
         private void run() {
-            WorkerContinuation.Step outcome;
+            PresentationContinuation.Step outcome;
             try {
                 outcome = advanceBounded();
-                if (outcome == WorkerContinuation.Step.PROGRESS || outcome == WorkerContinuation.Step.BUSY) {
-                    delay(outcome == WorkerContinuation.Step.BUSY ? CONTINUATION_POLL_NS : 0);
+                if (outcome == PresentationContinuation.Step.PROGRESS || outcome == PresentationContinuation.Step.BUSY) {
+                    delay(outcome == PresentationContinuation.Step.BUSY ? CONTINUATION_POLL_NS : 0);
                     return;
                 }
             } catch (RuntimeException | LinkageError error) {
                 stop(error);
                 return;
             }
-            if (outcome == WorkerContinuation.Step.APPLIED && live()) finishWorker(flight, batch, true);
+            if (outcome == PresentationContinuation.Step.APPLIED && live()) finishWorker(flight, batch, true, continuation);
             else stop(null);
         }
 

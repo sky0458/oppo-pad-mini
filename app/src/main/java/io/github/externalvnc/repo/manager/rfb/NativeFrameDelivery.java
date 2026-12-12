@@ -101,6 +101,17 @@ final class NativeFrameDelivery implements FrameDelivery {
         return copied;
     }
 
+    @Override public synchronized long claimGpuCapture() {
+        return finished ? 0 : published.lease().claimGpuCapture();
+    }
+
+    @Override public synchronized boolean recordGpuAcknowledgement(long capture, long uploadedBytes) {
+        if (finished || uploadedBytes < 0 || !published.lease().recordGpuAcknowledgement(capture)) return false;
+        noVisibleChange = uploadedBytes == 0;
+        metrics.delivery(uploadedBytes);
+        return true;
+    }
+
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }
 
     @Override public synchronized boolean finishAcknowledged(boolean applied) {

@@ -30,6 +30,13 @@ public interface FrameDelivery extends AutoCloseable {
     /** Host output consumes a writable native-order ARGB buffer; no intermediate Java surface. */
     default long applyNative(ByteBuffer destination, int strideBytes) { return -1; }
 
+    /** Claim an opaque Native capture ID for exclusive GPU presentation.
+     * Zero means unsupported or already claimed; never a native pointer. */
+    default long claimGpuCapture() { return 0; }
+    /** Called only after the renderer's Native version proof succeeds.
+     * Native finish still independently checks that proof. */
+    default boolean recordGpuAcknowledgement(long capture, long uploadedBytes) { return false; }
+
     void finish(boolean applied);
     /** Native implementations return the exact applied-token result after retirement. */
     default boolean finishAcknowledged(boolean applied) {

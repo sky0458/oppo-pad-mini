@@ -1,5 +1,6 @@
 package io.github.externalvnc.controller;
 
+import io.github.externalvnc.common.FrameDelivery;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
@@ -8,6 +9,7 @@ import java.util.function.BooleanSupplier;
  * scheduling and the Surface generation; this class never waits or schedules.
  * A failed transaction retires admission, not the actual WSI resources.
  * The caller must separately poll and close the native owner with proof.
+ * The scheduler alone retires the borrowed FrameDelivery.
  */
 final class VulkanLeasePump {
     interface Backend {
@@ -20,12 +22,6 @@ final class VulkanLeasePump {
         int retire();
     }
 
-    /** A capture identity and its matching, exactly-once retirement operation. */
-    interface Lease {
-        long capture();
-        boolean finishAcknowledged(boolean applied);
-    }
-
     enum Result { IDLE, PROGRESS, BUSY, APPLIED, UNCHANGED, FAILED }
     private enum Phase { PLAN, BEGIN, UPLOAD, COMMIT, PRESENT, ACK }
 
@@ -34,13 +30,14 @@ final class VulkanLeasePump {
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
     private final long[] plan = new long[6];
-    private Lease lease;
+    private FrameDelivery delivery;
     private long capture;
     private Phase phase;
     private int kind;
     private int nextRow;
     private int chunkRows;
     private boolean retired;
+    private volatile boolean quarantined;
 
     VulkanLeasePump(Backend backend, NativeSurfaceGeometry crop, long stagingBytes) {
         this.backend = Objects.requireNonNull(backend);
@@ -54,14 +51,14 @@ final class VulkanLeasePump {
         this.stagingBytes = stagingBytes;
     }
 
-    /** Ownership transfers only on true; a rejected Lease remains caller-owned. */
-    boolean start(Lease candidate) {
+    /** Borrows the capture; its scheduler always owns finishAcknowledged. */
+    boolean start(FrameDelivery candidate) {
         requireWorker();
-        if (retired || lease != null || candidate == null) return false;
-        long id = candidate.capture();
+        if (retired || quarantined || delivery != null || candidate == null) return false;
+        long id = candidate.claimGpuCapture();
         if (id <= 0) return false;
         capture = id;
-        lease = candidate;
+        delivery = candidate;
         phase = Phase.PLAN;
         return true;
     }
@@ -69,8 +66,9 @@ final class VulkanLeasePump {
     /** At most one backend operation per ordinary step; no spinning on BUSY. */
     Result advance(BooleanSupplier current) {
         requireWorker();
+        if (quarantined) return fail();
         if (retired) return Result.FAILED;
-        if (lease == null) return Result.IDLE;
+        if (delivery == null) return Result.IDLE;
         try {
             if (!current.getAsBoolean()) return fail();
             return switch (phase) {
@@ -136,10 +134,10 @@ final class VulkanLeasePump {
 
     private Result acknowledge(BooleanSupplier current) {
         if (!backend.acknowledgeLease(capture) || !current.getAsBoolean()) return fail();
-        // Do not retry finish even if it returns false or throws.
-        Lease completed = lease;
-        lease = null;
-        if (!completed.finishAcknowledged(true)) return fail();
+        long bytes = kind == 0 ? 0 : (plan[4] - plan[2]) * (plan[5] - plan[3]) * 4;
+        FrameDelivery completed = delivery;
+        delivery = null;
+        if (!completed.recordGpuAcknowledgement(capture, bytes)) return fail();
         return kind == 0 ? Result.UNCHANGED : Result.APPLIED;
     }
 
@@ -152,14 +150,16 @@ final class VulkanLeasePump {
     private Result fail() {
         if (retired) return Result.FAILED;
         retired = true;
-        Lease abandoned = lease;
-        lease = null;
-        try {
-            backend.retire();
-        } finally {
-            if (abandoned != null) abandoned.finishAcknowledged(false);
-        }
+        delivery = null;
+        backend.retire();
         return Result.FAILED;
+    }
+
+    /** Timer-thread rejection: no GPU calls, and no retained Java capture.
+     * Scheduler invokes this only when no advance is executing. */
+    void abandon() {
+        delivery = null;
+        quarantined = true;
     }
 
     private void requireWorker() {
