@@ -82,6 +82,7 @@ NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + SOAK_FIEL
     "WHEEL_REJECTED", "WHEEL_PREEMPTED", "MERGED", "REJECTED",
 ))
 MAX_GAP_NS = 6_000_000_000
+MAX_SOAK_WINDOW_NS = 60_000_000_000
 
 
 def numeric(value):
@@ -228,12 +229,14 @@ def sampled_soak_phases(records):
 def soak_window_evidence(records):
     """Independent transport windows, never infer renderer activity or display FPS."""
     selected, gpu_rates, cpu_rates = [], [], []
+    revisions = defaultdict(lambda: {"cpu": [], "gpu": [], "windows": 0})
     previous_end = None
-    overlap = 0
+    overlap = invalid = 0
     for record in records:
         v = record["metrics"]
         now, elapsed = v.get("sampledAtNs"), v.get("elapsedNs", 0)
-        if now is None or not 0 < elapsed <= 60_000_000_000 or now < elapsed:
+        if now is None or not 0 < elapsed <= MAX_SOAK_WINDOW_NS or now < elapsed:
+            invalid += 1
             continue
         if previous_end is not None and now - elapsed < previous_end:
             overlap += 1
@@ -244,15 +247,30 @@ def soak_window_evidence(records):
         if v.get("outputRevision", 0) <= 0:
             continue
         selected.append(v)
+        revision = revisions[str(v["outputRevision"])]
+        revision["windows"] += 1
         if "surfacePostsDelta" in v:
-            cpu_rates.append(v["surfacePostsDelta"] * 1e9 / elapsed)
+            rate = v["surfacePostsDelta"] * 1e9 / elapsed
+            cpu_rates.append(rate)
+            revision["cpu"].append(rate)
         if v.get("gpuSoak") == "transport" and "gpuSubmitsDelta" in v:
-            gpu_rates.append(v["gpuSubmitsDelta"] * 1e9 / elapsed)
+            rate = v["gpuSubmitsDelta"] * 1e9 / elapsed
+            gpu_rates.append(rate)
+            revision["gpu"].append(rate)
     return {
         "scope": "observed stable visible transport windows; renderer activity and physical display not established",
         "eligibleVisibleWindows": len(selected), "overlapRejectedWindows": overlap,
+        "invalidWindows": invalid,
         "cpuPostWindows": len(cpu_rates), "cpuPostFpsMedian": statistics.median(cpu_rates) if cpu_rates else None,
         "gpuSubmitWindows": len(gpu_rates), "gpuSubmitFpsMedian": statistics.median(gpu_rates) if gpu_rates else None,
+        "byOutputRevision": {
+            key: {"windows": v["windows"],
+                  "cpuPostWindows": len(v["cpu"]),
+                  "cpuPostFpsMedian": statistics.median(v["cpu"]) if v["cpu"] else None,
+                  "gpuSubmitWindows": len(v["gpu"]),
+                  "gpuSubmitFpsMedian": statistics.median(v["gpu"]) if v["gpu"] else None}
+            for key, v in sorted(revisions.items())
+        },
     }
 
 
@@ -301,6 +319,17 @@ def summarize_group(records, sparse=False):
                 elapsed = now - before
                 if elapsed <= 0:
                     flags.add("NON_MONOTONIC_SAMPLE_TIME")
+                elif rec["category"] == "NATIVE_SOAK":
+                    # SOAK supplies its own exact window length; a normal
+                    # 30s cadence is not a missing 2s performance sample.
+                    window = values.get("elapsedNs", 0)
+                    if not 0 < window <= MAX_SOAK_WINDOW_NS:
+                        flags.add("SOAK_WINDOW_LENGTH_UNKNOWN_OR_UNSUPPORTED")
+                    elif elapsed > window:
+                        gap_count += 1
+                        flags.add("SAMPLE_GAP")
+                    elif elapsed < window:
+                        flags.add("OVERLAPPING_SOAK_WINDOWS")
                 elif elapsed > MAX_GAP_NS:
                     gap_count += 1
                     flags.add("SAMPLE_GAP")
@@ -346,7 +375,9 @@ def summarize_group(records, sparse=False):
         "logicalAckFpsMedian": median_or_none(ack_fps), "logicalAckRateWindows": len(ack_fps),
         "sampledPostFpsMedian": median_or_none(sampled_fps), "sampledPostRateReports": len(sampled_fps),
         "sampledGpuSubmitFpsMedian": median_or_none(sampled_gpu), "sampledGpuSubmitRateReports": len(sampled_gpu),
-        "gpuSubmissionObserved": any(r["metrics"].get("gpuAcceptedSubmissions", 0) > 0 for r in records),
+        "gpuSubmissionObserved": any(any(r["metrics"].get(key, 0) > 0 for key in
+                                     ("gpuAcceptedSubmissions", "gpuAcceptedSubmitFps", "gpuSubmitsDelta"))
+                                     for r in records),
         "reportedWindowP99": {name: {"reports": len(items), "medianReportedUs": statistics.median(items),
                                      "maxReportedUs": max(items)}
                               for name, items in sorted(timing_p99.items())},
@@ -427,6 +458,8 @@ def compare(candidate, baseline, workload, baseline_workload):
                                       "NON_MONOTONIC_SAMPLE_TIME", "MISSING_MONOTONIC_SAMPLE_TIME",
                                       "OUTPUT_REVISION_UNKNOWN", "MIXED_OUTPUT_REVISIONS"})]
     new, old = eligible(candidate), eligible(baseline)
+    if any(g["gpuSubmissionObserved"] for summary in (candidate, baseline) for g in summary["groups"]):
+        return {"status": "INSUFFICIENT_EVIDENCE", "reason": "GPU submissions observed; CPU-only comparison ineligible"}
     if len(new) != 1 or len(old) != 1 or candidate["flags"] or baseline["flags"]:
         return {"status": "INSUFFICIENT_EVIDENCE", "reason": "need one complete comparable group per export"}
     if sum(g["category"] == "NATIVE_PLANE" for g in candidate["groups"]) != 1 or \

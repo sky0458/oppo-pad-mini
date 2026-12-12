@@ -246,6 +246,38 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertTrue(rotated)
         self.assertIn("SOAK_SUMMARY_OMISSIONS", analysis.report(records, rotated, capture)["flags"])
 
+    def test_soak_cadence_uses_window_length_and_separates_output_revisions(self):
+        prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 ")
+        def row(now, revision, cpu, gpu):
+            return analysis.parse_line(prefix + f"sampledAtNs={now} elapsedNs=30000000000 "
+                                       f"outputRevision={revision} surfacePostsDelta={cpu} gpuSubmitsDelta={gpu} "
+                                       "visibleAtEnd=true observedIdentityOrVisibilityChanges=0 gpuSoak=transport")
+        rows = [row(30_000_000_000, 1, 0, 180), row(60_000_000_000, 1, 0, 240),
+                row(90_000_000_000, 2, 1500, 0)]
+        group = analysis.report(rows)["groups"][0]
+        self.assertNotIn("SAMPLE_GAP", group["flags"])
+        self.assertEqual(0, group["sampleGaps"])
+        revisions = group["soakWindows"]["byOutputRevision"]
+        self.assertEqual(7, revisions["1"]["gpuSubmitFpsMedian"])
+        self.assertEqual(50, revisions["2"]["cpuPostFpsMedian"])
+        self.assertEqual(0, revisions["2"]["gpuSubmitFpsMedian"])
+        gap = analysis.report(rows + [row(150_000_000_000, 2, 1500, 0)])["groups"][0]
+        self.assertEqual(1, gap["sampleGaps"])
+        self.assertIn("SAMPLE_GAP", gap["flags"])
+
+    def test_gpu_rate_or_soak_evidence_blocks_cpu_only_comparison(self):
+        rows = [analysis.parse_line(line(i * 80, i * 2_000_000_000, extra="lastPostOutputRevision=1"))
+                for i in range(1, 7)]
+        baseline = analysis.report(rows)
+        gpu = [dict(row, metrics=dict(row["metrics"], gpuAcceptedSubmitFps=6)) for row in rows]
+        self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(analysis.report(gpu), baseline, "A", "A")["status"])
+        soak = analysis.parse_line("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
+                                   "buildSha=abcdef runId=run-1 session=1 epoch=2 generation=1 | "
+                                   "schemaVersion=1 gpuSoak=transport gpuSubmitsDelta=60")
+        self.assertEqual("INSUFFICIENT_EVIDENCE",
+                         analysis.compare(analysis.report(rows + [soak]), baseline, "A", "A")["status"])
+
     def test_retention_and_pending_lease_are_not_leak_claims(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "log.txt"
