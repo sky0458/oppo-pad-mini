@@ -256,6 +256,7 @@ enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t
     const VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = r->renderpass, .framebuffer = s->framebuffer, .renderArea = {{0, 0}, r->extent},
         .clearValueCount = 1, .pClearValues = &color};
+    if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command);
     r->begin_pass(r->command, &pass, VK_SUBPASS_CONTENTS_INLINE);
     if (o->textured) evnc_desktop_pipeline_record(&o->texture.pipeline, r->command);
     r->end_pass(r->command);
@@ -272,6 +273,7 @@ enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
     if (result != VK_SUCCESS) return blocked(o, result);
     o->flight = true; ++o->stats.submitted;
+    if (o->textured) o->texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const VkSwapchainPresentFenceInfoEXT fence = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
         .swapchainCount = 1, .pFences = &s->presented};
     const VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &fence,
@@ -440,6 +442,9 @@ void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk
 }
 
 #ifdef EVNC_LIVE_TEST
+VkImageLayout evnc_vk_live_test_texture_layout(const struct evnc_vk_live_wsi *o) {
+    return o && o->textured ? o->texture.layout : VK_IMAGE_LAYOUT_UNDEFINED;
+}
 /* Readback data is valid until next GPU/host write to staging. Diagnostic
  * caller must consume it immediately before any other owner operation. */
 enum evnc_vk_live_result evnc_vk_live_test_readback(struct evnc_vk_live_wsi *o,

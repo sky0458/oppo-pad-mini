@@ -36,6 +36,9 @@ bool evnc_live_texture_check(const struct evnc_live_texture *, const struct evnc
 void evnc_live_texture_copy(struct evnc_live_texture *, const struct evnc_vk_upload *);
 VkResult evnc_live_texture_flush(struct evnc_live_texture *, uint64_t bytes);
 void evnc_live_texture_record(struct evnc_live_texture *, VkCommandBuffer, const struct evnc_vk_upload *);
+/* Only a committed texture may be sampled. Record the final transition
+ * before the render pass; publish the layout only after queue acceptance. */
+void evnc_live_texture_record_sample(const struct evnc_live_texture *, VkCommandBuffer);
 void evnc_live_texture_uploaded(struct evnc_live_texture *, const struct evnc_vk_upload *);
 bool evnc_live_texture_commit(struct evnc_live_texture *);
 void evnc_live_texture_abort(struct evnc_live_texture *);

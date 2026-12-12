@@ -66,10 +66,14 @@ static void seed(struct evnc_vk_live_wsi *o, uint8_t *scratch, uint64_t capacity
     for (uint32_t y = 0; y < h;) {
         uint32_t n = rows < h-y ? rows : h-y;
         upload(o, scratch, capacity, (struct region){0,y,w,n}, format, false);
+        require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            "seed chunks retain transfer layout");
         y += n;
         if (y < h) require(evnc_vk_live_commit(o) == EVNC_LIVE_INVALID, "incomplete seed rejection");
     }
     require(evnc_vk_live_commit(o) == EVNC_LIVE_OK, "complete seed commit");
+    require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        "commit does not submit a redundant shader transition");
 }
 static uint64_t verify(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struct region changed, bool updated) {
     uint32_t next = 0;
@@ -80,6 +84,8 @@ static uint64_t verify(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struc
             if (r == EVNC_LIVE_BUSY) pause_poll();
         }
         require(r == EVNC_LIVE_OK, "sampled submit");
+        require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            "accepted draw owns shader layout");
         const uint8_t *pixels = NULL;
         uint32_t y=0, rows=0, format=0;
         r = EVNC_LIVE_BUSY;

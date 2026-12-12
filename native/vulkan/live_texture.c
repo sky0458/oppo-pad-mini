@@ -120,30 +120,41 @@ VkResult evnc_live_texture_flush(struct evnc_live_texture *t, uint64_t bytes) {
     return t->flush(t->platform->surface.device, 1, &range);
 }
 void evnc_live_texture_record(struct evnc_live_texture *t, VkCommandBuffer cmd, const struct evnc_vk_upload *u) {
-    VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = t->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+    /* Keep the single persistent texture in TRANSFER_DST across a complete
+     * transaction. Preserve write-after-write ordering for arbitrary overlapping
+     * diagnostic uploads; no intermediate shader layout transition is needed. */
+    VkPipelineStageFlags source_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkAccessFlags source_access = 0;
+    if (t->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        source_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else if (t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        source_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        source_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    const VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = source_access,
         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = t->layout,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = t->platform->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    /* Previous transfer writes also matter when multiple upload chunks are
-     * submitted without an intervening shader read. */
-    if (t->layout != VK_IMAGE_LAYOUT_UNDEFINED) image.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
-    t->barrier(cmd, t->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
-        (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT),
-        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image);
+    t->barrier(cmd, source_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image);
     const VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageOffset = {(int32_t)u->x, (int32_t)u->y, 0}, .imageExtent = {u->width, u->height, 1}};
     t->copy(cmd, t->platform->staging, t->platform->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    image.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    image.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    image.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+void evnc_live_texture_record_sample(const struct evnc_live_texture *t, VkCommandBuffer cmd) {
+    if (t->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
+    const VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = t->platform->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     t->barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         0, 0, NULL, 0, NULL, 1, &image);
 }
 void evnc_live_texture_uploaded(struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
-    t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    t->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     t->changed = true;
     if (t->seed) t->next_row += u->height;
     uint64_t bytes = (uint64_t)u->width * u->height * 4;
