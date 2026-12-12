@@ -29,4 +29,30 @@ typedef enum evnc_vk_status (*evnc_vk_resource_action)(
 enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context);
+
+/* Surface exists before queue selection. Platform window is caller-owned. */
+struct evnc_vk_surface_context {
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t family;
+    VkSurfaceKHR surface;
+    PFN_vkGetInstanceProcAddr get_instance;
+    PFN_vkGetDeviceProcAddr get_device;
+    uint32_t width, height;
+};
+typedef VkResult (*evnc_vk_create_surface)(VkInstance, PFN_vkGetInstanceProcAddr,
+        void *, VkSurfaceKHR *);
+typedef enum evnc_vk_status (*evnc_vk_surface_action)(
+        const struct evnc_vk_surface_context *, void *, VkResult *);
+struct evnc_vk_surface_request {
+    const char *extension;
+    evnc_vk_create_surface create;
+    void *platform;
+    evnc_vk_surface_action action;
+    void *context;
+};
+enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
+        const struct evnc_vk_surface_request *request, int32_t *vk_result);
 #endif

@@ -78,9 +78,10 @@ static bool choose_memory(const VkPhysicalDeviceMemoryProperties *memory,
     PFN_##type name = (PFN_##type)get_device(device, #type); \
     if (!name) { status = EVNC_VK_MISSING_ENTRY; goto cleanup; }
 
-enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
+static enum evnc_vk_status run(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
-        evnc_vk_resource_action action, void *context) {
+        evnc_vk_resource_action action, void *context,
+        const struct evnc_vk_surface_request *wsi) {
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!width || !height || (uint64_t)width * height > MAX_PIXELS
@@ -91,6 +92,10 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
     VkResult result = VK_SUCCESS;
     VkInstance instance = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    PFN_vkDestroySurfaceKHR destroy_surface = NULL;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR surface_support = NULL;
+    const char *maintenance_device = NULL;
     VkImage image = VK_NULL_HANDLE;
     VkBuffer staging = VK_NULL_HANDLE;
     VkExtensionProperties *extensions = NULL;
@@ -116,9 +121,14 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
     if (report->loader_version < VK_API_VERSION_1_1) {
         status = EVNC_VK_API_UNSUPPORTED; goto cleanup;
     }
-    const char *instance_extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface"};
+    const char *instance_extensions[4] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface"};
     uint32_t instance_extension_count = 0;
+    bool need_surface = wsi != NULL;
 #ifdef __ANDROID__
+    need_surface = true;
+#endif
+    if (wsi) instance_extensions[1] = wsi->extension;
+    if (need_surface) {
     INSTANCE_FN(vkEnumerateInstanceExtensionProperties, enumerate_instance_extensions);
     uint32_t count = 0;
     result = enumerate_instance_extensions(NULL, &count, NULL);
@@ -133,9 +143,28 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
             || !has_extension(extensions, count, instance_extensions[1])) {
         status = EVNC_VK_EXTENSION_UNSUPPORTED; goto cleanup;
     }
-    free(extensions); extensions = NULL;
     instance_extension_count = 2;
-#endif
+    if (wsi) {
+        /* Explicit WSI completion is mandatory in this diagnostic.
+         * KHR/EXT feature and fence structures are ABI aliases. */
+        const char *caps2 = "VK_KHR_get_surface_capabilities2";
+        if (!has_extension(extensions, count, caps2)) {
+            status = EVNC_VK_EXTENSION_UNSUPPORTED; goto cleanup;
+        }
+        instance_extensions[2] = caps2;
+        if (has_extension(extensions, count, "VK_KHR_surface_maintenance1")) {
+            instance_extensions[3] = "VK_KHR_surface_maintenance1";
+            maintenance_device = "VK_KHR_swapchain_maintenance1";
+        } else if (has_extension(extensions, count, "VK_EXT_surface_maintenance1")) {
+            instance_extensions[3] = "VK_EXT_surface_maintenance1";
+            maintenance_device = "VK_EXT_swapchain_maintenance1";
+        } else {
+            status = EVNC_VK_EXTENSION_UNSUPPORTED; goto cleanup;
+        }
+        instance_extension_count = 4;
+    }
+    free(extensions); extensions = NULL;
+    }
     INSTANCE_FN(vkCreateInstance, create_instance);
     const VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -151,8 +180,16 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
     result = create_instance(&instance_info, NULL, &instance);
     if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
 
+    if (wsi) {
+        destroy_surface = (PFN_vkDestroySurfaceKHR)get_instance(instance, "vkDestroySurfaceKHR");
+        surface_support = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)get_instance(instance, "vkGetPhysicalDeviceSurfaceSupportKHR");
+        if (!destroy_surface || !surface_support) goto cleanup;
+        result = wsi->create(instance, get_instance, wsi->platform, &surface);
+        if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
+    }
     INSTANCE_FN(vkEnumeratePhysicalDevices, enumerate_devices);
     INSTANCE_FN(vkGetPhysicalDeviceProperties, get_properties);
+    INSTANCE_FN(vkGetPhysicalDeviceFeatures2, get_features);
     INSTANCE_FN(vkGetPhysicalDeviceMemoryProperties, get_memory);
     INSTANCE_FN(vkGetPhysicalDeviceQueueFamilyProperties, get_queues);
     INSTANCE_FN(vkGetPhysicalDeviceFormatProperties, get_format);
@@ -183,6 +220,12 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         bool graphics = false;
         for (uint32_t q = 0; q < queue_count; ++q) {
             if (queues[q].queueCount && (queues[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                if (wsi) {
+                    VkBool32 supported = VK_FALSE;
+                    result = surface_support(candidate.physical, q, surface, &supported);
+                    if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
+                    if (!supported) continue;
+                }
                 candidate.family = q;
                 candidate.timestamp_bits = queues[q].timestampValidBits;
                 graphics = true;
@@ -211,6 +254,7 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         }
         if (candidate.format == VK_FORMAT_UNDEFINED) continue;
 
+        bool maintenance_supported = false;
         uint32_t extension_count = 0;
         result = enumerate_extensions(candidate.physical, NULL, &extension_count, NULL);
         if (result != VK_SUCCESS || extension_count > MAX_EXTENSIONS) {
@@ -223,11 +267,21 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
             if (result != VK_SUCCESS) { status = EVNC_VK_ENUMERATION_FAILED; goto cleanup; }
             candidate.swapchain = has_extension(extensions, extension_count, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
             candidate.memory_budget = has_extension(extensions, extension_count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+            maintenance_supported = maintenance_device && has_extension(extensions, extension_count, maintenance_device);
             free(extensions); extensions = NULL;
         }
-#ifdef __ANDROID__
-        if (!candidate.swapchain) continue;
-#endif
+        if (need_surface && !candidate.swapchain) continue;
+        if (wsi) {
+            if (!maintenance_supported) continue;
+            VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT
+            };
+            VkPhysicalDeviceFeatures2 features = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &maintenance
+            };
+            get_features(candidate.physical, &features);
+            if (!maintenance.swapchainMaintenance1) continue;
+        }
         get_memory(candidate.physical, &candidate.memory);
         choice = candidate;
         break;
@@ -240,14 +294,15 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
         .queueCount = 1,
         .pQueuePriorities = &priority
     };
-    const char *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-#ifdef __ANDROID__
-    const uint32_t device_extension_count = 1;
-#else
-    const uint32_t device_extension_count = 0;
-#endif
+    const char *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, maintenance_device};
+    const uint32_t device_extension_count = wsi ? 2 : need_surface ? 1 : 0;
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT enabled_maintenance = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+        .swapchainMaintenance1 = VK_TRUE
+    };
     const VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = wsi ? &enabled_maintenance : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
         .enabledExtensionCount = device_extension_count,
@@ -256,6 +311,19 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
     result = create_device(choice.physical, &device_info, NULL, &device);
     if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
     DEVICE_FN(vkGetDeviceQueue, get_queue);
+    VkQueue queue = VK_NULL_HANDLE;
+    get_queue(device, choice.family, 0, &queue);
+    if (queue == VK_NULL_HANDLE) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
+    if (wsi) {
+        const struct evnc_vk_surface_context surface_context = {
+            .instance = instance, .physical = choice.physical, .device = device,
+            .queue = queue, .family = choice.family, .surface = surface,
+            .get_instance = get_instance, .get_device = get_device,
+            .width = width, .height = height
+        };
+        status = wsi->action(&surface_context, wsi->context, &result);
+        goto cleanup;
+    }
     DEVICE_FN(vkCreateImage, create_image);
     DEVICE_FN(vkCreateBuffer, create_buffer);
     DEVICE_FN(vkGetImageMemoryRequirements2, get_image_requirements);
@@ -263,9 +331,6 @@ enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
     destroy_image = (PFN_vkDestroyImage)get_device(device, "vkDestroyImage");
     destroy_buffer = (PFN_vkDestroyBuffer)get_device(device, "vkDestroyBuffer");
     if (!destroy_image || !destroy_buffer) goto cleanup;
-    VkQueue queue = VK_NULL_HANDLE;
-    get_queue(device, choice.family, 0, &queue);
-    if (queue == VK_NULL_HANDLE) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
 
     /* Unbound objects reveal the actual tiling/alignment and dedicated memory
      * requirements. No VkDeviceMemory is allocated by this probe. */
@@ -370,6 +435,7 @@ cleanup:
     if (staging != VK_NULL_HANDLE) destroy_buffer(device, staging, NULL);
     if (image != VK_NULL_HANDLE) destroy_image(device, image, NULL);
     if (device != VK_NULL_HANDLE) destroy_device(device, NULL);
+    if (surface != VK_NULL_HANDLE) destroy_surface(instance, surface, NULL);
     if (instance != VK_NULL_HANDLE) destroy_instance(instance, NULL);
     dlclose(loader);
     if (status != EVNC_VK_OK) memset(report, 0, sizeof(*report));
@@ -377,7 +443,25 @@ cleanup:
     return status;
 }
 
+enum evnc_vk_status evnc_vk_with_resources(uint32_t width, uint32_t height,
+        uint64_t staging_bytes, struct evnc_vk_report *report,
+        evnc_vk_resource_action action, void *context) {
+    return run(width, height, staging_bytes, report, action, context, NULL);
+}
+
 enum evnc_vk_status evnc_vk_probe(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report) {
     return evnc_vk_with_resources(width, height, staging_bytes, report, NULL, NULL);
+}
+
+enum evnc_vk_status evnc_vk_with_surface(uint32_t width, uint32_t height,
+        const struct evnc_vk_surface_request *request, int32_t *vk_result) {
+    if (!vk_result) return EVNC_VK_INVALID_ARGUMENT;
+    *vk_result = VK_SUCCESS;
+    if (!request || !request->extension || !request->create || !request->action
+            || !request->platform || !request->context) return EVNC_VK_INVALID_ARGUMENT;
+    struct evnc_vk_report report;
+    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL, request);
+    *vk_result = report.vk_result;
+    return status;
 }

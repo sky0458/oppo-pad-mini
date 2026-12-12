@@ -17,7 +17,9 @@ enum evnc_vk_status {
     EVNC_VK_MEMORY_TYPE_UNSUPPORTED,
     EVNC_VK_BUDGET_REJECTED,
     EVNC_VK_PIXEL_MISMATCH,
-    EVNC_VK_INJECTED_FAILURE
+    EVNC_VK_INJECTED_FAILURE,
+    EVNC_VK_SURFACE_UNSUPPORTED,
+    EVNC_VK_SURFACE_CHANGED
 };
 
 /* Cold-path capability snapshot, not a renderer or a memory reservation.

@@ -41,7 +41,7 @@ jobs:
           import json, os, re
           from pathlib import Path
           full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
-          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle"])
+          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle","vulkan-wsi"])
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
           if ref == "refs/heads/ci/selective-validation":
@@ -64,6 +64,8 @@ jobs:
                   tasks += ["vulkan-host-probe", "vulkan-android-probe"]
               if Path("native/vulkan/verify.c").is_file():
                   tasks += ["vulkan-texture-oracle"]
+              if Path("native/vulkan/wsi.c").is_file():
+                  tasks += ["vulkan-wsi"]
               mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
@@ -424,6 +426,19 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/check-vulkan-texture.sh | tee "$RUNNER_TEMP/vulkan-texture-oracle.log"
+      - name: Install software WSI dependencies
+        if: matrix.task == 'vulkan-wsi'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libxcb1-dev xvfb xauth
+      - name: Gate / vulkan-wsi
+        if: matrix.task == 'vulkan-wsi'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-wsi.sh | tee "$RUNNER_TEMP/vulkan-wsi.log"
       - name: Install NDK for Vulkan ABI probe
         if: matrix.task == 'vulkan-android-probe'
         shell: bash
