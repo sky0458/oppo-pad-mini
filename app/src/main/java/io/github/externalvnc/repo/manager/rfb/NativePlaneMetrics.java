@@ -34,6 +34,7 @@ final class NativePlaneMetrics {
     private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
     private long lastRateReport, lastReportedPosts, lastReportedApplied, lastReportedCommits, lastReportedUnchanged;
     private final NativeSoakSummary soak = new NativeSoakSummary();
+    private volatile NativeGpuMetrics gpu;
     private final AtomicLong windowOpenFailed = new AtomicLong();
     private long lastPostNs;
     private volatile long lastPostOutput;
@@ -41,6 +42,21 @@ final class NativePlaneMetrics {
 
     NativePlaneMetrics() {
         for (int i = 0; i < recent.length; i++) recent[i] = new NativeLatencySamples();
+    }
+
+    // Only the sole GPU presentation worker initializes this optional recorder.
+    NativeGpuMetrics gpu() {
+        NativeGpuMetrics selected = gpu;
+        if (selected == null) {
+            selected = new NativeGpuMetrics();
+            gpu = selected;
+        }
+        return selected;
+    }
+
+    private String gpuReport(long now) {
+        NativeGpuMetrics selected = gpu;
+        return selected == null ? "" : selected.report(now);
     }
 
     void begin() { transactions++; }
@@ -222,7 +238,7 @@ final class NativePlaneMetrics {
                 + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
                 + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport()
-                + lifecycleReport() + rateReport(now) + pipelineEvidence(geometry, pipeline, now));
+                + lifecycleReport() + rateReport(now) + gpuReport(now) + pipelineEvidence(geometry, pipeline, now));
         soak.report(listener, pipeline.snapshot(now), now, finalReport, surfacePosts.get(), commits,
                 noDamageSkipped, surfaceBytes.get(), surfaceFailures.get(), peakReserved, peakOutstanding.get(),
                 recent[6], recent[8]);

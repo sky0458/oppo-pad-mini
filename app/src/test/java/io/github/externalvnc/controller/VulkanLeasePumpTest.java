@@ -2,6 +2,7 @@ package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.GpuPresentationTiming;
 import io.github.externalvnc.common.PresentationContinuation;
 import java.util.ArrayList;
 import java.util.List;
@@ -84,6 +85,8 @@ public class VulkanLeasePumpTest {
         final List<Boolean> finishes = new ArrayList<>();
         boolean confirmed = true;
         boolean claimed;
+        long[] timing;
+        @Override public void recordGpuTiming(long[] sample) { timing = sample.clone(); }
         @Override public FrameMetadata metadata() { return null; }
         @Override public int width() { return 11; }
         @Override public int height() { return 16; }
@@ -369,5 +372,45 @@ public class VulkanLeasePumpTest {
         owner.retire();
         assertEquals(VulkanOutputOwner.State.BLOCKED, owner.state());
         assertEquals(List.of("retire", "close"), backend.calls);
+    }
+
+    @Test public void timedFlightSeparatesHostCallsBusyWakeAndNoChange() {
+        var backend = new Backend();
+        backend.busyUpload = 1;
+        backend.busyPresent = 1;
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var pump = new VulkanLeasePump(backend, CROP, 32, () -> clock.addAndGet(100));
+        var seed = new Lease();
+        assertTrue(pump.start(seed));
+        for (int i = 0; i < 10; i++) pump.advance(() -> true);
+        assertEquals(2, seed.timing[GpuPresentationTiming.BUSY_COUNT]);
+        assertEquals(200, seed.timing[GpuPresentationTiming.BUSY_GAP]);
+        assertEquals(3, seed.timing[GpuPresentationTiming.CHUNKS]);
+        assertEquals(400, seed.timing[GpuPresentationTiming.UPLOAD]);
+        assertEquals(200, seed.timing[GpuPresentationTiming.PRESENT]);
+        assertEquals(2_000, seed.timing[GpuPresentationTiming.ELAPSED]);
+        assertEquals(2, seed.timing[GpuPresentationTiming.KIND]);
+        backend.kind = 0;
+        var unchanged = new Lease();
+        assertTrue(pump.start(unchanged));
+        pump.advance(() -> true);
+        assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
+        assertEquals(0, unchanged.timing[GpuPresentationTiming.CHUNKS]);
+        assertEquals(0, unchanged.timing[GpuPresentationTiming.BUSY_COUNT]);
+        assertEquals(0, unchanged.timing[GpuPresentationTiming.UPLOAD]);
+        assertEquals(400, unchanged.timing[GpuPresentationTiming.ELAPSED]);
+        assertEquals(3, seed.timing[GpuPresentationTiming.CHUNKS]);
+    }
+
+    @Test public void failedProofDoesNotPublishSuccessfulTiming() {
+        var backend = new Backend();
+        backend.kind = 0;
+        backend.ack = false;
+        var pump = new VulkanLeasePump(backend, CROP, 32);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        pump.advance(() -> true);
+        assertEquals(VulkanLeasePump.Result.FAILED, pump.advance(() -> true));
+        assertTrue(lease.timing == null);
     }
 }

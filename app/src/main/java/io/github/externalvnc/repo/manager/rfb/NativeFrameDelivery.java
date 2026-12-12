@@ -19,6 +19,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
     private long gpuUploadedBytes = -1;
+    private NativeGpuMetrics gpuMetrics;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
                         int width, int height, long output, long commitSequence, boolean baseline,
@@ -103,7 +104,10 @@ final class NativeFrameDelivery implements FrameDelivery {
     }
 
     @Override public synchronized long claimGpuCapture() {
-        return finished ? 0 : published.lease().claimGpuCapture();
+        if (finished) return 0;
+        long capture = published.lease().claimGpuCapture();
+        if (capture > 0) gpuMetrics = metrics.gpu();
+        return capture;
     }
 
     @Override public synchronized boolean recordGpuAcknowledgement(long capture, long uploadedBytes) {
@@ -115,6 +119,10 @@ final class NativeFrameDelivery implements FrameDelivery {
     }
 
     @Override public synchronized long gpuUploadedBytes() { return gpuUploadedBytes; }
+
+    @Override public synchronized void recordGpuTiming(long[] timing) {
+        if (!finished && gpuMetrics != null && gpuUploadedBytes >= 0) gpuMetrics.proof(timing);
+    }
 
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }
 
@@ -131,6 +139,7 @@ final class NativeFrameDelivery implements FrameDelivery {
             acknowledged = held.lease().finish(applied) && applied;
         } finally {
             metrics.applied(acknowledged);
+            if (gpuMetrics != null) gpuMetrics.finished(acknowledged, gpuUploadedBytes, System.nanoTime() - acquiredAtNs);
             callback.accept(this, acknowledged);
         }
         return acknowledged;

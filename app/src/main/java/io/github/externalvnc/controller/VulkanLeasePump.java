@@ -3,6 +3,7 @@ package io.github.externalvnc.controller;
 import io.github.externalvnc.common.FrameDelivery;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Worker-confined, resumable single-Lease transaction. The caller owns the
@@ -30,6 +31,7 @@ final class VulkanLeasePump {
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
     private final long[] plan = new long[6];
+    private final VulkanFlightTiming timing;
     private FrameDelivery delivery;
     private long capture;
     private Phase phase;
@@ -40,7 +42,12 @@ final class VulkanLeasePump {
     private volatile boolean quarantined;
 
     VulkanLeasePump(Backend backend, NativeSurfaceGeometry crop, long stagingBytes) {
+        this(backend, crop, stagingBytes, System::nanoTime);
+    }
+
+    VulkanLeasePump(Backend backend, NativeSurfaceGeometry crop, long stagingBytes, LongSupplier clock) {
         this.backend = Objects.requireNonNull(backend);
+        timing = new VulkanFlightTiming(Objects.requireNonNull(clock));
         this.crop = Objects.requireNonNull(crop);
         if (crop.x() < 0 || crop.y() < 0 || crop.width() <= 0 || crop.height() <= 0
                 || (long) crop.x() + crop.width() > Integer.MAX_VALUE
@@ -60,6 +67,7 @@ final class VulkanLeasePump {
         capture = id;
         delivery = candidate;
         phase = Phase.PLAN;
+        timing.reset();
         return true;
     }
 
@@ -71,14 +79,7 @@ final class VulkanLeasePump {
         if (delivery == null) return Result.IDLE;
         try {
             if (!current.getAsBoolean()) return fail();
-            return switch (phase) {
-                case PLAN -> plan();
-                case BEGIN -> transition(backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
-                case UPLOAD -> upload();
-                case COMMIT -> transition(backend.commit(), Phase.PRESENT);
-                case PRESENT -> transition(backend.present(), Phase.ACK);
-                case ACK -> acknowledge(current);
-            };
+            return timedAdvance(current);
         } catch (RuntimeException | LinkageError failure) {
             try {
                 fail();
@@ -87,6 +88,23 @@ final class VulkanLeasePump {
             }
             throw failure;
         }
+    }
+
+    private Result timedAdvance(BooleanSupplier current) {
+        Phase step = phase;
+        FrameDelivery borrowed = delivery;
+        long began = timing.begin();
+        Result result = switch (step) {
+                case PLAN -> plan();
+                case BEGIN -> transition(backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
+                case UPLOAD -> upload();
+                case COMMIT -> transition(backend.commit(), Phase.PRESENT);
+                case PRESENT -> transition(backend.present(), Phase.ACK);
+                case ACK -> acknowledge(current);
+        };
+        timing.end(step.ordinal(), began, result);
+        if (result == Result.APPLIED || result == Result.UNCHANGED) borrowed.recordGpuTiming(timing.sample(kind));
+        return result;
     }
 
     private Result plan() {

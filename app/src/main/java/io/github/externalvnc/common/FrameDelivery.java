@@ -38,6 +38,8 @@ public interface FrameDelivery extends AutoCloseable {
     default boolean recordGpuAcknowledgement(long capture, long uploadedBytes) { return false; }
     /** Confirmed staging upload bytes, or -1 before GPU proof. Zero is a logical no-op. */
     default long gpuUploadedBytes() { return -1; }
+    /** Advisory renderer timing; consume synchronously, never retain the array. */
+    default void recordGpuTiming(long[] timing) { }
 
     void finish(boolean applied);
     /** Native implementations return the exact applied-token result after retirement. */

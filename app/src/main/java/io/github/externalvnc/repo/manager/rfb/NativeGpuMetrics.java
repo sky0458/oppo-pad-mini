@@ -1,0 +1,77 @@
+package io.github.externalvnc.repo.manager.rfb;
+
+import io.github.externalvnc.common.GpuPresentationTiming;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Renderer-proof timing and scheduler-accepted counts are intentionally separate.
+ * The worker writes bounded rolling samples; the reader emits at most one report
+ * per existing NativePlaneMetrics interval. No pixel retention or per-frame arrays. */
+final class NativeGpuMetrics {
+    private final NativeLatencySamples[] stages = new NativeLatencySamples[GpuPresentationTiming.STAGE_COUNT];
+    private final NativeLatencySamples elapsed = new NativeLatencySamples(), busyGap = new NativeLatencySamples();
+    private final AtomicLong proofs = new AtomicLong(), seeds = new AtomicLong(), deltas = new AtomicLong();
+    private final AtomicLong busy = new AtomicLong(), chunks = new AtomicLong(), accepted = new AtomicLong();
+    private final AtomicLong unchanged = new AtomicLong(), rejected = new AtomicLong(), bytes = new AtomicLong();
+    private final NativeLatencySamples leaseAge = new NativeLatencySamples();
+    private long lastReport, lastAccepted, lastUnchanged;
+
+    NativeGpuMetrics() {
+        for (int i = 0; i < stages.length; i++) stages[i] = new NativeLatencySamples();
+    }
+
+    void proof(long[] sample) {
+        if (sample == null || sample.length != GpuPresentationTiming.LENGTH) return;
+        long kind = sample[GpuPresentationTiming.KIND];
+        if (kind < 0 || kind > 2) return;
+        for (long value : sample) if (value < 0) return;
+        stages[GpuPresentationTiming.PLAN].record(sample[GpuPresentationTiming.PLAN]);
+        stages[GpuPresentationTiming.ACK].record(sample[GpuPresentationTiming.ACK]);
+        if (kind != 0) {
+            for (int i = GpuPresentationTiming.BEGIN; i <= GpuPresentationTiming.PRESENT; i++)
+                stages[i].record(sample[i]);
+            (kind == 2 ? seeds : deltas).incrementAndGet();
+        }
+        elapsed.record(sample[GpuPresentationTiming.ELAPSED]);
+        busyGap.record(sample[GpuPresentationTiming.BUSY_GAP]);
+        busy.addAndGet(sample[GpuPresentationTiming.BUSY_COUNT]);
+        chunks.addAndGet(sample[GpuPresentationTiming.CHUNKS]);
+        proofs.incrementAndGet();
+    }
+
+    void finished(boolean confirmed, long uploaded, long ageNs) {
+        if (!confirmed || uploaded < 0) {
+            rejected.incrementAndGet();
+            return;
+        }
+        if (uploaded == 0) unchanged.incrementAndGet();
+        else {
+            bytes.addAndGet(uploaded);
+            accepted.incrementAndGet();
+        }
+        leaseAge.record(ageNs);
+    }
+
+    String report(long now) {
+        long submits = accepted.get(), noops = unchanged.get();
+        long interval = lastReport == 0 ? 0 : now - lastReport;
+        double fps = interval <= 0 ? -1 : (submits - lastAccepted) * 1e9 / interval;
+        double logical = interval <= 0 ? -1 : (submits - lastAccepted + noops - lastUnchanged) * 1e9 / interval;
+        lastReport = now;
+        lastAccepted = submits;
+        lastUnchanged = noops;
+        return " gpuRendererProofs=" + proofs.get() + " gpuSeedProofs=" + seeds.get() + " gpuDeltaProofs=" + deltas.get()
+                + " gpuAcceptedSubmissions=" + submits + " gpuAcceptedUnchanged=" + noops
+                + " gpuRejectedLeases=" + rejected.get() + " gpuAcceptedUploadBytes=" + bytes.get()
+                + " gpuUploadChunks=" + chunks.get() + " gpuBusyPolls=" + busy.get()
+                + " gpuAcceptedSubmitFps=" + fps + " gpuLogicalAckFps=" + logical
+                + " gpuLatencyScope=last256RendererProofs gpuTimingTuple=count/p50us/p95us/p99us"
+                + " gpuPlanHost=" + stages[GpuPresentationTiming.PLAN].summary()
+                + " gpuBeginHost=" + stages[GpuPresentationTiming.BEGIN].summary()
+                + " gpuUploadHost=" + stages[GpuPresentationTiming.UPLOAD].summary()
+                + " gpuCommitHost=" + stages[GpuPresentationTiming.COMMIT].summary()
+                + " gpuPresentHost=" + stages[GpuPresentationTiming.PRESENT].summary()
+                + " gpuAckHost=" + stages[GpuPresentationTiming.ACK].summary()
+                + " gpuLogicalSubmitElapsed=" + elapsed.summary() + " gpuBusyWakeGap=" + busyGap.summary()
+                + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable";
+    }
+}
