@@ -19,6 +19,11 @@ struct evnc_vk_live_wsi {
     struct evnc_live_texture texture;
     uint64_t submitted_version;
     bool textured;
+    /* Independent non-transient pool: the primary upload pool may reset
+     * after each completed submission without invalidating the static draw. */
+    VkCommandPool draw_pool;
+    VkCommandBuffer draw_command;
+    PFN_vkCmdExecuteCommands execute;
 #ifdef EVNC_LIVE_TEST
     uint32_t readback_y, readback_height, next_readback_y;
     bool readback_pending;
@@ -43,6 +48,45 @@ static uint64_t monotonic_ns(void) {
 static void record_interval(struct evnc_vk_live_wsi *o, uint64_t *total, uint64_t start, uint64_t end) {
     if (!start || end < start || UINT64_MAX - *total < end - start) o->upload_timing.valid = 0;
     else *total += end - start;
+}
+static uint64_t thread_cpu_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+static void record_boundary(struct evnc_vk_live_wsi *o, uint64_t *total, uint64_t *previous) {
+    if (!*previous) return;
+    uint64_t now = monotonic_ns();
+    record_interval(o, total, *previous, now);
+    *previous = now;
+}
+/* Fixed pipeline, descriptor and viewport for the lifetime of this owner.
+ * Inherit compatible render pass; framebuffer is selected by the primary.
+ * Flight<=1 means no simultaneous-use flag or per-image secondary is needed. */
+static VkResult prepare_static_draw(struct evnc_vk_live_wsi *o) {
+    struct evnc_wsi_resources *r = &o->r;
+    const struct evnc_vk_surface_context *surface = &o->platform.surface;
+    o->execute = (PFN_vkCmdExecuteCommands)surface->get_device(r->device, "vkCmdExecuteCommands");
+    if (!o->execute) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = surface->family};
+    VkResult result = r->create_pool(r->device, &pool, NULL, &o->draw_pool);
+    if (result != VK_SUCCESS) return result;
+    const VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = o->draw_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1};
+    result = r->allocate_command(r->device, &allocate, &o->draw_command);
+    if (result != VK_SUCCESS) return result;
+    const VkCommandBufferInheritanceInfo inherit = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+        .renderPass = r->renderpass, .subpass = 0};
+    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, .pInheritanceInfo = &inherit};
+    result = r->begin(o->draw_command, &begin);
+    if (result != VK_SUCCESS) return result;
+    evnc_desktop_pipeline_record(&o->texture.pipeline, o->draw_command);
+    return r->end(o->draw_command);
+}
+static void destroy_static_draw(struct evnc_vk_live_wsi *o) {
+    if (o->draw_pool) o->r.destroy_pool(o->r.device, o->draw_pool, NULL);
 }
 static void upload_fence_observed(struct evnc_vk_live_wsi *o) {
     if (!o->upload_pending) return;
@@ -98,6 +142,9 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
             o->r.renderpass, o->r.extent, o->r.texture_transform, &result);
         *vk_result = result;
         if (status != EVNC_VK_OK) goto failure;
+        result = prepare_static_draw(o);
+        *vk_result = result;
+        if (result != VK_SUCCESS) {status = EVNC_VK_DRIVER_FAILURE; goto failure;}
         o->textured = true;
     }
     o->window = platform; o->release_window = release_platform;
@@ -107,6 +154,7 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
     return EVNC_VK_OK;
 failure:
     if (o) {
+        destroy_static_draw(o);
         evnc_live_texture_destroy(&o->texture);
         if (o->acquire_done) o->r.destroy_fence(o->r.device, o->acquire_done, NULL);
         evnc_wsi_resources_destroy(&o->r);
@@ -290,11 +338,12 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     if (s->pending) return EVNC_LIVE_BUSY;
     /* All possible BUSY returns precede staging writes. Once a final fill
      * advances the immutable lease, either submit it or retire this owner. */
-    uint64_t record_started = 0;
+    uint64_t record_started = 0, record_cpu = 0;
     if (uploading) {
         ready = batch ? stage_batch(o, batch, fill, context) : stage_upload(o, final, fill, context);
         if (ready == EVNC_LIVE_INVALID) return retire_error(o, VK_ERROR_UNKNOWN);
         if (ready != EVNC_LIVE_OK) return ready;
+        record_cpu = thread_cpu_ns();
         record_started = monotonic_ns();
 #ifdef EVNC_LIVE_TEST
         o->next_readback_y = 0;
@@ -307,9 +356,12 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     RECORD(r->reset_pool(r->device, r->pool, 0));
     RECORD(r->reset_fences(r->device, 1, &r->submitted));
     RECORD(r->reset_fences(r->device, 1, &s->presented));
+    uint64_t boundary = record_started;
+    record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
     const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     RECORD(r->begin(r->command, &begin));
+    record_boundary(o, &o->upload_timing.record_begin_ns, &boundary);
     VkClearValue color = {.color = {.float32 = {
         (float)((rgba >> 24) & 255u) / 255.f, (float)((rgba >> 16) & 255u) / 255.f,
         (float)((rgba >> 8) & 255u) / 255.f, (float)(rgba & 255u) / 255.f}}};
@@ -319,8 +371,9 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     if (batch) evnc_live_texture_record_batch(&o->texture, r->command, batch);
     else if (final) evnc_live_texture_record(&o->texture, r->command, final);
     if (o->textured) evnc_live_texture_record_sample(&o->texture, r->command, uploading);
-    r->begin_pass(r->command, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    if (o->textured) evnc_desktop_pipeline_record(&o->texture.pipeline, r->command);
+    record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
+    r->begin_pass(r->command, &pass, o->textured ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+    if (o->textured) o->execute(r->command, 1, &o->draw_command);
     r->end_pass(r->command);
 #ifdef EVNC_LIVE_TEST
     if (uploading) {
@@ -335,7 +388,10 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     }
     if (o->textured) record_readback(o, r->images[o->index]);
 #endif
+    record_boundary(o, &o->upload_timing.record_draw_ns, &boundary);
     RECORD(r->end(r->command));
+    record_boundary(o, &o->upload_timing.record_end_ns, &boundary);
+    if (uploading) record_interval(o, &o->upload_timing.record_cpu_ns, record_cpu, thread_cpu_ns());
 #undef RECORD
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -403,6 +459,7 @@ enum evnc_vk_live_result evnc_vk_live_close(struct evnc_vk_live_wsi **owner) {
     enum evnc_vk_live_result result = evnc_vk_live_poll(o);
     if (result != EVNC_LIVE_RETIRED) return result;
     o->r.destroy_fence(o->r.device, o->acquire_done, NULL);
+    destroy_static_draw(o);
     evnc_live_texture_destroy(&o->texture);
     evnc_wsi_resources_destroy(&o->r);
     evnc_vk_platform_close(&o->platform);
@@ -446,17 +503,23 @@ static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
         const struct evnc_vk_upload *u, const struct evnc_vk_upload_batch *batch) {
     struct evnc_live_texture *t = &o->texture;
     struct evnc_wsi_resources *r = &o->r;
-    uint64_t flushed = monotonic_ns();
+    uint64_t cpu = thread_cpu_ns();
+    uint64_t flushed = monotonic_ns(), boundary = flushed;
     VkResult result;
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
     RECORD(r->reset_pool(r->device, r->pool, 0));
     RECORD(r->reset_fences(r->device, 1, &r->submitted));
+    record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
     const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     RECORD(r->begin(r->command, &begin));
+    record_boundary(o, &o->upload_timing.record_begin_ns, &boundary);
     if (batch) evnc_live_texture_record_batch(t, r->command, batch);
     else evnc_live_texture_record(t, r->command, u);
+    record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
     RECORD(r->end(r->command));
+    record_boundary(o, &o->upload_timing.record_end_ns, &boundary);
+    record_interval(o, &o->upload_timing.record_cpu_ns, cpu, thread_cpu_ns());
 #undef RECORD
     uint64_t recorded = monotonic_ns();
     record_interval(o, &o->upload_timing.record_ns, flushed, recorded);

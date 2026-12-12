@@ -13,5 +13,8 @@ public final class GpuPresentationTiming {
     public static final int NATIVE_FILL = 11, NATIVE_FLUSH = 12, NATIVE_RECORD = 13,
             NATIVE_SUBMIT = 14, NATIVE_FENCE_OBSERVED = 15, NATIVE_CHUNKS = 16, NATIVE_FENCES = 17,
             NATIVE_VALID = 18, NATIVE_FUSED = 19;
-    public static final int FUSED_ROUTE = 20, LENGTH = 21;
+    public static final int FUSED_ROUTE = 20;
+    // ABI 9 appends five wall-clock recording stages and recording thread CPU.
+    public static final int RECORD_RESET = 21, RECORD_BEGIN = 22, RECORD_TRANSFER = 23,
+            RECORD_DRAW = 24, RECORD_END = 25, RECORD_CPU = 26, LENGTH = 27;
 }

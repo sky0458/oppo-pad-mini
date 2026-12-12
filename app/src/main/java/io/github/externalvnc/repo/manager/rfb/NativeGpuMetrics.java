@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class NativeGpuMetrics {
     private final NativeLatencySamples[] stages = new NativeLatencySamples[GpuPresentationTiming.STAGE_COUNT];
     private final NativeLatencySamples[] uploadStages = new NativeLatencySamples[5];
+    private final NativeGpuRecordMetrics recordStages = new NativeGpuRecordMetrics();
     private final NativeLatencySamples elapsed = new NativeLatencySamples(), busyGap = new NativeLatencySamples();
     private final AtomicLong proofs = new AtomicLong(), seeds = new AtomicLong(), deltas = new AtomicLong();
     private final AtomicLong fusedProofs = new AtomicLong();
@@ -82,6 +83,7 @@ final class NativeGpuMetrics {
         int observed = count == fused ? uploadStages.length - 1 : uploadStages.length;
         for (int i = 0; i < observed; i++)
             uploadStages[i].record(sample[GpuPresentationTiming.NATIVE_FILL + i]);
+        recordStages.record(sample);
     }
 
     private String uploadReport() {
@@ -91,7 +93,7 @@ final class NativeGpuMetrics {
                 + " gpuUploadNativeFlushHost=" + uploadStages[1].summary()
                 + " gpuUploadNativeRecordHost=" + uploadStages[2].summary()
                 + " gpuUploadNativeSubmitHost=" + uploadStages[3].summary()
-                + " gpuUploadFenceObservedElapsed=" + uploadStages[4].summary();
+                + " gpuUploadFenceObservedElapsed=" + uploadStages[4].summary() + recordStages.report();
     }
 
     void finished(boolean confirmed, long uploaded, long ageNs) {

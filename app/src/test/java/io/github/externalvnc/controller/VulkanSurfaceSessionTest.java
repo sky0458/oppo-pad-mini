@@ -22,8 +22,9 @@ public class VulkanSurfaceSessionTest {
     @Test public void experimentalOwnerRequiresExactSparseAbi() throws Exception {
         assertFalse(VulkanSurfaceSession.acceptsAbi(0));
         assertFalse(VulkanSurfaceSession.acceptsAbi(7));
-        assertTrue(VulkanSurfaceSession.acceptsAbi(8));
-        assertFalse(VulkanSurfaceSession.acceptsAbi(9));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(8));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(9));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(10));
         assertTrue(session(7).supportsSparseUpload());
     }
 
