@@ -89,14 +89,6 @@ public final class SessionService {
                                   TrafficEstimate traffic,
                                   TrafficControlStatus trafficControl) { }
 
-    /** Result from the worker. The optional UI action owns only status, never a live lease. */
-    public record NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure, NativeGpuPost gpu) {
-        public NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure) {
-            this(bytes, status, retryableSurfaceFailure, null);
-        }
-        public NativePostResult(long bytes, Runnable status) { this(bytes, status, false); }
-    }
-
     public interface Observer extends NativePresentationObserver {
         void onState(State state);
         void onFrame(Frame frame);

@@ -842,7 +842,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     @Override public boolean prepareNativeFrame(SessionService.Frame frame, long revision,
                                                 java.util.concurrent.Executor worker,
                                                 java.util.function.BooleanSupplier current,
-                                                java.util.function.Consumer<SessionService.NativePostResult> done) {
+                                                java.util.function.Consumer<io.github.externalvnc.service.NativePostResult> done) {
         return framePresenter.prepareNative(frame, revision, worker, current, done);
     }
 

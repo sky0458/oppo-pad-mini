@@ -30,7 +30,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         long enqueuedAt;
         boolean workerOwned, gpuWorker;
         long workerStartedAt;
-        SessionService.NativePostResult preparedPost;
+        NativePostResult preparedPost;
         long workerBytes = -1, workerDuration, workerPostReturnedAt, retryDelayNs, sampledCpuNs = -1;
 
         Batch(Output output, FrameDelivery capture, Frame frame) {
@@ -44,7 +44,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
                     + " logicalSubmitNs=" + workerDuration : "";
         }
 
-        void prepared(SessionService.NativePostResult result) {
+        void prepared(NativePostResult result) {
             preparedPost = result;
             if (result.gpu() != null) {
                 gpuWorker = true;
@@ -226,7 +226,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
                 applied -> done.accept(applied && batch.output.equals(output.get())));
     }
 
-    private void preparedResult(Batch batch, SessionService.NativePostResult result, Consumer<Boolean> done) {
+    private void preparedResult(Batch batch, NativePostResult result, Consumer<Boolean> done) {
         batch.prepared(result);
         done.accept(result.bytes() >= 0 && valid(batch));
     }
@@ -342,7 +342,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
 
         private boolean releasePrepared(Batch batch, boolean accepted) {
-            SessionService.NativePostResult result = batch.preparedPost;
+            NativePostResult result = batch.preparedPost;
             boolean acknowledged = finishPrepared(batch, accepted, result);
             if (result.status() == null || !valid(batch)) return false;
             if (!acknowledged && result.bytes() >= 0) return false;
@@ -357,7 +357,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             return acknowledged;
         }
 
-        private boolean finishPrepared(Batch batch, boolean accepted, SessionService.NativePostResult result) {
+        private boolean finishPrepared(Batch batch, boolean accepted, NativePostResult result) {
             if (result.gpu() == null) return batch.capture.finishAcknowledged(accepted && result.status() != null);
             boolean acknowledged = false;
             try {
@@ -368,7 +368,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             }
         }
 
-        private boolean finishGpuProof(Batch batch, boolean accepted, SessionService.NativePostResult result) {
+        private boolean finishGpuProof(Batch batch, boolean accepted, NativePostResult result) {
             boolean proof = false;
             boolean acknowledged;
             try {

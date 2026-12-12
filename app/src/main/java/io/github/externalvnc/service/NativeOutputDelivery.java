@@ -59,7 +59,7 @@ final class NativeOutputDelivery {
     }
 
     boolean prepareNative(SessionService.Frame frame, long revision, Executor worker, BooleanSupplier current,
-                          java.util.function.Consumer<SessionService.NativePostResult> done) {
+                          java.util.function.Consumer<NativePostResult> done) {
         return observer.prepareNativeFrame(frame, revision, worker, current, done);
     }
 

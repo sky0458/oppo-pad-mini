@@ -7,7 +7,7 @@ import io.github.externalvnc.common.PresentationTimer;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
 import io.github.externalvnc.service.NativeGpuPost;
-import io.github.externalvnc.service.SessionService.NativePostResult;
+import io.github.externalvnc.service.NativePostResult;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;

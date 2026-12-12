@@ -2,7 +2,6 @@ package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.PresentationContinuation;
 import io.github.externalvnc.service.SessionService.Frame;
-import io.github.externalvnc.service.SessionService.NativePostResult;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
