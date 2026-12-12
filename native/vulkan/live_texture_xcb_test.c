@@ -713,6 +713,10 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
         evnc_vk_live_upload_timing(owner,&timing);
         const uint64_t builds=phase==1?2u:(phase==4||phase==8?1u:0u);
         const uint64_t hits=phase==2||phase==9?2u:(phase==5||phase==7||phase==8?1u:0u);
+        if (!timing.valid || timing.record_cache_builds!=builds || timing.record_cache_hits!=hits)
+            fprintf(stderr,"transfer cache phase=%u size=%ux%u valid=%u builds=%" PRIu64
+                "/%" PRIu64 " hits=%" PRIu64 "/%" PRIu64 "\n",phase,w,h,timing.valid,
+                timing.record_cache_builds,builds,timing.record_cache_hits,hits);
         require(timing.valid && timing.record_cache_builds==builds
             && timing.record_cache_hits==hits,"transfer cache exact cold/promotion/reuse/miss counters");
         /* B is already unmodified, so phase 6 must preserve changed A. */

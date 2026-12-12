@@ -461,7 +461,9 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         .clearValueCount = 1, .pClearValues = &color};
     VkCommandBuffer commands[2] = {r->command, VK_NULL_HANDLE};
     uint32_t command_count = 1;
-    struct transfer_cache *cache = select_transfer(o, batch, true);
+    /* A redraw without uploads has no transfer geometry. In particular,
+     * partial readback/redraw must not erase the probationary shape. */
+    struct transfer_cache *cache = batch ? select_transfer(o, batch, true) : NULL;
     if (cache) {
         /* Same submit, same queue, same fence. The cached primary ends with
          * TRANSFER_WRITE -> FRAGMENT_SHADER_READ, whose second scope includes
