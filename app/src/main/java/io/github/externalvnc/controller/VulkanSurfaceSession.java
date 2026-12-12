@@ -2,6 +2,7 @@ package io.github.externalvnc.controller;
 
 import android.os.Looper;
 import android.view.Surface;
+import io.github.externalvnc.common.GpuPresentationTiming;
 import java.nio.ByteBuffer;
 import java.util.function.Consumer;
 
@@ -40,7 +41,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 5;
+                return nativeVersion() == 6;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -102,7 +103,12 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
 
     /** Actual committed/submitted versions are checked in Native. */
     @Override public boolean acknowledgeLease(long capture) {
-        return owned() && capture > 0 && nativeAckLease(generation, capture);
+        return acknowledgeLease(capture, null);
+    }
+
+    @Override public boolean acknowledgeLease(long capture, long[] timing) {
+        return owned() && capture > 0 && (timing == null || timing.length == GpuPresentationTiming.LENGTH)
+                && nativeAckLease(generation, capture, timing);
     }
 
     private int step(int operation) { return owned() ? nativeStep(generation, operation) : INVALID; }
@@ -139,7 +145,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
             int sourceX, int sourceY, int x, int y, int width, int height);
     private static native int nativePlanLease(long generation, long capture,
             int x, int y, int width, int height, long[] destination);
-    private static native boolean nativeAckLease(long generation, long capture);
+    private static native boolean nativeAckLease(long generation, long capture, long[] timing);
     private static native int nativeStep(long generation, int operation);
     private static native boolean nativeStats(long generation, long[] destination);
 }

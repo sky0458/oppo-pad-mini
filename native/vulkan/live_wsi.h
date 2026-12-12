@@ -40,6 +40,13 @@ struct evnc_vk_live_geometry {
     uint32_t swapchain_width, swapchain_height, current_transform, pre_transform, shader_transform;
 };
 void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *, struct evnc_vk_live_geometry *);
+/* Per texture transaction, host monotonic time only. Fence-observed latency
+ * includes scheduling and driver polling; never interpreted as GPU execution. */
+struct evnc_vk_upload_timing {
+    uint64_t fill_ns, flush_ns, record_ns, submit_ns, fence_observed_ns, chunks, fences;
+    uint32_t valid;
+};
+void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *, struct evnc_vk_upload_timing *);
 struct evnc_vk_texture_stats {
     uint64_t committed_version, submitted_version, uploaded_bytes, image_bytes, staging_bytes;
     uint32_t format, valid, transaction;

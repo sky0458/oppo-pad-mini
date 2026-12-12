@@ -34,6 +34,28 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuExecutionTime=unavailable"));
     }
 
+    @Test public void nativeUploadTimingRequiresExactChunkAndFenceEvidenceAndIgnoresNoop() {
+        var metrics = new NativeGpuMetrics();
+        long[] sample = new long[GpuPresentationTiming.LENGTH];
+        sample[GpuPresentationTiming.KIND] = 2;
+        sample[GpuPresentationTiming.CHUNKS] = 3;
+        sample[GpuPresentationTiming.NATIVE_CHUNKS] = 3;
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 3;
+        sample[GpuPresentationTiming.NATIVE_VALID] = 1;
+        sample[GpuPresentationTiming.NATIVE_FILL] = 3000;
+        sample[GpuPresentationTiming.NATIVE_FENCE_OBSERVED] = 9000;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 2;
+        metrics.proof(sample);
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 3;
+        sample[GpuPresentationTiming.KIND] = 0;
+        metrics.proof(sample);
+        String report = metrics.report(1);
+        assertTrue(report.contains("gpuUploadNativeFillHost=1/3/3/3"));
+        assertTrue(report.contains("gpuUploadFenceObservedElapsed=1/9/9/9"));
+        assertTrue(report.contains("gpuRendererProofs=3"));
+    }
+
     @Test public void actualAllocationIsSeparateFromDriverMemoryAndInvalidSampleDoesNotReplaceIt() {
         var metrics = new NativeGpuMetrics();
         metrics.allocation(33_177_600, 8_388_608, 8_388_608, 44);

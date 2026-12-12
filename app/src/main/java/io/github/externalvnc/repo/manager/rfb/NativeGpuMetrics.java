@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * per existing NativePlaneMetrics interval. No pixel retention or per-frame arrays. */
 final class NativeGpuMetrics {
     private final NativeLatencySamples[] stages = new NativeLatencySamples[GpuPresentationTiming.STAGE_COUNT];
+    private final NativeLatencySamples[] uploadStages = new NativeLatencySamples[5];
     private final NativeLatencySamples elapsed = new NativeLatencySamples(), busyGap = new NativeLatencySamples();
     private final AtomicLong proofs = new AtomicLong(), seeds = new AtomicLong(), deltas = new AtomicLong();
     private final AtomicLong busy = new AtomicLong(), chunks = new AtomicLong(), accepted = new AtomicLong();
@@ -18,6 +19,7 @@ final class NativeGpuMetrics {
 
     NativeGpuMetrics() {
         for (int i = 0; i < stages.length; i++) stages[i] = new NativeLatencySamples();
+        for (int i = 0; i < uploadStages.length; i++) uploadStages[i] = new NativeLatencySamples();
     }
 
     private record Allocation(long image, long staging, long capacity, long format) {
@@ -52,12 +54,30 @@ final class NativeGpuMetrics {
             for (int i = GpuPresentationTiming.BEGIN; i <= GpuPresentationTiming.PRESENT; i++)
                 stages[i].record(sample[i]);
             (kind == 2 ? seeds : deltas).incrementAndGet();
+            recordUploadStages(sample);
         }
         elapsed.record(sample[GpuPresentationTiming.ELAPSED]);
         busyGap.record(sample[GpuPresentationTiming.BUSY_GAP]);
         busy.addAndGet(sample[GpuPresentationTiming.BUSY_COUNT]);
         chunks.addAndGet(sample[GpuPresentationTiming.CHUNKS]);
         proofs.incrementAndGet();
+    }
+
+    private void recordUploadStages(long[] sample) {
+        long count = sample[GpuPresentationTiming.NATIVE_CHUNKS];
+        if (sample[GpuPresentationTiming.NATIVE_VALID] != 1 || count <= 0
+                || count != sample[GpuPresentationTiming.CHUNKS]
+                || count != sample[GpuPresentationTiming.NATIVE_FENCES]) return;
+        for (int i = 0; i < uploadStages.length; i++)
+            uploadStages[i].record(sample[GpuPresentationTiming.NATIVE_FILL + i]);
+    }
+
+    private String uploadReport() {
+        return " gpuUploadNativeFillHost=" + uploadStages[0].summary()
+                + " gpuUploadNativeFlushHost=" + uploadStages[1].summary()
+                + " gpuUploadNativeRecordHost=" + uploadStages[2].summary()
+                + " gpuUploadNativeSubmitHost=" + uploadStages[3].summary()
+                + " gpuUploadFenceObservedElapsed=" + uploadStages[4].summary();
     }
 
     void finished(boolean confirmed, long uploaded, long ageNs) {
@@ -95,6 +115,6 @@ final class NativeGpuMetrics {
                 + " gpuAckHost=" + stages[GpuPresentationTiming.ACK].summary()
                 + " gpuLogicalSubmitElapsed=" + elapsed.summary() + " gpuBusyWakeGap=" + busyGap.summary()
                 + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable"
-                + allocationReport();
+                + uploadReport() + allocationReport();
     }
 }

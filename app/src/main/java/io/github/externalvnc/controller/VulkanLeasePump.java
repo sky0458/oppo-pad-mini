@@ -20,6 +20,7 @@ final class VulkanLeasePump {
         int commit();
         int present();
         boolean acknowledgeLease(long capture);
+        default boolean acknowledgeLease(long capture, long[] timing) { return acknowledgeLease(capture); }
         int retire();
         default boolean stats(long[] destination) { return false; }
     }
@@ -162,7 +163,7 @@ final class VulkanLeasePump {
     }
 
     private Result acknowledge(BooleanSupplier current) {
-        if (!backend.acknowledgeLease(capture) || !current.getAsBoolean()) return fail();
+        if (!backend.acknowledgeLease(capture, timing.nativeDestination()) || !current.getAsBoolean()) return fail();
         long bytes = kind == 0 ? 0 : (plan[4] - plan[2]) * (plan[5] - plan[3]) * 4;
         FrameDelivery completed = delivery;
         delivery = null;

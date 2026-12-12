@@ -2,12 +2,14 @@
  * Persistent, non-aborting WSI ownership. Graphics clear is a temporary
  * renderer; the desktop sampler will replace it in the next increment.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "live_wsi.h"
 #include "wsi_resources.h"
 #include "live_texture.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static atomic_bool occupied = ATOMIC_VAR_INIT(false);
 int evnc_vk_live_unoccupied(void) { return !atomic_load(&occupied); }
@@ -27,7 +29,26 @@ struct evnc_vk_live_wsi {
     uint32_t index;
     bool accepting, blocked, held, flight, acquire_pending;
     struct evnc_vk_live_stats stats;
+    struct evnc_vk_upload_timing upload_timing;
+    uint64_t upload_submitted_at;
+    bool upload_pending;
 };
+
+static uint64_t monotonic_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+static void record_interval(struct evnc_vk_live_wsi *o, uint64_t *total, uint64_t start, uint64_t end) {
+    if (!start || end < start || UINT64_MAX - *total < end - start) o->upload_timing.valid = 0;
+    else *total += end - start;
+}
+static void upload_fence_observed(struct evnc_vk_live_wsi *o) {
+    if (!o->upload_pending) return;
+    record_interval(o, &o->upload_timing.fence_observed_ns, o->upload_submitted_at, monotonic_ns());
+    ++o->upload_timing.fences;
+    o->upload_pending = false;
+}
 
 static enum evnc_vk_live_result blocked(struct evnc_vk_live_wsi *o, VkResult result) {
     o->accepting = false;
@@ -124,7 +145,7 @@ enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
     struct evnc_wsi_resources *r = &o->r;
     if (o->flight) {
         VkResult result = r->fence_status(r->device, r->submitted);
-        if (result == VK_SUCCESS) o->flight = false;
+        if (result == VK_SUCCESS) {o->flight = false; upload_fence_observed(o);}
         else if (result != VK_NOT_READY) return blocked(o, result);
     }
     if (o->acquire_pending) {
@@ -309,8 +330,9 @@ static enum evnc_vk_live_result texture_ready(struct evnc_vk_live_wsi *o) {
 enum evnc_vk_live_result evnc_vk_live_begin(struct evnc_vk_live_wsi *o, uint64_t base, uint64_t target, uint32_t seed) {
     enum evnc_vk_live_result ready = texture_ready(o);
     if (ready != EVNC_LIVE_OK) return ready;
-    return seed <= 1 && evnc_live_texture_begin(&o->texture, base, target, seed != 0)
-        ? EVNC_LIVE_OK : EVNC_LIVE_INVALID;
+    if (seed > 1 || !evnc_live_texture_begin(&o->texture, base, target, seed != 0)) return EVNC_LIVE_INVALID;
+    o->upload_timing = (struct evnc_vk_upload_timing){.valid = 1};
+    return EVNC_LIVE_OK;
 }
 static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload *u,
         evnc_vk_fill_staging fill, void *context) {
@@ -322,16 +344,18 @@ static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct 
 #ifdef EVNC_LIVE_TEST
     o->readback_pending = false;
 #endif
-    VkResult result;
+    uint64_t started = monotonic_ns();
+    size_t bytes = (size_t)u->width * u->height * 4;
     if (fill) {
-        size_t bytes = (size_t)u->width * u->height * 4;
         if (fill(context, t->target, o->platform.requirements.format, t->mapped, bytes) != (int64_t)bytes)
             return EVNC_LIVE_INVALID;
-        result = evnc_live_texture_flush(t, bytes);
-    } else {
-        result = evnc_live_texture_stage(t, u);
-    }
+    } else evnc_live_texture_copy(t, u);
+    uint64_t filled = monotonic_ns();
+    record_interval(o, &o->upload_timing.fill_ns, started, filled);
+    VkResult result = evnc_live_texture_flush(t, bytes);
     if (result != VK_SUCCESS) return retire_error(o, result);
+    uint64_t flushed = monotonic_ns();
+    record_interval(o, &o->upload_timing.flush_ns, filled, flushed);
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
     RECORD(r->reset_pool(r->device, r->pool, 0));
     RECORD(r->reset_fences(r->device, 1, &r->submitted));
@@ -341,10 +365,17 @@ static enum evnc_vk_live_result upload(struct evnc_vk_live_wsi *o, const struct 
     evnc_live_texture_record(t, r->command, u);
     RECORD(r->end(r->command));
 #undef RECORD
+    uint64_t recorded = monotonic_ns();
+    record_interval(o, &o->upload_timing.record_ns, flushed, recorded);
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1, .pCommandBuffers = &r->command};
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
     if (result != VK_SUCCESS) return blocked(o, result);
+    uint64_t submitted = monotonic_ns();
+    record_interval(o, &o->upload_timing.submit_ns, recorded, submitted);
+    o->upload_submitted_at = submitted;
+    o->upload_pending = true;
+    ++o->upload_timing.chunks;
     o->flight = true;
     evnc_live_texture_uploaded(t, u);
     return EVNC_LIVE_OK;
@@ -376,6 +407,13 @@ enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *o) {
     if (!o->texture.transaction) return EVNC_LIVE_INVALID;
     evnc_live_texture_abort(&o->texture);
     return EVNC_LIVE_OK;
+}
+void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *o, struct evnc_vk_upload_timing *timing) {
+    if (!timing) return;
+    memset(timing, 0, sizeof(*timing));
+    if (!o || !o->textured || o->texture.transaction || !o->texture.valid
+            || o->upload_pending || o->upload_timing.chunks != o->upload_timing.fences) return;
+    *timing = o->upload_timing;
 }
 void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_geometry *geometry) {
     if (!geometry) return;

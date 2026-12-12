@@ -99,13 +99,12 @@ bool evnc_live_texture_check(const struct evnc_live_texture *t, const struct evn
     if (t->seed && (u->x || u->width != s->width || u->y != t->next_row)) return false;
     return true;
 }
-VkResult evnc_live_texture_stage(struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
+void evnc_live_texture_copy(struct evnc_live_texture *t, const struct evnc_vk_upload *u) {
     size_t row = (size_t)u->width * 4;
     const uint8_t *src = u->pixels;
     if (u->stride == row) memcpy(t->mapped, src, row * u->height);
     else for (uint32_t y = 0; y < u->height; ++y)
         memcpy(t->mapped + (size_t)y * row, src + (size_t)y * u->stride, row);
-    return evnc_live_texture_flush(t, (uint64_t)row * u->height);
 }
 VkResult evnc_live_texture_flush(struct evnc_live_texture *t, uint64_t bytes) {
     if (!bytes || bytes > t->capacity) return VK_ERROR_UNKNOWN;

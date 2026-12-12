@@ -8,5 +8,9 @@ public final class GpuPresentationTiming {
     private GpuPresentationTiming() { }
     public static final int PLAN = 0, BEGIN = 1, UPLOAD = 2, COMMIT = 3, PRESENT = 4, ACK = 5;
     public static final int STAGE_COUNT = 6;
-    public static final int ELAPSED = 6, BUSY_GAP = 7, BUSY_COUNT = 8, CHUNKS = 9, KIND = 10, LENGTH = 11;
+    public static final int ELAPSED = 6, BUSY_GAP = 7, BUSY_COUNT = 8, CHUNKS = 9, KIND = 10;
+    // ABI v6 ACK writes indices 11..18, only for a confirmed changed transaction.
+    public static final int NATIVE_FILL = 11, NATIVE_FLUSH = 12, NATIVE_RECORD = 13,
+            NATIVE_SUBMIT = 14, NATIVE_FENCE_OBSERVED = 15, NATIVE_CHUNKS = 16, NATIVE_FENCES = 17,
+            NATIVE_VALID = 18, LENGTH = 19;
 }

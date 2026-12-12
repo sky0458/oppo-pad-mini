@@ -12,6 +12,10 @@ on:
       tasks:
         description: Comma-separated task IDs (control branch only)
         type: string
+      publish_0200:
+        description: Publish the current exact-SHA 0200 candidate only after real-device acceptance
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -904,7 +908,7 @@ jobs:
     if: >-
       github.repository == 'sky0458/oppo-pad-mini' &&
       github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.event_name == 'workflow_dispatch' && inputs.publish_0200 == true &&
       needs.plan.outputs.mode == 'candidate' &&
       needs.plan.outputs.version_name == '0.20.0' &&
       needs.plan.outputs.version_code == '37' &&

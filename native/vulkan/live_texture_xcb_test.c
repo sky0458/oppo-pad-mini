@@ -436,6 +436,13 @@ static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTra
             upload(owner,scratch,capacity,changed,stats.format,true);
             require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"rotation delta commit");
         }
+        struct evnc_vk_upload_timing timing;
+        evnc_vk_live_upload_timing(owner,&timing);
+        require(timing.valid && timing.chunks==1 && timing.fences==1,"transaction-scoped upload timing");
+        printf("PASS upload attribution chunks=%" PRIu64 " fences=%" PRIu64
+            " fill=%" PRIu64 " flush=%" PRIu64 " record=%" PRIu64 " submit=%" PRIu64
+            " fenceObserved=%" PRIu64 " ns\n",timing.chunks,timing.fences,
+            timing.fill_ns,timing.flush_ns,timing.record_ns,timing.submit_ns,timing.fence_observed_ns);
         enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
         for (int i=0;r==EVNC_LIVE_BUSY && i<10000;++i) {
             r=evnc_vk_live_frame(owner,0);

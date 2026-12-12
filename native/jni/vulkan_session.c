@@ -78,7 +78,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 5;
+    return 6;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -187,9 +187,13 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     pthread_mutex_unlock(&gate);
     return answer;
 }
-JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture) {
-    UNUSED;
-    if (capture <= 0 || !enter(id)) return JNI_FALSE;
+/* ABI v6: append bounded native upload attribution to the existing ACK.
+ * Never add a second JNI crossing or borrow a pixel buffer for diagnostics. */
+JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
+        jlongArray timing) {
+    (void)type;
+    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 19) || !enter(id))
+        return JNI_FALSE;
     struct evnc_vk_texture_stats stats;
     struct evnc_vk_live_stats live;
     evnc_vk_live_texture_stats(owner, &stats);
@@ -198,7 +202,17 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
         && resolve_core() && stats.valid && !stats.transaction && !live.blocked
         && live.accepting && ack_lease((uint64_t)capture, generation,
             stats.committed_version, stats.submitted_version) == 0;
-    if (confirmed) planned = (struct planned_lease){0};
+    if (confirmed) {
+        if (timing && planned.kind != 0) {
+            struct evnc_vk_upload_timing sample;
+            evnc_vk_live_upload_timing(owner, &sample);
+            const jlong values[8] = {(jlong)sample.fill_ns, (jlong)sample.flush_ns,
+                (jlong)sample.record_ns, (jlong)sample.submit_ns, (jlong)sample.fence_observed_ns,
+                (jlong)sample.chunks, (jlong)sample.fences, (jlong)sample.valid};
+            (*env)->SetLongArrayRegion(env, timing, 11, 8, values);
+        }
+        planned = (struct planned_lease){0};
+    }
     pthread_mutex_unlock(&gate);
     return confirmed ? JNI_TRUE : JNI_FALSE;
 }
