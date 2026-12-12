@@ -327,6 +327,45 @@ fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16])->
     }
     Ok(())
 }
+// Packet-local DCT state is initialized only when a Full DCT tile arrives.
+// Cache-only, match and bitmap packets do not need to clear these arrays.
+struct FullDctState{
+    previous:Option<usize>,
+    coefficients:[i16;192],
+    pixels:[u32;64],
+}
+impl FullDctState{
+    fn new()->Self{Self{previous:None,coefficients:[0;192],pixels:[0;64]}}
+
+    // Keep coefficient decode and rendering outside the common tile dispatch.
+    // SAMPLED remains a compile-time constant; no timing calls on the normal path.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn decode<const SAMPLED:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(
+        &mut self,body:&mut Bits<'_>,t1:u8,t2:u8,slab:&mut Slab,slot:usize,
+        quant:&Quant,optimized:bool,profile:&mut Profile,sampled:bool)->Result<(),Error>{
+        let sampled=SAMPLED&&sampled;
+        if body.bit()?!=0{
+            let prev=self.previous.ok_or(Error::Invalid)?;
+            let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
+        }else{
+            let threshold=if COMPUTE{
+                profile.measure(sampled,Stage::Coefficients,||full_coeff_update::<ENTROPY>(body,t1,t2,&mut self.coefficients))?
+            }else{
+                let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(body,t1,t2,&self.coefficients))?;
+                self.coefficients=coeff;threshold
+            };
+            slab.descriptors[slot].record_dct(threshold,&self.coefficients);
+            self.pixels=profile.measure(sampled,Stage::Render,||{
+                if COMPUTE{quant.render_full_with::<COLOR>(&self.coefficients,optimized)}
+                else{quant.render_with::<COLOR>(&self.coefficients,optimized)}
+            });
+        }
+        self.previous=Some(slot);
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
         quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
@@ -339,8 +378,7 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
     let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
     let mut tiles=FullTiles::new(r,slab)?;
     let mut at=0;let mut previous:Option<(Rect,usize)>=None;
-    let mut prev_dct:Option<usize>=None;let mut dpcm=[0i16;192];
-    let mut last_dct_pixels=[0u32;64];
+    let mut dct_state:Option<FullDctState>=None;
     let mut cache_scratch=[0u32;64];
     let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
     while at<total{
@@ -375,26 +413,10 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                     profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
                 }
                 5=>{
-                    if body.bit()?!=0{
-                        let prev=prev_dct.ok_or(Error::Invalid)?;
-                        let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
-                        // The previous Full DCT has only luma AC and two chroma DCs.
-                    }else{
-                        let threshold=if COMPUTE{
-                            profile.measure(sampled,Stage::Coefficients,||full_coeff_update::<ENTROPY>(&mut body,data[1],data[2],&mut dpcm))?
-                        }else{
-                            let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(&mut body,data[1],data[2],&dpcm))?;
-                            dpcm=coeff;threshold
-                        };
-                        slab.descriptors[slot].record_dct(threshold,&dpcm);
-                        last_dct_pixels=profile.measure(sampled,Stage::Render,||{
-                            if COMPUTE{quant.render_full_with::<COLOR>(&dpcm,optimized)}else{quant.render_with::<COLOR>(&dpcm,optimized)}
-                        });
-                    }
-                    // Write the retained tile by reference; do not copy a
-                    // 256-byte array into the general optional pixel path.
-                    prev_dct=Some(slot);o.dct+=1;
-                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&last_dct_pixels,8))?;
+                    let state=dct_state.get_or_insert_with(FullDctState::new);
+                    state.decode::<SAMPLED,COMPUTE,ENTROPY,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,sampled)?;
+                    o.dct+=1;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&state.pixels,8))?;
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
@@ -467,6 +489,22 @@ fn partial_chroma_ac<const ENTROPY:bool,const PREFIX:bool>(bs:&mut Bits<'_>,coef
     if PREFIX{Ok(entropy::huffman_ac_extent::<ENTROPY>(bs,coeff,limit)?)}
     else{entropy::huffman_ac_with::<ENTROPY>(bs,coeff,limit)?;Ok(64)}
 }
+// Keep large coefficient and pixel temporaries off the cache-hit dispatch.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn partial_dct<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(
+    bs:&mut Bits<'_>,data:&[u8],desc:&Descriptor,d:Rect,quant:&Quant,
+    cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,
+    target:&mut impl Surface,profile:&mut Profile,sampled:bool)->Result<(),Error>{
+    let sampled=SAMPLED&&sampled;
+    let coeff=profile.measure(sampled,Stage::Coefficients,||partial_coeff::<ENTROPY,COMPUTE>(bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
+    let pixels=profile.measure(sampled,Stage::Render,||if COMPUTE{
+        quant.render_partial_with::<COLOR>(&coeff.values,coeff.extent,optimized)
+    }else{quant.render_with::<COLOR>(&coeff.values,optimized)});
+    profile.measure(sampled,Stage::CacheInsert,||cache.insert(coeff.entry,budget))?;
+    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
         quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
@@ -489,12 +527,8 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 let s=slab.ok_or(Error::Invalid)?;
                 let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
                 let desc=&s.descriptors[slot];if !desc.dct(layout){return Err(Error::Invalid);}
-                let coeff=profile.measure(sampled,Stage::Coefficients,||partial_coeff::<ENTROPY,COMPUTE>(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
-                let pixels=profile.measure(sampled,Stage::Render,||if COMPUTE{
-                    quant.render_partial_with::<COLOR>(&coeff.values,coeff.extent,optimized)
-                }else{quant.render_with::<COLOR>(&coeff.values,optimized)});
-                profile.measure(sampled,Stage::CacheInsert,||cache.insert(coeff.entry,budget))?;
-                profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;o.dct+=1;true
+                partial_dct::<SAMPLED,MODE,ATTR,COMPUTE,ENTROPY,COLOR>(&mut bs,data,desc,d,quant,cache,budget,optimized,target,profile,sampled)?;
+                o.dct+=1;true
             }
             2=>{
                 let s=slab.ok_or(Error::Invalid)?;
