@@ -684,9 +684,14 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
     int32_t vk=0;
     require(evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,
         &admission,&owner,&vk)==EVNC_VK_OK,"dense cache open");
-    for (unsigned phase=0;phase<4;++phase) {
-        const bool sparse=phase==3, updated=phase==1 || sparse;
-        struct region changed=sparse?(struct region){11,19,23,17}:(struct region){0,0,w,h};
+    const struct region a={11,19,23,17}, b={45,19,23,17};
+    for (unsigned phase=0;phase<10;++phase) {
+        /* Sparse A: miss, promotion, hit. B has equal bytes but different
+         * geometry and must not evict A on one observation. Then dense
+         * geometry reclaims its role. Every phase changes or verifies pixels. */
+        const bool sparse=phase>=3 && phase<=7;
+        const bool updated=phase==1 || phase==3 || phase==5 || phase==8;
+        struct region changed=sparse?(phase==6?b:a):(struct region){0,0,w,h};
         ready(owner);
         require(evnc_vk_live_begin_batch(owner,phase,phase+1,phase==0,(uint64_t)changed.w*changed.h*4)
             ==EVNC_LIVE_OK,"dense cache begin");
@@ -706,16 +711,20 @@ static void run_dense_cache(xcb_connection_t *c, xcb_screen_t *screen,
         }
         struct evnc_vk_upload_timing timing;
         evnc_vk_live_upload_timing(owner,&timing);
-        require(timing.valid && timing.record_cache_builds==(phase==1?2u:0u)
-            && timing.record_cache_hits==(phase==2?2u:0u),"dense cache exact cold/reuse/miss counters");
-        require(verify_regions(owner,w,h,&changed,1,updated,true)==(uint64_t)w*h,"dense replay pixels");
+        const uint64_t builds=phase==1?2u:(phase==4||phase==8?1u:0u);
+        const uint64_t hits=phase==2||phase==9?2u:(phase==5||phase==7||phase==8?1u:0u);
+        require(timing.valid && timing.record_cache_builds==builds
+            && timing.record_cache_hits==hits,"transfer cache exact cold/promotion/reuse/miss counters");
+        /* B is already unmodified, so phase 6 must preserve changed A. */
+        struct region expected=phase==6?a:changed;
+        require(verify_regions(owner,w,h,&expected,1,updated||phase==6,true)==(uint64_t)w*h,"transfer replay pixels");
     }
     evnc_vk_live_retire(owner);
     enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
     for(int i=0;r==EVNC_LIVE_BUSY && i<10000;++i){r=evnc_vk_live_close(&owner);if(r==EVNC_LIVE_BUSY)pause_poll();}
     require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"dense cache retirement");
     checked(c,xcb_destroy_window_checked(c,window.id));
-    printf("PASS dense command cache cold/reuse/sparse pixel oracle %ux%u\n",w,h);
+    printf("PASS exact adaptive transfer cache cold/promotion/reuse/sparse pixel oracle %ux%u\n",w,h);
 }
 
 /* Real shader readback; independent forward coordinate oracle for an

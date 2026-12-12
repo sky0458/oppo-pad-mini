@@ -13,6 +13,19 @@
 
 static atomic_bool occupied = ATOMIC_VAR_INIT(false);
 int evnc_vk_live_unoccupied(void) { return !atomic_load(&occupied); }
+/* One exact cached geometry and one probationary geometry per submission role.
+ * No borrowed descriptors, pixels, Lease pointers, or unbounded cache. */
+struct transfer_key {
+    VkImageLayout layout;
+    uint32_t count, bytes;
+    struct evnc_vk_batch_region regions[EVNC_VK_MAX_BATCH_REGIONS];
+};
+struct transfer_cache {
+    VkCommandBuffer command;
+    struct transfer_key recorded, candidate;
+};
+_Static_assert(sizeof(struct evnc_vk_batch_region) == 5 * sizeof(uint32_t), "packed region key");
+_Static_assert(sizeof(struct transfer_cache) <= 1408, "bounded transfer cache metadata");
 struct evnc_vk_live_wsi {
     struct evnc_vk_platform platform;
     struct evnc_wsi_resources r;
@@ -23,8 +36,8 @@ struct evnc_vk_live_wsi {
      * after each completed submission without invalidating the static draw. */
     VkCommandPool draw_pool;
     VkCommandBuffer draw_command;
-    /* Exactly two immutable dense-band commands, no eviction or per-frame allocation. */
-    VkCommandBuffer dense_first, dense_final;
+    /* At most two reusable transfer commands, one per submission role. */
+    struct transfer_cache transfers[2];
     PFN_vkCmdExecuteCommands execute;
 #ifdef EVNC_LIVE_TEST
     uint32_t readback_y, readback_height, next_readback_y;
@@ -71,7 +84,7 @@ static VkResult prepare_static_draw(struct evnc_vk_live_wsi *o) {
     o->execute = (PFN_vkCmdExecuteCommands)surface->get_device(r->device, "vkCmdExecuteCommands");
     if (!o->execute) return VK_ERROR_EXTENSION_NOT_PRESENT;
     const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex = surface->family};
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = surface->family};
     VkResult result = r->create_pool(r->device, &pool, NULL, &o->draw_pool);
     if (result != VK_SUCCESS) return result;
     const VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -90,10 +103,8 @@ static VkResult prepare_static_draw(struct evnc_vk_live_wsi *o) {
 static void destroy_static_draw(struct evnc_vk_live_wsi *o) {
     if (o->draw_pool) o->r.destroy_pool(o->r.device, o->draw_pool, NULL);
 }
-/* Cache only the exact two-band full-width geometry fixed by this owner.
- * No seed (undefined layout), arbitrary sparse shape, or variable offset is
- * cached. Both buffers reference the existing staging/texture, never pixels
- * or a Lease pointer. The existing single-flight fence proves reuse. */
+/* The canonical two-band full-width geometry gets immediate admission.
+ * Other exact shapes must recur before replacing a cached command. */
 static bool dense_band(const struct evnc_live_texture *t, const struct evnc_vk_upload_batch *b, bool final) {
     if (!b || b->count != 1 || t->seed) return false;
     const struct evnc_vk_surface_context *s = &t->platform->surface;
@@ -107,29 +118,64 @@ static bool dense_band(const struct evnc_live_texture *t, const struct evnc_vk_u
     return t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !r->y && r->height == split
         && t->batch_remaining == row * s->height;
 }
-static VkResult dense_command(struct evnc_vk_live_wsi *o, const struct evnc_vk_upload_batch *b,
-        bool final, VkCommandBuffer *out) {
-    VkCommandBuffer *slot = final ? &o->dense_final : &o->dense_first;
-    if (*slot) {
+static bool transfer_matches(const struct transfer_key *key, const struct evnc_live_texture *t,
+        const struct evnc_vk_upload_batch *b) {
+    return key->count == b->count && key->bytes == b->bytes && key->layout == t->layout
+        && memcmp(key->regions, b->regions, (size_t)b->count * sizeof(*b->regions)) == 0;
+}
+static void transfer_remember(struct transfer_key *key, const struct evnc_live_texture *t,
+        const struct evnc_vk_upload_batch *b) {
+    key->layout = t->layout;
+    key->count = b->count;
+    key->bytes = b->bytes;
+    memcpy(key->regions, b->regions, (size_t)b->count * sizeof(*b->regions));
+}
+/* Called once after readiness and exact staging fill, never on BUSY.
+ * A single different shape stays dynamic; it cannot evict a hot entry.
+ * The exact ordered region list and old layout are part of the proof.
+ * Final and non-final commands live in separate slots (different barriers). */
+static struct transfer_cache *select_transfer(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload_batch *b, bool final) {
+    struct transfer_cache *cache = &o->transfers[final ? 1 : 0];
+    const struct evnc_live_texture *t = &o->texture;
+    if (!b || t->seed) {
+        cache->candidate.count = 0;
+        return NULL;
+    }
+    if ((cache->command && transfer_matches(&cache->recorded, t, b))
+            || dense_band(t, b, final) || transfer_matches(&cache->candidate, t, b)) {
+        cache->candidate.count = 0;
+        return cache;
+    }
+    transfer_remember(&cache->candidate, t, b);
+    return NULL;
+}
+static VkResult cached_transfer(struct evnc_vk_live_wsi *o, struct transfer_cache *cache,
+        const struct evnc_vk_upload_batch *b, bool final, VkCommandBuffer *out) {
+    if (cache->command && transfer_matches(&cache->recorded, &o->texture, b)) {
         ++o->upload_timing.record_cache_hits;
-        *out = *slot;
+        *out = cache->command;
         return VK_SUCCESS;
     }
     struct evnc_wsi_resources *r = &o->r;
-    const VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = o->draw_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkResult result = r->allocate_command(r->device, &allocate, &cmd);
-    if (result != VK_SUCCESS) return result;
+    if (!cache->command) {
+        const VkCommandBufferAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = o->draw_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkResult result = r->allocate_command(r->device, &allocate, &cache->command);
+        if (result != VK_SUCCESS) return result;
+    }
+    /* The pool allows individual reset; vkBeginCommandBuffer implicitly
+     * resets an executable buffer. Every caller has proved no pending flight.
+     * Never reset the shared static draw or allocate a third transfer buffer. */
     const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    result = r->begin(cmd, &begin);
+    VkResult result = r->begin(cache->command, &begin);
     if (result != VK_SUCCESS) return result;
-    evnc_live_texture_record_batch(&o->texture, cmd, b);
-    if (final) evnc_live_texture_record_sample(&o->texture, cmd, true);
-    result = r->end(cmd);
+    evnc_live_texture_record_batch(&o->texture, cache->command, b);
+    if (final) evnc_live_texture_record_sample(&o->texture, cache->command, true);
+    result = r->end(cache->command);
     if (result != VK_SUCCESS) return result;
-    *slot = cmd;
-    *out = cmd;
+    transfer_remember(&cache->recorded, &o->texture, b);
+    *out = cache->command;
     ++o->upload_timing.record_cache_builds;
     return VK_SUCCESS;
 }
@@ -415,12 +461,13 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         .clearValueCount = 1, .pClearValues = &color};
     VkCommandBuffer commands[2] = {r->command, VK_NULL_HANDLE};
     uint32_t command_count = 1;
-    if (dense_band(&o->texture, batch, true)) {
+    struct transfer_cache *cache = select_transfer(o, batch, true);
+    if (cache) {
         /* Same submit, same queue, same fence. The cached primary ends with
          * TRANSFER_WRITE -> FRAGMENT_SHADER_READ, whose second scope includes
          * later commands in submission order, including the draw primary.
          * Avoid executing/expanding a transfer secondary on the host. */
-        RECORD(dense_command(o, batch, true, &commands[0]));
+        RECORD(cached_transfer(o, cache, batch, true, &commands[0]));
         commands[1] = r->command;
         command_count = 2;
     } else {
@@ -562,15 +609,15 @@ static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
     struct evnc_wsi_resources *r = &o->r;
     uint64_t cpu = thread_cpu_ns();
     uint64_t flushed = monotonic_ns(), boundary = flushed;
-    const bool cached = dense_band(t, batch, false);
+    struct transfer_cache *cache = select_transfer(o, batch, false);
     VkCommandBuffer command = r->command;
     VkResult result;
 #define RECORD(call) do {result = (call); if (result != VK_SUCCESS) return retire_error(o, result);} while (0)
-    if (!cached) RECORD(r->reset_pool(r->device, r->pool, 0));
+    if (!cache) RECORD(r->reset_pool(r->device, r->pool, 0));
     RECORD(r->reset_fences(r->device, 1, &r->submitted));
     record_boundary(o, &o->upload_timing.record_reset_ns, &boundary);
-    if (cached) {
-        RECORD(dense_command(o, batch, false, &command));
+    if (cache) {
+        RECORD(cached_transfer(o, cache, batch, false, &command));
         record_boundary(o, &o->upload_timing.record_transfer_ns, &boundary);
     } else {
         const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
