@@ -1006,6 +1006,44 @@ impl Lease {
         Ok((damage, token))
     }
 
+    /// GPU crop-relative region enumeration prototype. Keep the measured CPU
+    /// damage_bounds fast path unchanged until a shared traversal is qualified.
+    /// The callback receives absolute clipped rectangles from the immutable
+    /// version, including skipped commits. A missing identity forces full seed.
+    #[cfg(test)]
+    pub(crate) fn visit_gpu_damage(&self, previous: Option<Applied>, output: u64, crop: Rect,
+                                  mut visit: impl FnMut(Rect)) -> Result<Applied, Error> {
+        let g = self.owner.geometry;
+        g.check(crop)?;
+        let v = self.version.as_ref().unwrap();
+        let token = Applied { identity: self.owner.identity, output, sequence: v.sequence };
+        let since = previous.filter(|p| p.identity == token.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        let Some(since) = since else { visit(crop); return Ok(token); };
+        if since == v.sequence { return Ok(token); }
+        let first_col = crop.x / g.tw;
+        let last_col = (crop.x + crop.w - 1) / g.tw;
+        for ty in crop.y / g.th..=(crop.y + crop.h - 1) / g.th {
+            if v.row_versions[ty] <= since { continue; }
+            let base = ty * g.cols;
+            for tx in first_col..=last_col {
+                let index = base + tx;
+                let entry = &v.entries[index];
+                if entry.version <= since { continue; }
+                let tile = g.rect(index);
+                let r = entry.block.damage(tile, since).unwrap_or(tile);
+                let x = r.x.max(crop.x);
+                let y = r.y.max(crop.y);
+                let right = (r.x + r.w).min(crop.x + crop.w);
+                let bottom = (r.y + r.h).min(crop.y + crop.h);
+                if x < right && y < bottom {
+                    visit(Rect { x, y, w: right - x, h: bottom - y });
+                }
+            }
+        }
+        Ok(token)
+    }
+
     #[cfg(test)]
     /// Reference for differential tests: native output damage only. Keep the original whole-tile visitor for
     /// direct-buffer and reference outputs, whose copy contracts are unchanged.
@@ -1421,6 +1459,62 @@ mod tests {
                 }
             }
             drop(held);
+        }
+    }
+
+    #[test]
+    fn gpu_region_visitor_matches_bounds_and_covers_skipped_commits_in_crop() {
+        for incremental in [false, true] {
+            let (w,h) = (257,129);
+            let mut store = Store::new_with_refresh(id(),w,h,32,32,PIXEL_BUDGET,incremental).unwrap();
+            let reader = store.reader();
+            let full = rect(0,0,w,h);
+            let crop = rect(1,1,255,127);
+            store.begin().unwrap();
+            store.write_rect(full,&vec![1;w*h],w).unwrap();
+            store.commit(true).unwrap();
+            let first = reader.acquire().unwrap();
+            let mut seed = Vec::new();
+            let token = first.visit_gpu_damage(None,9,crop,|r| seed.push(r)).unwrap();
+            assert_eq!(seed, vec![crop]);
+            drop(first);
+            let changes = [rect(1,1,1,1), rect(255,127,1,1), rect(40,96,3,2)];
+            for r in changes {
+                store.begin().unwrap();
+                store.write_rect(r,&vec![2;r.w*r.h],r.w).unwrap();
+                store.commit(true).unwrap();
+            }
+            store.begin().unwrap();
+            store.write_rect(rect(1,32,1,1),&[5],1).unwrap();
+            store.abort().unwrap();
+            store.begin().unwrap();
+            store.commit(true).unwrap();
+            let latest = reader.acquire().unwrap();
+            let mut regions = Vec::new();
+            let next = latest.visit_gpu_damage(Some(token),9,crop,|r| regions.push(r)).unwrap();
+            assert!(regions.len() >= 2);
+            assert!(regions.iter().all(|r| r.x >= crop.x && r.y >= crop.y
+                && r.x+r.w <= crop.x+crop.w && r.y+r.h <= crop.y+crop.h));
+            for r in changes {
+                for y in r.y..r.y+r.h {
+                    for x in r.x..r.x+r.w {
+                        assert!(regions.iter().any(|v| x >= v.x && x < v.x+v.w && y >= v.y && y < v.y+v.h));
+                    }
+                }
+            }
+            assert!(!regions.iter().any(|r| r.x <= 1 && r.x+r.w > 1 && r.y <= 32 && r.y+r.h > 32));
+            let bounds = latest.damage_bounds(Some(token),9,crop).unwrap().0.unwrap();
+            let left = regions.iter().map(|r| r.x).min().unwrap();
+            let top = regions.iter().map(|r| r.y).min().unwrap();
+            let right = regions.iter().map(|r| r.x+r.w).max().unwrap();
+            let bottom = regions.iter().map(|r| r.y+r.h).max().unwrap();
+            assert_eq!(bounds,rect(left,top,right-left,bottom-top));
+            let mut none = Vec::new();
+            latest.visit_gpu_damage(Some(next),9,crop,|r| none.push(r)).unwrap();
+            assert!(none.is_empty());
+            let mut stale = Vec::new();
+            latest.visit_gpu_damage(Some(next),10,crop,|r| stale.push(r)).unwrap();
+            assert_eq!(stale,vec![crop]);
         }
     }
 
