@@ -4,31 +4,28 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class VulkanViewerPolicyTest {
-    @Test public void defaultCpuAndFailureLatchCannotBeReenabledByHdmi() {
-        var defaults = new VulkanViewerPolicy();
-        assertFalse(defaults.enabled());
-        defaults.initialize(false, true);
-        defaults.initialize(true, true);
-        assertFalse(defaults.enabled());
-        var optedIn = new VulkanViewerPolicy();
-        optedIn.initialize(true, true);
-        assertTrue(optedIn.enabled());
-        optedIn.disable();
-        optedIn.initialize(true, true);
-        assertFalse(optedIn.enabled());
-        assertFalse(optedIn.compute());
+    @Test public void explicitCpuSelectionCannotBeReenabledByHdmi() {
+        var policy = new VulkanViewerPolicy();
+        assertFalse(policy.enabled());
+        policy.initialize(false);
+        policy.initialize(true);
+        assertFalse(policy.enabled());
     }
 
-    @Test public void selectedRouteIsImmutableAndComputeRequiresGpu() {
-        var p = new VulkanViewerPolicy();
-        p.initialize(true, false);
-        p.initialize(true, true);
-        assertTrue(p.enabled());
-        assertFalse(p.compute());
-        var q = new VulkanViewerPolicy();
-        q.initialize(true, true);
-        assertTrue(q.compute());
-        q.disable();
-        assertFalse(q.compute());
+    @Test public void vulkanSelectionIsSharedAndFailureLatchesCpu() {
+        var policy = new VulkanViewerPolicy();
+        policy.initialize(true);
+        policy.initialize(false);
+        assertTrue(policy.enabled());
+        policy.disable();
+        policy.initialize(true);
+        assertFalse(policy.enabled());
+    }
+
+    @Test public void failureBeforeInitializationCannotBeOverridden() {
+        var policy = new VulkanViewerPolicy();
+        policy.disable();
+        policy.initialize(true);
+        assertFalse(policy.enabled());
     }
 }

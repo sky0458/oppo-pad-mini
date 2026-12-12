@@ -30,7 +30,6 @@ public final class VncApplication extends Application {
     private static final String LOG_LEVEL = "log_level";
     private static final String PIXEL_BACKEND = "pixel_backend";
     private static final String EXPERIMENTAL_VULKAN = "experimental_vulkan_presentation";
-    private static final String EXPERIMENTAL_COMPUTE = "experimental_vulkan_compute";
     private SharedPreferences settings;
     private AppBuildInfo buildInfo;
     private AppLog diagnostics;
@@ -130,16 +129,10 @@ public final class VncApplication extends Application {
         System.setProperty("externalvnc.pixelBackend", policy);
     }
 
-    public boolean experimentalVulkan() { return settings.getBoolean(EXPERIMENTAL_VULKAN, false); }
+    public boolean experimentalVulkan() { return settings.getBoolean(EXPERIMENTAL_VULKAN, true); }
 
     public void setExperimentalVulkan(boolean enabled) {
         settings.edit().putBoolean(EXPERIMENTAL_VULKAN, enabled).apply();
-    }
-
-    public boolean experimentalCompute() { return settings.getBoolean(EXPERIMENTAL_COMPUTE, false); }
-
-    public void setExperimentalCompute(boolean enabled) {
-        settings.edit().putBoolean(EXPERIMENTAL_COMPUTE, enabled).apply();
     }
 
     public void setLogLevel(LogLevel level) {

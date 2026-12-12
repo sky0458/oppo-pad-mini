@@ -1,18 +1,16 @@
 package io.github.externalvnc.controller;
 
-/** One opt-in decision shared by Pad and HDMI for this viewer instance.
- * A failed experiment is never automatically re-enabled by another output. */
+/** One Vulkan Compute decision shared by Pad and HDMI for this viewer.
+ * Explicit CPU selection and failed GPU admission cannot be overridden by another output. */
 final class VulkanViewerPolicy {
-    private boolean initialized, enabled, compute;
+    private boolean initialized, enabled;
 
-    void initialize(boolean requested, boolean requestedCompute) {
+    void initialize(boolean requested) {
         if (initialized) return;
         initialized = true;
         enabled = requested;
-        compute = requested && requestedCompute;
     }
 
     boolean enabled() { return enabled; }
-    boolean compute() { return enabled && compute; }
     void disable() { initialized = true; enabled = false; }
 }
