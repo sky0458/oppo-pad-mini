@@ -1,8 +1,8 @@
 {
-  "source_sha": "6be96758e7abfd062021654ab51f4d54f273dcb3",
+  "source_sha": "88dd69950f2c4b29b3cb725b9dd4f2553179daad",
   "tasks": [
-    "android-quality"
+    "native-release-diagnostic"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a4a-versioned-candidate-android"
+  "request_id": "0200-a4-hot-p95-attribution"
 }
