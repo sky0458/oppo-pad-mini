@@ -92,27 +92,68 @@ def compare(pairs):
               f"outside={outside}/{len(ratios)} limit={limit:.4f} {status}", flush=True)
     return failures
 
+def collect_pair(binaries, revisions, baseline, scene, trial, writer, out):
+    order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
+    results = {}
+    for name in order:
+        row = sample(binaries[name], scene)
+        results[name] = row
+        writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
+                         "version": name, "revision": revisions[name], **row})
+        out.flush()
+    a, b = results[baseline], results["candidate"]
+    for key in EXACT_FIELDS:
+        if a[key] != b[key]:
+            raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
+    return a, b
+
+
 def collect_pairs(binaries, revisions, baseline, scene, writer, out):
-    pairs = []
-    # Uniform fixed sample size, equal AB/BA order, no outcome-dependent
-    # continuation or early stopping. Every observation is retained.
+    # Keep the single-reference diagnostic API and its fixed AB/BA order.
+    return [collect_pair(binaries, revisions, baseline, scene, trial, writer, out)
+            for trial in range(1, PAIRS + 1)]
+
+
+def scene_schedule():
+    """Predeclared blocked rotation, independent of all timing outcomes.
+
+    Each two-round block uses the same rotated reference order and reverses
+    AB/BA. Thus every reference has both orientations at each assigned position.
+    No reference gets all its observations in a single time interval.
+    """
+    references = tuple(BASES)
     for trial in range(1, PAIRS + 1):
-        order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
-        results = {}
-        for name in order:
-            row = sample(binaries[name], scene)
-            results[name] = row
-            writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
-                             "version": name, "revision": revisions[name], **row})
-            out.flush()
-        a, b = results[baseline], results["candidate"]
-        for key in EXACT_FIELDS:
-            if a[key] != b[key]:
-                raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
-        pairs.append((a, b))
-    if len(pairs) != PAIRS:
+        offset = ((trial - 1) // 2) % len(references)
+        for baseline in references[offset:] + references[:offset]:
+            yield trial, baseline
+
+
+def collect_scene_pairs(binaries, revisions, scene, writer, out):
+    pairs = {baseline: [] for baseline in BASES}
+    for trial, baseline in scene_schedule():
+        pairs[baseline].append(collect_pair(
+            binaries, revisions, baseline, scene, trial, writer, out))
+    if any(len(group) != PAIRS for group in pairs.values()):
         raise ValueError("Incomplete fixed release sample")
     return pairs
+
+
+def runner_evidence(label):
+    # Observational only: no filtering, reruns or gate overrides based on host state.
+    cpu = max(os.sched_getaffinity(0))
+    print(f"runner_evidence={label} cpu={cpu}", flush=True)
+    paths = ("/proc/stat", "/sys/fs/cgroup/cpu.stat",
+             f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor",
+             f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+    for path in paths:
+        try:
+            data = pathlib.Path(path).read_text().strip()
+            if path == "/proc/stat":
+                data = "\n".join(line for line in data.splitlines()
+                                 if line.startswith(("cpu ", f"cpu{cpu} ")))
+            print(f"runner_counter {path} {data!r}", flush=True)
+        except OSError:
+            print(f"runner_counter {path} unavailable", flush=True)
 
 
 def diagnose_aa(binary, scene):
@@ -187,10 +228,15 @@ def main():
         with pinned_cpu():
             writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
             writer.writeheader()
+            print(subprocess.check_output(["lscpu"], text=True), flush=True)
+            print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
+            print("sampling_order=blocked-rotation-v1 pairs_per_reference=20", flush=True)
             for scene in SCENES:
-                scene_failed = False
+                runner_evidence(f"{scene}:before")
+                collected = collect_scene_pairs(binaries, revisions, scene, writer, out)
+                runner_evidence(f"{scene}:after")
                 for baseline in BASES:
-                    pairs = collect_pairs(binaries, revisions, baseline, scene, writer, out)
+                    pairs = collected[baseline]
                     print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
                     print("cow_bytes_median baseline={} candidate={} changed_blocks_median={}".format(
                         statistics.median(a["cow_bytes"] for a, _ in pairs),
@@ -199,15 +245,16 @@ def main():
                     missed = compare(pairs)
                     failures.extend(f"{baseline}:{scene}:{metric}" for metric in missed)
                     if missed:
-                        scene_failed = True
-                        # Diagnostic run, never an additional gate sample. It
+                        # Diagnostic run after all gate samples, never an additional
+                        # gate sample. It
                         # includes timing overhead and cannot rescue a failure.
                         for name in (baseline, "candidate"):
                             phases = subprocess.check_output(
                                 [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
                             print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
-                if scene_failed:
-                    diagnose_aa(binaries["candidate"], scene)
+                # Fixed A/A for every scene, including successful scenes.
+                # Never substitute these samples for A/B or alter the outcome.
+                diagnose_aa(binaries["candidate"], scene)
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")

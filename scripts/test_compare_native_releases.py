@@ -115,6 +115,40 @@ class FixedReleaseSamplingTest(unittest.TestCase):
         self.assertEqual([c.args[0]["trial"] for c in writer.writerow.call_args_list],
                          [n for n in range(1, gate.PAIRS + 1) for _ in range(2)])
 
+    def test_block_rotation_keeps_all_references_pairs_and_orientations(self):
+        refs = tuple(gate.BASES)
+        schedule = list(gate.scene_schedule())
+        self.assertEqual(len(refs) * gate.PAIRS, len(schedule))
+        self.assertEqual(len(schedule), len(set(schedule)))
+        for trial in range(1, gate.PAIRS + 1, 2):
+            first = [ref for n, ref in schedule if n == trial]
+            second = [ref for n, ref in schedule if n == trial + 1]
+            self.assertEqual(set(refs), set(first))
+            self.assertEqual(first, second)
+            self.assertEqual(first[0], refs[((trial - 1) // 2) % len(refs)])
+        row = dict.fromkeys(gate.FIELDS, 1)
+        writer = unittest.mock.Mock()
+        binaries = {ref: ref for ref in (*refs, "candidate")}
+        with patch.object(gate, "sample", return_value=row):
+            result = gate.collect_scene_pairs(binaries, binaries, "hot", writer, StringIO())
+        self.assertEqual(set(refs), set(result))
+        self.assertEqual(2 * len(schedule), writer.writerow.call_count)
+        rows = [call.args[0] for call in writer.writerow.call_args_list]
+        for ref in refs:
+            self.assertEqual(gate.PAIRS, len(result[ref]))
+            selected = [r for r in rows if r["baseline"] == ref]
+            self.assertEqual([n for n in range(1, gate.PAIRS + 1) for _ in range(2)],
+                             [r["trial"] for r in selected])
+            self.assertEqual([ref, "candidate", "candidate", ref] * (gate.PAIRS // 2),
+                             [r["version"] for r in selected])
+
+    def test_interleaved_correctness_mismatch_remains_fatal(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        binaries = {ref: ref for ref in (*gate.BASES, "candidate")}
+        with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
+            with self.assertRaisesRegex(ValueError, "crc differs"):
+                gate.collect_scene_pairs(binaries, binaries, "hot", unittest.mock.Mock(), StringIO())
+
     def test_correctness_mismatch_cannot_be_sampled_away(self):
         row = dict.fromkeys(gate.FIELDS, 1)
         with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
