@@ -1,11 +1,12 @@
 {
-  "source_sha": "2684658532a2e02ef72499c5df37175a836ebc80",
+  "source_sha": "8e239960e5a6a0f9e7d0ea77eb533d35fc63e36b",
   "tasks": [
+    "vulkan-wsi",
     "vulkan-host-probe",
     "vulkan-android-probe",
     "vulkan-budget",
     "vulkan-texture-oracle"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a1b-vulkan-texture-oracle"
+  "request_id": "0200-a1c1-real-wsi"
 }
