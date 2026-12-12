@@ -62,16 +62,16 @@ fn run<const M:u8,const A:bool>(ops:&[Op])->ResultRow{
     for i in 1..=SLOTS{c.insert(entry(i),budget).unwrap();}
     let mut crc=0xcbf29ce484222325;
     execute(&mut c,&mut q,&ops[..WARM],budget,&mut crc);
-    let (hits,misses,refs)=(c.hits,c.misses,c.refs);
+    let (hits,misses,refs)=(c.hits,c.misses,c.refs());
     let mut tails=Vec::with_capacity(BATCHES);
     let cpu=cpu_ns();let wall=Instant::now();
     for batch in ops[WARM..].chunks_exact(BATCH){
         let start=Instant::now();execute(&mut c,&mut q,batch,budget,&mut crc);tails.push(start.elapsed().as_nanos());
     }
     let elapsed=wall.elapsed().as_nanos();let cpu=cpu_ns()-cpu;
-    assert_eq!(c.refs-refs,c.hits-hits+c.misses-misses);
+    assert_eq!(c.refs()-refs,c.hits-hits+c.misses-misses);
     assert!(c.bytes()<=budget);
-    ResultRow{cpu,wall:elapsed,tails,hits:c.hits-hits,misses:c.misses-misses,refs:c.refs-refs,
+    ResultRow{cpu,wall:elapsed,tails,hits:c.hits-hits,misses:c.misses-misses,refs:c.refs()-refs,
         bytes:c.bytes(),entries:c.render_entries(),crc,causes:c.attribution()}
 }
 fn dispatch<const A:bool>(mode:u8,ops:&[Op])->ResultRow{

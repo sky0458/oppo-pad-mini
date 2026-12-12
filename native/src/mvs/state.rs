@@ -111,7 +111,7 @@ pub struct Cache<const MODE:u8=0,const ATTR:bool=false,const COMPUTE:bool=false,
     coeff:Vec<[i8;ENTRY]>,
     render:Vec<RenderLine>,
     write:usize,last:usize,inserts:u64,
-    pub refs:u64,pub hits:u64,pub misses:u64,pub invalid_refs:u64,
+    pub hits:u64,pub misses:u64,pub invalid_refs:u64,
     causes:CacheAttribution,replacement:u32,
 }
 impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MODE,ATTR,COMPUTE,COLOR>{
@@ -123,6 +123,9 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         let key=if MODE==HASHED{idx^(idx>>14)}else{idx};
         (key&(RENDER_SLOTS/ways-1))*ways
     }
+    /// Valid references are partitioned into hits and misses. Invalid
+    /// references never contribute; derive the total only at observation.
+    pub fn refs(&self)->u64{self.hits.wrapping_add(self.misses)}
     pub fn attribution(&self)->CacheAttribution{self.causes}
     pub fn render_bytes(&self)->usize{self.render.capacity()*size_of::<RenderLine>()}
     pub fn render_entries(&self)->usize{self.render.len()}
@@ -177,7 +180,6 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         if idx==0||idx>=SLOTS||idx>self.populated()||self.coeff.is_empty(){
             self.invalid_refs+=1;return Err(Error::Invalid);
         }
-        self.refs+=1;
         // Render cache is optional. Never consume the mandatory coefficient budget.
         if MODE!=UNCACHED&&self.render.is_empty()&&Self::render_budget()<=budget.saturating_sub(self.bytes()){
             if let Ok(v)=allocate(RENDER_SLOTS,RenderLine::default()){
@@ -254,7 +256,6 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
             let line=Self::set(idx);
             if self.render.get(line).is_some_and(|hit|
                 hit.slot==idx as u32 && hit.generation==quant.generation()) {
-                self.refs+=1;
                 self.hits+=1;
                 self.last=idx;
                 return Ok(&self.render[line].pixels);
@@ -273,7 +274,6 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         if idx==0||idx>=SLOTS||idx>self.populated()||self.coeff.is_empty(){
             self.invalid_refs+=1;return Err(Error::Invalid);
         }
-        self.refs+=1;
         // Render cache is optional. Never consume the mandatory coefficient budget.
         if MODE!=UNCACHED&&self.render.is_empty()&&Self::render_budget()<=budget.saturating_sub(self.bytes()){
             if let Ok(v)=allocate(RENDER_SLOTS,RenderLine::default()){
@@ -385,7 +385,7 @@ mod tests{
         assert_eq!(c.load(1,&q,true,budget),oracle.load(1,&q,false,budget));
         assert_eq!(c.load(0,&q,true,budget),Err(Error::Invalid));
         assert_eq!(c.load(SLOTS,&q,true,budget),Err(Error::Invalid));
-        assert_eq!(c.refs,c.hits+c.misses);
+        assert_eq!(c.refs(),c.hits+c.misses);
         let s=c.attribution();assert_eq!(c.misses,s.empty+s.other_tag+s.stale_quant+s.unavailable);
         assert!(c.bytes()<=budget);
         assert_eq!(c.render_entries(),if MODE==UNCACHED{0}else{RENDER_SLOTS});
@@ -413,8 +413,8 @@ mod tests{
                 assert_eq!(*cache.load_borrowed(idx,&q,true,budget,&mut scratch).unwrap(),
                            oracle.load(idx,&q,true,budget).unwrap());
                 assert_eq!(cache.next(),oracle.next());
-                assert_eq!((cache.refs,cache.hits,cache.misses,cache.attribution()),
-                           (oracle.refs,oracle.hits,oracle.misses,oracle.attribution()));
+                assert_eq!((cache.refs(),cache.hits,cache.misses,cache.attribution()),
+                           (oracle.refs(),oracle.hits,oracle.misses,oracle.attribution()));
                 if i%127==0{
                     let mut p=[i as u8;129];p[0]=2;assert!(q.update(&p));
                 }
@@ -434,6 +434,26 @@ mod tests{
     }
 
     #[test]
+    fn reference_total_counts_only_valid_loads_across_borrowed_and_value_routes(){
+        let mut c=Cache::<HASHED,true,true,true>::default();
+        let mut q=Quant::default();
+        let budget=Cache::<HASHED,true,true,true>::coefficient_budget()
+            +Cache::<HASHED,true,true,true>::render_budget();
+        let mut scratch=[0;64];
+        assert_eq!(c.load_borrowed(1,&q,true,budget,&mut scratch),Err(Error::Invalid));
+        c.insert([0;ENTRY],budget).unwrap();
+        c.load_borrowed(1,&q,true,budget,&mut scratch).unwrap();
+        c.load(1,&q,true,budget).unwrap();
+        let mut packet=[8;129];packet[0]=2;assert!(q.update(&packet));
+        c.load(1,&q,true,budget).unwrap();
+        c.load_borrowed(1,&q,true,budget,&mut scratch).unwrap();
+        assert_eq!(c.load(2,&q,true,budget),Err(Error::Invalid));
+        assert_eq!((c.refs(),c.hits,c.misses,c.invalid_refs),(4,2,2,2));
+        let a=c.attribution();
+        assert_eq!(a.empty+a.stale_quant+a.other_tag+a.unavailable,2);
+    }
+
+    #[test]
     fn cache_policy_borrowed_hit_miss_and_uncached_storage(){
         fn check<const M:u8>(budget:usize){
             let mut c=Cache::<M,true>::default();let mut reference=Cache::<M,true>::default();
@@ -449,7 +469,7 @@ mod tests{
                 assert_eq!(*got,expected);
                 if i%11==0{let mut p=[(i+1) as u8;129];p[0]=2;assert!(q.update(&p));}
             }
-            assert_eq!((c.refs,c.hits,c.misses,c.attribution()),(reference.refs,reference.hits,reference.misses,reference.attribution()));
+            assert_eq!((c.refs(),c.hits,c.misses,c.attribution()),(reference.refs(),reference.hits,reference.misses,reference.attribution()));
             assert_eq!(c.load_borrowed(0,&q,true,budget,&mut scratch),Err(Error::Invalid));
             assert!(c.bytes()<=budget);
         }
@@ -489,8 +509,8 @@ mod tests{
             assert_eq!(cache.load_borrowed(idx,&q,true,budget,&mut scratch),Err(Error::Invalid));
             assert_eq!(reference.load(idx,&q,true,budget),Err(Error::Invalid));
         }
-        assert_eq!((cache.refs,cache.hits,cache.misses,cache.invalid_refs),
-            (reference.refs,reference.hits,reference.misses,reference.invalid_refs));
+        assert_eq!((cache.refs(),cache.hits,cache.misses,cache.invalid_refs),
+            (reference.refs(),reference.hits,reference.misses,reference.invalid_refs));
         assert!(cache.bytes()<=budget);
     }
 

@@ -76,7 +76,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
     pub(crate) fn enable_profile(&mut self,enabled:bool){self.profile.enable(enabled);}
     pub(crate) fn profile_stats(&self)->[u64;WORDS]{self.profile.snapshot()}
     pub fn stats(&self)->Stats{
-        Stats{cache_slots:self.cache.populated(),cache_refs:self.cache.refs,cache_hits:self.cache.hits,
+        Stats{cache_slots:self.cache.populated(),cache_refs:self.cache.refs(),cache_hits:self.cache.hits,
             cache_misses:self.cache.misses,state_bytes:self.state_bytes(),
             slab_count:self.slabs.iter().filter(|s|s.is_some()).count(),slab_bytes:self.slab_bytes,
             quant_generation:self.quant.generation(),invalid_cache_refs:self.cache.invalid_refs,..self.stats}
