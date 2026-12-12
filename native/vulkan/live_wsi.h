@@ -44,7 +44,7 @@ void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *, struct evnc_vk_live_
  * includes scheduling and driver polling; never interpreted as GPU execution. */
 struct evnc_vk_upload_timing {
     uint64_t fill_ns, flush_ns, record_ns, submit_ns, fence_observed_ns, chunks, fences;
-    uint32_t valid;
+    uint32_t valid, fused;
 };
 void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *, struct evnc_vk_upload_timing *);
 struct evnc_vk_texture_stats {
@@ -63,6 +63,11 @@ enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *, const st
 typedef int64_t (*evnc_vk_fill_staging)(void *, uint64_t version, uint32_t format,
     void *destination, size_t length);
 enum evnc_vk_live_result evnc_vk_live_upload_fill(struct evnc_vk_live_wsi *,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height, evnc_vk_fill_staging, void *context);
+/* Final band of a complete caller-validated plan. BUSY never calls fill;
+ * success queues upload + draw atomically in one flight and commits the
+ * exact target. No host wait for the final combined submission. */
+enum evnc_vk_live_result evnc_vk_live_finish_fill(struct evnc_vk_live_wsi *,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height, evnc_vk_fill_staging, void *context);
 enum evnc_vk_live_result evnc_vk_live_commit(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_abort(struct evnc_vk_live_wsi *);

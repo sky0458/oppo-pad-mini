@@ -75,10 +75,12 @@ static void seed(struct evnc_vk_live_wsi *o, uint8_t *scratch, uint64_t capacity
     require(evnc_vk_live_test_texture_layout(o)==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         "commit does not submit a redundant shader transition");
 }
-static uint64_t verify(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struct region changed, bool updated) {
+static uint64_t verify_from(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struct region changed,
+        bool updated, bool already_submitted) {
     uint32_t next = 0;
     while (next < h) {
-        enum evnc_vk_live_result r = EVNC_LIVE_BUSY;
+        enum evnc_vk_live_result r = already_submitted ? EVNC_LIVE_OK : EVNC_LIVE_BUSY;
+        already_submitted = false;
         for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
             r = evnc_vk_live_frame(o, 0);
             if (r == EVNC_LIVE_BUSY) pause_poll();
@@ -102,6 +104,9 @@ static uint64_t verify(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struc
         next += rows;
     }
     return (uint64_t)w*h;
+}
+static uint64_t verify(struct evnc_vk_live_wsi *o, uint32_t w, uint32_t h, struct region changed, bool updated) {
+    return verify_from(o,w,h,changed,updated,false);
 }
 static void run(xcb_connection_t *c, xcb_screen_t *screen, uint16_t w, uint16_t h, uint64_t capacity) {
     struct window window={c,xcb_generate_id(c)};
@@ -297,6 +302,20 @@ static void run_lease(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16
     checked(c,xcb_destroy_window_checked(c,window.id));
 }
 
+static void lease_finish(struct evnc_vk_live_wsi *o,uint64_t capture,struct region area,uint32_t ox,uint32_t oy) {
+    struct lease_chunk chunk={capture,area.x+ox,area.y+oy,area.w,area.h};
+    enum evnc_vk_live_result result=EVNC_LIVE_BUSY;
+    for(int i=0;result==EVNC_LIVE_BUSY && i<10000;++i){
+        result=evnc_vk_live_finish_fill(o,area.x,area.y,area.w,area.h,fill_lease,&chunk);
+        if(result==EVNC_LIVE_BUSY)pause_poll();
+    }
+    require(result==EVNC_LIVE_OK,"single final upload+draw submit");
+    struct evnc_vk_upload_timing timing;
+    evnc_vk_live_upload_timing(o,&timing);
+    require(timing.valid && timing.fused==1 && timing.chunks==timing.fences+1,
+        "exact standalone fences plus final combined submission");
+    printf("PASS fused upload+draw chunks=%" PRIu64 " standaloneFences=%" PRIu64 "\n",timing.chunks,timing.fences);
+}
 static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint64_t capacity,uint32_t ox,uint32_t oy) {
     struct window window={c,xcb_generate_id(c)};
     checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
@@ -334,17 +353,20 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     struct lease_chunk bad={(uint64_t)capture+1,ox,oy,w,1};
     require(evnc_vk_live_upload_fill(owner,0,0,w,1,fill_lease,&bad)==EVNC_LIVE_INVALID,"stale capture rejected");
     uint32_t rows=(uint32_t)(capacity/((uint64_t)w*4));
+    require(evnc_vk_live_finish_fill(owner,0,0,w,1,fill_lease,&bad)==EVNC_LIVE_INVALID,
+        "incomplete fused seed rejected before callback");
     for(uint32_t y=0;y<h;) {
         uint32_t n=rows<h-y?rows:h-y;
-        lease_upload(owner,capture,(struct region){0,y,w,n},ox,oy);
+        struct region band={0,y,w,n};
+        if(y+n==h) lease_finish(owner,capture,band,ox,oy);
+        else lease_upload(owner,capture,band,ox,oy);
         y+=n;
     }
-    require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"seed GPU commit");
-    uint64_t pixels=verify(owner,w,h,changed,false);
     struct evnc_vk_texture_stats seed_stats;
     evnc_vk_live_texture_stats(owner,&seed_stats);
     require(evnc_gpu_lease_ack_v1(capture,epoch,seed_stats.committed_version,seed_stats.submitted_version)==0,"seed ack");
     require(evnc_frame_finish(capture,1)==0,"seed acknowledged");
+    uint64_t pixels=verify_from(owner,w,h,changed,false,true);
     require(evnc_frame_begin(session)==0,"source delta 1");
     raw_region(session,(struct region){changed.x+ox,changed.y+oy,changed.w,8},ox,oy,true);
     require(evnc_frame_commit_auto(session)==2,"source version 2");
@@ -366,11 +388,11 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     uint32_t delta_rows=(uint32_t)(capacity/((uint64_t)damage.w*4));
     for(uint32_t y=0;y<damage.h;){
         uint32_t n=delta_rows<damage.h-y?delta_rows:damage.h-y;
-        lease_upload(owner,capture,(struct region){damage.x,damage.y+y,damage.w,n},ox,oy);
+        struct region band={damage.x,damage.y+y,damage.w,n};
+        if(y+n==damage.h) lease_finish(owner,capture,band,ox,oy);
+        else lease_upload(owner,capture,band,ox,oy);
         y+=n;
     }
-    require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"delta GPU commit");
-    pixels+=verify(owner,w,h,changed,true);
     struct evnc_vk_texture_stats stats;
     evnc_vk_live_texture_stats(owner,&stats);
     require(stats.committed_version==3 && stats.submitted_version==3
@@ -378,6 +400,7 @@ static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint
     require(evnc_gpu_lease_ack_v1(capture,epoch+1,3,3)<0,"wrong owner rejected");
     require(evnc_gpu_lease_ack_v1(capture,epoch,stats.committed_version,stats.submitted_version)==0,"delta ack");
     require(evnc_frame_finish(capture,1)==0,"delta finish");
+    pixels+=verify_from(owner,w,h,changed,true,true);
     capture=evnc_frame_acquire(session,71);
     require(capture>0&&evnc_gpu_lease_plan_v1(capture,epoch,3,ox,oy,w,h,plan)==0,"unchanged crop");
     require(evnc_gpu_lease_ack_v1(capture,epoch,3,3)==0&&evnc_frame_finish(capture,1)==0,"unchanged no upload");

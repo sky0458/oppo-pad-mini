@@ -143,8 +143,8 @@ void evnc_live_texture_record(struct evnc_live_texture *t, VkCommandBuffer cmd, 
         .imageOffset = {(int32_t)u->x, (int32_t)u->y, 0}, .imageExtent = {u->width, u->height, 1}};
     t->copy(cmd, t->platform->staging, t->platform->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 }
-void evnc_live_texture_record_sample(const struct evnc_live_texture *t, VkCommandBuffer cmd) {
-    if (t->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
+void evnc_live_texture_record_sample(const struct evnc_live_texture *t, VkCommandBuffer cmd, bool after_upload) {
+    if (!after_upload && t->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
     const VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
