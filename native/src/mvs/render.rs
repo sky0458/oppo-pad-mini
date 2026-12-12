@@ -223,25 +223,33 @@ unsafe fn color_neon(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
 #[target_feature(enable="neon")]
 unsafe fn color_neon_flat_chroma(y:&[i32;64],cb:i32,cr:i32)->[u32;64]{
     use std::arch::aarch64::*;
-    // Plane values are range-limited 0..255. Products fit i32; preserve
-    // exact signed rounding and final channel clamp from argb.
-    let cb=cb-128;let cr=cr-128;
+    // All plane samples are range-limited to 0..255. The signed chroma
+    // contributions are within +/- 256; luma plus any contribution fits i16.
+    // Keep the exact signed i32 coefficient products and arithmetic shift.
+    debug_assert!((0..=255).contains(&cb) && (0..=255).contains(&cr));
+    debug_assert!(y.iter().all(|v|(0..=255).contains(v)));
+    let cb=cb-128;
+    let cr=cr-128;
+    // SAFETY: NEON feature is checked by the caller; every load is a complete
+    // four-lane span, every interleaved store writes eight complete u32 pixels.
     unsafe{
-        let r_offset=vdupq_n_s32((91881*cr+32768)>>16);
-        let g_offset=vdupq_n_s32((-22554*cb+32768-46802*cr)>>16);
-        let b_offset=vdupq_n_s32((116130*cb+32768)>>16);
-        let zero=vdupq_n_s32(0);let max=vdupq_n_s32(255);
-        let alpha=vdupq_n_u32(0xff000000);
+        let r_offset=vdupq_n_s16(((91881*cr+32768)>>16) as i16);
+        let g_offset=vdupq_n_s16(((-22554*cb+32768-46802*cr)>>16) as i16);
+        let b_offset=vdupq_n_s16(((116130*cb+32768)>>16) as i16);
+        let alpha=vdup_n_u8(255);
         let mut out=[0u32;64];
-        for i in (0..64).step_by(4){
-            // SAFETY: complete four-lane groups in fixed arrays.
-            let v=vld1q_s32(y.as_ptr().add(i));
-            let clamp=|offset|vreinterpretq_u32_s32(vminq_s32(max,vmaxq_s32(zero,vaddq_s32(v,offset))));
-            let packed=vorrq_u32(alpha,vorrq_u32(vshlq_n_u32::<16>(clamp(r_offset)),
-                vorrq_u32(vshlq_n_u32::<8>(clamp(g_offset)),clamp(b_offset))));
-            vst1q_u32(out.as_mut_ptr().add(i),packed);
+        for i in (0..64).step_by(8){
+            let lo=vmovn_s32(vld1q_s32(y.as_ptr().add(i)));
+            let hi=vmovn_s32(vld1q_s32(y.as_ptr().add(i+4)));
+            let luma=vcombine_s16(lo,hi);
+            let r=vqmovun_s16(vaddq_s16(luma,r_offset));
+            let g=vqmovun_s16(vaddq_s16(luma,g_offset));
+            let b=vqmovun_s16(vaddq_s16(luma,b_offset));
+            vst4_u8(out.as_mut_ptr().add(i).cast::<u8>(),uint8x8x4_t(b,g,r,alpha));
         }
-        out
+        // Native BGRA bytes represent ARGB u32 on little-endian Android.
+        // This is an identity conversion on every supported Android ABI.
+        out.map(u32::from_le)
     }
 }
 
