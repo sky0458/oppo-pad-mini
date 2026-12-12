@@ -1,8 +1,17 @@
 {
   "source_sha": "79931b1ff0e532f99504600dca310a0efa10e468",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2d1-owner-retire-android"
+  "request_id": "0200-a2d1-owner-retire-native"
 }
