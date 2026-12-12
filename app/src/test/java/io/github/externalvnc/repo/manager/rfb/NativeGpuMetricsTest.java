@@ -33,4 +33,16 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuUploadHost=1/1/1/1"));
         assertTrue(report.contains("gpuExecutionTime=unavailable"));
     }
+
+    @Test public void actualAllocationIsSeparateFromDriverMemoryAndInvalidSampleDoesNotReplaceIt() {
+        var metrics = new NativeGpuMetrics();
+        metrics.allocation(33_177_600, 8_388_608, 8_388_608, 44);
+        metrics.allocation(Long.MAX_VALUE, 8, 8, 44);
+        String report = metrics.report(10);
+        assertTrue(report.contains("gpuImageAllocationBytes=33177600"));
+        assertTrue(report.contains("gpuStagingAllocationBytes=8388608"));
+        assertTrue(report.contains("gpuAppAllocationBytes=41566208"));
+        assertTrue(report.contains("gpuStagingCapacityBytes=8388608"));
+        assertTrue(report.contains("gpuSystemSwapchainBytes=unavailable"));
+    }
 }

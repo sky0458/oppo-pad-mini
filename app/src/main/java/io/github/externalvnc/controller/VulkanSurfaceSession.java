@@ -118,7 +118,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     }
 
     /** Reuse caller-owned array: versions, bytes, format, validity, pending work. */
-    boolean stats(long[] destination) {
+    @Override public boolean stats(long[] destination) {
         return owned() && destination != null && destination.length == STATS_COUNT
                 && nativeStats(generation, destination);
     }

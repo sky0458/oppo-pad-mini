@@ -65,10 +65,13 @@ final class DesktopOutput extends FrameLayout {
         Toast.makeText(getContext(), R.string.vulkan_fallback, Toast.LENGTH_SHORT).show();
     }
 
-    NativeSurfaceTarget prepareNative(io.github.externalvnc.service.SessionService.Frame delivery) {
+    NativeSurfaceTarget prepareNative(io.github.externalvnc.service.SessionService.Frame delivery, long revision) {
+        if (nativeOutput.requiresFreshFrame(delivery.epoch, delivery.generation, revision)) replaceSurfaceOutput();
         image.prepareNative(delivery);
         frame.nativeMode(true);
-        return configureNative() ? nativeOutput.target() : null;
+        if (!configureNative()) return null;
+        nativeOutput.bindFrame(delivery.epoch, delivery.generation, revision);
+        return nativeOutput.target();
     }
 
     boolean owns(NativeSurfaceTarget target) { return nativeOutput.target() == target; }

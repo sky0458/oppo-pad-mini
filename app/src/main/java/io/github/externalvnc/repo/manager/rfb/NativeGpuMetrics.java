@@ -14,9 +14,31 @@ final class NativeGpuMetrics {
     private final AtomicLong unchanged = new AtomicLong(), rejected = new AtomicLong(), bytes = new AtomicLong();
     private final NativeLatencySamples leaseAge = new NativeLatencySamples();
     private long lastReport, lastAccepted, lastUnchanged;
+    private volatile Allocation allocation;
 
     NativeGpuMetrics() {
         for (int i = 0; i < stages.length; i++) stages[i] = new NativeLatencySamples();
+    }
+
+    private record Allocation(long image, long staging, long capacity, long format) {
+        String report() {
+            return " gpuAllocationScope=lastAdmittedOwner gpuImageAllocationBytes=" + image
+                    + " gpuStagingAllocationBytes=" + staging + " gpuStagingCapacityBytes=" + capacity
+                    + " gpuAppAllocationBytes=" + (image + staging) + " gpuTextureFormat=" + format;
+        }
+    }
+
+    void allocation(long image, long staging, long capacity, long format) {
+        long limit = 56L * 1024 * 1024;
+        if (image <= 0 || staging <= 0 || capacity <= 0 || capacity > staging
+                || image > limit || staging > limit - image || format <= 0) return;
+        allocation = new Allocation(image, staging, capacity, format);
+    }
+
+    private String allocationReport() {
+        Allocation sample = allocation;
+        return (sample == null ? " gpuAllocationScope=unavailable" : sample.report())
+                + " gpuSystemSwapchainBytes=unavailable gpuActualHeapBudget=unavailable";
     }
 
     void proof(long[] sample) {
@@ -72,6 +94,7 @@ final class NativeGpuMetrics {
                 + " gpuPresentHost=" + stages[GpuPresentationTiming.PRESENT].summary()
                 + " gpuAckHost=" + stages[GpuPresentationTiming.ACK].summary()
                 + " gpuLogicalSubmitElapsed=" + elapsed.summary() + " gpuBusyWakeGap=" + busyGap.summary()
-                + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable";
+                + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable"
+                + allocationReport();
     }
 }

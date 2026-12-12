@@ -47,4 +47,22 @@ public class VulkanSurfaceOutputTest {
         assertTrue(view.requiresFresh(false, geometry));
         view.dispose();
     }
+
+    @Test public void gpuTextureIdentityDoesNotSurviveEpochGenerationOrRevisionChange() {
+        Context context = RuntimeEnvironment.getApplication();
+        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });
+        assertFalse(view.requiresFreshFrame(7, 2, 10));
+        view.bindFrame(7, 2, 10);
+        assertFalse(view.requiresFreshFrame(7, 2, 10));
+        assertTrue(view.requiresFreshFrame(8, 2, 10));
+        assertTrue(view.requiresFreshFrame(7, 3, 10));
+        assertTrue(view.requiresFreshFrame(7, 2, 11));
+        view.bindFrame(8, 3, 11);
+        assertTrue(view.requiresFreshFrame(8, 3, 11));
+        view.dispose();
+        var cpu = new NativeSurfaceOutput(context, false, source -> { }, (source, reason) -> { });
+        cpu.bindFrame(7, 2, 10);
+        assertFalse(cpu.requiresFreshFrame(8, 3, 11));
+        cpu.dispose();
+    }
 }

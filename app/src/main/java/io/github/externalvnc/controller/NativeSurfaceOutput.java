@@ -22,6 +22,13 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     private int bufferWidth, bufferHeight, bufferFormat;
     private boolean ready, published;
     private NativeSurfaceTarget target;
+    private FrameIdentity frameIdentity;
+
+    private record FrameIdentity(long epoch, long generation, long revision) {
+        boolean matches(long nextEpoch, long nextGeneration, long nextRevision) {
+            return epoch == nextEpoch && generation == nextGeneration && revision == nextRevision;
+        }
+    }
     private final boolean gpu;
     private final Consumer<NativeSurfaceOutput> changed;
     private final BiConsumer<NativeSurfaceOutput, String> failed;
@@ -44,6 +51,14 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     boolean requiresFresh(boolean requestedGpu, NativeSurfaceGeometry next) {
         return gpu != requestedGpu || gpu && published
                 && (target == null || target.isRetired() || !next.equals(geometry));
+    }
+
+    boolean requiresFreshFrame(long epoch, long generation, long revision) {
+        return gpu && frameIdentity != null && !frameIdentity.matches(epoch, generation, revision);
+    }
+
+    void bindFrame(long epoch, long generation, long revision) {
+        if (gpu && frameIdentity == null) frameIdentity = new FrameIdentity(epoch, generation, revision);
     }
 
     boolean configure(NativeSurfaceGeometry next) {

@@ -21,6 +21,7 @@ final class VulkanLeasePump {
         int present();
         boolean acknowledgeLease(long capture);
         int retire();
+        default boolean stats(long[] destination) { return false; }
     }
 
     enum Result { IDLE, PROGRESS, BUSY, APPLIED, UNCHANGED, FAILED }
@@ -32,6 +33,7 @@ final class VulkanLeasePump {
     private final long stagingBytes;
     private final long[] plan = new long[6];
     private final VulkanFlightTiming timing;
+    private boolean allocationReported;
     private FrameDelivery delivery;
     private long capture;
     private Phase phase;
@@ -67,8 +69,17 @@ final class VulkanLeasePump {
         capture = id;
         delivery = candidate;
         phase = Phase.PLAN;
+        reportAllocation(candidate);
         timing.reset();
         return true;
+    }
+
+    private void reportAllocation(FrameDelivery candidate) {
+        if (allocationReported) return;
+        allocationReported = true;
+        // Cold-path only; actual VkMemoryRequirements used for allocation.
+        long[] stats = new long[VulkanSurfaceSession.STATS_COUNT];
+        if (backend.stats(stats)) candidate.recordGpuAllocation(stats[3], stats[4], stagingBytes, stats[5]);
     }
 
     /** At most one backend operation per ordinary step; no spinning on BUSY. */

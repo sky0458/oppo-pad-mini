@@ -75,7 +75,7 @@ final class ViewerFramePresenter {
             boolean resized = !image.matches(frame);
             if (resized) cancelInput.run();
             DesktopOutput target = output.get();
-            NativeSurfaceTarget surface = target.prepareNative(frame);
+            NativeSurfaceTarget surface = target.prepareNative(frame, revision);
             if (surface == null || !current.getAsBoolean()) {
                 done.accept(new NativePostResult(-1, null));
                 return true;

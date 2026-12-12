@@ -24,6 +24,14 @@ public class VulkanLeasePumpTest {
         int uploadStatus = VulkanSurfaceSession.OK;
         boolean ack = true;
         int closeStatus = VulkanSurfaceSession.OK;
+        int statsCalls;
+        @Override public boolean stats(long[] target) {
+            statsCalls++;
+            target[3] = 128;
+            target[4] = 64;
+            target[5] = 44;
+            return true;
+        }
         @Override public int planLease(long id, int x, int y, int w, int h, long[] target) {
             assertEquals(42, id);
             assertEquals(7, x);
@@ -85,7 +93,10 @@ public class VulkanLeasePumpTest {
         final List<Boolean> finishes = new ArrayList<>();
         boolean confirmed = true;
         boolean claimed;
-        long[] timing;
+        long[] timing, allocation;
+        @Override public void recordGpuAllocation(long image, long staging, long capacity, long format) {
+            allocation = new long[]{image, staging, capacity, format};
+        }
         @Override public void recordGpuTiming(long[] sample) { timing = sample.clone(); }
         @Override public FrameMetadata metadata() { return null; }
         @Override public int width() { return 11; }
@@ -412,5 +423,22 @@ public class VulkanLeasePumpTest {
         pump.advance(() -> true);
         assertEquals(VulkanLeasePump.Result.FAILED, pump.advance(() -> true));
         assertTrue(lease.timing == null);
+    }
+
+    @Test public void allocationIsReportedOnceForTheOwnerNotEveryFrame() {
+        var backend = new Backend();
+        backend.kind = 0;
+        var pump = new VulkanLeasePump(backend, CROP, 32);
+        var first = new Lease();
+        assertTrue(pump.start(first));
+        pump.advance(() -> true);
+        assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
+        org.junit.Assert.assertArrayEquals(new long[]{128, 64, 32, 44}, first.allocation);
+        var next = new Lease();
+        assertTrue(pump.start(next));
+        pump.advance(() -> true);
+        assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
+        assertEquals(1, backend.statsCalls);
+        assertTrue(next.allocation == null);
     }
 }

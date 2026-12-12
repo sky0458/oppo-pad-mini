@@ -40,6 +40,8 @@ public interface FrameDelivery extends AutoCloseable {
     default long gpuUploadedBytes() { return -1; }
     /** Advisory renderer timing; consume synchronously, never retain the array. */
     default void recordGpuTiming(long[] timing) { }
+    /** Actual Native memory allocation requirements used by this GPU owner. */
+    default void recordGpuAllocation(long imageBytes, long stagingBytes, long capacity, long format) { }
 
     void finish(boolean applied);
     /** Native implementations return the exact applied-token result after retirement. */

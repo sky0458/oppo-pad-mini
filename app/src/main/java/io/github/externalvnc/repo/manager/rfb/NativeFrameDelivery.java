@@ -124,6 +124,10 @@ final class NativeFrameDelivery implements FrameDelivery {
         if (!finished && gpuMetrics != null && gpuUploadedBytes >= 0) gpuMetrics.proof(timing);
     }
 
+    @Override public synchronized void recordGpuAllocation(long imageBytes, long stagingBytes, long capacity, long format) {
+        if (!finished && gpuMetrics != null) gpuMetrics.allocation(imageBytes, stagingBytes, capacity, format);
+    }
+
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }
 
     @Override public synchronized boolean finishAcknowledged(boolean applied) {
