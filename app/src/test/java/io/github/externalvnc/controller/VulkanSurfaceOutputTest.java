@@ -1,0 +1,50 @@
+package io.github.externalvnc.controller;
+
+import android.content.Context;
+import io.github.externalvnc.app.VncApplication;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+import static org.junit.Assert.*;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public class VulkanSurfaceOutputTest {
+    @Test public void changingExperimentalPolicyUsesNewSurfaceViewAndKeepsOverlayLayers() {
+        var app = (VncApplication) RuntimeEnvironment.getApplication();
+        boolean previous = app.experimentalVulkan();
+        try {
+            app.setExperimentalVulkan(true);
+            var image = new DesktopImage();
+            image.nativeMode = true;
+            image.nativeWidth = 320;
+            image.nativeHeight = 160;
+            var output = new DesktopOutput(app, image, error -> { throw new AssertionError(error); },
+                    (view, sequence) -> { });
+            output.layout(0, 0, 320, 160);
+            var first = (NativeSurfaceOutput) output.getChildAt(0);
+            assertTrue(first.gpuMode());
+            image.vulkan.disable();
+            output.redraw();
+            var second = (NativeSurfaceOutput) output.getChildAt(0);
+            assertNotSame(first, second);
+            assertFalse(second.gpuMode());
+            assertSame(output.frame, output.getChildAt(1));
+            assertSame(output.cursor, output.getChildAt(2));
+            assertEquals(3, output.getChildCount());
+        } finally {
+            app.setExperimentalVulkan(previous);
+        }
+    }
+
+    @Test public void freshGpuViewRejectsModeChangeBeforeAnyNativeCall() {
+        Context context = RuntimeEnvironment.getApplication();
+        var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { });
+        var geometry = new NativeSurfaceGeometry(0, 0, 4, 5, 0, 0, 4, 5);
+        assertFalse(view.requiresFresh(true, geometry));
+        assertTrue(view.requiresFresh(false, geometry));
+        view.dispose();
+    }
+}

@@ -113,6 +113,18 @@ final class SettingsPanel extends ScrollView {
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         });
         settings.addView(selector);
+        addVulkanSelector(context, application);
+    }
+
+    private void addVulkanSelector(Context context, io.github.externalvnc.app.VncApplication application) {
+        MaterialSwitch control = new MaterialSwitch(context);
+        control.setText(R.string.vulkan_experimental_title);
+        control.setChecked(application.experimentalVulkan());
+        control.setMinHeight(Ui.dp(context, 48));
+        control.setOnCheckedChangeListener((view, checked) -> application.setExperimentalVulkan(checked));
+        settings.addView(control);
+        settings.addView(Ui.text(context, context.getText(R.string.vulkan_experimental_hint),
+                com.google.android.material.R.style.TextAppearance_Material3_BodySmall));
     }
 
     private MaterialSwitch toggle(int label, boolean value) {

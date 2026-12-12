@@ -18,8 +18,7 @@ final class NativeSurfaceTarget {
         this(surface, crop, null);
     }
 
-    /** Only for a separately proven exclusive GPU producer. A2d owns its WSI
-     * retirement; no production Surface creation selects this overload yet. */
+    /** Only for an exclusively GPU-selected Surface; CPU post remains forbidden. */
     NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanSurfaceProducer gpu) {
         this.surface = surface;
         this.crop = crop;
@@ -27,6 +26,7 @@ final class NativeSurfaceTarget {
     }
 
     boolean usesGpu() { return gpu != null; }
+    boolean isRetired() { return retired; }
 
     VulkanOutputOwner.State gpuState() { return gpu == null ? null : gpu.state(); }
 

@@ -29,6 +29,7 @@ import java.io.File;
 public final class VncApplication extends Application {
     private static final String LOG_LEVEL = "log_level";
     private static final String PIXEL_BACKEND = "pixel_backend";
+    private static final String EXPERIMENTAL_VULKAN = "experimental_vulkan_presentation";
     private SharedPreferences settings;
     private AppBuildInfo buildInfo;
     private AppLog diagnostics;
@@ -126,6 +127,12 @@ public final class VncApplication extends Application {
             throw new IllegalArgumentException("Invalid pixel backend");
         settings.edit().putString(PIXEL_BACKEND, policy).apply();
         System.setProperty("externalvnc.pixelBackend", policy);
+    }
+
+    public boolean experimentalVulkan() { return settings.getBoolean(EXPERIMENTAL_VULKAN, false); }
+
+    public void setExperimentalVulkan(boolean enabled) {
+        settings.edit().putBoolean(EXPERIMENTAL_VULKAN, enabled).apply();
     }
 
     public void setLogLevel(LogLevel level) {

@@ -475,4 +475,7 @@
     <string name="resolution_restore_verified">已恢复并应用 %1$s 的完整画面</string>
     <string name="resolution_consent_expired">连接或布局状态已变化，当前无法提交验证</string>
     <string name="pixel_backend_title">Pixel backend (takes effect on next connection)</string>
+    <string name="vulkan_experimental_title">实验性 Vulkan 呈现（下次打开远程画面生效）</string>
+    <string name="vulkan_experimental_hint">默认关闭；仅用于 Native 像素后端。设备不支持或资源无法安全确认时，自动创建新 Surface 并回退 CPU 呈现，不改变远程分辨率。</string>
+    <string name="vulkan_fallback">Vulkan 不可用，已切换 CPU 呈现</string>
 </resources>

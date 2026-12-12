@@ -182,9 +182,9 @@ final class ViewerFramePresenter {
         Runnable status = null;
         if (result.bytes() >= 0) {
             status = () -> acknowledge(frame, prepared, resized, current, result.bytes(), result.durationNs());
-        } else if (result.error() != null) {
-            status = () -> failure.accept(new BusinessException(Code.RENDER_FAILED, result.error()));
         }
+        // GPU failure is handled by the selected output's one-shot fresh-Surface
+        // fallback, not by the generic CPU rendering error (which exits HDMI).
         return new NativePostResult(result.bytes(), status, false, proof);
     }
 
