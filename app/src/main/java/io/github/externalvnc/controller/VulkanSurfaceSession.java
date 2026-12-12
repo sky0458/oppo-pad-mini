@@ -31,7 +31,7 @@ final class VulkanSurfaceSession {
         private static boolean load() {
             try {
                 System.loadLibrary("external_vnc_vulkan");
-                return nativeVersion() == 2;
+                return nativeVersion() == 3;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -71,6 +71,18 @@ final class VulkanSurfaceSession {
         return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height);
     }
 
+    /** Fixed schema: base, target, crop-relative left/top/right/bottom. */
+    int planLease(long capture, int x, int y, int width, int height, long[] destination) {
+        if (!owned() || capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
+                || destination == null || destination.length != 6) return -1;
+        return nativePlanLease(generation, capture, x, y, width, height, destination);
+    }
+
+    /** Actual committed/submitted versions are checked in Native. */
+    boolean acknowledgeLease(long capture) {
+        return owned() && capture > 0 && nativeAckLease(generation, capture);
+    }
+
     private int step(int operation) { return owned() ? nativeStep(generation, operation) : INVALID; }
     int poll() { return step(0); }
     int commit() { return step(1); }
@@ -98,6 +110,9 @@ final class VulkanSurfaceSession {
                                            int stride, ByteBuffer pixels, int length);
     private static native int nativeUploadLease(long generation, long capture,
             int sourceX, int sourceY, int x, int y, int width, int height);
+    private static native int nativePlanLease(long generation, long capture,
+            int x, int y, int width, int height, long[] destination);
+    private static native boolean nativeAckLease(long generation, long capture);
     private static native int nativeStep(long generation, int operation);
     private static native boolean nativeStats(long generation, long[] destination);
 }

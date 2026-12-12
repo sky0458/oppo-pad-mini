@@ -49,6 +49,18 @@ int64_t evnc_gpu_lease_copy_v1(uint64_t capture,uint64_t sequence,
     return evnc_frame_gpu_copy_region(capture,sequence,x,y,width,height,destination,length,format);
 }
 
+extern int64_t evnc_frame_gpu_plan(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t*);
+extern int64_t evnc_frame_gpu_ack(uint64_t,uint64_t,uint64_t,uint64_t);
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_plan_v1(uint64_t capture,uint64_t epoch,uint64_t base,
+        uint32_t x,uint32_t y,uint32_t w,uint32_t h,int64_t *out) {
+    return evnc_frame_gpu_plan(capture,epoch,base,x,y,w,h,out);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_ack_v1(uint64_t capture,uint64_t epoch,uint64_t committed,uint64_t submitted) {
+    return evnc_frame_gpu_ack(capture,epoch,committed,submitted);
+}
+
 #define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
 #define UNUSED (void)env; (void)type
 #define BAD (-1)

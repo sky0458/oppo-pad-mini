@@ -31,6 +31,8 @@ static uint64_t generation;
 static bool stranded;
 static void *core_library;
 static evnc_gpu_lease_copy_v1_fn copy_lease;
+static evnc_gpu_lease_plan_v1_fn plan_lease;
+static evnc_gpu_lease_ack_v1_fn ack_lease;
 
 static bool enter(jlong id) {
     if (pthread_mutex_trylock(&gate) != 0) return false;
@@ -52,7 +54,12 @@ static bool resolve_core(void) {
     if (!core_library) core_library = dlopen("libexternal_vnc_core.so", RTLD_NOW | RTLD_LOCAL);
     if (!core_library) return false;
     copy_lease = (evnc_gpu_lease_copy_v1_fn)dlsym(core_library, "evnc_gpu_lease_copy_v1");
-    if (!copy_lease) {dlclose(core_library); core_library = NULL;}
+    plan_lease = (evnc_gpu_lease_plan_v1_fn)dlsym(core_library, "evnc_gpu_lease_plan_v1");
+    ack_lease = (evnc_gpu_lease_ack_v1_fn)dlsym(core_library, "evnc_gpu_lease_ack_v1");
+    if (!copy_lease || !plan_lease || !ack_lease) {
+        copy_lease = NULL; plan_lease = NULL; ack_lease = NULL;
+        dlclose(core_library); core_library = NULL;
+    }
     return copy_lease != NULL;
 }
 struct lease_chunk {uint64_t capture; uint32_t x, y, width, height;};
@@ -64,7 +71,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 2;
+    return 3;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
         jint width, jint height, jlong staging) {
@@ -128,6 +135,41 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUploadLease)(JNIEnv *env, jclass type, jlo
         (uint32_t)width, (uint32_t)height};
     return leave(evnc_vk_live_upload_fill(owner, (uint32_t)x, (uint32_t)y,
         (uint32_t)width, (uint32_t)height, fill_lease, &chunk));
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
+        jint x, jint y, jint width, jint height, jlongArray destination) {
+    (void)type;
+    if (capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
+            || !destination || (*env)->GetArrayLength(env, destination) != 6 || !enter(id)) return -1;
+    jint answer = -1;
+    struct evnc_vk_texture_stats stats;
+    evnc_vk_live_texture_stats(owner, &stats);
+    if (resolve_core() && !stats.transaction) {
+        int64_t plan[6];
+        int64_t result = plan_lease((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
+            (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, plan);
+        if (result >= 0 && result <= 2) {
+            jlong values[6];
+            for (size_t i = 0; i < 6; ++i) values[i] = (jlong)plan[i];
+            (*env)->SetLongArrayRegion(env, destination, 0, 6, values);
+            if (!(*env)->ExceptionCheck(env)) answer = (jint)result;
+        }
+    }
+    pthread_mutex_unlock(&gate);
+    return answer;
+}
+JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture) {
+    UNUSED;
+    if (capture <= 0 || !enter(id)) return JNI_FALSE;
+    struct evnc_vk_texture_stats stats;
+    struct evnc_vk_live_stats live;
+    evnc_vk_live_texture_stats(owner, &stats);
+    evnc_vk_live_stats(owner, &live);
+    bool confirmed = resolve_core() && stats.valid && !stats.transaction && !live.blocked
+        && live.accepting && ack_lease((uint64_t)capture, generation,
+            stats.committed_version, stats.submitted_version) == 0;
+    pthread_mutex_unlock(&gate);
+    return confirmed ? JNI_TRUE : JNI_FALSE;
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, jint operation) {
     UNUSED;

@@ -289,6 +289,104 @@ static void run_lease(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16
     checked(c,xcb_destroy_window_checked(c,window.id));
 }
 
+static void run_planned(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint16_t h,uint64_t capacity,uint32_t ox,uint32_t oy) {
+    struct window window={c,xcb_generate_id(c)};
+    checked(c,xcb_create_window_checked(c,XCB_COPY_FROM_PARENT,window.id,screen->root,0,0,w,h,0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT,screen->root_visual,0,NULL));
+    checked(c,xcb_map_window_checked(c,window.id));
+    uint32_t sw=w+ox,sh=h+oy;
+    int64_t required=evnc_frame_required(sw,sh,32,32,0);
+    require(required>0 && required<=160ll*MIB,"actual CPU reservation");
+    int64_t session=evnc_frame_create(41,1,1,sw,sh,32,32,0,(size_t)required,64*MIB,1);
+    require(session>0,"real Native Pixel Store");
+    require(evnc_frame_begin(session)==0,"begin source seed");
+    raw_region(session,(struct region){0,0,sw,sh},ox,oy,false);
+    require(evnc_frame_commit_auto(session)==1,"source seed commit");
+    int64_t capture=evnc_frame_acquire(session,71);
+    require(capture>0,"source seed lease");
+    verify_lease_copy((uint64_t)capture,ox,oy);
+    int64_t plan[6];
+    const uint64_t epoch=19;
+    require(evnc_gpu_lease_plan_v1(capture,epoch,0,ox,oy,w,h,plan)==2
+        && plan[0]==0 && plan[1]==1 && plan[2]==0 && plan[3]==0 && plan[4]==w && plan[5]==h,"real full seed plan");
+    require(evnc_gpu_lease_ack_v1(capture,epoch,1,1)<0,"incomplete seed rejected");
+    struct evnc_vk_live_wsi *owner=NULL;
+    int32_t vk=0;
+    void *budget=evnc_test_budget_new(1);
+    struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
+    enum evnc_vk_status status=evnc_vk_live_open_texture(w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,&admission,&owner,&vk);
+    require(status==EVNC_VK_OK && owner,"real lease textured owner");
+    struct region changed={w/3,h/3,19,17};
+    require(evnc_vk_live_begin(owner,0,1,1)==EVNC_LIVE_OK,"seed transaction");
+    struct lease_chunk bad={(uint64_t)capture+1,ox,oy,w,1};
+    require(evnc_vk_live_upload_fill(owner,0,0,w,1,fill_lease,&bad)==EVNC_LIVE_INVALID,"stale capture rejected");
+    uint32_t rows=(uint32_t)(capacity/((uint64_t)w*4));
+    for(uint32_t y=0;y<h;) {
+        uint32_t n=rows<h-y?rows:h-y;
+        lease_upload(owner,capture,(struct region){0,y,w,n},ox,oy);
+        y+=n;
+    }
+    require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"seed GPU commit");
+    uint64_t pixels=verify(owner,w,h,changed,false);
+    struct evnc_vk_texture_stats seed_stats;
+    evnc_vk_live_texture_stats(owner,&seed_stats);
+    require(evnc_gpu_lease_ack_v1(capture,epoch,seed_stats.committed_version,seed_stats.submitted_version)==0,"seed ack");
+    require(evnc_frame_finish(capture,1)==0,"seed acknowledged");
+    require(evnc_frame_begin(session)==0,"source delta 1");
+    raw_region(session,(struct region){changed.x+ox,changed.y+oy,changed.w,8},ox,oy,true);
+    require(evnc_frame_commit_auto(session)==2,"source version 2");
+    require(evnc_frame_begin(session)==0,"source delta 2");
+    raw_region(session,(struct region){changed.x+ox,changed.y+oy+8,changed.w,9},ox,oy,true);
+    require(evnc_frame_commit_auto(session)==3,"source version 3");
+    capture=evnc_frame_acquire(session,71);
+    require(capture>0,"latest source lease");
+    require(evnc_gpu_lease_plan_v1(capture,epoch,1,ox,oy,w,h,plan)==1
+        && plan[0]==1 && plan[1]==3,"real skipped-version damage");
+    struct region damage={(uint32_t)plan[2],(uint32_t)plan[3],
+        (uint32_t)(plan[4]-plan[2]),(uint32_t)(plan[5]-plan[3])};
+    require(damage.w && damage.h && damage.x+damage.w<=w && damage.y+damage.h<=h
+        && contains(damage,changed.x,changed.y) && contains(damage,changed.x+changed.w-1,changed.y+changed.h-1)
+        && (uint64_t)damage.w*damage.h<(uint64_t)w*h,"sparse damage contains all changes");
+    require(evnc_vk_live_begin(owner,1,3,0)==EVNC_LIVE_OK,"skip version delta");
+    bad=(struct lease_chunk){(uint64_t)capture,sw,0,changed.w,changed.h};
+    require(evnc_vk_live_upload_fill(owner,changed.x,changed.y,changed.w,changed.h,fill_lease,&bad)==EVNC_LIVE_INVALID,"out of bounds source");
+    uint32_t delta_rows=(uint32_t)(capacity/((uint64_t)damage.w*4));
+    for(uint32_t y=0;y<damage.h;){
+        uint32_t n=delta_rows<damage.h-y?delta_rows:damage.h-y;
+        lease_upload(owner,capture,(struct region){damage.x,damage.y+y,damage.w,n},ox,oy);
+        y+=n;
+    }
+    require(evnc_vk_live_commit(owner)==EVNC_LIVE_OK,"delta GPU commit");
+    pixels+=verify(owner,w,h,changed,true);
+    struct evnc_vk_texture_stats stats;
+    evnc_vk_live_texture_stats(owner,&stats);
+    require(stats.committed_version==3 && stats.submitted_version==3
+        && stats.uploaded_bytes==(uint64_t)w*h*4+(uint64_t)damage.w*damage.h*4,"exact planned bytes");
+    require(evnc_gpu_lease_ack_v1(capture,epoch+1,3,3)<0,"wrong owner rejected");
+    require(evnc_gpu_lease_ack_v1(capture,epoch,stats.committed_version,stats.submitted_version)==0,"delta ack");
+    require(evnc_frame_finish(capture,1)==0,"delta finish");
+    capture=evnc_frame_acquire(session,71);
+    require(capture>0&&evnc_gpu_lease_plan_v1(capture,epoch,3,ox,oy,w,h,plan)==0,"unchanged crop");
+    require(evnc_gpu_lease_ack_v1(capture,epoch,3,3)==0&&evnc_frame_finish(capture,1)==0,"unchanged no upload");
+    capture=evnc_frame_acquire(session,71);
+    require(capture>0&&evnc_gpu_lease_plan_v1(capture,epoch+1,0,ox,oy,w,h,plan)==2,"new owner full seed");
+    require(evnc_frame_finish(capture,1)<0,"unconfirmed finish rejected");
+    capture=evnc_frame_acquire(session,71);
+    require(capture>0&&evnc_gpu_lease_plan_v1(capture,epoch,3,ox,oy,w,h,plan)<0,"failed plan invalidates baseline");
+    require(evnc_frame_finish(capture,0)==0&&evnc_frame_close(session)==0,"discard and close");
+    evnc_vk_live_retire(owner);
+    enum evnc_vk_live_result result=EVNC_LIVE_BUSY;
+    for(int i=0;result==EVNC_LIVE_BUSY && i<10000;++i){
+        result=evnc_vk_live_close(&owner);
+        if(result==EVNC_LIVE_BUSY)pause_poll();
+    }
+    require(result==EVNC_LIVE_OK && !owner,"lease GPU close");
+    require(evnc_test_budget_finish(budget,1)==0,"GPU tickets returned");
+    printf("PASS automatic Native damage plan -> Vulkan WSI %ux%u crop=%u,%u pixels=%" PRIu64
+        " bytes=%" PRIu64 " cpu_reserved=%" PRId64 "\n",w,h,ox,oy,pixels,stats.uploaded_bytes,required);
+    checked(c,xcb_destroy_window_checked(c,window.id));
+}
+
 int main(void) {
     int index=0; xcb_connection_t *c=xcb_connect(NULL,&index);
     require(c && !xcb_connection_has_error(c),"XCB connection");
@@ -299,6 +397,8 @@ int main(void) {
     run(c,it.data,3840,2160,8*MIB);
     run_lease(c,it.data,637,371,64*1024,8,8);
     run_lease(c,it.data,3840,2160,8*MIB,0,0);
+    run_planned(c,it.data,637,371,64*1024,8,8);
+    run_planned(c,it.data,3840,2160,8*MIB,0,0);
     xcb_disconnect(c);
     return 0;
 }
