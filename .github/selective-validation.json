@@ -1,17 +1,8 @@
 {
-  "source_sha": "9834643bde7955d8cca332cafd1b24b0ac772720",
+  "source_sha": "6bb98e1a57d54cbf48d1114ea83ec411727a8b71",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle",
-    "native-preflight",
-    "native-release"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2b-damage-plan-native"
+  "request_id": "0200-a2c1-lease-pump-android"
 }
