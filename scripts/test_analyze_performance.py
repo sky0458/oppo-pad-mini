@@ -201,6 +201,51 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual(2, row["metrics"]["thermalStatus"])
         self.assertNotIn("secret", row["metrics"])
 
+    def test_gpu_telemetry_and_cpu_comparison_remain_separate(self):
+        rows = [analysis.parse_line(line(i * 80, i * 2_000_000_000,
+                extra=f"lastPostOutputRevision=1 rateWindowNs=2000000000 gpuAcceptedSubmissions={i * 12} "
+                      "gpuAcceptedSubmitFps=6 gpuRecordThreadCpu=256/1000/2000/3000 "
+                      "gpuUploadNativeRecordHost=256/10000/149000/160000 gpuAppAllocationBytes=58720257"))
+                for i in range(1, 7)]
+        result = analysis.report(rows)
+        group = result["groups"][0]
+        self.assertEqual(6, group["sampledGpuSubmitFpsMedian"])
+        self.assertEqual(6, group["sampledGpuSubmitRateReports"])
+        self.assertEqual(149000, group["reportedWindowQuantiles"]["gpuUploadNativeRecordHost"]["medianReportedValue"])
+        self.assertEqual(2000, group["reportedWindowQuantiles"]["gpuRecordThreadCpu"]["medianReportedValue"])
+        self.assertIn("GPU_APP_BUDGET_EXCEEDED", group["flags"])
+        self.assertEqual("UNKNOWN", result["actualPresentedFps"])
+        self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(result, result, "A", "A")["status"])
+        self.assertEqual(rows[0], analysis.parse_line(json.dumps(rows[0])))
+
+    def test_soak_windows_reject_overlap_visibility_and_missing_gpu_evidence(self):
+        prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 ")
+        def row(now, extra):
+            return analysis.parse_line(prefix + f"sampledAtNs={now} elapsedNs=30000000000 "
+                                       "outputRevision=1 surfacePostsDelta=0 " + extra)
+        stable = "visibleAtEnd=true observedIdentityOrVisibilityChanges=0 "
+        rows = [row(30_000_000_000, stable + "gpuSoak=transport gpuSubmitsDelta=180"),
+                row(31_000_000_000, stable + "gpuSoak=transport gpuSubmitsDelta=3000"),
+                row(60_000_000_000, "visibleAtEnd=false observedIdentityOrVisibilityChanges=1 gpuSoak=transport gpuSubmitsDelta=1"),
+                row(90_000_000_000, stable + "gpuSoak=unavailable"),
+                row(120_000_000_000, stable + "gpuSoak=transport gpuSubmitsDelta=240")]
+        group = analysis.report(rows)["groups"][0]
+        evidence = group["soakWindows"]
+        self.assertEqual(3, evidence["eligibleVisibleWindows"])
+        self.assertEqual(1, evidence["overlapRejectedWindows"])
+        self.assertEqual(2, evidence["gpuSubmitWindows"])
+        self.assertEqual(7, evidence["gpuSubmitFpsMedian"])
+        self.assertEqual(0, evidence["cpuPostFpsMedian"])
+        self.assertEqual(rows[0], analysis.parse_line(json.dumps(rows[0])))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "soak.txt"
+            path.write_text("Capture Status: state=COMPLETE elapsedMs=7200000 requestedMs=7200000 "
+                            "mode=SOAK summaryOmittedRecords=1\n", encoding="utf-8")
+            records, rotated, capture = analysis.read_capture(path)
+        self.assertTrue(rotated)
+        self.assertIn("SOAK_SUMMARY_OMISSIONS", analysis.report(records, rotated, capture)["flags"])
+
     def test_retention_and_pending_lease_are_not_leak_claims(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "log.txt"
