@@ -1,8 +1,18 @@
 {
   "source_sha": "8a66e978af77c07992df18c48120173a71c35a2d",
   "tasks": [
-    "android-quality"
+    "vulkan-live-texture",
+    "vulkan-live-wsi",
+    "vulkan-sampled-wsi",
+    "vulkan-wsi",
+    "vulkan-host-probe",
+    "vulkan-android-probe",
+    "vulkan-budget",
+    "vulkan-texture-oracle",
+    "native-preflight",
+    "native-release",
+    "native-release-diagnostic"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a2d2b1-lazy-admission-android"
+  "request_id": "0200-a2d2b1-lazy-admission-native"
 }
