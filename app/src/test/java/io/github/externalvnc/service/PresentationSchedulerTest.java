@@ -705,6 +705,141 @@ public class PresentationSchedulerTest {
         assertEquals(2, h.target.released);
     }
 
+
+    private static final class Continuation implements PresentationScheduler.WorkerContinuation {
+        int advances, cancelled, abandoned;
+        int progress;
+        Step outcome = Step.BUSY;
+        @Override public Step advance() {
+            advances++;
+            if (progress > 0) {
+                progress--;
+                return Step.PROGRESS;
+            }
+            return outcome;
+        }
+        @Override public void cancel() { cancelled++; }
+        @Override public void abandon() { abandoned++; }
+    }
+
+    @Test public void continuedWorkerWaitsWithoutUiOrSecondCaptureAndRejectsDuplicateWake() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        continuation.progress = 2;
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.drain();
+        assertEquals(3, continuation.advances);
+        assertEquals(1, h.target.captures);
+        assertEquals(0, h.target.released);
+        assertTrue(h.worker.isEmpty());
+        assertTrue(h.ui.isEmpty());
+        assertEquals(1, h.timers.size());
+        for (int value = 2; value <= 20; value++) h.offer(value, false);
+        assertEquals(1, h.target.captures);
+        var wake = h.timers.remove();
+        h.timeNs = wake.at();
+        wake.task().run();
+        wake.task().run();
+        assertEquals(1, h.worker.size());
+        continuation.outcome = PresentationScheduler.WorkerContinuation.Step.APPLIED;
+        h.worker.removeFirst().run();
+        assertEquals(1, h.target.released);
+        assertTrue(h.target.lastAccepted);
+        assertEquals(0, continuation.cancelled);
+        assertTrue(h.ui.isEmpty());
+        h.target.continuation = null;
+        h.advanceTo(100);
+        assertEquals(List.of(20), h.target.frames);
+        assertEquals(2, h.target.released);
+    }
+
+    @Test public void continuedWorkerResetWaitsForOwningWorkerBeforeRelease() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.drain();
+        h.scheduler.reset();
+        assertEquals(0, h.target.released);
+        h.target.continuation = null;
+        h.offer(2, false);
+        h.advanceTo(100);
+        assertEquals(1, continuation.advances);
+        assertEquals(1, continuation.cancelled);
+        assertEquals(List.of(2), h.target.frames);
+        assertEquals(2, h.target.released);
+        assertTrue(h.ui.isEmpty());
+    }
+
+    @Test public void continuedWorkerTimeoutIsFailClosed() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.drain();
+        h.advanceTo(300);
+        assertEquals(1, continuation.cancelled);
+        assertEquals(1, h.target.released);
+        assertFalse(h.target.lastAccepted);
+        assertTrue(h.timers.isEmpty());
+        assertTrue(h.ui.isEmpty());
+    }
+
+    @Test public void continuedWorkerRejectedDispatchQuarantinesWithoutForeignNativeCall() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.drain();
+        h.rejectWorker = true;
+        h.advanceTo(2);
+        assertEquals(0, continuation.cancelled);
+        assertEquals(1, continuation.abandoned);
+        assertEquals(1, h.target.failures);
+        assertEquals(1, h.target.released);
+        assertFalse(h.target.lastAccepted);
+    }
+
+    @Test public void continuedWorkerRejectedTimerCancelsOnWorker() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.runTimer();
+        h.rejectTimer = true;
+        h.worker.removeFirst().run();
+        assertEquals(1, continuation.cancelled);
+        assertEquals(0, continuation.abandoned);
+        assertEquals(1, h.target.failures);
+        assertEquals(1, h.target.released);
+        assertFalse(h.target.lastAccepted);
+    }
+
+    @Test public void continuedWorkerYieldsAfterBoundedProgressBurst() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        continuation.progress = 20;
+        continuation.outcome = PresentationScheduler.WorkerContinuation.Step.APPLIED;
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        assertEquals(8, continuation.advances);
+        assertEquals(0, h.target.released);
+        assertEquals(1, h.timers.size());
+        h.drain();
+        assertEquals(21, continuation.advances);
+        assertEquals(1, h.target.released);
+        assertTrue(h.target.lastAccepted);
+    }
+
     private static final class Harness {
         long timeNs = TimeUnit.MILLISECONDS.toNanos(1);
         long captureMs;
@@ -767,6 +902,7 @@ public class PresentationSchedulerTest {
         final List<Long> starts = new ArrayList<>();
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
         boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct, rejectAck;
+        PresentationScheduler.WorkerContinuation continuation;
         int latest, lastCaptured, captures, released, failures, noPost;
         long due, retryDelay;
         Runnable duringRelease = () -> { };
@@ -812,6 +948,9 @@ public class PresentationSchedulerTest {
         @Override public boolean workerReady() { return direct; }
         @Override public boolean workerEligible(Integer batch) { return direct; }
         @Override public boolean applyWorker(Integer batch) { return apply(batch); }
+        @Override public PresentationScheduler.WorkerContinuation workerContinuation(Integer batch) {
+            return continuation;
+        }
         @Override public boolean countsForPacing(Integer batch) { return batch != noPost; }
         @Override public boolean workerRelease(Integer batch) { return async; }
         @Override public void release(Integer batch, boolean applied) {

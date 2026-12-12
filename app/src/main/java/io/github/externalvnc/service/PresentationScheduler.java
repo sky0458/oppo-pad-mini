@@ -18,6 +18,8 @@ final class PresentationScheduler<T> {
         default boolean workerReady() { return false; }
         default boolean workerEligible(T batch) { return false; }
         default boolean applyWorker(T batch) { return false; }
+        /** Optional resumable backend; scheduler remains the sole Lease retirement owner. */
+        default WorkerContinuation workerContinuation(T batch) { return null; }
         default boolean workerRelease(T batch) { return false; }
         void release(T batch, boolean applied);
         /** Retire exactly once and return the final logical acknowledgement, not merely Post success. */
@@ -58,6 +60,16 @@ final class PresentationScheduler<T> {
         default void observed(T batch, Timing timing) { }
     }
 
+    /** Advance only on the presentation worker. No operation may finish the Lease.
+     * abandon is a thread-safe quarantine notification, not a native GPU call:
+     * a rejected worker cannot safely destroy its resources on the timer thread. */
+    interface WorkerContinuation {
+        enum Step { PROGRESS, BUSY, APPLIED, FAILED }
+        Step advance();
+        void cancel();
+        void abandon();
+    }
+
     @FunctionalInterface interface Timer {
         Runnable schedule(long delayNs, Runnable wake);
     }
@@ -66,6 +78,9 @@ final class PresentationScheduler<T> {
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
     private static final long MAX_WORKER_LEAD_NS = TimeUnit.MILLISECONDS.toNanos(2);
+    private static final long CONTINUATION_POLL_NS = TimeUnit.MICROSECONDS.toNanos(250);
+    private static final long CONTINUATION_LIMIT_NS = TimeUnit.MILLISECONDS.toNanos(250);
+    private static final int MAX_CONTINUATION_STEPS = 8;
 
     record Timing(long available, long captureDue, long deadline, long capturedFrom, long capturedAt,
                   long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval, long previousApply,
@@ -90,6 +105,7 @@ final class PresentationScheduler<T> {
         boolean retired;
         boolean resetPacing;
         boolean directWorker;
+        boolean continuedWorker;
         T batch;
 
         Flight(Slot slot) { this.slot = slot; }
@@ -290,23 +306,111 @@ final class PresentationScheduler<T> {
         private void applyOnWorker(Flight<T> flight, T batch) {
             flight.directWorker = true;
             boolean applied = false;
+            boolean continued = false;
             try {
                 if (ready(flight)) {
                     flight.enqueued = clock.getAsLong();
                     target.queued(batch);
                     flight.appliedFrom = clock.getAsLong();
-                    applied = target.applyWorker(batch);
+                    WorkerContinuation continuation = target.workerContinuation(batch);
+                    if (continuation != null) {
+                        flight.continuedWorker = true;
+                        var delivery = new ContinuedDelivery(flight, batch, continuation);
+                        continued = true;
+                        delivery.run();
+                    } else {
+                        applied = target.applyWorker(batch);
+                    }
                 }
             } catch (RuntimeException error) {
                 target.failed(error);
             } finally {
-                flight.finishApply(clock.getAsLong());
-                boolean acknowledged = false;
-                try {
-                    acknowledged = target.releaseAccepted(batch, applied);
-                } finally {
-                    observeCompletion(flight, batch, acknowledged);
+                if (!continued) finishWorker(flight, batch, applied);
+            }
+        }
+    }
+
+    private void finishWorker(Flight<T> flight, T batch, boolean applied) {
+        if (!flight.finishApply(clock.getAsLong())) return;
+        boolean acknowledged = false;
+        try {
+            acknowledged = target.releaseAccepted(batch, applied);
+        } finally {
+            observeCompletion(flight, batch, acknowledged);
+        }
+    }
+
+    /** One detached batch, one continuation and at most one delayed wake. It is
+     * deliberately not flight.batch: invalidation must not release a GPU Lease
+     * before the owning worker has stopped using it. */
+    private final class ContinuedDelivery {
+        private final Flight<T> flight;
+        private final T batch;
+        private final WorkerContinuation continuation;
+        private final AtomicLong wake = new AtomicLong();
+
+        ContinuedDelivery(Flight<T> flight, T batch, WorkerContinuation continuation) {
+            this.flight = flight;
+            this.batch = batch;
+            this.continuation = continuation;
+        }
+
+        private boolean live() {
+            return ready(flight) && clock.getAsLong() - flight.appliedFrom < CONTINUATION_LIMIT_NS;
+        }
+
+        private WorkerContinuation.Step advanceBounded() {
+            for (int step = 0; step < MAX_CONTINUATION_STEPS; step++) {
+                if (!live()) return WorkerContinuation.Step.FAILED;
+                var outcome = continuation.advance();
+                if (outcome != WorkerContinuation.Step.PROGRESS) return outcome;
+            }
+            return WorkerContinuation.Step.PROGRESS;
+        }
+
+        private void run() {
+            WorkerContinuation.Step outcome;
+            try {
+                outcome = advanceBounded();
+                if (outcome == WorkerContinuation.Step.PROGRESS || outcome == WorkerContinuation.Step.BUSY) {
+                    delay(outcome == WorkerContinuation.Step.BUSY ? CONTINUATION_POLL_NS : 0);
+                    return;
                 }
+            } catch (RuntimeException | LinkageError error) {
+                stop(error);
+                return;
+            }
+            if (outcome == WorkerContinuation.Step.APPLIED && live()) finishWorker(flight, batch, true);
+            else stop(null);
+        }
+
+        private void delay(long delayNs) {
+            long ticket = wake.incrementAndGet();
+            timer.schedule(delayNs, () -> dispatch(ticket));
+        }
+
+        private void dispatch(long ticket) {
+            if (!wake.compareAndSet(ticket, ticket + 1)) return;
+            try {
+                worker.execute(this::run);
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                // No native pointer to the Lease survives a synchronous advance.
+                // Quarantine the GPU producer without calling it off-owner.
+                try {
+                    continuation.abandon();
+                    target.failed(rejected);
+                } finally {
+                    finishWorker(flight, batch, false);
+                }
+            }
+        }
+
+        private void stop(Throwable error) {
+            try {
+                continuation.cancel();
+                if (error != null) target.failed(new IllegalStateException("Worker continuation failed", error));
+            } finally {
+                finishWorker(flight, batch, false);
             }
         }
     }
@@ -456,7 +560,7 @@ final class PresentationScheduler<T> {
     private synchronized long complete(Flight<T> flight, boolean applied, boolean paced, long retryDelay) {
         if (active != flight) return UNSET;
         if (applied && !flight.resetPacing) {
-            if (paced) lastApplied = flight.appliedFrom;
+            if (paced) lastApplied = flight.continuedWorker ? flight.appliedAt.get() : flight.appliedFrom;
             if (flight.directWorker) {
                 // Include timer dispatch and worker queue, not only capture service time.
                 // Bounded lead retains strict apply spacing and exactly one lease.
