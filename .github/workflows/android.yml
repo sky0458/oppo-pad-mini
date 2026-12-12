@@ -589,7 +589,7 @@ jobs:
             version=$(gradle --version | awk '/^Gradle / {print $2}')
             test -n "$version"
             python3 scripts/verify-quality-reports.py metadata \
-              app/build/reports/quality/build-metadata.json "$version" "$metadata"
+              app/build/reports/quality/build-metadata.json "$version" "$metadata" --source-sha "$SOURCE_SHA"
           fi
       - name: Test the report verifier
         if: always() && matrix.task == 'android-quality'
