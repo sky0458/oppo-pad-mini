@@ -27,11 +27,11 @@ struct Owner{
 #[derive(Clone,Copy)]
 struct SurfacePlan{crop:Rect,damage:Option<Rect>,token:Applied}
 #[derive(Clone,Copy)]
-struct GpuBaseline{crop:Rect,output:u64,epoch:u64,sequence:u64,token:Applied}
+struct GpuBaseline{identity:Identity,crop:Rect,output:u64,epoch:u64,sequence:u64,token:Applied}
 #[derive(Clone,Copy)]
 struct GpuPlan{baseline:GpuBaseline,previous:Option<GpuBaseline>,damage:Option<Rect>,rows:usize,confirmed:bool}
 struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool,plan:Option<SurfacePlan>,gpu:Option<GpuPlan>}
-struct Capture{owner:Arc<Owner>,held:Mutex<Held>,output:u64,width:usize,height:usize,output_stride:usize}
+struct Capture{owner:Arc<Owner>,held:Mutex<Held>,identity:Identity,output:u64,width:usize,height:usize,output_stride:usize}
 #[derive(Default)]
 struct Registry{
     next:u64,
@@ -318,7 +318,7 @@ pub extern "C" fn evnc_frame_acquire(id:u64,output:u64)->i64{
         if o.closed.load(Ordering::Acquire)||!r.owner.as_ref().is_some_and(|(n,_)|*n==id)
             ||r.capture.is_some(){return 0;}
         let Some(n)=r.id() else{return FAILED;};
-        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false,plan:None,gpu:None}),output,width,height,output_stride})));
+        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false,plan:None,gpu:None}),identity:g.identity,output,width,height,output_stride})));
         n as i64
     })
 }
@@ -539,14 +539,14 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
         if target==0||target>i64::MAX as u64||base>target{return INVALID;}
         let previous=match c.owner.gpu_applied.lock(){
             Ok(v)=>v.filter(|p|base!=0&&p.sequence==base&&p.crop==crop&&p.output==c.output
-                &&p.epoch==epoch&&held.lease.matches_applied(p.token,epoch,base)),
+                &&p.epoch==epoch&&p.identity==c.identity),
             Err(_)=>return FAILED,
         };
         // A mismatched baseline may require retiring the texture first.
         if previous.is_none()&&base!=0&&target<=base{return INVALID;}
         let Ok((damage,token))=held.lease.damage_bounds(previous.map(|p|p.token),epoch,crop)
             else{return FAILED;};
-        let baseline=GpuBaseline{crop,output:c.output,epoch,sequence:target,token};
+        let baseline=GpuBaseline{identity:c.identity,crop,output:c.output,epoch,sequence:target,token};
         let values=damage.map_or([base as i64,target as i64,0,0,0,0],|r|
             [if previous.is_some(){base as i64}else{0},target as i64,
              (r.x-crop.x) as i64,(r.y-crop.y) as i64,
@@ -630,6 +630,20 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:
     })
 }
 
+// The optional GPU retirement proof must not bloat the CPU finish path.
+#[inline(never)]
+fn finish_gpu(c:&Capture,plan:GpuPlan,applied:i32)->i64{
+    // GPU acknowledgement never certifies a CPU output buffer.
+    let Ok(mut cpu)=c.owner.applied.lock() else{return FAILED;};
+    *cpu=None;
+    let Ok(mut gpu)=c.owner.gpu_applied.lock() else{return FAILED;};
+    let confirmed=applied!=0&&plan.confirmed&&!c.owner.closed.load(Ordering::Acquire);
+    *gpu=if confirmed{
+        if plan.damage.is_some(){Some(plan.baseline)}else{plan.previous}
+    }else{None};
+    if applied!=0&&!confirmed{INVALID}else{0}
+}
+
 #[no_mangle]
 pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
     boundary(||{
@@ -641,15 +655,7 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
         let Ok(mut h)=c.held.lock() else{return FAILED;};
         h.finished=true;
         if let Some(plan)=h.gpu{
-            // GPU acknowledgement never certifies a CPU output buffer.
-            let Ok(mut cpu)=c.owner.applied.lock() else{return FAILED;};
-            *cpu=None;
-            let Ok(mut gpu)=c.owner.gpu_applied.lock() else{return FAILED;};
-            let confirmed=applied!=0&&plan.confirmed&&!c.owner.closed.load(Ordering::Acquire);
-            *gpu=if confirmed{
-                if plan.damage.is_some(){Some(plan.baseline)}else{plan.previous}
-            }else{None};
-            return if applied!=0&&!confirmed{INVALID}else{0};
+            return finish_gpu(&c,plan,applied);
         }
         if applied!=0{
             let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
@@ -840,6 +846,31 @@ mod surface_tests {
         }
         assert_eq!(evnc_frame_begin(id),0);
         assert_eq!(evnc_frame_commit_auto_damage(id),58);
+        assert_eq!(evnc_frame_close(id),0);
+        // The registry is process-global: exercise the GPU geometry case
+        // in this same serial fixture, not in a competing test owner.
+        let id=evnc_frame_create(9,10,1,w,h,32,32,0,required as usize,16*1024*1024,0) as u64;
+        assert!(id>0);
+        let raw=vec![0x33u8;(w*h*4) as usize];
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(unsafe{evnc_frame_raw(id,0,0,w,h,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),1);
+        let cap=evnc_frame_acquire(id,7) as u64;
+        let mut plan=[0i64;6];
+        assert_eq!(unsafe{evnc_frame_gpu_plan(cap,9,0,0,0,w,h,plan.as_mut_ptr())},2);
+        assert_eq!(unsafe{evnc_frame_gpu_copy_region(cap,1,0,0,w,h,output.as_mut_ptr(),output.len()*4,0)},(w*h*4) as i64);
+        assert_eq!(evnc_frame_gpu_ack(cap,9,1,1),0);
+        assert_eq!(evnc_frame_finish(cap,1),0);
+        assert_eq!(evnc_frame_resize(id,2,w,h,32,32,0,required as usize),0);
+        assert_eq!(evnc_frame_begin(id),0);
+        assert_eq!(unsafe{evnc_frame_raw(id,0,0,w,h,4,raw.as_ptr(),raw.len())},0);
+        assert_eq!(evnc_frame_commit_auto(id),1);
+        let cap=evnc_frame_acquire(id,7) as u64;
+        // Same crop, epoch, output and sequence do not prove the new geometry.
+        assert_eq!(unsafe{evnc_frame_gpu_plan(cap,9,1,0,0,w,h,plan.as_mut_ptr())},INVALID);
+        assert_eq!(unsafe{evnc_frame_gpu_plan(cap,9,0,0,0,w,h,plan.as_mut_ptr())},2);
+        assert_eq!(plan,[0,1,0,0,w as i64,h as i64]);
+        assert_eq!(evnc_frame_finish(cap,0),0);
         assert_eq!(evnc_frame_close(id),0);
     }
 }

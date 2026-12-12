@@ -15,15 +15,17 @@ spec.loader.exec_module(gate)
 
 RELEASE = "1a7855ed8e328200a903e18ba8eabd8ad488dc50"
 PRIOR_A0 = "64429d3d6aaca4bca2c1887368610d42aef89e5f"
-SCENES = ("mixed", "match")
+SCENES = ("mixed", "match", "conflict")
 PRIOR_PASSED = "79931b1ff0e532f99504600dca310a0efa10e468"
 DENSE_REFERENCE = gate.BASES["0194"]
+FAILED_CANDIDATE = "5692f941940486a19aab81ba14af901aa660e9a3"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
     revisions = {"0195": RELEASE, "prior-a0": PRIOR_A0, "prior-passed": PRIOR_PASSED,
-                 "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"], "candidate": head}
+                 "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
+                 "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -41,11 +43,12 @@ def main():
                     "mixed": ("0195", "prior-a0", "prior-passed", "0190"),
                     "match": ("0195", "prior-a0"),
                     "dense": ("0195", "prior-passed", "0194"),
+                    "conflict": ("0193", "0194", "0195", "failed-candidate"),
                 }[scene]
                 for baseline in references:
                     pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)
                     print(f"diagnostic baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
-                    # Results are diagnostic, not substitutes for the unchanged 105 metrics.
+                    # Results are diagnostic, not substitutes for the unchanged 126 metrics.
                     gate.compare(pairs)
                     for name in (baseline, "candidate"):
                         phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene], text=True).strip()

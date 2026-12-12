@@ -923,12 +923,6 @@ pub struct Lease {
 impl Lease {
     pub fn sequence(&self) -> u64 { self.version.as_ref().unwrap().sequence }
 
-    /// An acknowledged GPU token must belong to this immutable source geometry.
-    pub(crate) fn matches_applied(&self, token: Applied, output: u64, sequence: u64) -> bool {
-        token.identity == self.owner.identity && token.output == output
-            && token.sequence == sequence && sequence <= self.sequence()
-    }
-
     /// The visitor runs entirely outside the publication lock. Failed applications
     /// return no new token; retry with the last successfully applied token.
     /// The caller must invalidate its token if the target surface changes.
