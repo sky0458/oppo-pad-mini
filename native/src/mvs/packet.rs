@@ -301,7 +301,7 @@ fn full_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;19
 // The tuned Full DCT route owns a single packet-local coefficient array.
 // Chroma AC is always zero; only the previous three DC values survive a
 // new block. Decode errors retire the packet, so no partial array escapes.
-fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut [i16;192])->Result<u8,Error>{
+fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut [i16;192])->Result<(u8,usize),Error>{
     debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
     let dc_mode=bs.bit()?;
     let threshold=if bs.bit()?!=0{t2}else{t1};
@@ -313,19 +313,21 @@ fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut
     }
     coeff[0]=(i32::from(coeff[0])-entropy::dc(bs)?) as i16;
     coeff[1..64].fill(0);
-    full_ac::<ENTROPY>(bs,threshold,&mut coeff[..64])?;
-    Ok(threshold)
+    let extent=full_ac::<ENTROPY>(bs,threshold,&mut coeff[..64])?;
+    Ok((threshold,extent))
 }
 
 #[inline]
-fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16])->Result<(),Error>{
+fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16])->Result<usize,Error>{
     let mut pos=1;
     while pos<64{
         match if ENTROPY{entropy::ac_fast(bs,pos,threshold as usize)?}else{entropy::ac(bs,pos,threshold as usize)?}{
             Ac::End=>break,Ac::Skip(n)=>pos+=n,Ac::Value(v)=>{coeff[pos]=v as i16;pos+=1;}
         }
     }
-    Ok(())
+    // Every written coefficient lies strictly before pos. A final zero run
+    // may cross the block boundary; clamp without changing entropy acceptance.
+    Ok(pos.min(64))
 }
 // Packet-local DCT state is initialized only when a Full DCT tile arrives.
 // Cache-only, match and bitmap packets do not need to clear these arrays.
@@ -349,15 +351,15 @@ impl FullDctState{
             let prev=self.previous.ok_or(Error::Invalid)?;
             let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
         }else{
-            let threshold=if COMPUTE{
+            let (threshold,extent)=if COMPUTE{
                 profile.measure(sampled,Stage::Coefficients,||full_coeff_update::<ENTROPY>(body,t1,t2,&mut self.coefficients))?
             }else{
                 let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(body,t1,t2,&self.coefficients))?;
-                self.coefficients=coeff;threshold
+                self.coefficients=coeff;(threshold,64)
             };
             slab.descriptors[slot].record_dct(threshold,&self.coefficients);
             self.pixels=profile.measure(sampled,Stage::Render,||{
-                if COMPUTE{quant.render_full_with::<COLOR>(&self.coefficients,optimized)}
+                if COMPUTE{quant.render_full_with::<COLOR>(&self.coefficients,extent,optimized)}
                 else{quant.render_with::<COLOR>(&self.coefficients,optimized)}
             });
         }
@@ -611,6 +613,8 @@ mod cache_policy_tests{
         fn check<const E:bool>(){
             let mut rng=0x84b79c31u32;
             let mut previous=[0i16;192];
+            let quant=Quant::default();
+            let mut complete=0;
             for n in 0..8192{
                 let mut bytes=[0u8;32];
                 for b in &mut bytes{
@@ -627,10 +631,20 @@ mod cache_policy_tests{
                 let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
                 let expected=full_coeff::<E>(&mut a,15,6,&previous);
                 let got=full_coeff_update::<E>(&mut b,15,6,&mut actual);
-                assert_eq!(got,expected.as_ref().map(|v|v.0).map_err(|e|*e));
+                assert_eq!(got.as_ref().map(|v|v.0).map_err(|e|*e),expected.as_ref().map(|v|v.0).map_err(|e|*e));
                 assert_eq!(a.remaining(),b.remaining());
-                if let Ok((_,expected))=expected{assert_eq!(actual,expected);}
+                if let Ok((_,expected))=expected{
+                    complete+=1;
+                    let (_,extent)=got.unwrap();
+                    assert_eq!(actual,expected);
+                    assert!((1..=64).contains(&extent));
+                    assert!(actual[extent..64].iter().all(|&v|v==0));
+                    let pixels=quant.render(&expected,false);
+                    assert_eq!(quant.render_full_with::<false>(&actual,extent,false),pixels);
+                    assert_eq!(quant.render_full_with::<true>(&actual,extent,true),pixels);
+                }
             }
+            assert!(complete>100);
         }
         check::<false>();check::<true>();
     }

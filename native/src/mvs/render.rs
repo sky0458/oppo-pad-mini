@@ -49,9 +49,11 @@ impl Quant{
 
     /// Only Full DCT uses chroma DC exclusively. The packet caller establishes
     /// that invariant via full_coeff; the public generic render remains reference.
-    pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
+    pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],extent:usize,optimized:bool)->[u32;64]{
+        debug_assert!((1..=64).contains(&extent));
+        debug_assert!(coeff[extent..64].iter().all(|&v|v==0));
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
-        let y=plane(&coeff[..64],&self.luma,optimized);
+        let y=plane(&coeff[..extent],&self.luma,optimized);
         let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
         let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
         finish_packed::<COLOR>(&y,&cb,&cr,optimized)
@@ -302,8 +304,8 @@ mod tests{
             }
             assert_eq!(q.render_with::<true>(&coeff,true),q.render(&coeff,false));
             coeff[65..128].fill(0);coeff[129..].fill(0);
-            assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false));
-            assert_eq!(q.render_full_with::<true>(&coeff,false),q.render(&coeff,false));
+            assert_eq!(q.render_full_with::<true>(&coeff,64,true),q.render(&coeff,false));
+            assert_eq!(q.render_full_with::<true>(&coeff,64,false),q.render(&coeff,false));
             let mut entry=[0i8;99];
             for j in 0..64{entry[j]=coeff[j] as i8;}
             for j in 0..15{entry[64+j]=coeff[128+j] as i8;}
@@ -339,7 +341,31 @@ mod tests{
             coeff[65..128].fill(0);coeff[129..].fill(0);
             coeff[64]=seed as i16;coeff[128]=(seed>>16)as i16;
             coeff[0]=(seed.rotate_left(11))as i16;
-            assert_eq!(q.render_full_with::<false>(&coeff,true),q.render(&coeff,false));
+            assert_eq!(q.render_full_with::<false>(&coeff,64,true),q.render(&coeff,false));
+        }
+    }
+    #[test]
+    fn full_prefix_matches_reference_for_every_extent_and_quant_generation(){
+        let mut q=Quant::default();let mut seed=0x51c902afu32;
+        for generation in 0..16{
+            let mut p=[0u8;129];p[0]=2;
+            for v in &mut p[1..]{
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v=match generation{0=>0,1=>255,_=>(seed>>24) as u8};
+            }
+            assert!(q.update(&p));
+            for extent in 1..=64{
+                let mut coeff=[0i16;192];
+                for v in &mut coeff[..extent]{
+                    seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v=(seed>>16) as i16;
+                }
+                coeff[64]=seed as i16;coeff[128]=seed.rotate_left(11) as i16;
+                let expected=q.render(&coeff,false);
+                assert_eq!(q.render_full_with::<false>(&coeff,extent,false),expected);
+                assert_eq!(q.render_full_with::<false>(&coeff,extent,true),expected);
+                assert_eq!(q.render_full_with::<true>(&coeff,extent,true),expected);
+            }
         }
     }
     #[test]
