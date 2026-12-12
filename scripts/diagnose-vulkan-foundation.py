@@ -32,6 +32,7 @@ SPARSE_TEST_ONLY = "066702c3b6a717d10c6f9887bef06140d2129aee"
 BATCH_TEST_ONLY = "9e9f21a6b21b21e91a8e42ece3aff1e4045d77c0"
 PRE_MATCH_64 = "952c1bc9112e5370d9298cf1d3e5d8cf32c963d6"
 PRE_FULL_PREFIX = "84980b4cd0997209d4973cb4c7e1c3c9e90b656b"
+FULL_PREFIX_EXPERIMENT = "19b823d5f5182ba98239335439818559db03b933"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -40,7 +41,7 @@ def main():
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0192": gate.BASES["0192"], "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
                  "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
-                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "candidate": head}
+                 "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -52,7 +53,7 @@ def main():
             print(f"binary {name} sha={revisions[name]} native_tree={tree} digest={hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
             # Observational code-layout evidence, not a replacement for paired timing.
             if name in ("0195", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore",
-                        "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-full-prefix", "candidate"):
+                        "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-full-prefix", "full-prefix-experiment", "candidate"):
                 symbols = subprocess.run(["nm", "-S", "--demangle", str(path)], capture_output=True, text=True, check=False)
                 for line in symbols.stdout.splitlines():
                     if any(key in line for key in ("mvs::packet::full", "mvs::packet::partial", "FullDctState", "mvs::state::Cache",
@@ -67,9 +68,9 @@ def main():
                     "mixed": ("0195", "prior-a0", "prior-passed", "0190", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pre-full-prefix"),
                     "match": ("0195", "prior-a0", "0193", "0194", "pass-a4d6", "pre-match-64", "pre-full-prefix"),
                     "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct", "pre-partial", "pre-hot-compare", "pre-band-compare", "pre-full-prefix"),
-                    "dct-short": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix"),
-                    "dct-long": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix"),
-                    "conflict": ("0190", "0191", "0192", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-match-64", "pre-full-prefix"),
+                    "dct-short": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment"),
+                    "dct-long": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment"),
+                    "conflict": ("0190", "0191", "0192", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-match-64", "pre-full-prefix", "full-prefix-experiment"),
                 }[scene]
                 for baseline in references:
                     pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)
