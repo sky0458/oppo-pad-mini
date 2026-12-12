@@ -18,6 +18,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     private BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
+    private long gpuUploadedBytes = -1;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
                         int width, int height, long output, long commitSequence, boolean baseline,
@@ -107,10 +108,13 @@ final class NativeFrameDelivery implements FrameDelivery {
 
     @Override public synchronized boolean recordGpuAcknowledgement(long capture, long uploadedBytes) {
         if (finished || uploadedBytes < 0 || !published.lease().recordGpuAcknowledgement(capture)) return false;
+        gpuUploadedBytes = uploadedBytes;
         noVisibleChange = uploadedBytes == 0;
         metrics.delivery(uploadedBytes);
         return true;
     }
+
+    @Override public synchronized long gpuUploadedBytes() { return gpuUploadedBytes; }
 
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }
 

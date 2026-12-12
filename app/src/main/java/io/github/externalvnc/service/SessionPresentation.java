@@ -5,6 +5,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.PresentationContinuation;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.service.SessionService.Frame;
@@ -27,7 +28,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         final FrameDelivery capture;
         final Frame frame;
         long enqueuedAt;
-        boolean workerOwned;
+        boolean workerOwned, gpuWorker;
+        long workerStartedAt;
         SessionService.NativePostResult preparedPost;
         long workerBytes = -1, workerDuration, workerPostReturnedAt, retryDelayNs, sampledCpuNs = -1;
 
@@ -35,6 +37,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             this.output = output;
             this.capture = capture;
             this.frame = frame;
+        }
+
+        String gpuTrace() {
+            return gpuWorker ? " backend=VULKAN uploadBytes=" + workerBytes
+                    + " logicalSubmitNs=" + workerDuration : "";
         }
     }
 
@@ -61,6 +68,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     private final AtomicInteger traceRemaining = new AtomicInteger(256);
     private final AtomicReference<Batch> pendingSpecial = new AtomicReference<>();
     private final NativeRetirement nativeRetirement = new NativeRetirement();
+    private final NativeWorkerDelivery nativeWorker = new NativeWorkerDelivery();
 
     SessionPresentation(LongSupplier clock, PresentationScheduler.Timer timer, Executor worker, Executor ui,
                         RemoteSession session, FrameSyncCoordinator frameSync, SessionMetrics metrics,
@@ -232,17 +240,60 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         return !frame.completeBaseline && frame.snapshotIdentity == null && frame.encodingObservationGeneration == 0;
     }
 
-    @Override public boolean applyWorker(Batch batch) {
-        batch.workerOwned = true;
-        if (!valid(batch)) return false;
-        batch.capture.recordPresentationRoute(true, true);
-        long started = clock.getAsLong();
-        long cpuStart = trace.cpu().begin(started);
-        batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
-        batch.workerPostReturnedAt = clock.getAsLong();
-        batch.workerDuration = batch.workerPostReturnedAt - started;
-        batch.sampledCpuNs = trace.cpu().measure(cpuStart, batch.workerDuration, batch.workerBytes);
-        return batch.workerBytes >= 0 && valid(batch);
+    @Override public boolean applyWorker(Batch batch) { return nativeWorker.postCpu(batch); }
+
+    @Override public PresentationContinuation workerContinuation(Batch batch) {
+        return nativeWorker.continueGpu(batch);
+    }
+
+    /** CPU same-call telemetry stays distinct from asynchronous GPU logical submission. */
+    private final class NativeWorkerDelivery {
+        private boolean postCpu(Batch batch) {
+            batch.workerOwned = true;
+            if (!valid(batch)) return false;
+            batch.capture.recordPresentationRoute(true, true);
+            long started = clock.getAsLong();
+            long cpuStart = trace.cpu().begin(started);
+            batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
+            batch.workerPostReturnedAt = clock.getAsLong();
+            batch.workerDuration = batch.workerPostReturnedAt - started;
+            batch.sampledCpuNs = trace.cpu().measure(cpuStart, batch.workerDuration, batch.workerBytes);
+            return batch.workerBytes >= 0 && valid(batch);
+        }
+
+        private PresentationContinuation continueGpu(Batch batch) {
+            NativeOutputDelivery route = batch.output.delivery().nativeOutput;
+            long revision = batch.output.revision();
+            // No GPU callback or capturing lambda on the disabled CPU route.
+            if (!route.continuationReady(revision) || !valid(batch) || !ordinary(batch.frame)) return null;
+            long started = clock.getAsLong();
+            PresentationContinuation continuation = route.continueWorker(batch.frame, revision, () -> valid(batch));
+            if (continuation == null) return null;
+            batch.workerOwned = batch.gpuWorker = true;
+            batch.workerStartedAt = started;
+            try {
+                batch.capture.recordPresentationRoute(true, true);
+            } catch (RuntimeException | LinkageError error) {
+                continuation.cancel();
+                throw error;
+            }
+            return continuation;
+        }
+
+        private boolean finishGpu(Batch batch, boolean accepted) {
+            boolean proof = false;
+            boolean acknowledged;
+            try {
+                batch.workerPostReturnedAt = clock.getAsLong();
+                batch.workerDuration = Math.max(0, batch.workerPostReturnedAt - batch.workerStartedAt);
+                batch.workerBytes = accepted ? batch.capture.gpuUploadedBytes() : -1;
+                proof = accepted && batch.workerBytes >= 0;
+            } finally {
+                // Even a telemetry/adapter error cannot strand the sole capture.
+                acknowledged = batch.capture.finishAcknowledged(proof);
+            }
+            return acknowledged;
+        }
     }
 
     @Override public boolean countsForPacing(Batch batch) { return !batch.workerOwned || batch.workerBytes > 0; }
@@ -266,7 +317,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             // The binding may change after UI acknowledgement but before worker release.
             boolean accepted = applied && (!workerRelease(batch) || valid(batch));
             if (batch.preparedPost != null) return releasePrepared(batch, accepted);
-            boolean acknowledged = batch.capture.finishAcknowledged(accepted);
+            boolean acknowledged = batch.gpuWorker ? nativeWorker.finishGpu(batch, accepted)
+                    : batch.capture.finishAcknowledged(accepted);
             if (!batch.workerOwned) return acknowledged;
             if (acknowledged) {
                 resetNativeRetry(batch);
@@ -319,7 +371,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
                 frame.decodedAtNs, batch.workerPostReturnedAt, batch.workerBytes)) return false;
         metrics.applied(batch.workerDuration);
         if (batch.workerBytes > 0) {
-            metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Surface Post for Native.
+            metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Native logical submission, not compositor display.
             metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
             if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
         }
@@ -351,7 +403,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (!takeTrace()) return;
         long generation = batch != null ? batch.frame.generation : pipeline.snapshot().generation();
         String frame = batch == null ? "sequence=0" : "sequence=" + batch.frame.sequence
-                + " output=" + batch.output.revision() + " decodedAtNs=" + batch.frame.decodedAtNs;
+                + " output=" + batch.output.revision() + " decodedAtNs=" + batch.frame.decodedAtNs + batch.gpuTrace();
         trace.log().accept(frame + " " + timing, generation);
     }
 

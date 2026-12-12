@@ -245,4 +245,35 @@ public class VulkanLeasePumpTest {
         lease.finish(true); // scheduler, not renderer
         assertEquals(List.of(true), lease.finishes);
     }
+
+    @Test public void selectedGpuSurfaceRejectsCpuAndDoesNotFallThroughOnFailedClaim() {
+        var backend = new Backend();
+        var pump = new VulkanLeasePump(backend, CROP, 80);
+        var target = new NativeSurfaceTarget(new Object(), CROP, pump);
+        var lease = new Lease();
+        assertTrue(target.usesGpu());
+        assertEquals(-1, target.post(lease, () -> true));
+        assertFalse(lease.claimed);
+        lease.claimed = true;
+        var continuation = target.continueWorker(lease, () -> true);
+        assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+        continuation.cancel();
+        assertEquals(List.of("retire"), backend.calls);
+        assertTrue(lease.finishes.isEmpty());
+    }
+
+    @Test public void surfaceRetirementFencesGpuBeforeNextNativeOperation() {
+        var backend = new Backend();
+        var pump = new VulkanLeasePump(backend, CROP, 80);
+        var target = new NativeSurfaceTarget(new Object(), CROP, pump);
+        var lease = new Lease();
+        var continuation = target.continueWorker(lease, () -> true);
+        assertEquals(PresentationContinuation.Step.PROGRESS, continuation.advance());
+        target.retire();
+        assertEquals(List.of("plan"), backend.calls);
+        assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+        assertEquals(List.of("plan", "retire"), backend.calls);
+        assertEquals(-1, target.post(lease, () -> true));
+        assertTrue(lease.finishes.isEmpty());
+    }
 }

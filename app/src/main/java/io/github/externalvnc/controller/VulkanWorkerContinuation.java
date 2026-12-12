@@ -9,17 +9,21 @@ import java.util.function.BooleanSupplier;
 final class VulkanWorkerContinuation implements PresentationContinuation {
     private final VulkanLeasePump pump;
     private final BooleanSupplier current;
+    private final boolean admitted;
 
-    private VulkanWorkerContinuation(VulkanLeasePump pump, BooleanSupplier current) {
+    private VulkanWorkerContinuation(VulkanLeasePump pump, BooleanSupplier current, boolean admitted) {
         this.pump = pump;
         this.current = current;
+        this.admitted = admitted;
     }
 
     static VulkanWorkerContinuation start(VulkanLeasePump pump, FrameDelivery delivery, BooleanSupplier current) {
-        return pump.start(delivery) ? new VulkanWorkerContinuation(pump, current) : null;
+        // A selected GPU producer must never fall through to a CPU post on rejection.
+        return new VulkanWorkerContinuation(pump, current, current.getAsBoolean() && pump.start(delivery));
     }
 
     @Override public Step advance() {
+        if (!admitted) return Step.FAILED;
         return switch (pump.advance(current)) {
             case PROGRESS -> Step.PROGRESS;
             case BUSY -> Step.BUSY;

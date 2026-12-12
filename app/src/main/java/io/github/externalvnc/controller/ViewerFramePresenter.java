@@ -2,6 +2,7 @@ package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
+import io.github.externalvnc.common.PresentationContinuation;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
 import io.github.externalvnc.service.SessionService.NativePostResult;
@@ -84,6 +85,18 @@ final class ViewerFramePresenter {
     boolean nativeWorkerReady(long revision) {
         NativeBinding selected = binding;
         return selected != null && selected.revision() == revision;
+    }
+
+    boolean nativeContinuationReady(long revision) {
+        NativeBinding selected = binding;
+        return selected != null && selected.revision() == revision && selected.surface().usesGpu();
+    }
+
+    PresentationContinuation continueWorker(Frame frame, long revision, BooleanSupplier current) {
+        NativeBinding selected = binding;
+        if (selected == null || !selected.matches(frame, revision) || !selected.surface().usesGpu()) return null;
+        return selected.surface().continueWorker(frame.nativeDelivery,
+                () -> binding == selected && current.getAsBoolean());
     }
 
     long presentWorker(Frame frame, long revision, BooleanSupplier current) {

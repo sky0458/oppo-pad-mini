@@ -36,6 +36,8 @@ public interface FrameDelivery extends AutoCloseable {
     /** Called only after the renderer's Native version proof succeeds.
      * Native finish still independently checks that proof. */
     default boolean recordGpuAcknowledgement(long capture, long uploadedBytes) { return false; }
+    /** Confirmed staging upload bytes, or -1 before GPU proof. Zero is a logical no-op. */
+    default long gpuUploadedBytes() { return -1; }
 
     void finish(boolean applied);
     /** Native implementations return the exact applied-token result after retirement. */

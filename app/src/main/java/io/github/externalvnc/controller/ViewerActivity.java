@@ -850,6 +850,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         return framePresenter.nativeWorkerReady(revision);
     }
 
+    @Override public boolean nativeContinuationReady(long revision) {
+        return framePresenter.nativeContinuationReady(revision);
+    }
+
+    @Override public io.github.externalvnc.common.PresentationContinuation onNativeFrameContinuation(
+            SessionService.Frame frame, long revision, java.util.function.BooleanSupplier current) {
+        return framePresenter.continueWorker(frame, revision, current);
+    }
+
     @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision,
                                              java.util.function.BooleanSupplier current) {
         return framePresenter.presentWorker(frame, revision, current);

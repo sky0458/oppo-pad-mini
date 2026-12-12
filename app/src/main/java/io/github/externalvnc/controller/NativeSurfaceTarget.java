@@ -1,6 +1,7 @@
 package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.PresentationContinuation;
 import java.util.function.BooleanSupplier;
 
 /** Immutable output identity; retirement drains a producer before Surface destruction returns.
@@ -8,16 +9,31 @@ import java.util.function.BooleanSupplier;
 final class NativeSurfaceTarget {
     private final Object surface;
     private final NativeSurfaceGeometry crop;
+    private final VulkanLeasePump gpu;
     private volatile boolean retired;
     private FrameDelivery.SurfaceWindow window;
 
     NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop) {
+        this(surface, crop, null);
+    }
+
+    /** Only for a separately proven exclusive GPU producer. A2d owns its WSI
+     * retirement; no production Surface creation selects this overload yet. */
+    NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanLeasePump gpu) {
         this.surface = surface;
         this.crop = crop;
+        this.gpu = gpu;
+    }
+
+    boolean usesGpu() { return gpu != null; }
+
+    PresentationContinuation continueWorker(FrameDelivery delivery, BooleanSupplier current) {
+        if (gpu == null) return null;
+        return VulkanWorkerContinuation.start(gpu, delivery, () -> !retired && current.getAsBoolean());
     }
 
     synchronized long post(FrameDelivery delivery, BooleanSupplier current) {
-        if (retired || !current.getAsBoolean()) return -1;
+        if (gpu != null || retired || !current.getAsBoolean()) return -1;
         long copied = -1;
         try {
             if (window == null) {
@@ -42,6 +58,7 @@ final class NativeSurfaceTarget {
         // Publish retirement intent before waiting for the current producer.
         // The monitor still drains any post already admitted before retirement.
         retired = true;
+        // A GPU target fences subsequent advances; only its worker may retire/close WSI.
         synchronized (this) {
             var previous = window;
             window = null;

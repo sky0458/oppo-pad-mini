@@ -11,6 +11,10 @@ import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
+import io.github.externalvnc.common.PresentationContinuation;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.BooleanSupplier;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.domain.RemoteSession;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -89,5 +93,122 @@ public class SessionPresentationTest {
         presentation.applyAsync(batch, Runnable::run, asyncResult::set);
         assertEquals(Boolean.FALSE, asyncResult.get());
         presentation.release(batch, false);
+    }
+
+    private static final class GpuLease implements FrameDelivery {
+        long bytes = -1;
+        int finishes;
+        boolean accepted;
+        @Override public FrameMetadata metadata() { return FrameMetadata.legacy(2, 1, 2, false, NOW); }
+        @Override public int width() { return 8; }
+        @Override public int height() { return 4; }
+        @Override public boolean nativePixels() { return true; }
+        @Override public long gpuUploadedBytes() { return bytes; }
+        @Override public void finish(boolean applied) { finishes++; accepted = applied; }
+    }
+
+    private static final class GpuObserver implements SessionService.Observer {
+        final GpuLease lease;
+        final long proof;
+        boolean enabled = true;
+        int gpuCalls, cpuCalls;
+        GpuObserver(GpuLease lease, long proof) { this.lease = lease; this.proof = proof; }
+        @Override public void onState(SessionService.State state) { }
+        @Override public void onCursor(int x, int y) { }
+        @Override public void onDisplaysChanged() { }
+        @Override public void onFrame(SessionService.Frame frame) { throw new AssertionError("UI frame route"); }
+        @Override public boolean nativeWorkerReady(long revision) { return revision == 7; }
+        @Override public boolean nativeContinuationReady(long revision) { return enabled && revision == 7; }
+        @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision, BooleanSupplier current) {
+            cpuCalls++;
+            return 4;
+        }
+        @Override public PresentationContinuation onNativeFrameContinuation(SessionService.Frame frame, long revision,
+                BooleanSupplier current) {
+            gpuCalls++;
+            assertEquals(7, revision);
+            assertTrue(frame.nativeDelivery == lease);
+            return new PresentationContinuation() {
+                @Override public Step advance() {
+                    if (!current.getAsBoolean()) return Step.FAILED;
+                    lease.bytes = proof;
+                    return Step.APPLIED;
+                }
+                @Override public void cancel() { }
+                @Override public void abandon() { }
+            };
+        }
+    }
+
+    private SessionPresentation.Batch gpuBatch(GpuObserver observer, List<Runnable> ui) {
+        pipeline.recordGenerationChanged(1, NOW);
+        pipeline.recordOutputState(FramePipelineProgress.OutputType.HDMI, 7, true, false, NOW);
+        sync.onFrameApplied(1, 1, true, NOW);
+        var delivery = new FrameDeliveryCoordinator(observer, ui::add, () -> NOW, sync);
+        var binding = new SessionPresentation.Output(delivery, 7, 1);
+        target.set(binding);
+        return new SessionPresentation.Batch(binding, observer.lease, delivery.prepare(2, observer.lease));
+    }
+
+    @Test public void gpuOrdinaryProofPublishesOnlyAfterSoleLeaseRelease() {
+        var lease = new GpuLease();
+        var observer = new GpuObserver(lease, 32);
+        var ui = new ArrayList<Runnable>();
+        var batch = gpuBatch(observer, ui);
+        assertTrue(presentation.workerEligible(batch));
+        var continuation = presentation.workerContinuation(batch);
+        assertEquals(PresentationContinuation.Step.APPLIED, continuation.advance());
+        assertEquals(0, lease.finishes);
+        assertEquals(0, pipeline.snapshot().appliedSequence());
+        assertTrue(presentation.releaseAccepted(batch, true));
+        assertEquals(1, lease.finishes);
+        assertTrue(lease.accepted);
+        assertEquals(32, batch.workerBytes);
+        assertTrue(presentation.countsForPacing(batch));
+        assertEquals(2, pipeline.snapshot().appliedSequence());
+        assertEquals(1, ui.size());
+        assertEquals(1, observer.gpuCalls);
+        assertEquals(0, observer.cpuCalls);
+    }
+
+    @Test public void gpuNoChangeDoesNotConsumePhysicalPacingSlot() {
+        var lease = new GpuLease();
+        var batch = gpuBatch(new GpuObserver(lease, 0), new ArrayList<>());
+        assertEquals(PresentationContinuation.Step.APPLIED, presentation.workerContinuation(batch).advance());
+        assertTrue(presentation.releaseAccepted(batch, true));
+        assertEquals(0, batch.workerBytes);
+        assertFalse(presentation.countsForPacing(batch));
+        assertEquals(1, lease.finishes);
+    }
+
+    @Test public void gpuMissingProofOrStaleOutputCannotAdvanceProgress() {
+        for (long proof : new long[]{-1, 32}) {
+            var lease = new GpuLease();
+            var observer = new GpuObserver(lease, proof);
+            var ui = new ArrayList<Runnable>();
+            var batch = gpuBatch(observer, ui);
+            currentFrame.set(true);
+            assertEquals(PresentationContinuation.Step.APPLIED, presentation.workerContinuation(batch).advance());
+            if (proof > 0) currentFrame.set(false);
+            assertFalse(presentation.releaseAccepted(batch, true));
+            assertEquals(1, lease.finishes);
+            assertFalse(lease.accepted);
+            assertEquals(0, pipeline.snapshot().appliedSequence());
+            assertTrue(ui.isEmpty());
+            assertEquals(0, observer.cpuCalls);
+        }
+    }
+
+    @Test public void disabledGpuCapabilityPreservesSynchronousCpuRoute() {
+        var lease = new GpuLease();
+        var observer = new GpuObserver(lease, 32);
+        observer.enabled = false;
+        var batch = gpuBatch(observer, new ArrayList<>());
+        assertNull(presentation.workerContinuation(batch));
+        assertTrue(presentation.applyWorker(batch));
+        assertTrue(presentation.releaseAccepted(batch, true));
+        assertEquals(1, observer.cpuCalls);
+        assertEquals(0, observer.gpuCalls);
+        assertEquals(1, lease.finishes);
     }
 }
