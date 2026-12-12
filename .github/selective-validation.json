@@ -1,6 +1,7 @@
 {
-  "source_sha": "8e239960e5a6a0f9e7d0ea77eb533d35fc63e36b",
+  "source_sha": "8828376f7c8b1de53d37bc2778328ffa2465f682",
   "tasks": [
+    "vulkan-sampled-wsi",
     "vulkan-wsi",
     "vulkan-host-probe",
     "vulkan-android-probe",
@@ -8,5 +9,5 @@
     "vulkan-texture-oracle"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a1c1-real-wsi"
+  "request_id": "0200-a1c2a-sampled-wsi"
 }
