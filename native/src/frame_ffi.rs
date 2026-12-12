@@ -618,28 +618,21 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:
 /// SAFETY: region is validated and dst is an exclusive tightly packed
 /// allocation for region.w * region.h u32 pixels. Format is 0 or 1.
 unsafe fn copy_gpu_pixels(c:&Capture,lease:&Lease,region:Rect,dst:*mut u32,format:u32)->Result<u64,i64>{
+    if format==0 {
+        let pixels=lease.visit_gpu_copy_spans(region,|offset,src|{
+            // SAFETY: the validated immutable span is within the exclusive
+            // tightly packed mapped region; source and destination cannot
+            // alias. Do not form a reference to uninitialized mapped bytes.
+            unsafe{std::ptr::copy_nonoverlapping(src.as_ptr(),dst.add(offset),src.len());}
+        }).map_err(|_|FAILED)?;
+        return Ok(pixels as u64*4);
+    }
     let mut copied=0u64;
-    let result=lease.apply_region(region,c.output,|tile,src|{
-        // SAFETY: apply_region visits immutable intersecting tiles.
-        // Destination is tightly packed, independently validated and
-        // owned exclusively by the caller until this function returns.
-        if format==1{
-            copied+=unsafe{copy_surface_tile(tile,src,region,region,dst,region.w)};
-        }else if let Some(r)=intersection(tile,region){
-            let first=(r.y-tile.y)*tile.w+r.x-tile.x;
-            let to=(r.y-region.y)*region.w+r.x-region.x;
-            if r.w==tile.w&&r.w==region.w{
-                unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first),dst.add(to),r.w*r.h);}
-            }else{
-                for row in 0..r.h{
-                    unsafe{std::ptr::copy_nonoverlapping(src.as_ptr().add(first+row*tile.w),
-                        dst.add(to+row*region.w),r.w);}
-                }
-            }
-            copied+=(r.w*r.h*4) as u64;
-        }
-    });
-    if result.is_err(){return Err(FAILED);}
+    lease.apply_region(region,c.output,|tile,src|{
+        // SAFETY: existing RGBA transfer path; validated source, destination
+        // geometry, independent exclusive mapped storage and exact stride.
+        copied+=unsafe{copy_surface_tile(tile,src,region,region,dst,region.w)};
+    }).map_err(|_|FAILED)?;
     Ok(copied)
 }
 

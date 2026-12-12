@@ -366,7 +366,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/previous-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv
@@ -380,7 +380,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0192-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv
@@ -394,7 +394,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0193-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv
@@ -408,7 +408,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0194-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback-0194 "$RUNNER_TEMP"/0194-release-*.csv
@@ -451,6 +451,25 @@ jobs:
           except SystemExit as result:
               # Timing attribution only; invalid rows or CRC still fail.
               # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
+      - name: Diagnostic / 0192 dense exact passing source attribution
+        if: ${{ failure() && matrix.task == 'release-loopback-0192' && github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=afad8d53d10a135a2aca6907fd1307c606ff6822
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-0192-passing-source.log" >&2) | tee "$RUNNER_TEMP/dense-0192-passing-source.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-0192-passing-source.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Independent diagnostic only; formal failure remains.
               if not str(result).startswith("Loopback gate not passed:"):
                   raise
               print("Independent diagnostic:", result)

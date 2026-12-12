@@ -1115,6 +1115,52 @@ impl Lease {
         Applied { identity: self.owner.identity, output, sequence: v.sequence }
     }
 
+    /// Visit exact contiguous source spans for a tightly packed BGRA staging
+    /// rectangle. Destination offsets are relative to the region, in pixels.
+    /// A validated region is covered once; no publication lock or allocation.
+    pub(crate) fn visit_gpu_copy_spans(&self, region: Rect,
+                                     mut visit: impl FnMut(usize, &[u32])) -> Result<usize, Error> {
+        let g = self.owner.geometry;
+        g.check(region)?;
+        let v = self.version.as_ref().unwrap();
+        let right = region.x + region.w;
+        let bottom = region.y + region.h;
+        let first_col = region.x / g.tw;
+        let last_col = (right - 1) / g.tw;
+        let row_x = first_col * g.tw;
+        let mut copied = 0;
+        for ty in region.y / g.th..=(bottom - 1) / g.th {
+            let tile_y = ty * g.th;
+            let tile_h = g.th.min(g.height - tile_y);
+            let top = region.y.max(tile_y);
+            let rows = bottom.min(tile_y + tile_h) - top;
+            let source_row = top - tile_y;
+            let target_row = (top - region.y) * region.w;
+            let base = ty * g.cols;
+            let entries = &v.entries[base + first_col..=base + last_col];
+            for (column, entry) in entries.iter().enumerate() {
+                let tile_x = row_x + column * g.tw;
+                let tile_w = g.tw.min(g.width - tile_x);
+                let left = region.x.max(tile_x);
+                let width = right.min(tile_x + tile_w) - left;
+                let source = source_row * tile_w + left - tile_x;
+                let target = target_row + left - region.x;
+                // All spans lie in this immutable tile. Clip the final row
+                // before forming the slice; partial columns never overread.
+                let span = &entry.block.pixels[source..source + (rows - 1)*tile_w + width];
+                if width == tile_w && width == region.w {
+                    visit(target, span);
+                } else {
+                    for (row, pixels) in span.chunks(tile_w).enumerate() {
+                        visit(target + row*region.w, &pixels[..width]);
+                    }
+                }
+                copied += width*rows;
+            }
+        }
+        Ok(copied)
+    }
+
     /// Restore the system-expanded dirty rectangle from the immutable version.
     /// Visit only intersecting tiles, including unchanged tiles inside the rect.
     /// No publication lock or extra pixel storage is involved.
@@ -1601,6 +1647,60 @@ mod tests {
         assert_eq!(runs,vec![rect(56,40,16,8),rect(192,40,64,16),rect(256,56,8,8)]);
         // The middle block's band envelope already includes both writes.
         // The coalescer must not extend that envelope into the next tile.
+    }
+
+    #[test]
+    fn gpu_staging_spans_cover_exact_pixels_without_overlap_or_padding_writes() {
+        let mut state = 0xe37a_45c1_u32;
+        let mut random = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as usize) % limit
+        };
+        for (tw,th) in [(8,8),(16,32),(64,32),(128,64)] {
+            for (w,h) in [(1,1),(259,133),(67,39)] {
+                let mut store = Store::new_with_refresh(id(),w,h,tw,th,PIXEL_BUDGET,true).unwrap();
+                let reader = store.reader();
+                let full = rect(0,0,w,h);
+                let pixels: Vec<u32> = (0..w*h).map(|i| 0x7f00_0000 | i as u32).collect();
+                store.begin().unwrap();
+                store.write_rect(full,&pixels,w).unwrap();
+                store.commit(true).unwrap();
+                let old = reader.acquire().unwrap();
+                // An immutable retained lease must still copy its own version
+                // after a newer full replacement has been committed.
+                store.begin().unwrap();
+                store.write_rect(full,&vec![0xff11_2233;w*h],w).unwrap();
+                store.commit(true).unwrap();
+                for trial in 0..64 {
+                    let x = random(w);
+                    let y = random(h);
+                    let region = if trial == 0 { full } else {
+                        rect(x,y,1+random(w-x),1+random(h-y))
+                    };
+                    let len = region.w*region.h;
+                    let sentinel = 0xdead_beef;
+                    let mut target = vec![sentinel;len+2];
+                    let mut seen = vec![false;len];
+                    let copied = old.visit_gpu_copy_spans(region, |offset,span| {
+                        let end = offset+span.len();
+                        assert!(end <= len);
+                        assert!(seen[offset..end].iter().all(|&v| !v));
+                        seen[offset..end].fill(true);
+                        target[offset+1..end+1].copy_from_slice(span);
+                    }).unwrap();
+                    assert_eq!(copied,len);
+                    assert!(seen.iter().all(|&v| v));
+                    assert_eq!(target[0],sentinel);
+                    assert_eq!(target[len+1],sentinel);
+                    for row in 0..region.h {
+                        let start=(region.y+row)*w+region.x;
+                        assert_eq!(&target[1+row*region.w..1+(row+1)*region.w],
+                                   &pixels[start..start+region.w]);
+                    }
+                }
+                assert_eq!(old.visit_gpu_copy_spans(rect(w,0,1,1), |_,_| panic!("invalid span")), Err(Error::Bounds));
+            }
+        }
     }
 
     #[test]
