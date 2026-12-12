@@ -1,17 +1,8 @@
 {
-  "source_sha": "153dad4eb36e5777430e6efee06de49fe0ccbe02",
+  "source_sha": "c7c024bfd4f6a53cfa96351ace2fdce905defb4c",
   "tasks": [
-    "vulkan-live-texture",
-    "vulkan-live-wsi",
-    "vulkan-sampled-wsi",
-    "vulkan-wsi",
-    "vulkan-host-probe",
-    "vulkan-android-probe",
-    "vulkan-budget",
-    "vulkan-texture-oracle",
-    "native-preflight",
-    "native-release"
+    "android-quality"
   ],
   "cleanup_obsolete": false,
-  "request_id": "0200-a1c3a-native-regression"
+  "request_id": "0200-a1c3a-android-provenance-repair"
 }
