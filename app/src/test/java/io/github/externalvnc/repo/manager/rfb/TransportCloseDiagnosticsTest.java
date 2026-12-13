@@ -45,6 +45,21 @@ public class TransportCloseDiagnosticsTest {
         detail(new IOException("internal endpoint"), "UNKNOWN");
     }
 
+    @Test public void categorizesAndroidSocketFailuresAndWrappedChannelCancellation() {
+        detail(new IOException("Software caused connection abort"), "CONNECTION_ABORTED");
+        detail(new IOException("read failed: ECONNABORTED (Software caused connection abort)"), "CONNECTION_ABORTED");
+        detail(new IOException("read failed: ECONNRESET (Connection reset by peer)"), "CONNECTION_RESET");
+        detail(new IOException("read failed: ETIMEDOUT (Connection timed out)"), "TIMEOUT");
+        detail(new IOException("read failed: ENETUNREACH (Network is unreachable)"), "NETWORK_UNREACHABLE");
+        detail(new IOException("wrapper", new java.nio.channels.ClosedByInterruptException()), "CHANNEL_INTERRUPTED");
+        detail(new IOException("wrapper", new java.nio.channels.AsynchronousCloseException()), "CHANNEL_ASYNC_CLOSED");
+        detail(new java.nio.channels.ClosedChannelException(), "CHANNEL_CLOSED");
+        detail(new IOException("private endpoint: Connection reset by peer"), "UNKNOWN");
+        IOException deep = new IOException("connection reset");
+        for (int i = 0; i < 8; i++) deep = new IOException("wrapper", deep);
+        detail(deep, "UNKNOWN");
+    }
+
     @Test public void preservesRequestedCloseAndProtocolAttribution() {
         TransportCloseDiagnostics.record(observer, progress, null, TransportCloseReason.USER_DISCONNECT,
                 TransportCloseReason.USER_DISCONNECT);
