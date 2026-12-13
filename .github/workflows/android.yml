@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -12,6 +12,14 @@ on:
       tasks:
         description: Comma-separated task IDs (control branch only)
         type: string
+      publish_0200:
+        description: Publish the current exact-SHA 0200 candidate only after real-device acceptance
+        type: boolean
+        default: false
+      publish_0201:
+        description: Publish the current exact-SHA 0201 candidate only after real-device acceptance
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -25,6 +33,8 @@ jobs:
       tasks: ${{ steps.plan.outputs.tasks }}
       mode: ${{ steps.plan.outputs.mode }}
       cleanup: ${{ steps.plan.outputs.cleanup }}
+      version_name: ${{ steps.plan.outputs.version_name }}
+      version_code: ${{ steps.plan.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,9 +51,10 @@ jobs:
           import json, os, re
           from pathlib import Path
           full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
-          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk"])
+          allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle","vulkan-wsi","vulkan-sampled-wsi","vulkan-live-wsi","vulkan-live-texture","vulkan-compute-upload"])
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
+          version_name, version_code = "", ""
           if ref == "refs/heads/ci/selective-validation":
               mode = "selective"
               if event == "workflow_dispatch":
@@ -58,7 +69,44 @@ jobs:
                   raise SystemExit("Release APK build requires full authorized CI")
           else:
               sha, tasks = os.environ["GITHUB_SHA"], full
-              mode = "release" if ref == "refs/heads/feat/native-network-rfb-v0.19.5" and event in ("push", "workflow_dispatch") else "full"
+              if Path("native/src/vulkan_budget.rs").is_file():
+                  tasks = full + ["vulkan-budget"]
+              if Path("native/vulkan/probe.c").is_file():
+                  tasks += ["vulkan-host-probe", "vulkan-android-probe"]
+              if Path("native/vulkan/verify.c").is_file():
+                  tasks += ["vulkan-texture-oracle"]
+              if Path("native/vulkan/wsi.c").is_file():
+                  tasks += ["vulkan-wsi"]
+              if Path("native/vulkan/sample.c").is_file():
+                  tasks += ["vulkan-sampled-wsi"]
+              if Path("native/vulkan/live_wsi.c").is_file():
+                  tasks += ["vulkan-live-wsi"]
+              if Path("native/vulkan/live_texture.c").is_file():
+                  tasks += ["vulkan-live-texture"]
+              if Path("native/vulkan/compute_upload.c").is_file():
+                  tasks += ["vulkan-compute-upload"]
+              mode = "full"
+              if event in ("push", "workflow_dispatch"):
+                  if ref == "refs/heads/feat/native-network-rfb-v0.19.5":
+                      mode = "release"
+                  elif ref in ("refs/heads/feat/gpu-pipeline-v0.20.0", "refs/heads/feat/gpu-performance-v0.20.1"):
+                      mode = "candidate"
+              build = Path("app/build.gradle").read_text()
+              names = re.findall(r"(?m)^\s*versionName\s+'([^']+)'\s*$", build)
+              codes = re.findall(r"(?m)^\s*versionCode\s+(\d+)\s*$", build)
+              if len(names) != 1 or len(codes) != 1:
+                  raise SystemExit("Expected exact tracked version identity")
+              version_name, version_code = names[0], codes[0]
+              if (version_name, version_code) not in {("0.19.5", "36"), ("0.20.0", "37"), ("0.20.1", "38")}:
+                  raise SystemExit("Unapproved candidate version")
+              if mode == "release" and (version_name, version_code) != ("0.19.5", "36"):
+                  raise SystemExit("0195 publication identity mismatch")
+              if mode == "candidate":
+                  expected = ("0.20.1", "38") if ref == "refs/heads/feat/gpu-performance-v0.20.1" else ("0.20.0", "37")
+                  if (version_name, version_code) != expected:
+                      raise SystemExit("GPU test candidate identity mismatch")
+              if mode == "candidate":
+                  tasks = tasks + ["native-release-diagnostic"]
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
           if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)) or (not tasks and not cleanup):
@@ -68,6 +116,8 @@ jobs:
               print("tasks="+json.dumps(tasks,separators=(",",":")), file=out)
               print(f"mode={mode}",file=out)
               print("cleanup="+str(cleanup).lower(),file=out)
+              print("version_name="+version_name,file=out)
+              print("version_code="+version_code,file=out)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"Mode: {mode}; source: {sha}", file=out)
               print("Tasks: "+", ".join(tasks), file=out)
@@ -84,6 +134,8 @@ jobs:
         task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     env:
       SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      EXPECTED_VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+      EXPECTED_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
       TASK: ${{ matrix.task }}
       RUSTUP_TOOLCHAIN: '1.85.1'
     steps:
@@ -98,6 +150,13 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           printf 'source=%s\ncontrol=%s\ntask=%s\nrun=%s\nattempt=%s\n' "$SOURCE_SHA" "$GITHUB_SHA" "$TASK" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/task-identity.txt"
+      - name: Check tracked Bash script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' script; do
+            bash -n "$script"
+          done < <(git ls-files -z -- 'scripts/*.sh')
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -106,13 +165,22 @@ jobs:
         if: matrix.task != 'benchmark-harness' && matrix.task != 'presentation-smoke' && matrix.task != 'frozen-loopback' && matrix.task != 'zlib-damage' && !startsWith(matrix.task, 'release-loopback-')
         shell: bash
         run: rustup toolchain install 1.85.1 --profile minimal
+      # All packages below come from the signed Ubuntu archive. Do not let
+      # an unrelated preinstalled third-party feed fail or alter dependencies.
+      - name: Verify official Ubuntu package source
+        if: startsWith(matrix.task, 'arm64-') || startsWith(matrix.task, 'vulkan-') || contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          cat /etc/apt/sources.list.d/ubuntu.sources
       - name: Install isolated ARM64 runner
         if: startsWith(matrix.task, 'arm64-')
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
           rustup target add --toolchain 1.85.1 aarch64-unknown-linux-gnu
           echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
           echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu' >> "$GITHUB_ENV"
@@ -146,6 +214,15 @@ jobs:
           "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
           rustup toolchain install 1.85.1 --profile minimal
           rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: Install shader compiler for packaged Vulkan backend
+        if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/build-native-vulkan.sh ]]; then
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools spirv-tools
+          fi
       - name: Gate / native-preflight
         if: matrix.task == 'native-preflight'
         shell: bash
@@ -170,6 +247,7 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml color_candidate_
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml codec_policy_transport_
             RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --verify
+            RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-full-benchmark -- --verify
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
             RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
@@ -218,6 +296,7 @@ jobs:
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- 5 | tee "$RUNNER_TEMP/native-cache-packet-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --compute | tee "$RUNNER_TEMP/native-compute-packet-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-cache-packet-compare -- --entropy | tee "$RUNNER_TEMP/native-entropy-packet-compare.csv"
+          RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-full-benchmark -- --compare 5 | tee "$RUNNER_TEMP/native-full-mvs-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-render-compare -- 5 | tee "$RUNNER_TEMP/native-render-compare.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --budget | tee "$RUNNER_TEMP/native-memory-budget.csv"
           RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin native-version-compare -- --compare 5 120 350 60 | tee "$RUNNER_TEMP/native-concurrent-presenter.csv"
@@ -228,6 +307,7 @@ jobs:
           test -s "$RUNNER_TEMP/native-cache-packet-compare.csv"
           test -s "$RUNNER_TEMP/native-compute-packet-compare.csv"
           test -s "$RUNNER_TEMP/native-entropy-packet-compare.csv"
+          test -s "$RUNNER_TEMP/native-full-mvs-compare.csv"
           test -s "$RUNNER_TEMP/native-render-compare.csv"
           test -s "$RUNNER_TEMP/native-memory-budget.csv"
           test -s "$RUNNER_TEMP/native-concurrent-presenter.csv"
@@ -283,9 +363,10 @@ jobs:
           set -euo pipefail
           set -o pipefail
           python3 -m unittest discover -s scripts -p test_compare_native_releases.py
-          RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
+          RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" "$RUNNER_TEMP/native-stage-controls.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
           test -s "$RUNNER_TEMP/native-release-pairs.csv"
           test -s "$RUNNER_TEMP/native-release-gate.log"
+          test -s "$RUNNER_TEMP/native-stage-controls.csv"
       - name: Gate / release-loopback-0190
         if: matrix.task == 'release-loopback-0190'
         shell: bash
@@ -293,7 +374,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 722961a968720f4885f125cd29777a560e0b0d9d 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/previous-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback "$RUNNER_TEMP"/previous-release-*.csv
@@ -307,7 +388,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 5ada6773e508d7055f05465fc2d9645267bd7f91 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0192-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback-0192 "$RUNNER_TEMP"/0192-release-*.csv
@@ -321,7 +402,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 1e505fd1d354537443871ebb01238e25db4c04f3 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0193-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback-0193 "$RUNNER_TEMP"/0193-release-*.csv
@@ -335,13 +416,92 @@ jobs:
           set -euo pipefail
           set -o pipefail
           for scene in sparse fragmented dense; do
-            bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
+            EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de 4a123f120360db02a096afc533f502d33512a641 3840 2160 60 180 60 "$scene" 5 \
               | tee "$RUNNER_TEMP/0194-release-$scene.csv"
           done
           python3 scripts/compare-native-releases.py --loopback-0194 "$RUNNER_TEMP"/0194-release-*.csv
           test -s "$RUNNER_TEMP/0194-release-sparse.csv"
           test -s "$RUNNER_TEMP/0194-release-fragmented.csv"
           test -s "$RUNNER_TEMP/0194-release-dense.csv"
+      - name: Diagnostic / exact-source dense loopback attribution
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0194' && (github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' || github.ref == 'refs/heads/feat/gpu-performance-v0.20.1') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=47db0c3ab9f910a8638cbe6829620afc5dcd1212
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-exact-source.log" >&2) | tee "$RUNNER_TEMP/dense-exact-source.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-exact-source.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Timing attribution only; invalid rows or CRC still fail.
+              # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
+      - name: Diagnostic / 0201 exact base dense loopback attribution
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0190' && github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=a722dae409f2e276015286d560b203ba7f0f9265
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-0201-base.log" >&2) | tee "$RUNNER_TEMP/dense-0201-base.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-0201-base.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Timing attribution only; invalid rows or CRC still fail.
+              # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
+      - name: Diagnostic / 0192 dense exact passing source attribution
+        if: ${{ failure() && matrix.task == 'release-loopback-0192' && github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=afad8d53d10a135a2aca6907fd1307c606ff6822
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-0192-passing-source.log" >&2) | tee "$RUNNER_TEMP/dense-0192-passing-source.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-0192-passing-source.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Independent diagnostic only; formal failure remains.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
+      - name: Diagnostic / 0193 dense exact pre-NEON source attribution
+        if: ${{ !cancelled() && matrix.task == 'release-loopback-0193' && github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=f43ea93f86cc8db4cc3988ecb451ce8b20002e93
+          EXTERNALVNC_LOOPBACK_CLASS_DIGEST=true bash scripts/benchmark-rfb-loopback.sh --mvs-de "$reference" 3840 2160 60 180 60 dense 5 \
+            2> >(tee "$RUNNER_TEMP/dense-pre-0201-neon.log" >&2) | tee "$RUNNER_TEMP/dense-pre-0201-neon.csv"
+          python3 - "$reference" "$RUNNER_TEMP/dense-pre-0201-neon.csv" <<'PY'
+          import runpy, sys
+          check = runpy.run_path("scripts/compare-native-releases.py")["loopback"]
+          try:
+              check([sys.argv[2]], sys.argv[1])
+          except SystemExit as result:
+              # Timing attribution only; invalid rows or CRC still fail.
+              # The historical gate above is never overridden.
+              if not str(result).startswith("Loopback gate not passed:"):
+                  raise
+              print("Independent diagnostic:", result)
+          PY
       - name: Gate / arm64-idct
         if: matrix.task == 'arm64-idct'
         shell: bash
@@ -381,6 +541,7 @@ jobs:
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml codec_policy_transport_
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
+          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml neon_idct::tests::
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
           cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml
       - name: Gate / benchmark-harness
@@ -392,6 +553,105 @@ jobs:
           python3 -m unittest discover -s scripts -p test_ci_stage.py
           python3 -m unittest discover -s scripts -p test_verify_quality_reports.py
           python3 -m unittest discover -s scripts -p test_analyze_performance.py
+      - name: Diagnostic / same-runner released 0195 and prior A0
+        if: matrix.task == 'native-release-diagnostic'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/diagnose-vulkan-foundation.py "$RUNNER_TEMP/vulkan-foundation-pairs.csv" | tee "$RUNNER_TEMP/vulkan-foundation-diagnostic.log"
+          test -s "$RUNNER_TEMP/vulkan-foundation-pairs.csv"
+      - name: Install software Vulkan and validation layers
+        if: matrix.task == 'vulkan-host-probe' || matrix.task == 'vulkan-texture-oracle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+      - name: Gate / vulkan-host-probe
+        if: matrix.task == 'vulkan-host-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-probe.sh | tee "$RUNNER_TEMP/vulkan-host-probe.log"
+      - name: Gate / vulkan-texture-oracle
+        if: matrix.task == 'vulkan-texture-oracle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-texture.sh | tee "$RUNNER_TEMP/vulkan-texture-oracle.log"
+      - name: Install software WSI dependencies
+        if: matrix.task == 'vulkan-wsi' || matrix.task == 'vulkan-sampled-wsi' || matrix.task == 'vulkan-live-wsi' || matrix.task == 'vulkan-live-texture' || matrix.task == 'vulkan-compute-upload'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers libxcb1-dev xvfb xauth glslang-tools spirv-tools
+      - name: Gate / vulkan-wsi
+        if: matrix.task == 'vulkan-wsi'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-wsi.sh | tee "$RUNNER_TEMP/vulkan-wsi.log"
+      - name: Gate / vulkan-live-texture
+        if: matrix.task == 'vulkan-live-texture'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-live-texture.sh | tee "$RUNNER_TEMP/vulkan-live-texture.log"
+          rustc +1.85.1 --edition=2021 --test native/vulkan/gpu_budget_owner.rs -o "$RUNNER_TEMP/gpu-budget-owner-test"
+          "$RUNNER_TEMP/gpu-budget-owner-test"
+      - name: Gate / vulkan-compute-upload
+        if: matrix.task == 'vulkan-compute-upload'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-compute-upload.sh | tee "$RUNNER_TEMP/vulkan-compute-upload.log"
+      - name: Gate / vulkan-live-wsi
+        if: matrix.task == 'vulkan-live-wsi'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-live-wsi.sh | tee "$RUNNER_TEMP/vulkan-live-wsi.log"
+      - name: Gate / vulkan-sampled-wsi
+        if: matrix.task == 'vulkan-sampled-wsi'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-sampled-wsi.sh | tee "$RUNNER_TEMP/vulkan-sampled-wsi.log"
+          cargo test --locked --manifest-path native/Cargo.toml --test vulkan_retirement
+          cargo test --locked --release --manifest-path native/Cargo.toml --test vulkan_retirement
+      - name: Install shader compiler for Vulkan ABI probe
+        if: matrix.task == 'vulkan-android-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends glslang-tools spirv-tools
+      - name: Install NDK for Vulkan ABI probe
+        if: matrix.task == 'vulkan-android-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
+      - name: Gate / vulkan-android-probe
+        if: matrix.task == 'vulkan-android-probe'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-vulkan-probe-abi.sh | tee "$RUNNER_TEMP/vulkan-android-probe.log"
+      - name: Gate / vulkan-budget
+        if: matrix.task == 'vulkan-budget'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s native/src/vulkan_budget.rs
+          cargo test --locked --release --manifest-path native/Cargo.toml --test vulkan_budget
+          cargo test --locked --manifest-path native/Cargo.toml --test vulkan_budget
+          cargo test --locked --release --manifest-path native/Cargo.toml --test vulkan_sparse_damage
+          cargo test --locked --manifest-path native/Cargo.toml --test vulkan_sparse_damage
       - name: Gate / rust-tests
         if: matrix.task == 'rust-tests'
         shell: bash
@@ -475,7 +735,7 @@ jobs:
             version=$(gradle --version | awk '/^Gradle / {print $2}')
             test -n "$version"
             python3 scripts/verify-quality-reports.py metadata \
-              app/build/reports/quality/build-metadata.json "$version" "$metadata"
+              app/build/reports/quality/build-metadata.json "$version" "$metadata" --source-sha "$SOURCE_SHA"
           fi
       - name: Test the report verifier
         if: always() && matrix.task == 'android-quality'
@@ -489,7 +749,7 @@ jobs:
       - name: Verify required reports and APK provenance
         if: matrix.task == 'android-quality' && steps.quality.outcome == 'success'
         run: python3 scripts/verify-quality-reports.py verify-build app/build "$SOURCE_SHA" --run "$GITHUB_RUN_ID"
-      - name: Assemble and verify v0.19.5 unsigned candidate APK
+      - name: Assemble and verify unsigned candidate APK
         if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         shell: bash
         run: |
@@ -506,14 +766,15 @@ jobs:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
           assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["versionName"] == os.environ["EXPECTED_VERSION_NAME"], identity
+          assert identity["versionCode"] == int(os.environ["EXPECTED_VERSION_CODE"]), identity
           assert identity["buildType"] == "release", identity
           PY
       - name: Upload unsigned candidate for existing fixed-certificate signing
         if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-0195-unsigned
+          name: ${{ needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           overwrite: true
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
@@ -572,15 +833,28 @@ jobs:
           if-no-files-found: warn
   sign-test-apk:
     needs: [plan, selected]
-    if: needs.plan.outputs.mode == 'release' && needs.selected.result == 'success' && github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.selected.result == 'success' &&
+      ((needs.plan.outputs.mode == 'release' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') ||
+      (needs.plan.outputs.mode == 'candidate' && (github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' || github.ref == 'refs/heads/feat/gpu-performance-v0.20.1')))
     runs-on: ubuntu-latest
     environment: android-test-signing
+    env:
+      SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      EXPECTED_VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+      EXPECTED_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.source }}
           persist-credentials: false
+      - name: Verify exact signing source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -610,9 +884,10 @@ jobs:
           import json, os, zipfile
           with zipfile.ZipFile("build/test-apk-input/app-debug.apk") as apk:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
-          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["versionName"] == os.environ["EXPECTED_VERSION_NAME"], identity
+          assert identity["versionCode"] == int(os.environ["EXPECTED_VERSION_CODE"]), identity
           assert identity["buildType"] == "debug", identity
           PY
       - name: Sign and verify test APK
@@ -632,9 +907,8 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/download-artifact@v4
-        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         with:
-          name: external-vnc-0195-unsigned
+          name: ${{ needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           path: build/candidate-input
       - name: Verify unsigned Release provenance before signing
         shell: bash
@@ -644,33 +918,32 @@ jobs:
           import json, os, zipfile
           with zipfile.ZipFile("build/candidate-input/app-release-unsigned.apk") as apk:
               identity = json.loads(apk.read("assets/external-vnc-build.json"))
-          assert identity["commitSha"] == os.environ["GITHUB_SHA"], identity
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
           assert identity["applicationId"] == "io.github.externalvnc", identity
-          assert identity["versionName"] == "0.19.5" and identity["versionCode"] == 36, identity
+          assert identity["versionName"] == os.environ["EXPECTED_VERSION_NAME"], identity
+          assert identity["versionCode"] == int(os.environ["EXPECTED_VERSION_CODE"]), identity
           assert identity["buildType"] == "release", identity
           PY
-      - name: Sign and verify v0.19.5 test candidate with existing certificate
-        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
+      - name: Sign and verify versioned test candidate with existing certificate
         env:
           EXTERNALVNC_TEST_KEYSTORE_B64: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_B64 }}
           EXTERNALVNC_TEST_KEYSTORE_PASSWORD: ${{ secrets.EXTERNALVNC_TEST_KEYSTORE_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          apk=build/candidate/external-vnc-v0.19.5.apk
+          apk="build/candidate/external-vnc-v${EXPECTED_VERSION_NAME}.apk"
           bash scripts/sign-test-apk.sh build/candidate-input/app-release-unsigned.apk "$apk"
           python3 scripts/verify-native-apk.py "$apk"
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package: name='io.github.externalvnc' versionCode='36' versionName='0.19.5'"
-          (cd build/candidate && sha256sum external-vnc-v0.19.5.apk > SHA256SUMS.txt)
+          "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc' versionCode='${EXPECTED_VERSION_CODE}' versionName='${EXPECTED_VERSION_NAME}'"
+          (cd build/candidate && sha256sum "external-vnc-v${EXPECTED_VERSION_NAME}.apk" > SHA256SUMS.txt)
       - name: Upload signed candidate APK and checksum
-        if: github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5'
         uses: actions/upload-artifact@v4
         with:
-          name: external-vnc-test-v0.19.5
+          name: external-vnc-test-v${{ needs.plan.outputs.version_name }}
           overwrite: true
           path: |
-            build/candidate/external-vnc-v0.19.5.apk
+            build/candidate/external-vnc-v${{ needs.plan.outputs.version_name }}.apk
             build/candidate/SHA256SUMS.txt
           if-no-files-found: error
   publish-release-0195:
@@ -729,6 +1002,128 @@ jobs:
           gh release create "$tag" build/release-0195/external-vnc-v0.19.5.apk build/release-0195/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.19.5" \
             --notes-file docs/releases/v0.19.5.md
+
+  publish-release-0200:
+    needs: [plan, selected, sign-test-apk]
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' &&
+      github.event_name == 'workflow_dispatch' && inputs.publish_0200 == true &&
+      needs.plan.outputs.mode == 'candidate' &&
+      needs.plan.outputs.version_name == '0.20.0' &&
+      needs.plan.outputs.version_code == '37' &&
+      needs.selected.result == 'success' &&
+      needs.sign-test-apk.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-v0.20.0
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: external-vnc-test-v0.20.0
+          path: build/release-0200
+      - name: Publish immutable verified v0.20.0 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.20.0
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (cd build/release-0200 && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/release-0200/external-vnc-v0.20.0.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.20.0" and identity["versionCode"] == 37, identity
+          assert identity["buildType"] == "release", identity
+          PY
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feat/gpu-pipeline-v0.20.0" --jq .object.sha)
+          [[ "$current" == "$SOURCE_SHA" ]] || { echo "::error::Branch HEAD changed; refusing stale publication"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$target" == "$SOURCE_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" build/release-0200/external-vnc-v0.20.0.apk build/release-0200/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "v0.20.0" \
+            --notes-file docs/releases/v0.20.0.md
+
+  publish-release-0201:
+    needs: [plan, selected, sign-test-apk]
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' &&
+      github.event_name == 'workflow_dispatch' && inputs.publish_0201 == true &&
+      needs.plan.outputs.mode == 'candidate' &&
+      needs.plan.outputs.version_name == '0.20.1' &&
+      needs.plan.outputs.version_code == '38' &&
+      needs.selected.result == 'success' &&
+      needs.sign-test-apk.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-v0.20.1
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: external-vnc-test-v0.20.1
+          path: build/release-0201
+      - name: Publish immutable verified v0.20.1 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.20.1
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (cd build/release-0201 && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/release-0201/external-vnc-v0.20.1.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.20.1" and identity["versionCode"] == 38, identity
+          assert identity["buildType"] == "release", identity
+          PY
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feat/gpu-performance-v0.20.1" --jq .object.sha)
+          [[ "$current" == "$SOURCE_SHA" ]] || { echo "::error::Branch HEAD changed; refusing stale publication"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$target" == "$SOURCE_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" build/release-0201/external-vnc-v0.20.1.apk build/release-0201/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "v0.20.1" \
+            --notes-file docs/releases/v0.20.1.md
 
   cleanup-obsolete:
     needs: [plan, selected]

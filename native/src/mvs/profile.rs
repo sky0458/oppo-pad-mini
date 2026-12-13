@@ -1,26 +1,27 @@
 //! Opt-in stratified wall-clock samples; no timers on unsampled tiles.
 use std::time::Instant;
 
-pub(crate) const WORDS:usize=40;
+pub(crate) const WORDS:usize=52;
 const PACKET_STRIDE:u64=32;
 const TILE_STRIDE:usize=128;
 
 #[derive(Clone,Copy)]
 #[repr(usize)]
-pub(crate) enum Stage{Full,Partial,Quant,Invalid,Coefficients,Render,CacheLoad,CacheInsert,StoreWrite,StoreCopy}
+pub(crate) enum Stage{Full,Partial,Quant,Invalid,Coefficients,Render,CacheLoad,CacheInsert,StoreWrite,StoreCopy,
+    FullCoefficients,FullRender,PartialCoefficients,PartialRender}
 #[derive(Clone,Copy,Default)]
 struct Sample{count:u64,nanos:u64,max:u64}
 impl Sample{
-    fn add(&mut self,t:Instant){
-        let ns=t.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    fn add(&mut self,ns:u64){
         self.count+=1;
         self.nanos=self.nanos.saturating_add(ns);
         self.max=self.max.max(ns);
     }
 }
+fn nanos(t:Instant)->u64{t.elapsed().as_nanos().min(u64::MAX as u128) as u64}
 #[derive(Default)]
 pub(crate) struct Profile{
-    enabled:bool,seen:[u64;4],phase:usize,selected_tiles:u64,stages:[Sample;10],
+    enabled:bool,seen:[u64;4],phase:usize,selected_tiles:u64,stages:[Sample;14],
 }
 impl Profile{
     pub(crate) fn enable(&mut self,enabled:bool){self.enabled=enabled;}
@@ -34,7 +35,7 @@ impl Profile{
         Some((stage,Instant::now()))
     }
     pub(crate) fn finish_packet(&mut self,sample:Option<(Stage,Instant)>){
-        if let Some((stage,t))=sample{self.stages[stage as usize].add(t);}
+        if let Some((stage,t))=sample{self.stages[stage as usize].add(nanos(t));}
     }
     #[inline(always)]
     pub(crate) fn tile(&mut self,index:usize)->bool{
@@ -45,7 +46,15 @@ impl Profile{
     pub(crate) fn measure<T>(&mut self,selected:bool,stage:Stage,f:impl FnOnce()->T)->T{
         if !selected{return f();}
         let started=Instant::now();let result=f();
-        self.stages[stage as usize].add(started);result
+        let ns=nanos(started);
+        self.stages[stage as usize].add(ns);
+        // Reuse the exact same observation in the legacy aggregate.
+        match stage {
+            Stage::FullCoefficients|Stage::PartialCoefficients=>self.stages[Stage::Coefficients as usize].add(ns),
+            Stage::FullRender|Stage::PartialRender=>self.stages[Stage::Render as usize].add(ns),
+            _=>{}
+        }
+        result
     }
     pub(crate) fn snapshot(&self)->[u64;WORDS]{
         let mut values=[0;WORDS];
@@ -64,6 +73,20 @@ impl Profile{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn separate_tile_samples_reconstruct_both_legacy_totals(){
+        let mut p=Profile::default();
+        for stage in [Stage::FullCoefficients,Stage::PartialCoefficients,Stage::FullRender,Stage::PartialRender] {
+            p.measure(false,stage,||());
+            p.measure(true,stage,||());
+        }
+        let v=p.snapshot();
+        for (sum,full,partial) in [(22,40,46),(25,43,49)] {
+            assert_eq!((v[sum],v[full],v[partial]),(2,1,1));
+            assert_eq!(v[sum+1],v[full+1]+v[partial+1]);
+            assert_eq!(v[sum+2],v[full+2].max(v[partial+2]));
+        }
+    }
     #[test]
     fn disabled_samples_nothing_and_each_packet_kind_has_independent_phase(){
         let mut p=Profile::default();

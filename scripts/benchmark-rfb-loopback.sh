@@ -203,6 +203,11 @@ if [[ $baseline == --mvs-de ]]; then
         git archive "${revisions[$version]}" "$sources" | tar -x -C "$scratch/$version"
         compile "$scratch/$version/$sources" "$scratch/$version/classes" viewer \
             scripts/benchmark/{MvsBenchmark,MvsPipelineBenchmark}.java
+        if [[ ${EXTERNALVNC_LOOPBACK_CLASS_DIGEST:-false} == true ]]; then
+            digest=$(cd "$scratch/$version/classes" && find . -type f -name '*.class' -print0 \
+                | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+            printf 'class_digest version=%s sha=%s digest=%s\n' "$version" "${revisions[$version]}" "${digest%% *}" >&2
+        fi
     done
     profiling=()
     printf 'version,revision,trial,%s\n' "$mvs_header"

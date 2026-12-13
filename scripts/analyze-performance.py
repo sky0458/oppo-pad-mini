@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCHEMA = 1
-CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK", "FRAME_PERFORMANCE", "PRESENTER_CPU"}
+CATEGORIES = {"NATIVE_PLANE", "NATIVE_MVS", "NATIVE_MVS_PROFILE", "INPUT_PERFORMANCE", "INPUT_ACTIVITY", "INPUT_FEEDBACK", "FRAME_PERFORMANCE", "PRESENTER_CPU", "NATIVE_SOAK"}
 IDENTITY = ("buildSha", "runId", "session", "epoch", "generation")
 ENVELOPE = re.compile(r"^(?:\[LEGACY\] )?(\S+) \[(?:DEBUG|INFO|WARN|ERROR)\] \[([A-Z_]+)\] (.*)$")
 KV = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
@@ -21,6 +21,8 @@ COUNTERS = (
     "surfacePosts", "surfaceUploadBytes", "surfaceFailures", "surfaceUnchanged",
     "nativeLeaseAcquired", "nativeLeaseApplied", "nativeLeaseFailed", "nativeLeaseRejected",
     "nativeWorkerRoutes", "uiNativePreparationCalls", "ordinaryUiNativePreparationCalls",
+    "ordinaryUiBaselinePending", "ordinaryUiOutputUnbound", "nativeFailedBeforeRoute",
+    "nativeFailedAfterUiRoute", "nativeFailedAfterWorkerRoute",
     "nativeCommittedVersions", "nativeAbortedUpdates", "nativeTransactions", "legacyCaptureAttempts",
     "surfaceRequestedDamagePixels", "surfaceExpandedDamagePixels", "nativeMvsPackets",
     "packetAttempts", "nativePayloadBytes", "completedWireBytes", "decodeFailures",
@@ -28,8 +30,17 @@ COUNTERS = (
     "quantUpdates", "cacheRefs", "renderCacheHits", "renderCacheMisses",
     "storeWrittenBytes", "storeCowBytes", "storeChangedBlocks", "profileEligiblePackets",
     "profileSelectedTiles", "profileSelectedPackets",
+    "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
+    "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
+    "gpuDamageProofs", "gpuDamageSourceBytes", "gpuDamagePlannedBytes", "gpuDamageBoundingBytes",
+    "gpuDamageRegions", "fullType5", "largeRectangles",
+    "gpuPreviousPolls", "gpuStandalonePolls", "gpuWsiPolls",
+    "gpuPreviousWakeNs", "gpuStandaloneWakeNs", "gpuWsiWakeNs",
+    "gpuBusyPolls", "gpuFusedUploadProofs", "gpuRecordCacheHits", "gpuRecordCacheBuilds",
+    "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls", "gpuComputeChunks", "gpuComputeFixedDraws", "gpuTransferChunks",
 ) + tuple(stage + suffix for stage in ("fullPacket", "partialPacket", "quantPacket", "invalidPacket",
-    "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy")
+    "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy",
+    "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
 GAUGES = (
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",
@@ -44,11 +55,22 @@ GAUGES = (
     "configuredPresentationFixedFps", "configuredPresentationMaximumFps", "configuredPresentationAutoCapFps",
     "presentationTargetFps", "sampledEffectivePresentationLimitFps",
     "sampledPostCpuNs", "sampledPostWallNs", "sampledPostOffCpuNs",
+    "gpuAcceptedSubmitFps", "gpuLogicalAckFps", "gpuImageAllocationBytes",
+    "gpuStagingAllocationBytes", "gpuStagingCapacityBytes", "gpuAppAllocationBytes", "gpuTextureFormat",
+    "gpuAppBudgetLimitBytes", "gpuCombinedLimitBytes", "peakNativeBytes", "peakLease",
 )
 TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",
     "damagePlan", "windowOpen", "windowAcquire", "windowLock", "pixelConvertCopy", "windowPost",
     "postReturnInterval", "targetRetireWait", "windowRelease", "packetRead", "jniDecode",
+    "largeRead", "largeDecode",
+    "gpuPreviousWakeGap", "gpuStandaloneWakeGap", "gpuWsiWakeGap",
+    "gpuPlanHost", "gpuBeginHost", "gpuUploadHost", "gpuCommitHost", "gpuPresentHost", "gpuAckHost",
+    "gpuLogicalSubmitElapsed", "gpuBusyWakeGap", "gpuAcceptedLeaseAge", "gpuUploadNativeFillHost",
+    "gpuUploadNativeFlushHost", "gpuUploadNativeRecordHost", "gpuUploadNativeSubmitHost",
+    "gpuUploadFenceObservedElapsed", "gpuRecordResetHost", "gpuRecordBeginHost", "gpuRecordTransferHost",
+    "gpuRecordDrawHost", "gpuRecordEndHost", "gpuRecordThreadCpu", "gpuSoakLeaseAge", "gpuSoakRecordHost",
+    "gpuApiToTransferHost", "gpuApiCopyHost", "gpuApiToSampleHost",
 )
 INPUT_STAGES = ("CAPTURE_AGE", "CONVERSION", "ADMISSION", "WRITER_WAIT", "WRITE", "FLUSH", "CURSOR_CALLBACK")
 INPUT_FIELDS = tuple(stage + suffix for stage in INPUT_STAGES
@@ -62,12 +84,16 @@ PROXY_FIELDS = ("inputProxyFlushSerial", "inputProxyMatched", "inputProxyReplace
     "inputProxy" + kind + suffix
     for kind in ("KEY", "CLICK", "BUTTON", "WHEEL", "DRAG", "TOUCHPAD_WHEEL")
     for suffix in ("FlushSerial", "Replaced"))
-NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + (
+SOAK_FIELDS = ("elapsedNs", "observedIdentityOrVisibilityChanges", "surfacePostsDelta",
+               "commitsDelta", "noDamageSkippedDelta", "uploadBytesDelta", "failuresDelta",
+               "gpuSubmitsDelta", "gpuSubmitFps", "gpuUnchangedDelta", "gpuRejectedDelta", "gpuUploadBytesDelta")
+NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + SOAK_FIELDS + (
     "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs", "deviceSampleNs",
     "capturedSamples", "WHEEL_QUEUED", "WHEEL_SENT", "WHEEL_CANCELLED", "WHEEL_EXPIRED",
     "WHEEL_REJECTED", "WHEEL_PREEMPTED", "MERGED", "REJECTED",
 ))
 MAX_GAP_NS = 6_000_000_000
+MAX_SOAK_WINDOW_NS = 60_000_000_000
 
 
 def numeric(value):
@@ -124,6 +150,13 @@ def normalize(category, identity, metrics):
                           ("sampledPostCpuNs", "sampledPostWallNs", "sampledPostOffCpuNs"))
         if cpu is None or wall is None or off is None or wall <= 0 or cpu + off != wall:
             return None
+    if category == "NATIVE_SOAK":
+        # Explicit state only; missing visibility is not false or steady.
+        visibility = str(metrics.get("visibleAtEnd", "")).lower()
+        if visibility in ("true", "false"):
+            normalized["visibleAtEnd"] = visibility == "true"
+        if metrics.get("gpuSoak") in ("transport", "unavailable"):
+            normalized["gpuSoak"] = metrics["gpuSoak"]
     normalized["finalReport"] = str(metrics.get("finalReport", "")).lower() == "true"
     if not any(k != "finalReport" for k in normalized):
         return None
@@ -204,6 +237,248 @@ def sampled_soak_phases(records):
             "phases": phases}
 
 
+def soak_window_evidence(records):
+    """Independent transport windows, never infer renderer activity or display FPS."""
+    selected, gpu_rates, cpu_rates = [], [], []
+    revisions = defaultdict(lambda: {"cpu": [], "gpu": [], "windows": 0, "submits": 0, "gpuNs": 0})
+    previous_end = None
+    overlap = invalid = 0
+    for record in records:
+        v = record["metrics"]
+        now, elapsed = v.get("sampledAtNs"), v.get("elapsedNs", 0)
+        if now is None or not 0 < elapsed <= MAX_SOAK_WINDOW_NS or now < elapsed:
+            invalid += 1
+            continue
+        if previous_end is not None and now - elapsed < previous_end:
+            overlap += 1
+            continue
+        previous_end = now
+        if v.get("visibleAtEnd") is not True or v.get("observedIdentityOrVisibilityChanges") != 0:
+            continue
+        if v.get("outputRevision", 0) <= 0:
+            continue
+        selected.append(v)
+        revision = revisions[str(v["outputRevision"])]
+        revision["windows"] += 1
+        if "surfacePostsDelta" in v:
+            rate = v["surfacePostsDelta"] * 1e9 / elapsed
+            cpu_rates.append(rate)
+            revision["cpu"].append(rate)
+        if v.get("gpuSoak") == "transport" and "gpuSubmitsDelta" in v:
+            rate = v["gpuSubmitsDelta"] * 1e9 / elapsed
+            gpu_rates.append(rate)
+            revision["gpu"].append(rate)
+            revision["submits"] += v["gpuSubmitsDelta"]
+            revision["gpuNs"] += elapsed
+    return {
+        "scope": "observed stable visible transport windows; renderer activity and physical display not established",
+        "eligibleVisibleWindows": len(selected), "overlapRejectedWindows": overlap,
+        "invalidWindows": invalid,
+        "cpuPostWindows": len(cpu_rates), "cpuPostFpsMedian": statistics.median(cpu_rates) if cpu_rates else None,
+        "gpuSubmitWindows": len(gpu_rates), "gpuSubmitFpsMedian": statistics.median(gpu_rates) if gpu_rates else None,
+        "byOutputRevision": {
+            key: {"windows": v["windows"],
+                  "cpuPostWindows": len(v["cpu"]),
+                  "cpuPostFpsMedian": statistics.median(v["cpu"]) if v["cpu"] else None,
+                  "gpuSubmitWindows": len(v["gpu"]),
+                  "gpuSubmits": v["submits"] if v["gpu"] else None,
+                  "gpuElapsedNs": v["gpuNs"] if v["gpu"] else None,
+                  "weightedGpuSubmitFps": v["submits"] * 1e9 / v["gpuNs"] if v["gpuNs"] else None,
+                  "gpuSubmitFpsMedian": statistics.median(v["gpu"]) if v["gpu"] else None}
+            for key, v in sorted(revisions.items())
+        },
+    }
+
+
+def gpu_replay_evidence(records):
+    """Descriptive transport-counter proxy; independently sampled, not exact hit rate."""
+    keys = ("gpuUploadChunks", "gpuRecordCacheHits", "gpuRecordCacheBuilds")
+    counts = {"eligibleWindows": 0, "idleWindows": 0, "missingWindows": 0,
+              "inconsistentWindows": 0, "gapWindows": 0, "nonMonotonicReports": 0}
+    totals = [0, 0, 0]
+    previous = None
+    high_water = -1
+    known_identity = "UNKNOWN" not in records[0]["identity"].values()
+    for record in records:
+        values = record["metrics"]
+        now = values.get("sampledAtNs")
+        if not isinstance(now, int):
+            previous = None
+            counts["missingWindows"] += 1
+            continue
+        if now <= high_water:
+            counts["nonMonotonicReports"] += 1
+            continue
+        high_water = now
+        before, previous = previous, values
+        if before is None:
+            continue
+        if now - before["sampledAtNs"] > MAX_GAP_NS:
+            counts["gapWindows"] += 1
+            continue
+        if not known_identity or any(not isinstance(v.get(k), int)
+                                     for v in (before, values) for k in keys):
+            counts["missingWindows"] += 1
+            continue
+        chunks, hits, builds = (values[k] - before[k] for k in keys)
+        # Counters are separately read, so a racing snapshot can violate
+        # this relationship. Preserve the rejection; never clamp to 100%.
+        if min(chunks, hits, builds) < 0 or hits + builds > chunks:
+            counts["inconsistentWindows"] += 1
+            continue
+        if chunks == 0:
+            counts["idleWindows"] += 1
+            continue
+        counts["eligibleWindows"] += 1
+        for i, delta in enumerate((chunks, hits, builds)):
+            totals[i] += delta
+    chunks, hits, builds = totals
+    return {
+        **counts, "reportedProofChunks": chunks, "reportedCacheHits": hits,
+        "reportedCacheBuilds": builds,
+        "hitsPerReportedProofChunk": hits / chunks if chunks else None,
+        "buildsPerReportedProofChunk": builds / chunks if chunks else None,
+        "scope": "adjacent retained transport snapshots; numerator validated native timing proofs; "
+                 "denominator all renderer proof chunks; independently read, not exact cache-hit rate "
+                 "or physical presentation evidence",
+    }
+
+
+def gpu_budget_exceeded(values):
+    """Check each owner separately. Never grant a fallback the previous owner's cap."""
+    mib = 1024 * 1024
+    image = values.get("gpuImageAllocationBytes", 0)
+    staging = values.get("gpuStagingAllocationBytes", 0)
+    allocated = values.get("gpuAppAllocationBytes", 0)
+    wide = (values.get("gpuStagingCapacityBytes") == 32 * mib - 1024
+            and values.get("gpuAppBudgetLimitBytes") == 76 * mib
+            and values.get("gpuCombinedLimitBytes") == 236 * mib
+            and image >= 3840 * 2160 * 4 and staging >= 32 * mib
+            and image + staging == allocated)
+    return max(image + staging, allocated) > (76 if wide else 56) * mib
+
+
+DAMAGE_FIELDS = ("gpuDamageProofs", "gpuDamageSourceBytes", "gpuDamagePlannedBytes",
+                 "gpuDamageBoundingBytes", "gpuDamageRegions")
+WAIT_FIELDS = ("gpuPreviousPolls", "gpuStandalonePolls", "gpuWsiPolls",
+               "gpuPreviousWakeNs", "gpuStandaloneWakeNs", "gpuWsiWakeNs")
+
+
+def accumulate_gpu_details(entry, old, current):
+    """Damage proofs and scheduler accepts have independent sampling boundaries."""
+    for group, fields in (("damage", DAMAGE_FIELDS), ("waits", WAIT_FIELDS)):
+        counts = entry.setdefault(group, {"windows": 0, "missing": 0, "inconsistent": 0})
+        if any(not isinstance(v.get(k), int) for k in fields for v in (old, current)):
+            counts["missing"] += 1
+            continue
+        delta = [current[k] - old[k] for k in fields]
+        if group == "damage":
+            proofs, source, planned, bounding, regions = delta
+            valid = (0 < proofs <= regions <= 32 * proofs
+                     and 0 < source <= planned <= bounding <= 16_777_216 * 4 * proofs
+                     and (source | planned | bounding) % 4 == 0)
+        else:
+            valid = min(delta) >= 0 and all(n or not gap for n, gap in zip(delta[:3], delta[3:]))
+        if not valid:
+            counts["inconsistent"] += 1
+            continue
+        counts["windows"] += 1
+        for k, d in zip(fields, delta):
+            counts[k] = counts.get(k, 0) + d
+
+
+def gpu_route_evidence(records):
+    """Use adjacent counters and current output revision, never CPU post identity.
+    Independently sampled renderer and scheduler counters are descriptive only.
+    Missing ABI-13 proof fields must not be inferred as the transfer route.
+    """
+    keys = ("gpuUploadChunks", "gpuComputeChunks", "gpuComputeFixedDraws", "gpuTransferChunks",
+            "gpuRecordCacheHits", "gpuRecordCacheBuilds", "gpuAcceptedSubmissions", "gpuRejectedLeases")
+    rejected = defaultdict(int)
+    routes = defaultdict(lambda: {"windows": 0, "chunks": 0, "computeChunks": 0,
+                                 "fixedDraws": 0, "transferChunks": 0, "cacheHits": 0, "cacheBuilds": 0,
+                                 "submits": 0, "elapsedNs": 0, "fps": []})
+    previous, high_water = None, -1
+    known = "UNKNOWN" not in records[0]["identity"].values()
+    for record in records:
+        v = record["metrics"]
+        now = v.get("sampledAtNs")
+        if not isinstance(now, int):
+            previous = None
+            rejected["missing"] += 1
+            continue
+        if now <= high_water:
+            rejected["nonMonotonic"] += 1
+            continue
+        high_water = now
+        old, previous = previous, v
+        if old is None:
+            continue
+        elapsed = now - old["sampledAtNs"]
+        if elapsed > MAX_GAP_NS:
+            rejected["gap"] += 1
+            continue
+        revision = v.get("outputRevision")
+        if not isinstance(revision, int) or revision <= 0 or revision != old.get("outputRevision"):
+            rejected["revision"] += 1
+            continue
+        if not known or any(not isinstance(x.get(k), int) for x in (v, old) for k in keys):
+            rejected["missing"] += 1
+            continue
+        chunks, compute, fixed, transfer, hits, builds, submits, failures = (v[k] - old[k] for k in keys)
+        if min(chunks, compute, fixed, transfer, hits, builds, submits, failures) < 0 \
+                or compute + transfer > chunks or hits + builds > transfer or fixed > compute:
+            rejected["inconsistent"] += 1
+            continue
+        if failures:
+            rejected["leaseRejected"] += 1
+            continue
+        if not chunks or not submits:
+            rejected["idle"] += 1
+            continue
+        if compute == chunks and fixed > 0 and fixed == submits:
+            route = "COMPUTE"
+        elif transfer == chunks and compute == fixed == 0:
+            route = "TRANSFER"
+        else:
+            rejected["mixedOrUnconfirmed"] += 1
+            continue
+        capacity = v.get("gpuStagingCapacityBytes")
+        if capacity != old.get("gpuStagingCapacityBytes") or (capacity is not None
+                and (not isinstance(capacity, int) or capacity <= 0)):
+            rejected["stagingChange"] += 1
+            continue
+        entry = routes[(revision, route, capacity or 0)]
+        accumulate_gpu_details(entry, old, v)
+        entry["windows"] += 1
+        for name, value in (("chunks", chunks), ("computeChunks", compute), ("fixedDraws", fixed), ("transferChunks", transfer),
+                            ("cacheHits", hits), ("cacheBuilds", builds), ("submits", submits),
+                            ("elapsedNs", elapsed)):
+            entry[name] += value
+        entry["fps"].append(submits * 1e9 / elapsed)
+    result = []
+    for (revision, route, capacity), entry in sorted(routes.items()):
+        rates = entry.pop("fps")
+        damage = entry["damage"]
+        if damage["windows"]:
+            proofs = damage["gpuDamageProofs"]
+            planned = damage["gpuDamagePlannedBytes"]
+            source = damage["gpuDamageSourceBytes"]
+            damage.update(sourceBytesPerProof=source / proofs, plannedBytesPerProof=planned / proofs,
+                          boundingBytesPerProof=damage["gpuDamageBoundingBytes"] / proofs,
+                          regionsPerProof=damage["gpuDamageRegions"] / proofs,
+                          extraFractionOfPlan=(planned - source) / planned)
+        result.append({"outputRevision": revision, "route": route, **entry,
+                       "stagingCapacityBytes": capacity or None,
+                       "chunksPerAcceptedSubmit": entry["chunks"] / entry["submits"],
+                       "medianAcceptedSubmitFps": statistics.median(rates),
+                       "weightedAcceptedSubmitFps": entry["submits"] * 1e9 / entry["elapsedNs"],
+                       "transferCacheHitProxy": entry["cacheHits"] / entry["chunks"] if route == "TRANSFER" else None})
+    return {"scope": "adjacent same-revision independently observed transport counters; "
+                     "accepted submissions, not physical display or causal latency",
+            "routes": result, "excluded": dict(rejected)}
+
+
 def summarize_group(records, sparse=False):
     flags = set()
     identity = records[0]["identity"]
@@ -214,7 +489,7 @@ def summarize_group(records, sparse=False):
     per_window = defaultdict(list)
     peaks = {}
     latest = {}
-    fps, ack_fps, sampled_fps = [], [], []
+    fps, ack_fps, sampled_fps, sampled_gpu = [], [], [], []
     timing_p99 = defaultdict(list)
     previous = None
     reset_count, gap_count = 0, 0
@@ -227,6 +502,9 @@ def summarize_group(records, sparse=False):
         if (0 < values.get("rateWindowNs", 0) <= MAX_GAP_NS and "surfacePostFps" in values
                 and rec["category"] == "NATIVE_PLANE"):
             sampled_fps.append(values["surfacePostFps"])
+        if (rec["category"] == "NATIVE_PLANE" and 0 < values.get("rateWindowNs", 0) <= MAX_GAP_NS
+                and "gpuAcceptedSubmitFps" in values):
+            sampled_gpu.append(values["gpuAcceptedSubmitFps"])
         for name in INPUT_FIELDS + PROXY_FIELDS:
             if name.endswith(("P95Ms", "P99Ms")) and name in values:
                 per_window[name].append(values[name])
@@ -246,6 +524,17 @@ def summarize_group(records, sparse=False):
                 elapsed = now - before
                 if elapsed <= 0:
                     flags.add("NON_MONOTONIC_SAMPLE_TIME")
+                elif rec["category"] == "NATIVE_SOAK":
+                    # SOAK supplies its own exact window length; a normal
+                    # 30s cadence is not a missing 2s performance sample.
+                    window = values.get("elapsedNs", 0)
+                    if not 0 < window <= MAX_SOAK_WINDOW_NS:
+                        flags.add("SOAK_WINDOW_LENGTH_UNKNOWN_OR_UNSUPPORTED")
+                    elif elapsed > window:
+                        gap_count += 1
+                        flags.add("SAMPLE_GAP")
+                    elif elapsed < window:
+                        flags.add("OVERLAPPING_SOAK_WINDOWS")
                 elif elapsed > MAX_GAP_NS:
                     gap_count += 1
                     flags.add("SAMPLE_GAP")
@@ -268,6 +557,12 @@ def summarize_group(records, sparse=False):
         flags.add("NATIVE_PIXEL_BUDGET_EXCEEDED")
     if peaks.get("codecStateBytes", 0) > 64 * 1024 * 1024 or peaks.get("peakCodecStateBytes", 0) > 64 * 1024 * 1024:
         flags.add("CODEC_BUDGET_EXCEEDED")
+    if any(gpu_budget_exceeded(r["metrics"]) for r in records):
+        flags.add("GPU_APP_BUDGET_EXCEEDED")
+    if peaks.get("peakNativeBytes", 0) > 160 * 1024 * 1024:
+        flags.add("NATIVE_PIXEL_BUDGET_EXCEEDED")
+    if peaks.get("peakLease", 0) > 1:
+        flags.add("LEASE_COUNT_EXCEEDS_ONE")
     if peaks.get("javaCanonicalBytes", 0) > 0:
         flags.add("JAVA_CANONICAL_BYTES_PRESENT")
     if peaks.get("peakOutstandingLeaseCount", 0) > 1:
@@ -284,6 +579,10 @@ def summarize_group(records, sparse=False):
         "surfacePostFpsMedian": median_or_none(fps), "surfacePostRateWindows": len(fps),
         "logicalAckFpsMedian": median_or_none(ack_fps), "logicalAckRateWindows": len(ack_fps),
         "sampledPostFpsMedian": median_or_none(sampled_fps), "sampledPostRateReports": len(sampled_fps),
+        "sampledGpuSubmitFpsMedian": median_or_none(sampled_gpu), "sampledGpuSubmitRateReports": len(sampled_gpu),
+        "gpuSubmissionObserved": any(any(r["metrics"].get(key, 0) > 0 for key in
+                                     ("gpuAcceptedSubmissions", "gpuAcceptedSubmitFps", "gpuSubmitsDelta"))
+                                     for r in records),
         "reportedWindowP99": {name: {"reports": len(items), "medianReportedUs": statistics.median(items),
                                      "maxReportedUs": max(items)}
                               for name, items in sorted(timing_p99.items())},
@@ -298,6 +597,11 @@ def summarize_group(records, sparse=False):
             result["sampledSoakPhases"] = {"status": "INELIGIBLE_IDENTITY_OR_RESET", "phases": {}}
         else:
             result["sampledSoakPhases"] = sampled_soak_phases(records)
+    if result["category"] == "NATIVE_PLANE":
+        result["gpuReplayEvidence"] = gpu_replay_evidence(records)
+        result["gpuRouteEvidence"] = gpu_route_evidence(records)
+    if result["category"] == "NATIVE_SOAK":
+        result["soakWindows"] = soak_window_evidence(records)
     if result["category"] == "PRESENTER_CPU":
         result["sampledPostCpuEvidence"] = {
             "reports": len(records),
@@ -336,6 +640,8 @@ def report(records, rotated=False, capture=None):
         flags.append("CAPTURE_INCOMPLETE")
     if capture.get("eventOmittedRecords", 0):
         flags.append("SOAK_EVENT_OMISSIONS")
+    if capture.get("summaryOmittedRecords", 0):
+        flags.append("SOAK_SUMMARY_OMISSIONS")
     if len({r["metrics"].get("inputFeedbackSchema", "UNKNOWN")
             for r in records if r["category"] == "INPUT_FEEDBACK"}) > 1:
         flags.append("MIXED_INPUT_FEEDBACK_SCHEMAS")
@@ -355,11 +661,13 @@ def compare(candidate, baseline, workload, baseline_workload):
         return {"status": "INSUFFICIENT_EVIDENCE", "reason": "explicit matching workload labels required"}
     def eligible(summary):
         return [g for g in summary["groups"] if g["category"] == "NATIVE_PLANE"
-                and g["surfacePostRateWindows"] >= 5 and not (
+                and g["surfacePostRateWindows"] >= 5 and not g["gpuSubmissionObserved"] and not (
                     set(g["flags"]) & {"UNKNOWN_IDENTITY", "COUNTER_RESET", "SAMPLE_GAP",
                                       "NON_MONOTONIC_SAMPLE_TIME", "MISSING_MONOTONIC_SAMPLE_TIME",
                                       "OUTPUT_REVISION_UNKNOWN", "MIXED_OUTPUT_REVISIONS"})]
     new, old = eligible(candidate), eligible(baseline)
+    if any(g["gpuSubmissionObserved"] for summary in (candidate, baseline) for g in summary["groups"]):
+        return {"status": "INSUFFICIENT_EVIDENCE", "reason": "GPU submissions observed; CPU-only comparison ineligible"}
     if len(new) != 1 or len(old) != 1 or candidate["flags"] or baseline["flags"]:
         return {"status": "INSUFFICIENT_EVIDENCE", "reason": "need one complete comparable group per export"}
     if sum(g["category"] == "NATIVE_PLANE" for g in candidate["groups"]) != 1 or \
@@ -374,7 +682,8 @@ def compare(candidate, baseline, workload, baseline_workload):
 
 CAPTURE_FIELDS = ("elapsedMs", "requestedMs", "records", "omittedRecords", "appWideDroppedSinceStart",
                   "firstRecordMs", "lastRecordMs", "sampleIntervalMs", "filteredRecords", "eventRecords",
-                  "eventOmittedRecords", "eventFirstMs", "eventLastMs", "totalOccupiedBytes")
+                  "eventOmittedRecords", "eventFirstMs", "eventLastMs", "totalOccupiedBytes",
+                  "summaryRecords", "summaryOccupiedBytes", "summaryOmittedRecords", "summaryFirstMs", "summaryLastMs")
 
 
 def read_capture(path):
@@ -392,7 +701,7 @@ def read_capture(path):
                 if fields.get("state") in ("RUNNING", "COMPLETE", "EMPTY"):
                     capture["state"] = fields["state"]
                 if any(capture.get(k, 0) > 0 for k in
-                       ("omittedRecords", "eventOmittedRecords", "appWideDroppedSinceStart")):
+                       ("omittedRecords", "eventOmittedRecords", "summaryOmittedRecords", "appWideDroppedSinceStart")):
                     rotated = True
             if re.match(r"Dropped This Run:\s*[1-9]\d*", line):
                 rotated = True
@@ -434,6 +743,15 @@ def markdown(summary, out):
         if group["sampledPostRateReports"]:
             print(f"- Sampled reported Post rate median: {group['sampledPostFpsMedian']:.2f} FPS "
                   f"({group['sampledPostRateReports']} reports; not continuous active-workload FPS)", file=out)
+        if group["sampledGpuSubmitRateReports"]:
+            print(f"- Sampled GPU accepted submission median: {group['sampledGpuSubmitFpsMedian']:.2f} FPS "
+                  f"({group['sampledGpuSubmitRateReports']} reports; not active-renderer or physical display FPS)", file=out)
+        if "gpuReplayEvidence" in group:
+            print("- GPU transfer replay evidence: " + json.dumps(group["gpuReplayEvidence"], sort_keys=True), file=out)
+        if "gpuRouteEvidence" in group:
+            print("- GPU route evidence: " + json.dumps(group["gpuRouteEvidence"], sort_keys=True), file=out)
+        if "soakWindows" in group:
+            print("- Soak transport window evidence: " + json.dumps(group["soakWindows"], sort_keys=True), file=out)
         if group["category"] == "FRAME_PERFORMANCE":
             rates = {key: group["lastReport"][key] for key in (
                 "configuredPresentationFixedFps", "configuredPresentationMaximumFps",

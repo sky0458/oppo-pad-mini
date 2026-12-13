@@ -18,5 +18,15 @@ int main(void) {
     assert(receive_chunk(pair[0], dst, sizeof dst) == -1);
     assert(close(pair[0]) == 0);
     assert(receive_chunk(pair[0], dst, sizeof dst) == -2);
+    assert(map_receive_errno(ECONNABORTED) == -3);
+    assert(map_receive_errno(ECONNRESET) == -4);
+    assert(map_receive_errno(ETIMEDOUT) == -5);
+    assert(map_receive_errno(ENETUNREACH) == -6);
+    assert(map_receive_errno(EHOSTUNREACH) == -7);
+    assert(map_receive_errno(EPIPE) == -8);
+    assert(map_receive_errno(ENOTCONN) == -9);
+    assert(map_receive_errno(EPERM) == -10);
+    assert(map_receive_errno(ENETDOWN) == -11);
+    assert(map_receive_errno(EBADF) == -2);
     return 0;
 }

@@ -28,3 +28,6 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
         -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -lz -ljnigraphics -landroid \
         -o "$output/$abi/libexternal_vnc_core.so"
 done
+
+# Separate library deliberately preserves the CPU crate and core link inputs.
+bash scripts/build-native-vulkan.sh "$output"

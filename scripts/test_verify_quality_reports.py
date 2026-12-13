@@ -3,10 +3,13 @@ import collections
 from contextlib import redirect_stdout
 import importlib.util
 import json
+import os
+import subprocess
 from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from xml.etree import ElementTree
 
@@ -119,3 +122,47 @@ class VerifyQualityReportsTest(unittest.TestCase):
         output.unlink()
         with self.assertRaisesRegex(ValueError, "Missing or empty"):
             quality.verify_build(self.root, "a", "2")
+
+    def test_metadata_distinguishes_control_commit_from_source(self):
+        source, control = "a" * 40, "b" * 40
+        output = self.root / "output-metadata.json"
+        output.write_text(json.dumps({"applicationId": "example", "elements": [
+            {"versionCode": 36, "versionName": "0.19.5", "outputFile": "app-debug.apk"}]}),
+            encoding="utf-8")
+        apk = output.with_name("app-debug.apk")
+        identity = {"applicationId": "example", "versionCode": 36, "versionName": "0.19.5",
+                    "commitSha": source, "worktree": "CLEAN", "buildType": "debug",
+                    "buildTime": "2026-12-12T01:00:00Z"}
+
+        def write_apk(build_identity):
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("assets/external-vnc-build.json", json.dumps(build_identity))
+
+        write_apk(identity)
+        report = self.root / "build-metadata.json"
+        env = {"GITHUB_SHA": control, "GITHUB_REF_NAME": "ci/selective-validation",
+               "GITHUB_RUN_ID": "123", "GITHUB_SERVER_URL": "https://github.com",
+               "GITHUB_REPOSITORY": "example/repo"}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(quality.subprocess, "check_output", return_value=source + "\n"), \
+                patch.object(quality.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["java", "-version"], 0, "", 'openjdk version "17"\n')):
+            self.assertEqual(0, quality.metadata(report, "8.9", output, source))
+            evidence = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(source, evidence["commitSha"])
+            self.assertEqual(control, evidence["workflowCommitSha"])
+            self.assertEqual("123", evidence["workflowRunId"])
+            self.assertEqual(identity, evidence["apkBuildIdentity"])
+            self.assertEqual(quality.sha256(apk), evidence["apkSha256"])
+            with self.assertRaisesRegex(ValueError, "expected source SHA"):
+                quality.metadata(report, "8.9", output, control)
+            with self.assertRaisesRegex(ValueError, "full immutable source SHA"):
+                quality.metadata(report, "8.9", output, "")
+            with self.assertRaisesRegex(ValueError, "expected source SHA"):
+                quality.metadata(report, "8.9", output)
+            write_apk({**identity, "commitSha": control})
+            with self.assertRaisesRegex(ValueError, "commitSha"):
+                quality.metadata(report, "8.9", output, source)
+            write_apk(identity)
+            with patch.dict(os.environ, {"GITHUB_SHA": source}):
+                self.assertEqual(0, quality.metadata(report, "8.9", output))

@@ -1,0 +1,281 @@
+//! Exact Tile-major spans of an immutable Store Lease for Compute staging.
+//! No allocation, publication lock, new owner, or pixel conversion on the walk.
+use super::*;
+
+impl Lease {
+    /// Exact grid and crop phase for the renderer's batch metadata.
+    /// Geometry belongs to the same immutable Lease that supplies the pixels.
+    pub(crate) fn gpu_tile_grid(&self, crop: Rect) -> Result<[u32;3], Error> {
+        let g = self.owner.geometry;
+        g.check(crop)?;
+        Ok([g.tw as u32, g.th as u32,
+            ((crop.x & (g.tw-1)) | ((crop.y & (g.th-1)) << 16)) as u32])
+    }
+
+    /// Pack clipped blocks contiguously, row of blocks then column of blocks.
+    /// Precompute the two column edges once per region; the interior loop
+    /// only slices contiguous rows. Offsets are relative to this region.
+    #[inline(never)]
+    pub(crate) fn visit_gpu_tiled_spans(&self, region: Rect,
+                             mut visit: impl FnMut(usize, &[u32])) -> Result<usize, Error> {
+        let g = self.owner.geometry;
+        g.check(region)?;
+        let v = self.version.as_ref().unwrap();
+        let right = region.x + region.w;
+        let bottom = region.y + region.h;
+        let first = region.x >> g.tw_shift;
+        let last = (right - 1) >> g.tw_shift;
+        let left_offset = region.x & (g.tw - 1);
+        let last_width = right - last * g.tw;
+        let last_tile_w = g.tw.min(g.width - last * g.tw);
+        let first_full = left_offset == 0;
+        let last_full = last_tile_w == g.tw && last_width == g.tw;
+        let mut copied = 0;
+        for ty in region.y >> g.th_shift..=(bottom - 1) >> g.th_shift {
+            let tile_y = ty * g.th;
+            let top = region.y.max(tile_y);
+            let rows = bottom.min(tile_y + g.th) - top;
+            let source_row = top - tile_y;
+            let base = ty * g.cols;
+            let entries = &v.entries[base + first..=base + last];
+            // Single-column crops may end in a short physical edge tile.
+            if first == last {
+                visit_edge(&entries[0].block.pixels, last_tile_w, left_offset,
+                           region.w, source_row, rows, &mut copied, &mut visit);
+                continue;
+            }
+            let start = source_row * g.tw;
+            let span_len = rows * g.tw;
+            let end = start + span_len;
+            if !first_full {
+                let first_width = g.tw - left_offset;
+                visit_edge(&entries[0].block.pixels, g.tw, left_offset,
+                           first_width, source_row, rows, &mut copied, &mut visit);
+            }
+            let inner_start = usize::from(!first_full);
+            let inner_end = entries.len() - usize::from(!last_full);
+            let interior = &entries[inner_start..inner_end];
+            // Resolve the next block's slice pointer before copying the current
+            // block so out-of-order cores overlap the Arc->Box pointer chase
+            // with the contiguous staging memcpy.
+            if let Some((head, tail)) = interior.split_first() {
+                let mut cur = &head.block.pixels[start..end];
+                for next_entry in tail {
+                    let next = &next_entry.block.pixels[start..end];
+                    visit(copied, cur);
+                    copied += span_len;
+                    cur = next;
+                }
+                visit(copied, cur);
+                copied += span_len;
+            }
+            if !last_full {
+                visit_edge(&entries[entries.len()-1].block.pixels, last_tile_w, 0,
+                           last_width, source_row, rows, &mut copied, &mut visit);
+            }
+        }
+        Ok(copied)
+    }
+}
+
+#[inline]
+fn visit_edge(pixels: &[u32], tile_w: usize, x: usize, width: usize,
+              source_row: usize, rows: usize, copied: &mut usize,
+              visit: &mut impl FnMut(usize, &[u32])) {
+    let start = source_row * tile_w + x;
+    let span = &pixels[start..start + (rows - 1)*tile_w + width];
+    if width == tile_w {
+        visit(*copied, span);
+        *copied += span.len();
+    } else {
+        for row in span.chunks(tile_w) {
+            visit(*copied, &row[..width]);
+            *copied += width;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rect(x:usize,y:usize,w:usize,h:usize)->Rect { Rect{x,y,w,h} }
+
+    fn colour(x:usize,y:usize)->u32 {
+        // Full 32-bit pattern, including nonopaque alpha.
+        ((y*16_384+x) as u32).wrapping_mul(0x9e37_79b1).wrapping_add(0xa547_1c2d)
+    }
+
+    fn seed(w:usize,h:usize,tw:usize,th:usize)->(Store,Reader) {
+        let identity=Identity{session:1,transport:2,geometry:3};
+        let mut store=Store::new(identity,w,h,tw,th,PIXEL_BUDGET).unwrap();
+        let reader=store.reader();
+        let pixels:Vec<u32>=(0..w*h).map(|i|colour(i%w,i/w)).collect();
+        store.begin().unwrap();
+        store.write_rect(rect(0,0,w,h),&pixels,w).unwrap();
+        store.commit(true).unwrap();
+        (store,reader)
+    }
+
+    // Mirror the validated shader's inverse addressing using *relative* region
+    // coordinates and crop phase. The visitor never calls this formula.
+    fn shader_index(x:usize,y:usize,region:Rect,crop:Rect,tw:usize,th:usize)->usize {
+        let ox=((crop.x&(tw-1))+(region.x-crop.x))&(tw-1);
+        let oy=((crop.y&(th-1))+(region.y-crop.y))&(th-1);
+        let tx=(x+ox)&!(tw-1);
+        let ty=(y+oy)&!(th-1);
+        let left=tx.saturating_sub(ox);
+        let top=ty.saturating_sub(oy);
+        let right=region.w.min(tx+tw-ox);
+        let bottom=region.h.min(ty+th-oy);
+        top*region.w+(bottom-top)*left+(y-top)*(right-left)+x-left
+    }
+
+    fn check(lease:&Lease,region:Rect,crop:Rect,tw:usize,th:usize)->usize {
+        let len=region.w*region.h;
+        let guard=0xdead_beefu32;
+        let mut target=vec![guard;len+2];
+        let mut next=0;
+        let mut spans=0;
+        let copied=lease.visit_gpu_tiled_spans(region,|offset,src|{
+            assert_eq!(offset,next);
+            assert!(!src.is_empty()&&offset+src.len()<=len);
+            target[offset+1..offset+1+src.len()].copy_from_slice(src);
+            next+=src.len();
+            spans+=1;
+        }).unwrap();
+        assert_eq!((copied,next),(len,len));
+        assert_eq!((target[0],target[len+1]),(guard,guard));
+        for y in 0..region.h {
+            for x in 0..region.w {
+                let at=shader_index(x,y,region,crop,tw,th);
+                assert!(at<len);
+                assert_eq!(target[1+at],colour(region.x+x,region.y+y));
+            }
+        }
+        spans
+    }
+
+    #[test]
+    fn tiled_spans_match_shader_addressing_for_retained_versions_and_clipped_regions() {
+        let mut state=0x17d3_9b21u32;
+        let mut random=|limit:usize|{
+            state=state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state>>8) as usize)%limit
+        };
+        for (tw,th) in [(8,8),(16,32),(64,32),(128,64),(32,128)] {
+            for (w,h) in [(1,1),(67,39),(259,133)] {
+                let (mut store,reader)=seed(w,h,tw,th);
+                let old=reader.acquire().unwrap();
+                // Retain the old immutable lease across two newer commits.
+                for replacement in [0xff11_2233,0x0022_3344] {
+                    store.begin().unwrap();
+                    store.write_rect(rect(0,0,w,h),&vec![replacement;w*h],w).unwrap();
+                    store.commit(true).unwrap();
+                }
+                check(&old,rect(0,0,w,h),rect(0,0,w,h),tw,th);
+                for _ in 0..64 {
+                    let cx=random(w);
+                    let cy=random(h);
+                    let crop=rect(cx,cy,1+random(w-cx),1+random(h-cy));
+                    let x=crop.x+random(crop.w);
+                    let y=crop.y+random(crop.h);
+                    let region=rect(x,y,1+random(crop.x+crop.w-x),1+random(crop.y+crop.h-y));
+                    check(&old,region,crop,tw,th);
+                }
+                for invalid in [rect(w,0,1,1),rect(0,h,1,1),rect(0,0,0,1),
+                                rect(0,0,1,0),rect(0,0,usize::MAX,1)] {
+                    assert_eq!(old.visit_gpu_tiled_spans(invalid,|_,_|panic!("invalid region wrote")),
+                               Err(Error::Bounds));
+                }
+                drop(old);
+                let latest=reader.acquire().unwrap();
+                assert_eq!(latest.visit_gpu_tiled_spans(rect(0,0,w,h),|_,src|
+                    assert!(src.iter().all(|&p|p==0x0022_3344))).unwrap(),w*h);
+            }
+        }
+    }
+
+    #[test]
+    fn full_4k_tiles_and_staging_splits_preserve_exact_count_and_shader_mapping() {
+        let (w,h,tw,th)=(3840,2160,64,32);
+        let (_store,reader)=seed(w,h,tw,th);
+        let lease=reader.acquire().unwrap();
+        let full=rect(0,0,w,h);
+        let mut tiled_spans=0;
+        assert_eq!(lease.visit_gpu_tiled_spans(full,|_,_|tiled_spans+=1).unwrap(),w*h);
+        assert_eq!(tiled_spans,w.div_ceil(tw)*h.div_ceil(th));
+        let mut row_spans=0;
+        assert_eq!(lease.visit_gpu_copy_spans(full,|_,_|row_spans+=1).unwrap(),w*h);
+        assert_eq!(row_spans,h*w.div_ceil(tw));
+        // Preserve the metadata tail in both the one-batch and split paths.
+        for (mib,expected) in [(16,2),(32,1)] {
+            let max_rows=((mib*1024*1024-1024)/4)/w;
+            let mut y=0;
+            let mut batches=0;
+            while y<h {
+                let rows=max_rows.min(h-y);
+                check(&lease,rect(0,y,w,rows),full,tw,th);
+                batches+=1;
+                y+=rows;
+            }
+            assert_eq!(batches,expected);
+        }
+    }
+
+    // Non-gating fixed-count host evidence. Pixel generation, verification,
+    // and allocation are outside timed sections. Not Android mapped-memory
+    // bandwidth; never promote a candidate based on this test alone.
+    #[test]
+    #[ignore = "explicit release-mode staging diagnostic"]
+    fn staging_copy_paired_host_diagnostic() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let (w,h,tw,th)=(3840,2160,64,32);
+        let (_store,reader)=seed(w,h,tw,th);
+        let lease=reader.acquire().unwrap();
+        for region in [rect(0,0,3840,1092),rect(7,11,1901,971),
+                       rect(64,32,2048,1024),rect(5,7,63,29)] {
+            let count=region.w*region.h;
+            let mut row=vec![0u32;count];
+            let mut tile=vec![0u32;count];
+            let mut row_copy=||{
+                lease.visit_gpu_copy_spans(region,|at,src|
+                    row[at..at+src.len()].copy_from_slice(src)).unwrap()
+            };
+            let mut tile_copy=||{
+                lease.visit_gpu_tiled_spans(region,|at,src|
+                    tile[at..at+src.len()].copy_from_slice(src)).unwrap()
+            };
+            // One untimed warmup and exact oracle.
+            assert_eq!(row_copy(),count);
+            assert_eq!(tile_copy(),count);
+            drop(row_copy);drop(tile_copy);
+            for y in 0..region.h {
+                for x in 0..region.w {
+                    assert_eq!(row[y*region.w+x],colour(region.x+x,region.y+y));
+                    assert_eq!(tile[shader_index(x,y,region,region,tw,th)],
+                               row[y*region.w+x]);
+                }
+            }
+            for trial in 0..20 {
+                let mut times=[0u128;2];
+                for layout in if trial%2==0{[0,1]}else{[1,0]} {
+                    let start=Instant::now();
+                    if layout==0 {
+                        assert_eq!(lease.visit_gpu_copy_spans(region,|at,src|
+                            row[at..at+src.len()].copy_from_slice(src)).unwrap(),count);
+                        black_box(&row);
+                    }else{
+                        assert_eq!(lease.visit_gpu_tiled_spans(region,|at,src|
+                            tile[at..at+src.len()].copy_from_slice(src)).unwrap(),count);
+                        black_box(&tile);
+                    }
+                    times[layout]=start.elapsed().as_nanos();
+                }
+                println!("staging_pair region={},{},{}x{} trial={} bytes={} row_ns={} tile_ns={}",
+                         region.x,region.y,region.w,region.h,trial+1,count*4,times[0],times[1]);
+            }
+        }
+    }
+
+}

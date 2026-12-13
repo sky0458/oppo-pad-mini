@@ -1,5 +1,6 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.PresentationContinuation;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
@@ -47,12 +48,18 @@ final class NativeOutputDelivery {
 
     boolean workerReady(long revision) { return observer.nativeWorkerReady(revision); }
 
+    boolean continuationReady(long revision) { return observer.nativeContinuationReady(revision); }
+
+    PresentationContinuation continueWorker(Frame frame, long revision, BooleanSupplier current) {
+        return observer.onNativeFrameContinuation(frame, revision, current);
+    }
+
     long postWorker(SessionService.Frame frame, long revision, BooleanSupplier current) {
         return observer.onNativeFrameWorker(frame, revision, current);
     }
 
     boolean prepareNative(SessionService.Frame frame, long revision, Executor worker, BooleanSupplier current,
-                          java.util.function.Consumer<SessionService.NativePostResult> done) {
+                          java.util.function.Consumer<NativePostResult> done) {
         return observer.prepareNativeFrame(frame, revision, worker, current, done);
     }
 

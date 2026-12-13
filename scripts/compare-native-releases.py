@@ -19,7 +19,8 @@ BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
          "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb",
          "0192": "5ada6773e508d7055f05465fc2d9645267bd7f91",
          "0193": "1e505fd1d354537443871ebb01238e25db4c04f3",
-         "0194": "4a123f120360db02a096afc533f502d33512a641"}
+         "0194": "4a123f120360db02a096afc533f502d33512a641",
+         "0195": "1a7855ed8e328200a903e18ba8eabd8ad488dc50"}
 SCENES = ("hot", "conflict", "mixed", "dense", "match", "dct-short", "dct-long")
 FIELDS = ("cpu_ns", "wall_ns", "p95_ns", "p99_ns", "crc",
           "hits", "misses", "packets", "decoded", "written_bytes", "cow_bytes", "changed_blocks")
@@ -91,27 +92,115 @@ def compare(pairs):
               f"outside={outside}/{len(ratios)} limit={limit:.4f} {status}", flush=True)
     return failures
 
+def collect_pair(binaries, revisions, baseline, scene, trial, writer, out):
+    order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
+    results = {}
+    for name in order:
+        row = sample(binaries[name], scene)
+        results[name] = row
+        writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
+                         "version": name, "revision": revisions[name], **row})
+        out.flush()
+    a, b = results[baseline], results["candidate"]
+    for key in EXACT_FIELDS:
+        if a[key] != b[key]:
+            raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
+    return a, b
+
+
 def collect_pairs(binaries, revisions, baseline, scene, writer, out):
-    pairs = []
-    # Uniform fixed sample size, equal AB/BA order, no outcome-dependent
-    # continuation or early stopping. Every observation is retained.
+    # Keep the single-reference diagnostic API and its fixed AB/BA order.
+    return [collect_pair(binaries, revisions, baseline, scene, trial, writer, out)
+            for trial in range(1, PAIRS + 1)]
+
+
+def scene_schedule():
+    """Predeclared blocked rotation, independent of all timing outcomes.
+
+    Each two-round block uses the same rotated reference order and reverses
+    AB/BA. Thus every reference has both orientations at each assigned position.
+    No reference gets all its observations in a single time interval.
+    """
+    references = tuple(BASES)
     for trial in range(1, PAIRS + 1):
-        order = (baseline, "candidate") if trial % 2 else ("candidate", baseline)
-        results = {}
-        for name in order:
-            row = sample(binaries[name], scene)
-            results[name] = row
-            writer.writerow({"baseline": baseline, "scene": scene, "trial": trial,
-                             "version": name, "revision": revisions[name], **row})
-            out.flush()
-        a, b = results[baseline], results["candidate"]
-        for key in EXACT_FIELDS:
-            if a[key] != b[key]:
-                raise ValueError(f"{baseline} {scene} trial={trial}: {key} differs: {a[key]} != {b[key]}")
-        pairs.append((a, b))
-    if len(pairs) != PAIRS:
+        offset = ((trial - 1) // 2) % len(references)
+        for baseline in references[offset:] + references[:offset]:
+            yield trial, baseline
+
+
+def collect_scene_pairs(binaries, revisions, scene, writer, out):
+    pairs = {baseline: [] for baseline in BASES}
+    for trial, baseline in scene_schedule():
+        pairs[baseline].append(collect_pair(
+            binaries, revisions, baseline, scene, trial, writer, out))
+    if any(len(group) != PAIRS for group in pairs.values()):
         raise ValueError("Incomplete fixed release sample")
     return pairs
+
+
+def binary_layout(name, binary):
+    """Record exact host sections and hot symbol layout without changing the executable."""
+    with tempfile.TemporaryDirectory(prefix="evnc-sections-") as temp:
+        for section in (".text", ".rodata"):
+            raw = pathlib.Path(temp) / section
+            subprocess.run(["objcopy", "-O", "binary", "--only-section=" + section,
+                            str(binary), str(raw)], check=True, capture_output=True)
+            data = raw.read_bytes()
+            if not data:
+                raise ValueError(f"Missing section {section} in {name}")
+            print(f"section version={name} name={section} bytes={len(data)} "
+                  f"sha256={hashlib.sha256(data).hexdigest()}", flush=True)
+    symbols = subprocess.check_output(["nm", "-S", "--demangle", str(binary)], text=True)
+    for line in symbols.splitlines():
+        if any(key in line for key in ("mvs::packet::full", "mvs::packet::partial",
+                                      "FullDctState", "mvs::state::Cache", "pixel_store::Store::")):
+            print(f"symbol version={name} {line}", flush=True)
+
+
+def stage_controls(root, driver, candidate, head, path):
+    # Run only after all formal observations, on the same pinned CPU. Keep
+    # timings in a separate file. Correctness mismatches are still fatal.
+    controls = {
+        "a9n": "ea5b1d254c3f90fa4733c434d57aef470d658687",
+        "a10a": "cbbcb625fc8d416657b2dff7749203db5ba6a606",
+        "a10c": "2cfa50c9092a4251153aa27e5952f2eb5fca35ce",
+    }
+    with path.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
+        writer.writeheader()
+        for name, revision in controls.items():
+            binary = build(root / name, revision, driver)
+            binary_layout(name, binary)
+            binaries = {name: binary, "candidate": candidate}
+            revisions = {name: revision, "candidate": head}
+            for scene in ("conflict", "match", "hot", "dense"):
+                pairs = collect_pairs(binaries, revisions, name, scene, writer, out)
+                print(f"stage_control baseline={name} scene={scene} pairs={len(pairs)}", flush=True)
+                for metric in LIMITS:
+                    ratios = [b[metric] / a[metric] for a, b in pairs]
+                    print(f"control_metric {metric} median_ratio={statistics.median(ratios):.4f}", flush=True)
+                for version, executable in binaries.items():
+                    phases = subprocess.check_output([str(executable), "--release-breakdown", scene],
+                                                     text=True).strip()
+                    print(f"control_phase version={version} scene={scene} {phases}", flush=True)
+
+
+def runner_evidence(label):
+    # Observational only: no filtering, reruns or gate overrides based on host state.
+    cpu = max(os.sched_getaffinity(0))
+    print(f"runner_evidence={label} cpu={cpu}", flush=True)
+    paths = ("/proc/stat", "/sys/fs/cgroup/cpu.stat",
+             f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor",
+             f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+    for path in paths:
+        try:
+            data = pathlib.Path(path).read_text().strip()
+            if path == "/proc/stat":
+                data = "\n".join(line for line in data.splitlines()
+                                 if line.startswith(("cpu ", f"cpu{cpu} ")))
+            print(f"runner_counter {path} {data!r}", flush=True)
+        except OSError:
+            print(f"runner_counter {path} unavailable", flush=True)
 
 
 def diagnose_aa(binary, scene):
@@ -186,10 +275,16 @@ def main():
         with pinned_cpu():
             writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
             writer.writeheader()
+            print(f"driver_sha256={hashlib.sha256(driver).hexdigest()}", flush=True)
+            print(subprocess.check_output(["lscpu"], text=True), flush=True)
+            print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
+            print("sampling_order=blocked-rotation-v1 pairs_per_reference=20", flush=True)
             for scene in SCENES:
-                scene_failed = False
+                runner_evidence(f"{scene}:before")
+                collected = collect_scene_pairs(binaries, revisions, scene, writer, out)
+                runner_evidence(f"{scene}:after")
                 for baseline in BASES:
-                    pairs = collect_pairs(binaries, revisions, baseline, scene, writer, out)
+                    pairs = collected[baseline]
                     print(f"baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
                     print("cow_bytes_median baseline={} candidate={} changed_blocks_median={}".format(
                         statistics.median(a["cow_bytes"] for a, _ in pairs),
@@ -198,15 +293,20 @@ def main():
                     missed = compare(pairs)
                     failures.extend(f"{baseline}:{scene}:{metric}" for metric in missed)
                     if missed:
-                        scene_failed = True
-                        # Diagnostic run, never an additional gate sample. It
+                        # Diagnostic run after all gate samples, never an additional
+                        # gate sample. It
                         # includes timing overhead and cannot rescue a failure.
                         for name in (baseline, "candidate"):
                             phases = subprocess.check_output(
                                 [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
                             print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
-                if scene_failed:
-                    diagnose_aa(binaries["candidate"], scene)
+                # Fixed A/A for every scene, including successful scenes.
+                # Never substitute these samples for A/B or alter the outcome.
+                diagnose_aa(binaries["candidate"], scene)
+            if len(sys.argv) == 3:
+                for name, binary in binaries.items():
+                    binary_layout(name, binary)
+                stage_controls(root, driver, binaries["candidate"], head, pathlib.Path(sys.argv[2]))
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")

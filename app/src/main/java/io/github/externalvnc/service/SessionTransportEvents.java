@@ -71,6 +71,7 @@ abstract class SessionTransportEvents implements DesktopEvents {
     abstract void transportChanged();
     abstract void transportHealth(ConnectionHealth health);
     abstract boolean refreshState(FrameRefreshState next);
+    String foregroundFields() { return "foreground=true bgAgeMs=-1"; }
 
     @Override public SessionMetrics metrics() { return metrics; }
     @Override public OperationIdentity.SessionIdentity sessionIdentity() {
@@ -244,8 +245,10 @@ abstract class SessionTransportEvents implements DesktopEvents {
         closedAtNs = clock.getAsLong();
         logTimeline("TRANSPORT_END", closedAtNs, "result=" + (close.code() == null ? "CLOSED" : close.code())
                         + " reason=" + close.reason() + " requested=" + close.requested()
+                        + " source=" + close.closeSource()
                         + " exception=" + close.exceptionType() + " detail=" + close.detail()
-                        + " rxAgeMs=" + close.rxAgeMs() + " txAgeMs=" + close.txAgeMs());
+                        + " rxAgeMs=" + close.rxAgeMs() + " txAgeMs=" + close.txAgeMs()
+                        + " " + foregroundFields());
     }
     @Override public void onDisconnected() { } // The reader wrapper publishes termination after runBlocking returns.
     @Override public void onDiagnostic(LogLevel level, String message) { onDiagnostic(level, "RFB", message); }

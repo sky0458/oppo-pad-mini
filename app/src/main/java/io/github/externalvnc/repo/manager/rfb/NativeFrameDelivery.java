@@ -18,6 +18,9 @@ final class NativeFrameDelivery implements FrameDelivery {
     private BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
+    private volatile PresentationRoute route;
+    private long gpuUploadedBytes = -1;
+    private NativeGpuMetrics gpuMetrics;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
                         int width, int height, long output, long commitSequence, boolean baseline,
@@ -63,8 +66,9 @@ final class NativeFrameDelivery implements FrameDelivery {
         }
     }
 
-    @Override public void recordPresentationRoute(boolean worker, boolean ordinary) {
-        metrics.presentationRoute(worker, ordinary);
+    @Override public void recordPresentationRoute(PresentationRoute selected) {
+        route = selected;
+        metrics.routes.selected(selected);
     }
 
     @Override public void recordWorkerQueue(long nanos) { metrics.workerQueue(nanos); }
@@ -101,6 +105,31 @@ final class NativeFrameDelivery implements FrameDelivery {
         return copied;
     }
 
+    @Override public synchronized long claimGpuCapture() {
+        if (finished) return 0;
+        long capture = published.lease().claimGpuCapture();
+        if (capture > 0) gpuMetrics = metrics.gpu();
+        return capture;
+    }
+
+    @Override public synchronized boolean recordGpuAcknowledgement(long capture, long uploadedBytes) {
+        if (finished || uploadedBytes < 0 || !published.lease().recordGpuAcknowledgement(capture)) return false;
+        gpuUploadedBytes = uploadedBytes;
+        noVisibleChange = uploadedBytes == 0;
+        metrics.delivery(uploadedBytes);
+        return true;
+    }
+
+    @Override public synchronized long gpuUploadedBytes() { return gpuUploadedBytes; }
+
+    @Override public synchronized void recordGpuTiming(long[] timing) {
+        if (!finished && gpuMetrics != null && gpuUploadedBytes >= 0) gpuMetrics.proof(timing);
+    }
+
+    @Override public synchronized void recordGpuAllocation(long imageBytes, long stagingBytes, long capacity, long format) {
+        if (!finished && gpuMetrics != null) gpuMetrics.allocation(imageBytes, stagingBytes, capacity, format);
+    }
+
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }
 
     @Override public synchronized boolean finishAcknowledged(boolean applied) {
@@ -115,7 +144,9 @@ final class NativeFrameDelivery implements FrameDelivery {
         try {
             acknowledged = held.lease().finish(applied) && applied;
         } finally {
+            if (!acknowledged) metrics.routes.failed(route);
             metrics.applied(acknowledged);
+            if (gpuMetrics != null) gpuMetrics.finished(acknowledged, gpuUploadedBytes, System.nanoTime() - acquiredAtNs);
             callback.accept(this, acknowledged);
         }
         return acknowledged;

@@ -79,47 +79,57 @@ public final class MvsQuantizationTables {
      * pixels into {@code argbTileOut}.
      */
     public void dequantizeAndRender(short[] coeffs, int[] argbTileOut) {
-        int yFlat = transformPlane(coeffs, 0, lumaQuant, ySpatial);
-        int cbFlat = transformPlane(coeffs, CB_OFFSET, chromaQuant, cbSpatial);
-        int crFlat = transformPlane(coeffs, CR_OFFSET, chromaQuant, crSpatial);
+        dequantizeAndRenderPrefixes(coeffs, argbTileOut, 63, 63, 63);
+    }
 
-        if (yFlat >= 0 && cbFlat >= 0 && crFlat >= 0) {
-            Arrays.fill(argbTileOut, MvsTables.yCbCrToArgb(yFlat, cbFlat, crFlat));
-            return;
-        }
-
-        if (yFlat >= 0) Arrays.fill(ySpatial, yFlat);
+    /** Internal parser contract: every coefficient past its inclusive zigzag
+     * prefix is zero. A zero prefix is DC-only. No per-tile array allocation. */
+    void dequantizeAndRenderPrefixes(short[] coeffs, int[] argbTileOut, int yLast, int cbLast, int crLast) {
+        int yFlat = transformPlane(coeffs, 0, lumaQuant, ySpatial, yLast);
+        int cbFlat = transformPlane(coeffs, CB_OFFSET, chromaQuant, cbSpatial, cbLast);
+        int crFlat = transformPlane(coeffs, CR_OFFSET, chromaQuant, crSpatial, crLast);
 
         if (cbFlat >= 0 && crFlat >= 0) {
-            int rAdd = MvsTables.CR_R_TAB[crFlat];
-            int gAdd = (MvsTables.CB_G_TAB[cbFlat] + MvsTables.CR_G_TAB[crFlat]) >> 16;
-            int bAdd = MvsTables.CB_B_TAB[cbFlat];
-            for (int i = 0; i < 64; i++) {
-                int yVal = ySpatial[i];
-                int r = MvsTables.clamp255(yVal + rAdd);
-                int g = MvsTables.clamp255(yVal + gAdd);
-                int b = MvsTables.clamp255(yVal + bAdd);
-                argbTileOut[i] = MvsTables.packArgb(r, g, b);
+            if (yFlat >= 0) {
+                Arrays.fill(argbTileOut, MvsTables.yCbCrToArgb(yFlat, cbFlat, crFlat));
+            } else {
+                renderFlatChroma(cbFlat, crFlat, argbTileOut);
             }
             return;
         }
 
+        if (yFlat >= 0) Arrays.fill(ySpatial, yFlat);
         if (cbFlat >= 0) Arrays.fill(cbSpatial, cbFlat);
         if (crFlat >= 0) Arrays.fill(crSpatial, crFlat);
-
         for (int i = 0; i < 64; i++) {
             argbTileOut[i] = MvsTables.yCbCrToArgb(ySpatial[i], cbSpatial[i], crSpatial[i]);
         }
     }
 
-    private int transformPlane(short[] coeffs, int planeOffset, int[] quant, int[] out) {
+    private void renderFlatChroma(int cb, int cr, int[] argbTileOut) {
+        int rAdd = MvsTables.CR_R_TAB[cr];
+        int gAdd = (MvsTables.CB_G_TAB[cb] + MvsTables.CR_G_TAB[cr]) >> 16;
+        int bAdd = MvsTables.CB_B_TAB[cb];
+        for (int i = 0; i < 64; i++) {
+            int yVal = ySpatial[i];
+            int r = MvsTables.clamp255(yVal + rAdd);
+            int g = MvsTables.clamp255(yVal + gAdd);
+            int b = MvsTables.clamp255(yVal + bAdd);
+            argbTileOut[i] = MvsTables.packArgb(r, g, b);
+        }
+    }
+
+    private int transformPlane(short[] coeffs, int planeOffset, int[] quant, int[] out, int last) {
         int dc = coeffs[planeOffset] * quant[0];
         int first = 1;
-        while (first < 64 && coeffs[planeOffset + first] == 0) first++;
-        if (first == 64) return MvsIdct.idctFlat(dc);
+        while (first <= last && coeffs[planeOffset + first] == 0) first++;
+        if (first > last) return MvsIdct.idctFlat(dc);
         int[] dq = this.dqBuf;
         int[] zigzag = MvsTables.ZIGZAG;
-        for (int i = 1; i < 64; i++) {
+        // The full path overwrites all natural indices; a short prefix must
+        // explicitly clear the reused scratch, including previous-plane AC.
+        if (last < 63) Arrays.fill(dq, 0);
+        for (int i = 1; i <= last; i++) {
             int n = zigzag[i];
             dq[n] = coeffs[planeOffset + i] * quant[n];
         }

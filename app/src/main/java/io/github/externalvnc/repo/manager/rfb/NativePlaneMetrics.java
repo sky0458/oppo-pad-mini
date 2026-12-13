@@ -30,10 +30,11 @@ final class NativePlaneMetrics {
     private final NativeLatencySamples windowClose = new NativeLatencySamples();
     private final NativeLatencySamples targetRetire = new NativeLatencySamples();
     private final NativeLatencySamples workerQueue = new NativeLatencySamples();
-    private final AtomicLong workerRoutes = new AtomicLong(), uiRoutes = new AtomicLong(), ordinaryUiRoutes = new AtomicLong();
+    final NativeRouteMetrics routes = new NativeRouteMetrics();
     private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
     private long lastRateReport, lastReportedPosts, lastReportedApplied, lastReportedCommits, lastReportedUnchanged;
     private final NativeSoakSummary soak = new NativeSoakSummary();
+    private volatile NativeGpuMetrics gpu;
     private final AtomicLong windowOpenFailed = new AtomicLong();
     private long lastPostNs;
     private volatile long lastPostOutput;
@@ -41,6 +42,21 @@ final class NativePlaneMetrics {
 
     NativePlaneMetrics() {
         for (int i = 0; i < recent.length; i++) recent[i] = new NativeLatencySamples();
+    }
+
+    // Only the sole GPU presentation worker initializes this optional recorder.
+    NativeGpuMetrics gpu() {
+        NativeGpuMetrics selected = gpu;
+        if (selected == null) {
+            selected = new NativeGpuMetrics();
+            gpu = selected;
+        }
+        return selected;
+    }
+
+    private String gpuReport(long now) {
+        NativeGpuMetrics selected = gpu;
+        return selected == null ? "" : selected.report(now);
     }
 
     void begin() { transactions++; }
@@ -116,21 +132,12 @@ final class NativePlaneMetrics {
         else windowOpenFailed.incrementAndGet();
     }
 
-    void presentationRoute(boolean worker, boolean ordinary) {
-        if (worker) workerRoutes.incrementAndGet();
-        else {
-            uiRoutes.incrementAndGet();
-            if (ordinary) ordinaryUiRoutes.incrementAndGet();
-        }
-    }
-
     void workerQueue(long nanos) { workerQueue.record(nanos); }
     void windowClosed(long nanos) { windowClose.record(nanos); }
     void targetRetireWait(long nanos) { targetRetire.record(nanos); }
 
     private String lifecycleReport() {
-        return " nativeWorkerRoutes=" + workerRoutes.get() + " uiNativePreparationCalls=" + uiRoutes.get()
-                + " ordinaryUiNativePreparationCalls=" + ordinaryUiRoutes.get()
+        return routes.report()
                 + " outstandingLeaseCount=" + outstanding.get() + " peakOutstandingLeaseCount=" + peakOutstanding.get()
                 + " targetRetireWait=" + targetRetire.summary() + " windowRelease=" + windowClose.summary();
     }
@@ -222,10 +229,10 @@ final class NativePlaneMetrics {
                 + " surfaceFailures=" + surfaceFailures.get() + " surfaceUnchanged=" + surfaceUnchanged.get()
                 + " surfacePostNs=" + surfacePostNs.get() + " surfaceUnchangedNs=" + surfaceUnchangedNs.get()
                 + " surfaceFailedNs=" + surfaceFailedNs.get() + stageReport() + latencyReport()
-                + lifecycleReport() + rateReport(now) + pipelineEvidence(geometry, pipeline, now));
+                + lifecycleReport() + rateReport(now) + gpuReport(now) + pipelineEvidence(geometry, pipeline, now));
         soak.report(listener, pipeline.snapshot(now), now, finalReport, surfacePosts.get(), commits,
                 noDamageSkipped, surfaceBytes.get(), surfaceFailures.get(), peakReserved, peakOutstanding.get(),
-                recent[6], recent[8]);
+                recent[6], recent[8], gpu);
         listener.onDiagnostic(LogLevel.INFO, "INPUT_FEEDBACK", "schemaVersion=1 transportEpoch=" + epoch
                 + " frameGeneration=" + geometry.generation() + " sampledAtNs=" + now + " " + pipeline.inputFeedbackSummary());
     }

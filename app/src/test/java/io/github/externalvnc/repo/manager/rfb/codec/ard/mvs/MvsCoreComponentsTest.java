@@ -11,6 +11,7 @@
  */
 package io.github.externalvnc.repo.manager.rfb.codec.ard.mvs;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -297,7 +298,7 @@ public class MvsCoreComponentsTest {
         );
         short[] coeffs = new short[192];
         MvsBitStream bs = new MvsBitStream(stream, 0, stream.length);
-        MvsHuffmanDecoder.decodeHuffmanAC(bs, coeffs, 128, 30);
+        assertEquals(20, MvsHuffmanDecoder.decodeHuffmanAC(bs, coeffs, 128, 30));
         assertEquals(1, coeffs[128 + 1]);
         assertEquals(0, coeffs[128 + 2]);
         assertEquals(-1, coeffs[128 + 3]);
@@ -307,8 +308,12 @@ public class MvsCoreComponentsTest {
         byte[] overshoot = bits("11111111001", "11111111001", "11111111001", "11111111001", "00 1");
         short[] c2 = new short[192];
         MvsBitStream bs2 = new MvsBitStream(overshoot, 0, overshoot.length);
-        MvsHuffmanDecoder.decodeHuffmanAC(bs2, c2, 64, 65);
+        assertEquals(63, MvsHuffmanDecoder.decodeHuffmanAC(bs2, c2, 64, 65));
         assertEquals(1, c2[64 + 63]);
+
+        byte[] eob = bits("1010");
+        MvsBitStream empty = new MvsBitStream(eob, 0, eob.length);
+        assertEquals(0, MvsHuffmanDecoder.decodeHuffmanAC(empty, new short[192], 64, 20));
 
         // 16 consecutive 1-bits is not a valid K.5 code -> DecodeException
         MvsBitStream invalid = new MvsBitStream(new byte[]{(byte) 0xff, (byte) 0xff}, 0, 2);
@@ -360,6 +365,40 @@ public class MvsCoreComponentsTest {
 
         // Invalid length rejected
         assertThrows(DecodeException.class, () -> quant.applyUpdate(new byte[128], 128));
+    }
+
+    @Test
+    public void parserProvenPrefixesMatchFullRenderAcrossQuantizationAndReusedScratch() throws Exception {
+        var reference = new MvsQuantizationTables();
+        var candidate = new MvsQuantizationTables();
+        var random = new java.util.Random(0x4f52ac81L);
+        int[] bounds = {0, 1, 2, 14, 19, 31, 63};
+        short[] coeffs = new short[192];
+        int[] expected = new int[64];
+        int[] actual = new int[64];
+        for (int trial = 0; trial < 4096; trial++) {
+            if (trial % 31 == 0) {
+                byte[] packet = new byte[129];
+                random.nextBytes(packet);
+                packet[0] = MvsPacketReader.UPDATE_QUANTIZATION;
+                reference.applyUpdate(packet, packet.length);
+                candidate.applyUpdate(packet, packet.length);
+            }
+            Arrays.fill(coeffs, (short) 0);
+            int yLast = bounds[trial % bounds.length];
+            int cbLast = bounds[random.nextInt(bounds.length)];
+            int crLast = trial % 2 == 0 ? 63 : random.nextInt(64);
+            for (int plane = 0; plane < 3; plane++) {
+                int last = plane == 0 ? yLast : plane == 1 ? cbLast : crLast;
+                for (int i = 0; i <= last; i++) {
+                    if (i == 0 || random.nextBoolean())
+                        coeffs[plane * 64 + i] = (short) (random.nextInt(256) - 128);
+                }
+            }
+            reference.dequantizeAndRender(coeffs, expected);
+            candidate.dequantizeAndRenderPrefixes(coeffs, actual, yLast, cbLast, crLast);
+            assertArrayEquals("trial " + trial, expected, actual);
+        }
     }
 
     @Test

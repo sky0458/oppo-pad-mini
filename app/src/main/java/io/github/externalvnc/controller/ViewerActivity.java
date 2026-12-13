@@ -486,6 +486,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override protected void onPause() {
         resumed = false;
+        framePresenter.suspendGpu();
         if (controlOverlay != null) controlOverlay.reset();
         if (surface != null) surface.cancelPending();
         ui.removeCallbacks(hideSwitchNotice);
@@ -832,7 +833,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void nativeSurfaceChanged() {
-        if (sessions != null && !isDestroyed()) sessions.nativeOutputChanged(this);
+        framePresenter.nativeSurfaceChanged(this, isDestroyed());
     }
 
     @Override public void onFrame(SessionService.Frame frame) {
@@ -842,12 +843,21 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     @Override public boolean prepareNativeFrame(SessionService.Frame frame, long revision,
                                                 java.util.concurrent.Executor worker,
                                                 java.util.function.BooleanSupplier current,
-                                                java.util.function.Consumer<SessionService.NativePostResult> done) {
+                                                java.util.function.Consumer<io.github.externalvnc.service.NativePostResult> done) {
         return framePresenter.prepareNative(frame, revision, worker, current, done);
     }
 
     @Override public boolean nativeWorkerReady(long revision) {
         return framePresenter.nativeWorkerReady(revision);
+    }
+
+    @Override public boolean nativeContinuationReady(long revision) {
+        return framePresenter.nativeContinuationReady(revision);
+    }
+
+    @Override public io.github.externalvnc.common.PresentationContinuation onNativeFrameContinuation(
+            SessionService.Frame frame, long revision, java.util.function.BooleanSupplier current) {
+        return framePresenter.continueWorker(frame, revision, current);
     }
 
     @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision,
@@ -896,11 +906,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onFrameRefreshState(FrameRefreshState state) {
-        if (state == FrameRefreshState.REFRESHING) return;
-        boolean stalled = state == FrameRefreshState.STALLED;
-        if (image.frameStalled == stalled) return;
-        image.frameStalled = stalled;
-        updateOverlay(sessions.transportStatus());
+        if (image.updateRefreshState(state)) updateOverlay(sessions.transportStatus());
     }
 
     private void updateOverlay(SessionService.TransportStatus info) {
@@ -1579,7 +1585,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void onDisplayAdded(int displayId) { refreshDisplays(); }
-    @Override public void onDisplayChanged(int displayId) { refreshDisplays(); }
+    @Override public void onDisplayChanged(int displayId) { refreshDisplays(); activeOutput().displayChanged(displayId); }
 
     @Override public void onDisplayRemoved(int displayId) {
         if (outputId() == displayId) returnToPad();

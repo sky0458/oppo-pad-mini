@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <time.h>
+#include "gpu_lease_bridge.h"
 #ifdef __ANDROID__
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
@@ -37,6 +38,53 @@ extern int64_t evnc_frame_finish(uint64_t,int32_t);
 extern int64_t evnc_frame_surface_plan(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t*);
 extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
         uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*,size_t,size_t);
+
+extern int64_t evnc_frame_gpu_copy_region(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
+        uint32_t*,size_t,uint32_t);
+/* Explicit C export: the Rust archive itself stays hidden. */
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_copy_v1(uint64_t capture,uint64_t sequence,
+        uint32_t x,uint32_t y,uint32_t width,uint32_t height,uint32_t *destination,
+        size_t length,uint32_t format) {
+    return evnc_frame_gpu_copy_region(capture,sequence,x,y,width,height,destination,length,format);
+}
+
+extern int64_t evnc_frame_gpu_plan(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t*);
+extern int64_t evnc_frame_gpu_ack(uint64_t,uint64_t,uint64_t,uint64_t);
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_plan_v1(uint64_t capture,uint64_t epoch,uint64_t base,
+        uint32_t x,uint32_t y,uint32_t w,uint32_t h,int64_t *out) {
+    return evnc_frame_gpu_plan(capture,epoch,base,x,y,w,h,out);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_ack_v1(uint64_t capture,uint64_t epoch,uint64_t committed,uint64_t submitted) {
+    return evnc_frame_gpu_ack(capture,epoch,committed,submitted);
+}
+
+_Static_assert(sizeof(struct evnc_gpu_chunk_v4)==5*sizeof(uint32_t),"GPU v4 descriptor ABI");
+extern int64_t evnc_frame_gpu_plan_v4(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *,size_t);
+extern int64_t evnc_frame_gpu_peek_v4(uint64_t,uint64_t,uint64_t,uint32_t,struct evnc_gpu_chunk_v4 *,size_t,uint32_t *,size_t);
+extern int64_t evnc_frame_gpu_copy_v4(uint64_t,uint64_t,uint64_t,uint32_t,const struct evnc_gpu_chunk_v4 *,size_t,uint32_t *,size_t,uint32_t);
+extern int64_t evnc_frame_gpu_ack_v4(uint64_t,uint64_t,uint64_t,uint64_t);
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_plan_v4(uint64_t capture,uint64_t epoch,uint64_t base,uint32_t x,uint32_t y,
+        uint32_t w,uint32_t h,uint32_t cost,uint32_t layout,int64_t *out,size_t len){
+    return evnc_frame_gpu_plan_v4(capture,epoch,base,x,y,w,h,cost,layout,out,len);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_peek_v4(uint64_t capture,uint64_t epoch,uint64_t target,uint32_t capacity,
+        struct evnc_gpu_chunk_v4 *out,size_t n,uint32_t *meta,size_t meta_len){
+    return evnc_frame_gpu_peek_v4(capture,epoch,target,capacity,out,n,meta,meta_len);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_copy_v4(uint64_t capture,uint64_t epoch,uint64_t target,uint32_t capacity,
+        const struct evnc_gpu_chunk_v4 *in,size_t count,uint32_t *dst,size_t len,uint32_t format){
+    return evnc_frame_gpu_copy_v4(capture,epoch,target,capacity,in,count,dst,len,format);
+}
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_ack_v4(uint64_t capture,uint64_t epoch,uint64_t committed,uint64_t submitted){
+    return evnc_frame_gpu_ack_v4(capture,epoch,committed,submitted);
+}
 
 #define JNI_NAME(name) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_##name
 #define UNUSED (void)env; (void)type
@@ -78,12 +126,13 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeProfileEnable)(JNIEnv *env,jclass type
 }
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeProfileStats)(JNIEnv *env,jclass type,jlong id,jlongArray target) {
     (void)type;
-    if(!target||(*env)->GetArrayLength(env,target)!=40)return JNI_FALSE;
-    int64_t values[40];
-    if(evnc_frame_profile_stats(id,values,40)!=0)return JNI_FALSE;
-    jlong copy[40];
-    for(size_t i=0;i<40;i++)copy[i]=(jlong)values[i];
-    (*env)->SetLongArrayRegion(env,target,0,40,copy);
+    jsize len=target?(*env)->GetArrayLength(env,target):0;
+    if(len!=40&&len!=52)return JNI_FALSE;
+    int64_t values[52];
+    if(evnc_frame_profile_stats(id,values,(size_t)len)!=0)return JNI_FALSE;
+    jlong copy[52];
+    for(jsize i=0;i<len;i++)copy[i]=(jlong)values[i];
+    (*env)->SetLongArrayRegion(env,target,0,len,copy);
     return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;
 }
 /* Independent timing capability, leaving frame ABI 7 and Store v1 intact. */

@@ -2,9 +2,12 @@ package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
+import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentationTimer;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
-import io.github.externalvnc.service.SessionService.NativePostResult;
+import io.github.externalvnc.service.NativeGpuPost;
+import io.github.externalvnc.service.NativePostResult;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -37,6 +40,17 @@ final class ViewerFramePresenter {
         this.failure = failure;
     }
 
+    /** Called on UI before the session suspends its presentation scheduler. */
+    void suspendGpu() {
+        DesktopOutput target = output.get();
+        if (target != null && target.retireGpuForPause()) binding = null;
+    }
+
+    /** UI callback for the output identity established by this presenter. */
+    void nativeSurfaceChanged(SessionService.Observer observer, boolean destroyed) {
+        if (sessions != null && !destroyed) sessions.nativeOutputChanged(observer);
+    }
+
     void present(Frame frame) {
         if (!sessions.acceptsFrame(frame)) return;
         binding = null;
@@ -67,14 +81,14 @@ final class ViewerFramePresenter {
             boolean resized = !image.matches(frame);
             if (resized) cancelInput.run();
             DesktopOutput target = output.get();
-            NativeSurfaceTarget surface = target.prepareNative(frame);
+            NativeSurfaceTarget surface = target.prepareNative(frame, revision);
             if (surface == null || !current.getAsBoolean()) {
                 done.accept(new NativePostResult(-1, null));
                 return true;
             }
             NativeBinding prepared = new NativeBinding(target, surface, revision, frame.epoch,
                     frame.generation, frame.width, frame.height);
-            worker.execute(() -> postPrepared(frame, prepared, resized, current, done));
+            worker.execute(() -> postPrepared(frame, prepared, resized, current, worker, done));
         } catch (RuntimeException | OutOfMemoryError error) {
             done.accept(failedPost(error));
         }
@@ -84,6 +98,18 @@ final class ViewerFramePresenter {
     boolean nativeWorkerReady(long revision) {
         NativeBinding selected = binding;
         return selected != null && selected.revision() == revision;
+    }
+
+    boolean nativeContinuationReady(long revision) {
+        NativeBinding selected = binding;
+        return selected != null && selected.revision() == revision && selected.surface().usesGpu();
+    }
+
+    PresentationContinuation continueWorker(Frame frame, long revision, BooleanSupplier current) {
+        NativeBinding selected = binding;
+        if (selected == null || !selected.matches(frame, revision) || !selected.surface().usesGpu()) return null;
+        return selected.surface().continueWorker(frame.nativeDelivery,
+                () -> binding == selected && current.getAsBoolean());
     }
 
     long presentWorker(Frame frame, long revision, BooleanSupplier current) {
@@ -111,7 +137,11 @@ final class ViewerFramePresenter {
     }
 
     private void postPrepared(Frame frame, NativeBinding prepared, boolean resized, BooleanSupplier current,
-                              Consumer<NativePostResult> done) {
+                              Executor worker, Consumer<NativePostResult> done) {
+        if (prepared.surface().usesGpu()) {
+            postGpuPrepared(frame, prepared, resized, current, worker, done);
+            return;
+        }
         long started = System.nanoTime();
         long bytes;
         try {
@@ -124,6 +154,37 @@ final class ViewerFramePresenter {
         // Return ownership to the service before posting the UI status.
         done.accept(new NativePostResult(bytes, () -> acknowledge(frame, prepared, resized, current, bytes, elapsed),
                 bytes == -2));
+    }
+
+    private void postGpuPrepared(Frame frame, NativeBinding prepared, boolean resized, BooleanSupplier current,
+                                 Executor worker, Consumer<NativePostResult> done) {
+        PreparedVulkanDelivery task;
+        try {
+            task = new PreparedVulkanDelivery(frame.nativeDelivery, prepared.surface(), current, worker,
+                    PresentationTimer::schedule, System::nanoTime,
+                    result -> done.accept(gpuPreparedResult(frame, prepared, resized, current, result)));
+        } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+            prepared.surface().failGpu();
+            done.accept(gpuPreparedResult(frame, prepared, resized, current,
+                    new PreparedVulkanDelivery.Outcome(-2, 0, error)));
+            return;
+        }
+        task.run();
+    }
+
+    private NativePostResult gpuPreparedResult(Frame frame, NativeBinding prepared, boolean resized,
+            BooleanSupplier current, PreparedVulkanDelivery.Outcome result) {
+        var proof = new NativeGpuPost(result.durationNs(), () -> {
+            if (current.getAsBoolean()) prepared.surface().failGpu();
+            else prepared.surface().retire();
+        });
+        Runnable status = null;
+        if (result.bytes() >= 0) {
+            status = () -> acknowledge(frame, prepared, resized, current, result.bytes(), result.durationNs());
+        }
+        // GPU failure is handled by the selected output's one-shot fresh-Surface
+        // fallback, not by the generic CPU rendering error (which exits HDMI).
+        return new NativePostResult(result.bytes(), status, false, proof);
     }
 
     private NativePostResult failedPost(Throwable error) {

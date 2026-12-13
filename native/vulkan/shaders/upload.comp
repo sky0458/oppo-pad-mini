@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+layout(constant_id=0) const uint meta = 0;
+layout(std430, set=0, binding=0) readonly buffer Staging { uint words[]; } input_data;
+layout(rgba8, set=0, binding=1) uniform writeonly image2D output_image;
+shared uint region_word;
+shared uint tile_index;
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= input_data.words[meta + 3]) return;
+    uint region = meta + 8;
+    uint tile = group;
+    uint count = input_data.words[meta + 4];
+    // Uniform per dispatch. A dense band or one sparse rectangle needs no
+    // shared-memory communication or prefix lookup at all.
+    if (count > 1) {
+        if (gl_LocalInvocationIndex == 0) {
+            uint lo = 0, hi = count;
+            // Prefix group counts; the validated host plan is disjoint.
+            while (lo < hi) {
+                uint mid = (lo + hi) >> 1;
+                if (group < input_data.words[meta + 8 + 6 * mid + 5]) hi = mid;
+                else lo = mid + 1;
+            }
+            region_word = meta + 8 + 6 * lo;
+            tile_index = group - (lo == 0 ? 0 : input_data.words[region_word - 1]);
+        }
+        barrier();
+        region = region_word;
+        tile = tile_index;
+    }
+    uint w = input_data.words[region + 2];
+    uint h = input_data.words[region + 3];
+    uint tiles_x = (w + 7) >> 3;
+    uint row = tile / tiles_x;
+    uint x = (tile - row * tiles_x) * 8 + gl_LocalInvocationID.x;
+    uint y = row * 8 + gl_LocalInvocationID.y;
+    if (x >= w || y >= h) return;
+    // The validated Lease's canonical grid and crop phase describe the
+    // only Compute staging layout. Each clipped block is packed contiguously.
+    uint tw = input_data.words[meta + 5], th = input_data.words[meta + 6];
+    uint phase = input_data.words[meta + 7];
+    uint ox = ((phase & 65535u) + input_data.words[region]) & (tw - 1u);
+    uint oy = ((phase >> 16) + input_data.words[region + 1]) & (th - 1u);
+    uint tx = (x + ox) & ~(tw - 1u), ty = (y + oy) & ~(th - 1u);
+    uint left = tx > ox ? tx - ox : 0u, top = ty > oy ? ty - oy : 0u;
+    uint right = min(w, tx + tw - ox), bottom = min(h, ty + th - oy);
+    uint at = input_data.words[region + 4] + top * w + (bottom - top) * left
+         + (y - top) * (right - left) + x - left;
+    ivec2 dest = ivec2(input_data.words[region] + x, input_data.words[region + 1] + y);
+    // Native ARGB u32 is BGRA in little-endian staging. Convert once on GPU.
+    imageStore(output_image, dest, unpackUnorm4x8(input_data.words[at]).bgra);
+}

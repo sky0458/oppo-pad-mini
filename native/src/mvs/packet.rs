@@ -291,17 +291,103 @@ fn full_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,previous:&[i16;19
     let mut coeff=[0i16;192];
     for offset in [64,128]{
         let old=i32::from(previous[offset]);
-        coeff[offset]=if dc_mode==0{((old/2-entropy::dc(bs)?)*2) as i16}else{previous[offset]};
+        coeff[offset]=if dc_mode==0{
+            let d=if ENTROPY{entropy::dc_fast(bs)?}else{entropy::dc(bs)?};
+            ((old/2-d)*2) as i16
+        }else{previous[offset]};
     }
-    coeff[0]=(i32::from(previous[0])-entropy::dc(bs)?) as i16;
-    let mut pos=1;
-    while pos<64{
-        match if ENTROPY{entropy::ac_fast(bs,pos,threshold as usize)?}else{entropy::ac(bs,pos,threshold as usize)?}{
-            Ac::End=>break,Ac::Skip(n)=>pos+=n,Ac::Value(v)=>{coeff[pos]=v as i16;pos+=1;}
-        }
-    }
+    let y_dc=if ENTROPY{entropy::dc_fast(bs)?}else{entropy::dc(bs)?};
+    coeff[0]=(i32::from(previous[0])-y_dc) as i16;
+    full_ac::<ENTROPY>(bs,threshold,(&mut coeff[..64]).try_into().unwrap())?;
     Ok((threshold,coeff))
 }
+
+// The tuned Full DCT route owns a single packet-local coefficient array.
+// Chroma AC is always zero; only the previous three DC values survive a
+// new block. Decode errors retire the packet, so no partial array escapes.
+fn full_coeff_update<const ENTROPY:bool>(bs:&mut Bits<'_>,t1:u8,t2:u8,coeff:&mut [i16;192])->Result<(u8,usize),Error>{
+    debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
+    let (dc_mode,threshold)=if ENTROPY && bs.ensure_buffered(2) {
+        let bits=(bs.word()>>62) as u32;
+        bs.drop_buffered(2);
+        (bits>>1,if bits&1!=0{t2}else{t1})
+    }else{
+        let dc_mode=bs.bit()?;
+        let threshold=if bs.bit()?!=0{t2}else{t1};
+        (dc_mode,threshold)
+    };
+    if dc_mode==0{
+        for offset in [64,128]{
+            let old=i32::from(coeff[offset]);
+            let d=if ENTROPY{entropy::dc_fast(bs)?}else{entropy::dc(bs)?};
+            coeff[offset]=((old/2-d)*2) as i16;
+        }
+    }
+    let y_dc=if ENTROPY{entropy::dc_fast(bs)?}else{entropy::dc(bs)?};
+    coeff[0]=(i32::from(coeff[0])-y_dc) as i16;
+    coeff[1..64].fill(0);
+    let extent=full_ac::<ENTROPY>(bs,threshold,(&mut coeff[..64]).try_into().unwrap())?;
+    Ok((threshold,extent))
+}
+
+#[inline]
+fn full_ac<const ENTROPY:bool>(bs:&mut Bits<'_>,threshold:u8,coeff:&mut [i16;64])->Result<usize,Error>{
+    if ENTROPY { return Ok(entropy::full_ac_fast(bs,threshold as usize,coeff)?); }
+    let mut pos=1;
+    let mut extent=1;
+    while pos<64{
+        match entropy::ac(bs,pos,threshold as usize)?{
+            Ac::End=>break,
+            Ac::Skip(n)=>pos+=n,
+            Ac::Value(v)=>{
+                let written=v as i16;
+                coeff[pos]=written;
+                if written!=0{extent=pos+1;}
+                pos+=1;
+            }
+        }
+    }
+    Ok(extent)
+}
+// Packet-local DCT state is initialized only when a Full DCT tile arrives.
+// Cache-only, match and bitmap packets do not need to clear these arrays.
+struct FullDctState{
+    previous:Option<usize>,
+    coefficients:[i16;192],
+    pixels:[u32;64],
+}
+impl FullDctState{
+    fn new()->Self{Self{previous:None,coefficients:[0;192],pixels:[0;64]}}
+
+    // Keep coefficient decode and rendering outside the common tile dispatch.
+    // SAMPLED remains a compile-time constant; no timing calls on the normal path.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn decode<const SAMPLED:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(
+        &mut self,body:&mut Bits<'_>,t1:u8,t2:u8,slab:&mut Slab,slot:usize,
+        quant:&Quant,optimized:bool,profile:&mut Profile,sampled:bool)->Result<(),Error>{
+        let sampled=SAMPLED&&sampled;
+        if body.bit()?!=0{
+            let prev=self.previous.ok_or(Error::Invalid)?;
+            let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
+        }else{
+            let (threshold,extent)=if COMPUTE{
+                profile.measure(sampled,Stage::FullCoefficients,||full_coeff_update::<ENTROPY>(body,t1,t2,&mut self.coefficients))?
+            }else{
+                let (threshold,coeff)=profile.measure(sampled,Stage::FullCoefficients,||full_coeff::<ENTROPY>(body,t1,t2,&self.coefficients))?;
+                self.coefficients=coeff;(threshold,64)
+            };
+            slab.descriptors[slot].record_dct(threshold,&self.coefficients);
+            self.pixels=profile.measure(sampled,Stage::FullRender,||{
+                if COMPUTE{quant.render_full_extent::<COLOR>(&self.coefficients,extent,optimized)}
+                else{quant.render_with::<COLOR>(&self.coefficients,optimized)}
+            });
+        }
+        self.previous=Some(slot);
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
         quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
@@ -314,8 +400,7 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
     let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
     let mut tiles=FullTiles::new(r,slab)?;
     let mut at=0;let mut previous:Option<(Rect,usize)>=None;
-    let mut prev_dct:Option<usize>=None;let mut dpcm=[0i16;192];
-    let mut last_dct_pixels=[0u32;64];
+    let mut dct_state:Option<FullDctState>=None;
     let mut cache_scratch=[0u32;64];
     let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
     while at<total{
@@ -350,21 +435,10 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                     profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
                 }
                 5=>{
-                    if body.bit()?!=0{
-                        let prev=prev_dct.ok_or(Error::Invalid)?;
-                        let desc=slab.descriptors[prev];slab.descriptors[slot]=desc;
-                        // The previous Full DCT has only luma AC and two chroma DCs.
-                    }else{
-                        let (threshold,coeff)=profile.measure(sampled,Stage::Coefficients,||full_coeff::<ENTROPY>(&mut body,data[1],data[2],&dpcm))?;
-                        dpcm=coeff;slab.descriptors[slot].record_dct(threshold,&dpcm);
-                        last_dct_pixels=profile.measure(sampled,Stage::Render,||{
-                            if COMPUTE{quant.render_full_with::<COLOR>(&dpcm,optimized)}else{quant.render_with::<COLOR>(&dpcm,optimized)}
-                        });
-                    }
-                    // Write the retained tile by reference; do not copy a
-                    // 256-byte array into the general optional pixel path.
-                    prev_dct=Some(slot);o.dct+=1;
-                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&last_dct_pixels,8))?;
+                    let state=dct_state.get_or_insert_with(FullDctState::new);
+                    state.decode::<SAMPLED,COMPUTE,ENTROPY,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,sampled)?;
+                    o.dct+=1;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&state.pixels,8))?;
                 }
                 6|7=>{
                     let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
@@ -387,10 +461,10 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
     head.marker(b"m")?;body.marker(b"m")?;
     Ok(o)
 }
-fn delta(bs:&mut Bits<'_>,prev:i8,width:u32,near_high:bool)->Result<i8,Error>{
+fn delta<const ENTROPY:bool>(bs:&mut Bits<'_>,prev:i8,width:u32,near_high:bool)->Result<i8,Error>{
     if prev==0{
         if near_high{return Ok(if bs.bit()?==0{0}else if bs.bit()?!=0{-1}else{1});}
-        return Ok(entropy::dc(bs)? as i8);
+        return Ok(if ENTROPY{entropy::dc_fast(bs)?}else{entropy::dc(bs)?} as i8);
     }
     let delta=bs.read(width)? as i32;
     Ok((i32::from(prev)+if prev>=0{delta}else{-delta}) as i8)
@@ -400,32 +474,59 @@ fn chroma_dc(bs:&mut Bits<'_>,base:i8)->Result<i16,Error>{
     if base!=0{return Ok(((i32::from(base)+if base>=0{bit}else{-bit}) as i8) as i16);}
     Ok(if bit==0{0}else if bs.bit()?!=0{-1}else{1})
 }
-fn partial_coeff<const ENTROPY:bool>(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
-    ->Result<([i16;192],[i8;ENTRY]),Error>{
+struct PartialCoefficients{
+    values:[i16;192],
+    entry:[i8;ENTRY],
+    // Y, Cb, Cr valid prefixes, each includes DC.
+    extent:[usize;3],
+}
+fn partial_coeff<const ENTROPY:bool,const PREFIX:bool>(bs:&mut Bits<'_>,d:&Descriptor,cr_limit:usize,cb_limit:usize)
+    ->Result<PartialCoefficients,Error>{
     let mut c=[0i16;192];let mut entry=[0i8;ENTRY];
     c[0]=i16::from(d.y[0]);entry[0]=d.y[0];
     let count=bs.read(6)? as usize;let end=count+1;let threshold=usize::from(d.threshold);
     let mut desc_pos=1;let mut entry_pos=1;
     for pos in 1..end.min(threshold){
         let prev=d.y.get(desc_pos).copied().unwrap_or(0);desc_pos+=1;
-        let v=delta(bs,prev,if threshold<15{3}else{1},threshold>=15)?;
+        let v=delta::<ENTROPY>(bs,prev,if threshold<15{3}else{1},threshold>=15)?;
         c[pos]=i16::from(v);if entry_pos<64{entry[entry_pos]=v;entry_pos+=1;}
     }
     if count>=threshold{
         for pos in threshold..end{
             let prev=d.y.get(desc_pos).copied().unwrap_or(0);desc_pos+=1;
-            let v=delta(bs,prev,if threshold<15{4}else{3},false)?;
+            let v=delta::<ENTROPY>(bs,prev,if threshold<15{4}else{3},false)?;
             c[pos]=i16::from(v);if entry_pos<64{entry[entry_pos]=v;entry_pos+=1;}
         }
     }
     c[128]=chroma_dc(bs,d.cr)?;
-    entropy::huffman_ac_with::<ENTROPY>(bs,(&mut c[128..192]).try_into().unwrap(),cr_limit)?;
+    let cr=partial_chroma_ac::<ENTROPY,PREFIX>(bs,(&mut c[128..192]).try_into().unwrap(),cr_limit)?;
     for i in 0..15{entry[64+i]=c[128+i] as i8;}
     c[64]=chroma_dc(bs,d.cb)?;
-    entropy::huffman_ac_with::<ENTROPY>(bs,(&mut c[64..128]).try_into().unwrap(),cb_limit)?;
+    let cb=partial_chroma_ac::<ENTROPY,PREFIX>(bs,(&mut c[64..128]).try_into().unwrap(),cb_limit)?;
     for i in 0..20{entry[79+i]=c[64+i] as i8;}
-    Ok((c,entry))
+    Ok(PartialCoefficients{values:c,entry,extent:if PREFIX{[end,cb,cr]}else{[64;3]}})
 }
+#[inline]
+fn partial_chroma_ac<const ENTROPY:bool,const PREFIX:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<usize,Error>{
+    if PREFIX{Ok(entropy::huffman_ac_extent::<ENTROPY>(bs,coeff,limit)?)}
+    else{entropy::huffman_ac_with::<ENTROPY>(bs,coeff,limit)?;Ok(64)}
+}
+// Keep large coefficient and pixel temporaries off the cache-hit dispatch.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn partial_dct<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(
+    bs:&mut Bits<'_>,data:&[u8],desc:&Descriptor,d:Rect,quant:&Quant,
+    cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,
+    target:&mut impl Surface,profile:&mut Profile,sampled:bool)->Result<(),Error>{
+    let sampled=SAMPLED&&sampled;
+    let coeff=profile.measure(sampled,Stage::PartialCoefficients,||partial_coeff::<ENTROPY,COMPUTE>(bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
+    let pixels=profile.measure(sampled,Stage::PartialRender,||if COMPUTE{
+        quant.render_partial_with::<COLOR>(&coeff.values,coeff.extent,optimized)
+    }else{quant.render_with::<COLOR>(&coeff.values,optimized)});
+    profile.measure(sampled,Stage::CacheInsert,||cache.insert(coeff.entry,budget))?;
+    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,slab:Option<&Slab>,
         quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
@@ -448,10 +549,8 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                 let s=slab.ok_or(Error::Invalid)?;
                 let slot=s.slot(d.x,d.y).ok_or(Error::Invalid)?;
                 let desc=&s.descriptors[slot];if !desc.dct(layout){return Err(Error::Invalid);}
-                let (coeff,entry)=profile.measure(sampled,Stage::Coefficients,||partial_coeff::<ENTROPY>(&mut bs,desc,usize::from(data[1]).min(64),usize::from(data[2]).min(64)))?;
-                let pixels=profile.measure(sampled,Stage::Render,||quant.render_with::<COLOR>(&coeff,optimized));
-                profile.measure(sampled,Stage::CacheInsert,||cache.insert(entry,budget))?;
-                profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;o.dct+=1;true
+                partial_dct::<SAMPLED,MODE,ATTR,COMPUTE,ENTROPY,COLOR>(&mut bs,data,desc,d,quant,cache,budget,optimized,target,profile,sampled)?;
+                o.dct+=1;true
             }
             2=>{
                 let s=slab.ok_or(Error::Invalid)?;
@@ -528,6 +627,132 @@ mod cache_policy_tests{
         assert_eq!(reference.decode(&[1,0,0,255,255,255],rect,&mut a),
                    candidate.decode(&[1,0,0,255,255,255],rect,&mut b));
         assert!(candidate.retired());assert!(reference.retired());
+    }
+    #[test]
+    fn entropy_candidate_full_ac_matches_scalar_at_all_bit_offsets(){
+        fn compare(data:&[u8],offset:u32,threshold:u8){
+            let mut a=Bits::new(data);let mut b=Bits::new(data);
+            a.read(offset).unwrap();b.read(offset).unwrap();
+            let mut expected=[0i16;64];expected[0]=-103;
+            let mut actual=expected;
+            let reference=full_ac::<false>(&mut a,threshold,&mut expected);
+            let candidate=full_ac::<true>(&mut b,threshold,&mut actual);
+            assert_eq!((candidate,actual,b.remaining()),(reference,expected,a.remaining()));
+        }
+        for offset in 0..8 {
+            for word in 0..512u32 {
+                let mut bytes=[0u8;32];
+                bytes[..2].copy_from_slice(&((word<<(7-offset)) as u16).to_be_bytes());
+                for threshold in [0,5,6,14,15,63,255] {
+                    compare(&bytes,offset,threshold);
+                    compare(&bytes[..2],offset,threshold);
+                }
+                let mut seed=word.wrapping_add(1);
+                for byte in &mut bytes[2..] {
+                    seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *byte=(seed>>24) as u8;
+                }
+                compare(&bytes[..1+word as usize%32],offset,word as u8);
+            }
+            compare(&[0xff;1100],offset,6);
+        }
+    }
+    #[test]
+    fn reused_full_coefficients_match_reference_with_truncated_and_complete_streams(){
+        fn check<const E:bool>(){
+            let mut rng=0x84b79c31u32;
+            let mut previous=[0i16;192];
+            for n in 0..8192{
+                let mut bytes=[0u8;32];
+                for b in &mut bytes{
+                    rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b=(rng>>24) as u8;
+                }
+                let len=n%33;
+                previous[0]=(rng>>16) as i16;
+                previous[64]=rng as i16;
+                previous[128]=rng.rotate_left(9) as i16;
+                // Every stale luma AC must be discarded, including after EOB.
+                previous[1..64].fill((rng as i16)|1);
+                let mut actual=previous;
+                let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
+                let expected=full_coeff::<E>(&mut a,15,6,&previous);
+                let got=full_coeff_update::<E>(&mut b,15,6,&mut actual);
+                assert_eq!(got.map(|v|v.0),expected.as_ref().map(|v|v.0).map_err(|e|*e));
+                assert_eq!(a.remaining(),b.remaining());
+                if let Ok((_,expected))=expected{
+                    let (_,extent)=got.unwrap();
+                    assert_eq!(actual,expected);
+                    assert!((1..=64).contains(&extent));
+                    assert!(actual[extent..64].iter().all(|&v|v==0));
+                    assert!(extent==1||actual[extent-1]!=0);
+                }
+            }
+        }
+        check::<false>();check::<true>();
+    }
+    #[test]
+    fn partial_prefix_matches_full_coefficients_and_pixels(){
+        fn check<const E:bool>(){
+            let mut rng=0xa75f9831u32;
+            let quant=Quant::default();
+            let mut complete=0;
+            for n in 0..8192{
+                let mut bytes=[0u8;128];
+                let mut desc=Descriptor::default();
+                for b in &mut bytes{
+                    rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b=(rng>>24) as u8;
+                }
+                for (i,v) in desc.y.iter_mut().enumerate(){*v=bytes[i] as i8;}
+                desc.threshold=[0,1,6,14,15,63,64,255][n%8];
+                desc.cb=bytes[64] as i8;desc.cr=bytes[65] as i8;
+                let len=n%129;
+                let cr=[0,1,15,20,63,64][n%6];
+                let cb=[64,63,20,15,1,0][n%6];
+                let mut a=Bits::new(&bytes[..len]);let mut b=Bits::new(&bytes[..len]);
+                let expected=partial_coeff::<E,false>(&mut a,&desc,cr,cb);
+                let actual=partial_coeff::<E,true>(&mut b,&desc,cr,cb);
+                assert_eq!(a.remaining(),b.remaining());
+                match(expected,actual){
+                    (Ok(x),Ok(y))=>{
+                        complete+=1;
+                        assert_eq!(x.values,y.values);assert_eq!(x.entry,y.entry);
+                        for p in 0..3{
+                            assert!((1..=64).contains(&y.extent[p]));
+                            assert!(y.values[p*64+y.extent[p]..(p+1)*64].iter().all(|&v|v==0));
+                        }
+                        let pixels=quant.render(&x.values,false);
+                        assert_eq!(quant.render_partial_with::<false>(&y.values,y.extent,false),pixels);
+                        assert_eq!(quant.render_partial_with::<true>(&y.values,y.extent,true),pixels);
+                    }
+                    (Err(x),Err(y))=>assert_eq!(x,y),
+                    _=>panic!("partial prefix changed acceptance"),
+                }
+            }
+            assert!(complete>100);
+            // Three ZRLs then a 9-bit amplitude at position 49: outside
+            // the cached chroma prefix and i8 range, but not the live render.
+            let mut bits=Vec::new();let mut count=0;
+            let mut put=|value:u32,width:usize|{
+                for i in (0..width).rev(){
+                    if count%8==0{bits.push(0u8);}
+                    bits[count/8]|=(((value>>i)&1) as u8)<<(7-count%8);
+                    count+=1;
+                }
+            };
+            put(0,6);put(0,1);
+            for _ in 0..3{put(0x7f9,11);}
+            put(0xff82,16);put(511,9);put(0xa,4);
+            put(0,1);put(0xa,4);
+            let mut desc=Descriptor::default();desc.threshold=6;
+            let x=partial_coeff::<E,false>(&mut Bits::new(&bits),&desc,64,64).unwrap();
+            let y=partial_coeff::<E,true>(&mut Bits::new(&bits),&desc,64,64).unwrap();
+            assert_eq!(y.extent,[1,1,50]);assert_eq!(y.values[128+49],511);
+            assert_eq!(x.values,y.values);assert_eq!(x.entry,y.entry);
+            assert_eq!(quant.render_partial_with::<true>(&y.values,y.extent,true),quant.render(&x.values,false));
+        }
+        check::<false>();check::<true>();
     }
     #[test]
     fn full_tile_cursor_matches_reference_for_all_phases_and_edges(){

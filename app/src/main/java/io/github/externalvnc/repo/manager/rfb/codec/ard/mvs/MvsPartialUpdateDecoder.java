@@ -292,19 +292,21 @@ public final class MvsPartialUpdateDecoder {
 
         // Cr, then Cb: DC one-step delta against Full Update baseline + K.5 Huffman AC
         coeffs[MvsQuantizationTables.CR_OFFSET] = decodeChromaDcDelta(bs, slab.crDc(slot));
-        MvsHuffmanDecoder.decodeHuffmanAC(bs, coeffs, MvsQuantizationTables.CR_OFFSET, crACLimit);
+        int crLast = MvsHuffmanDecoder.decodeHuffmanAC(bs, coeffs, MvsQuantizationTables.CR_OFFSET, crACLimit);
         for (int i = 0; i < MvsTileCache.ENTRY_CR; i++) {
             cacheEntry[MvsTileCache.ENTRY_Y + i] = (byte) coeffs[MvsQuantizationTables.CR_OFFSET + i];
         }
 
         coeffs[MvsQuantizationTables.CB_OFFSET] = decodeChromaDcDelta(bs, slab.cbDc(slot));
-        MvsHuffmanDecoder.decodeHuffmanAC(bs, coeffs, MvsQuantizationTables.CB_OFFSET, cbACLimit);
+        int cbLast = MvsHuffmanDecoder.decodeHuffmanAC(bs, coeffs, MvsQuantizationTables.CB_OFFSET, cbACLimit);
         for (int i = 0; i < MvsTileCache.ENTRY_CB; i++) {
             cacheEntry[MvsTileCache.ENTRY_Y + MvsTileCache.ENTRY_CR + i] =
                     (byte) coeffs[MvsQuantizationTables.CB_OFFSET + i];
         }
 
-        quant.dequantizeAndRender(coeffs, tileArgb);
+        // The cleared coefficient scratch contains no writes beyond these
+        // parser-proven prefixes, including clamped chroma run overshoot.
+        quant.dequantizeAndRenderPrefixes(coeffs, tileArgb, acCount, cbLast, crLast);
 
         // Only Partial DCT inserts into the ring cache; Full baseline descriptor is NEVER overwritten!
         cache.insert(cacheEntry);

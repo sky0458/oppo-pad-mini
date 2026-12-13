@@ -5,6 +5,16 @@ import io.github.externalvnc.common.DesktopViewport;
 /** Integer source crop plus bounded destination layout for Android compositor scaling. */
 record NativeSurfaceGeometry(int x, int y, int width, int height,
                              int left, int top, int outputWidth, int outputHeight) {
+    /** Validate the source extent and capacity for one packed RGBA row. */
+    void requireVulkanStaging(long stagingBytes) {
+        if (x < 0 || y < 0 || width <= 0 || height <= 0
+                || (long) x + width > Integer.MAX_VALUE
+                || (long) y + height > Integer.MAX_VALUE
+                || stagingBytes < (long) width * 4) {
+            throw new IllegalArgumentException("Invalid crop or staging capacity");
+        }
+    }
+
     static NativeSurfaceGeometry of(DesktopViewport v, int viewWidth, int viewHeight) {
         if (v.width <= 0 || v.height <= 0 || viewWidth <= 0 || viewHeight <= 0) return null;
         int left = Math.max(0, Math.round(v.left));

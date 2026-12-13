@@ -89,11 +89,6 @@ public final class SessionService {
                                   TrafficEstimate traffic,
                                   TrafficControlStatus trafficControl) { }
 
-    /** Result from the worker. The optional UI action owns only status, never a live lease. */
-    public record NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure) {
-        public NativePostResult(long bytes, Runnable status) { this(bytes, status, false); }
-    }
-
     public interface Observer extends NativePresentationObserver {
         void onState(State state);
         void onFrame(Frame frame);
@@ -469,7 +464,7 @@ public final class SessionService {
             failure = error;
         }
         budget.begin(clock.getAsLong());
-        if (!events.manualReconnect) lifecycle("RECONNECT", context, "trigger=AUTOMATIC");
+        if (!events.manualReconnect) retries.noteAutomaticReconnect(context);
         queueRetry(context, events.manualReconnect || encodingFallbackTriggered, events.manualReconnect);
     }
 
@@ -573,7 +568,7 @@ public final class SessionService {
 
     private void clearRecovery() {
         credentials = null;
-        retries.cancel();
+        retries.resetAll();
         statusPulse.stop();
         recoveryPulse.stop();
         mainThreadHeartbeat.reset();
@@ -808,7 +803,9 @@ public final class SessionService {
                 "event=" + event + " monoNs=" + clock.getAsLong() + " " + detail);
     }
 
-    public void setForeground(boolean visible) { retries.foreground(visible, diagnosticContext()); }
+    public void setForeground(boolean visible) {
+        retries.foreground(visible, diagnosticContext(), state, () -> session.redraw(RefreshReason.HEALTH_PROBE));
+    }
 
     public DiagnosticContext diagnosticContext() {
         Events transport = current;
@@ -918,6 +915,7 @@ public final class SessionService {
 
     private void frameSynchronized(Frame frame, long now) {
         trafficOrchestrator.onTransientFrameSynced(now);
+        retries.completeForegroundRecovery(diagnosticContext(), now, frame.generation, frame.sequence);
         diagnostic(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=" + frame.generation
                 + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
         notifyTransport(false);
@@ -1188,6 +1186,7 @@ public final class SessionService {
             frameRefreshState = next;
             return true;
         }
+        @Override String foregroundFields() { return retries.foregroundFields(); }
 
         private SessionPresentation.Output presentationOutput() {
             FrameDeliveryCoordinator delivery = output;

@@ -13,10 +13,12 @@ final class NativeSoakSummary {
     private long previousNs, posts, commits, skipped, bytes, failures;
     private long generation, output, visibilityChanges;
     private boolean visible;
+    private final NativeGpuSoakSummary gpuSoak = new NativeGpuSoakSummary();
 
     void report(DesktopEvents listener, FramePipelineProgress.Snapshot p, long now, boolean terminal,
                 long nextPosts, long nextCommits, long nextSkipped, long nextBytes, long nextFailures,
-                long peakBytes, long peakLease, NativeLatencySamples present, NativeLatencySamples interval) {
+                long peakBytes, long peakLease, NativeLatencySamples present, NativeLatencySamples interval,
+                NativeGpuMetrics gpu) {
         if (previousNs != 0 && (p.generation() != generation || p.outputGeneration() != output
                 || p.outputVisible() != visible)) visibilityChanges++;
         generation = p.generation();
@@ -24,6 +26,7 @@ final class NativeSoakSummary {
         visible = p.outputVisible();
         if (previousNs == 0) {
             remember(now, nextPosts, nextCommits, nextSkipped, nextBytes, nextFailures);
+            gpuSoak.prime(gpu);
             return;
         }
         long elapsed = now - previousNs;
@@ -42,7 +45,7 @@ final class NativeSoakSummary {
                 + " actualPixelAgeMs=" + p.ageMs(p.lastActualPixelChangeNs())
                 + " recentLatencyScope=last256NotWindow"
                 + " nativePresentation=" + present.summary() + " postReturnInterval=" + interval.summary()
-                + " actualPresentedFps=unavailable";
+                + " actualPresentedFps=unavailable" + gpuSoak.report(gpu, elapsed);
         listener.onDiagnostic(LogLevel.INFO, "NATIVE_SOAK", message);
         remember(now, nextPosts, nextCommits, nextSkipped, nextBytes, nextFailures);
         visibilityChanges = 0;

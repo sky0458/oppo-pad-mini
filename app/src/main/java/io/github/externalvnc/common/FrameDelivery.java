@@ -19,7 +19,8 @@ public interface FrameDelivery extends AutoCloseable {
         default void retire(long waitNs) { close(); }
     }
     /** Route telemetry is advisory and must not own a lease. */
-    default void recordPresentationRoute(boolean worker, boolean ordinary) { }
+    enum PresentationRoute { WORKER, UI_SPECIAL, UI_ORDINARY, UI_BASELINE_PENDING, UI_OUTPUT_UNBOUND }
+    default void recordPresentationRoute(PresentationRoute route) { }
     default void recordWorkerQueue(long nanos) { }
     default SurfaceWindow openNativeWindow(Object surface, int width, int height) { return null; }
     default long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) { return -1; }
@@ -29,6 +30,19 @@ public interface FrameDelivery extends AutoCloseable {
 
     /** Host output consumes a writable native-order ARGB buffer; no intermediate Java surface. */
     default long applyNative(ByteBuffer destination, int strideBytes) { return -1; }
+
+    /** Claim an opaque Native capture ID for exclusive GPU presentation.
+     * Zero means unsupported or already claimed; never a native pointer. */
+    default long claimGpuCapture() { return 0; }
+    /** Called only after the renderer's Native version proof succeeds.
+     * Native finish still independently checks that proof. */
+    default boolean recordGpuAcknowledgement(long capture, long uploadedBytes) { return false; }
+    /** Confirmed staging upload bytes, or -1 before GPU proof. Zero is a logical no-op. */
+    default long gpuUploadedBytes() { return -1; }
+    /** Advisory renderer timing; consume synchronously, never retain the array. */
+    default void recordGpuTiming(long[] timing) { }
+    /** Actual Native memory allocation requirements used by this GPU owner. */
+    default void recordGpuAllocation(long imageBytes, long stagingBytes, long capacity, long format) { }
 
     void finish(boolean applied);
     /** Native implementations return the exact applied-token result after retirement. */

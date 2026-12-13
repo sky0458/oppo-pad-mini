@@ -2,34 +2,84 @@ package io.github.externalvnc.controller;
 
 import android.content.Context;
 import android.graphics.PixelFormat;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Display;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.FrameLayout;
+import io.github.externalvnc.app.VncApplication;
+import io.github.externalvnc.common.DiagnosticContext;
+import io.github.externalvnc.common.LogLevel;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
- * NativeWindow owns its BufferQueue; no application-owned full bitmap, no RenderThread
+ * Exactly one CPU or Vulkan producer owns its BufferQueue; no full Java bitmap or RenderThread
  * read/write alias. UI configures; the presentation worker alone posts. Every new
  * surface/crop identity requires a fresh baseline before incremental updates.
  */
 final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Callback {
     private NativeSurfaceGeometry geometry;
-    private int bufferWidth, bufferHeight;
-    private boolean ready;
+    private int bufferWidth, bufferHeight, bufferFormat;
+    private boolean ready, published;
     private NativeSurfaceTarget target;
-    private final Runnable changed;
+    private FrameIdentity frameIdentity;
+    private VulkanDisplayIdentity displayIdentity;
 
-    NativeSurfaceOutput(Context context, Runnable changed) {
+    private record FrameIdentity(long epoch, long generation, long revision) {
+        boolean matches(long nextEpoch, long nextGeneration, long nextRevision) {
+            return epoch == nextEpoch && generation == nextGeneration && revision == nextRevision;
+        }
+    }
+    private final boolean gpu;
+    private final Consumer<NativeSurfaceOutput> changed;
+    private final BiConsumer<NativeSurfaceOutput, String> failed;
+    private final Consumer<NativeSurfaceOutput> invalidated;
+
+    NativeSurfaceOutput(Context context, boolean gpu, Consumer<NativeSurfaceOutput> changed,
+                        BiConsumer<NativeSurfaceOutput, String> failed, Consumer<NativeSurfaceOutput> invalidated) {
         super(context);
+        this.gpu = gpu;
         this.changed = changed;
+        this.failed = failed;
+        this.invalidated = invalidated;
         setVisibility(GONE);
         setClickable(false);
         getHolder().setFormat(PixelFormat.RGBA_8888);
         getHolder().addCallback(this);
     }
 
+    boolean gpuMode() { return gpu; }
+
+    /** A GPU View may publish at most one producer identity for its lifetime. */
+    boolean requiresFresh(boolean requestedGpu, NativeSurfaceGeometry next) {
+        return gpu != requestedGpu || gpu && published
+                && (target == null || target.isRetired() || !next.equals(geometry) || rotationChanged());
+    }
+
+    private boolean rotationChanged() {
+        return gpu && displayIdentity != null && displayIdentity.differs(getDisplay());
+    }
+
+    boolean displayRotationChanged(int displayId) {
+        Display display = getDisplay();
+        return gpu && published && display != null && display.getDisplayId() == displayId
+                && displayIdentity != null && displayIdentity.differs(display);
+    }
+
+    boolean requiresFreshFrame(long epoch, long generation, long revision) {
+        return gpu && frameIdentity != null && !frameIdentity.matches(epoch, generation, revision);
+    }
+
+    void bindFrame(long epoch, long generation, long revision) {
+        if (gpu && frameIdentity == null) frameIdentity = new FrameIdentity(epoch, generation, revision);
+    }
+
     boolean configure(NativeSurfaceGeometry next) {
         if (next == null) return false;
-        if (next.equals(geometry) && getVisibility() == VISIBLE) return ready();
+        if (next.equals(geometry) && getVisibility() == VISIBLE) return ready() && target != null;
         retireTarget();
         boolean bufferChanged = geometry == null || geometry.width() != next.width() || geometry.height() != next.height();
         geometry = next;
@@ -43,7 +93,7 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         }
         setVisibility(VISIBLE);
         publishTarget();
-        changed.run();
+        changed.accept(this);
         // The lease was captured before this output revision existed.
         return false;
     }
@@ -56,7 +106,38 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     NativeSurfaceTarget target() { return target; }
 
     private void publishTarget() {
-        if (target == null && ready()) target = new NativeSurfaceTarget(getHolder().getSurface(), geometry);
+        if (target != null || !ready() || gpu && published) return;
+        Surface output = getHolder().getSurface();
+        target = gpu ? createGpuTarget(output, geometry) : new NativeSurfaceTarget(output, geometry);
+        published = true;
+    }
+
+    private NativeSurfaceTarget createGpuTarget(Surface output, NativeSurfaceGeometry crop) {
+        Handler ui = new Handler(Looper.getMainLooper());
+        displayIdentity = VulkanDisplayIdentity.capture(getDisplay());
+        Consumer<String> log = geometryLogger(crop, displayIdentity);
+        long stagingBytes = VulkanOpenPolicy.requestedCapacity(crop.width(), crop.height());
+        var producer = new LazyVulkanOutput(crop, stagingBytes,
+                () -> VulkanSurfaceSession.open(output, crop.width(), crop.height(), stagingBytes, true, log),
+                reason -> ui.post(() -> failed.accept(this, reason)),
+                () -> ui.post(() -> invalidated.accept(this)));
+        return new NativeSurfaceTarget(output, crop, producer);
+    }
+
+    private Consumer<String> geometryLogger(NativeSurfaceGeometry crop, VulkanDisplayIdentity identity) {
+        if (!(getContext().getApplicationContext() instanceof VncApplication app)) return ignored -> { };
+        // Capture immutable UI values here; the worker must never read a View.
+        String prefix = "displayId=" + identity.displayId() + " displayRotation=" + identity.rotation()
+                + " crop=" + crop.x() + "," + crop.y() + "," + crop.width() + "x" + crop.height()
+                + " viewport=" + crop.left() + "," + crop.top() + "," + crop.outputWidth() + "x" + crop.outputHeight();
+        return detail -> app.diagnostics().log(LogLevel.INFO, "VULKAN", DiagnosticContext.APP,
+                true, prefix + " " + detail);
+    }
+
+    void dispose() {
+        retireTarget();
+        getHolder().removeCallback(this);
+        ready = false;
     }
 
     private void retireTarget() {
@@ -79,17 +160,22 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        // A duplicate size/format notification inside the same Surface lifecycle
+        // is not a new producer. surfaceCreated always retires the prior identity.
+        if (gpu && target != null && !target.isRetired() && width == bufferWidth
+                && height == bufferHeight && format == bufferFormat && !rotationChanged()) return;
         retireTarget();
         bufferWidth = width;
         bufferHeight = height;
+        bufferFormat = format;
         ready = true;
         publishTarget();
-        changed.run();
+        changed.accept(this);
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         retireTarget();
         ready = false;
-        changed.run();
+        changed.accept(this);
     }
 }

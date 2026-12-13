@@ -13,6 +13,14 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 class ReleaseGateTest(unittest.TestCase):
+    def test_0200_keeps_every_frozen_baseline_and_adds_exact_released_0195(self):
+        self.assertEqual(
+            ["0190", "0191", "0192", "0193", "0194", "0195"], list(gate.BASES))
+        self.assertEqual("1a7855ed8e328200a903e18ba8eabd8ad488dc50", gate.BASES["0195"])
+        self.assertEqual(126, len(gate.BASES) * len(gate.SCENES) * len(gate.LIMITS))
+        self.assertEqual({"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}, gate.LIMITS)
+        self.assertEqual(20, gate.PAIRS)
+
     def test_direct_threshold_and_insufficient_pairs(self):
         baseline = {"cpu_ns": 1000, "p95_ns": 1000, "p99_ns": 1000}
         candidate = {"cpu_ns": 1020, "p95_ns": 1030, "p99_ns": 1050}
@@ -50,6 +58,25 @@ class BenchmarkIsolationTest(unittest.TestCase):
                 self.assertEqual(out.strip(), str([max(allowed)]))
                 raise RuntimeError("test")
         self.assertEqual(os.sched_getaffinity(0), allowed)
+
+    def test_controls_use_separate_csv_and_never_rescore_the_gate(self):
+        import csv
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            samples = root / "controls.csv"
+            row = dict.fromkeys(gate.FIELDS, 1)
+            with patch.object(gate, "build", return_value=root / "old"), \
+                    patch.object(gate, "binary_layout"), patch.object(gate, "sample", return_value=row), \
+                    patch.object(gate.subprocess, "check_output", return_value="phases"), \
+                    patch.object(gate, "compare") as score, redirect_stdout(StringIO()):
+                gate.stage_controls(root, b"driver", root / "candidate", "head", samples)
+                score.assert_not_called()
+            with samples.open() as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual(3 * 4 * 20 * 2, len(rows))
+            self.assertEqual({"a9n", "a10a", "a10c"}, {r["baseline"] for r in rows})
+            self.assertEqual({"conflict", "match", "hot", "dense"}, {r["scene"] for r in rows})
+            self.assertEqual(["a9n", "candidate", "candidate", "a9n"], [r["version"] for r in rows[:4]])
 
     def test_clean_same_path_independent_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,6 +133,40 @@ class FixedReleaseSamplingTest(unittest.TestCase):
                          ["A", "B", "B", "A"] * (gate.PAIRS // 2))
         self.assertEqual([c.args[0]["trial"] for c in writer.writerow.call_args_list],
                          [n for n in range(1, gate.PAIRS + 1) for _ in range(2)])
+
+    def test_block_rotation_keeps_all_references_pairs_and_orientations(self):
+        refs = tuple(gate.BASES)
+        schedule = list(gate.scene_schedule())
+        self.assertEqual(len(refs) * gate.PAIRS, len(schedule))
+        self.assertEqual(len(schedule), len(set(schedule)))
+        for trial in range(1, gate.PAIRS + 1, 2):
+            first = [ref for n, ref in schedule if n == trial]
+            second = [ref for n, ref in schedule if n == trial + 1]
+            self.assertEqual(set(refs), set(first))
+            self.assertEqual(first, second)
+            self.assertEqual(first[0], refs[((trial - 1) // 2) % len(refs)])
+        row = dict.fromkeys(gate.FIELDS, 1)
+        writer = unittest.mock.Mock()
+        binaries = {ref: ref for ref in (*refs, "candidate")}
+        with patch.object(gate, "sample", return_value=row):
+            result = gate.collect_scene_pairs(binaries, binaries, "hot", writer, StringIO())
+        self.assertEqual(set(refs), set(result))
+        self.assertEqual(2 * len(schedule), writer.writerow.call_count)
+        rows = [call.args[0] for call in writer.writerow.call_args_list]
+        for ref in refs:
+            self.assertEqual(gate.PAIRS, len(result[ref]))
+            selected = [r for r in rows if r["baseline"] == ref]
+            self.assertEqual([n for n in range(1, gate.PAIRS + 1) for _ in range(2)],
+                             [r["trial"] for r in selected])
+            self.assertEqual([ref, "candidate", "candidate", ref] * (gate.PAIRS // 2),
+                             [r["version"] for r in selected])
+
+    def test_interleaved_correctness_mismatch_remains_fatal(self):
+        row = dict.fromkeys(gate.FIELDS, 1)
+        binaries = {ref: ref for ref in (*gate.BASES, "candidate")}
+        with patch.object(gate, "sample", side_effect=[row, dict(row, crc=2)]):
+            with self.assertRaisesRegex(ValueError, "crc differs"):
+                gate.collect_scene_pairs(binaries, binaries, "hot", unittest.mock.Mock(), StringIO())
 
     def test_correctness_mismatch_cannot_be_sampled_away(self):
         row = dict.fromkeys(gate.FIELDS, 1)

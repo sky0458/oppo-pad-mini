@@ -19,6 +19,7 @@ import io.github.externalvnc.domain.AdaptiveFrameRate.Costs;
 import io.github.externalvnc.domain.AdaptiveFrameRate.Effect;
 import io.github.externalvnc.domain.AdaptiveFrameRate.InputDemand;
 import io.github.externalvnc.domain.AdaptivePressurePolicy;
+import io.github.externalvnc.domain.NativePresentationCapacity;
 import io.github.externalvnc.domain.AdaptivePressurePolicy.Assessment;
 import io.github.externalvnc.domain.AdaptiveQualityController.Reason;
 
@@ -37,13 +38,13 @@ final class SessionFrameRates {
             var request = driver(pressure, false);
             long pending = AdaptivePressurePolicy.presentationOverdueMs(pipeline);
             return new Observation(window.number(), window.startedAtNs(), pressure.level() == TrafficPressure.Level.NORMAL,
-                    local, request, localObservation(window, local, pending), requestObservation(window, request));
+                    local, request, localObservation(window, local, pending, NativePresentationCapacity.proven(window.rates(), window.stages(), pipeline)), requestObservation(window, request));
         }
 
         private static Bottleneck driver(Assessment pressure, boolean local) {
             for (Bottleneck bottleneck : pressure.evidence()) {
                 boolean presentationCost = switch (bottleneck) {
-                    case FRAMEBUFFER_LOCK, COPY_PRESSURE, UI_APPLY_PRESSURE, DRAW_PRESSURE -> true;
+                    case FRAMEBUFFER_LOCK, COPY_PRESSURE, UI_APPLY_PRESSURE, DRAW_PRESSURE, NATIVE_PRESENTATION_PRESSURE -> true;
                     default -> false;
                 };
                 if (local && presentationCost) return bottleneck;
@@ -53,7 +54,7 @@ final class SessionFrameRates {
         }
 
         private static AdaptiveFrameRate.Window localObservation(SessionMetrics.ControlWindow window, Bottleneck driver,
-                                                                  long pending) {
+                                                                  long pending, boolean nativeCapacity) {
             var sample = window.rates();
             var performance = window.stages();
             long drawing = Math.max(Math.max(sample.applyP95Ms(), performance.drawP95Ms()),
@@ -63,7 +64,7 @@ final class SessionFrameRates {
                     sample.inputWaitP95Ms(), driver != Bottleneck.UNKNOWN,
                     new AdaptiveFrameRate.Load(performance.copyBytes(), -1, -1, performance.applyWorkNs()),
                     performance.decodeToDrawP95Ms(), performance.captureWaitP95Ms(), window.startedAtNs(),
-                    costs(window, pending));
+                    costs(window, pending), nativeCapacity);
         }
 
         private static AdaptiveFrameRate.Window requestObservation(SessionMetrics.ControlWindow window, Bottleneck driver) {
@@ -81,7 +82,7 @@ final class SessionFrameRates {
             var rates = window.rates();
             long lock = Math.max(Math.max(t.readerWaitP95Ms(), t.captureWaitP95Ms()), t.captureHeldP95Ms());
             var pixels = t.pixels();
-            long apply = Math.max(Math.max(rates.applyP95Ms(), t.uiQueueP95Ms()), overdueMs);
+            long apply = Math.max(Math.max(rates.applyP95Ms(), t.drawP95Ms()), Math.max(t.uiQueueP95Ms(), overdueMs));
             return new Costs(inputDemand(rates), lock, pixels.lockMisses(), Math.max(t.copyP95Ms(), t.planP95Ms()),
                     pixels.allocatedBytes(), Math.round(pixels.amplification() * 1000), apply,
                     t.drawP95Ms(), t.decodeP95Ms(), t.payloadP95Ms(), Math.max(rates.inputWaitP95Ms(), rates.sendP90Ms()));

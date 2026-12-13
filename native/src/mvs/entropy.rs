@@ -106,7 +106,17 @@ pub fn huffman_ac(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Er
     huffman_ac_with::<false>(bs,coeff,limit)
 }
 pub(crate) fn huffman_ac_with<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<(),Error>{
+    huffman_ac_inner::<FAST,false>(bs,coeff,limit).map(|_|())
+}
+/// Exact written prefix (including DC) for a freshly zeroed AC plane.
+/// Runs may cross the nominal limit; preserve the original clamped index.
+pub(crate) fn huffman_ac_extent<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<usize,Error>{
+    huffman_ac_inner::<FAST,true>(bs,coeff,limit)
+}
+#[inline]
+fn huffman_ac_inner<const FAST:bool,const TRACK:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;64],limit:usize)->Result<usize,Error>{
     let mut k=0;
+    let mut extent=1;
     while k<limit.min(64){
         let sym=if FAST{symbol_fast(bs)?}else{symbol(bs)?};
         let run=usize::from(sym>>4);
@@ -119,10 +129,12 @@ pub(crate) fn huffman_ac_with<const FAST:bool>(bs:&mut Bits<'_>,coeff:&mut[i16;6
         k+=run;
         let raw=bs.read(n)? as i32;
         let value=if raw<1<<(n-1){raw-(1<<n)+1}else{raw};
-        coeff[(k+1).min(63)]=value as i16;
+        let pos=(k+1).min(63);
+        coeff[pos]=value as i16;
+        if TRACK{extent=pos+1;}
         k+=1;
     }
-    Ok(())
+    Ok(extent)
 }
 
 fn signed(bs:&mut Bits<'_>,mag:i32)->Result<i32,Error>{
@@ -185,6 +197,208 @@ fn ac_short(bs:&mut Bits<'_>,prefix:u32,pos:usize,threshold:usize)->Result<Ac,Er
         2=>Ac::Value(quant_step(pos,threshold)),
         _=>Ac::Value(-quant_step(pos,threshold)),
     })
+}
+
+/// Eight-bit DC Rice table covering |dc| <= 15 (n <= 3). A zero bit length
+/// hands larger values and short buffer tails to the buffered/reference path.
+#[derive(Clone,Copy)]
+#[repr(C)]
+struct DcEntry { bits:u8, value:i8 }
+
+const fn dc_table()->[DcEntry;256] {
+    let mut table=[DcEntry{bits:0,value:0};256];
+    let mut word=0usize;
+    while word<256 {
+        let (bits,value)=if (word&0xc0)==0 {
+            (2,0)
+        } else if (word&0xc0)==0x40 {
+            (3,if (word&0x20)!=0{-1}else{1})
+        } else if (word&0xc0)==0x80 {
+            let mag=2+((word>>5)&1) as i8;
+            (4,if (word&0x10)!=0{-mag}else{mag})
+        } else if (word&0xe0)==0xc0 {
+            let mag=4+((word>>3)&3) as i8;
+            (6,if (word&0x04)!=0{-mag}else{mag})
+        } else if (word&0xf0)==0xe0 {
+            let mag=8+((word>>1)&7) as i8;
+            (8,if (word&0x01)!=0{-mag}else{mag})
+        } else {
+            (0,0)
+        };
+        table[word]=DcEntry{bits,value};
+        word+=1;
+    }
+    table
+}
+const DC_TABLE:[DcEntry;256]=dc_table();
+
+#[inline]
+pub(crate) fn dc_fast(bs:&mut Bits<'_>)->Result<i32,Error>{
+    if bs.ensure_buffered(8) {
+        let word=bs.word();
+        let hit=DC_TABLE[(word>>56) as usize];
+        if hit.bits!=0 {
+            bs.drop_buffered(u32::from(hit.bits));
+            return Ok(i32::from(hit.value));
+        }
+        if bs.ensure_buffered(16) {
+            let word=bs.word();
+            let n=word.leading_ones();
+            if n<=11 {
+                let extra=((word>>(60-n))&7) as i32;
+                let sign=((word>>(59-n))&1) as i32;
+                let mag=((n as i32)<<3|extra)-16;
+                bs.drop_buffered(n+5);
+                return Ok(if sign!=0{-mag}else{mag});
+            }
+        }
+    }
+    dc(bs)
+}
+
+/// Compact 256-entry table for 9-bit Full AC prefixes whose leading bit is 0
+/// (1 KiB). Prefixes starting with 1 enter the buffered Rice path directly.
+/// meta: bits 0..4 = bits consumed (0 = long skip fallback),
+///       bits 4..7 = position advance (0..=6), bit 7 = EOB after v0.
+#[derive(Clone,Copy)]
+#[repr(C)]
+struct AcEntry { meta:u8, v0:i8, v1:i8, v2:i8 }
+
+const fn full_ac_table()->[AcEntry;256] {
+    let mut table=[AcEntry{meta:0,v0:0,v1:0,v2:0};256];
+    let mut word=0usize;
+    while word<256 {
+        let s0=(word>>6)&7;
+        let entry=if s0==1 {
+            // 001... : EOB (0010) or Skip (0011 xx)
+            if (word&0x20)==0 {
+                AcEntry{meta:0x80|4,v0:0,v1:0,v2:0}
+            } else {
+                let ext=(word>>3)&3;
+                if ext<3 {
+                    AcEntry{meta:((ext as u8+3)<<4)|6,v0:0,v1:0,v2:0}
+                } else {
+                    AcEntry{meta:0,v0:0,v1:0,v2:0}
+                }
+            }
+        } else {
+            let v0:i8=match s0 { 0=>0, 2=>1, _=>-1 };
+            let s1=(word>>3)&7;
+            if s1==1 {
+                if (word&4)==0 {
+                    AcEntry{meta:0x80|(1<<4)|7,v0,v1:0,v2:0}
+                } else {
+                    let ext=word&3;
+                    if ext<3 {
+                        AcEntry{meta:((ext as u8+4)<<4)|9,v0,v1:0,v2:0}
+                    } else {
+                        AcEntry{meta:(1<<4)|3,v0,v1:0,v2:0}
+                    }
+                }
+            } else if s1==0||s1==2||s1==3 {
+                let v1:i8=match s1 { 0=>0, 2=>1, _=>-1 };
+                let s2=word&7;
+                if s2==0||s2==2||s2==3 {
+                    let v2:i8=match s2 { 0=>0, 2=>1, _=>-1 };
+                    AcEntry{meta:(3<<4)|9,v0,v1,v2}
+                } else {
+                    AcEntry{meta:(2<<4)|6,v0,v1,v2:0}
+                }
+            } else {
+                AcEntry{meta:(1<<4)|3,v0,v1:0,v2:0}
+            }
+        };
+        table[word]=entry;
+        word+=1;
+    }
+    table
+}
+const FULL_AC_TABLE:[AcEntry;256]=full_ac_table();
+
+/// Fast Full AC decoder for a freshly zeroed `coeff[1..64]`. Returns the exact
+/// non-zero prefix extent (`1..=64`) so downstream renderers skip zero tails.
+#[inline]
+pub(crate) fn full_ac_fast(bs:&mut Bits<'_>,threshold:usize,coeff:&mut [i16;64])->Result<usize,Error>{
+    debug_assert!(coeff[1..64].iter().all(|&v|v==0));
+    let (low,high)=if threshold>14{(2i32,8i32)}else{(8i32,16i32)};
+    let mut pos=1usize;
+    let mut extent=1usize;
+    while pos<64 {
+        if bs.available()<16 { bs.refill(); }
+        let avail=bs.available();
+        if avail>=9 {
+            let word=bs.word();
+            if (word as i64)>=0 {
+                if pos<=61 {
+                    let hit=FULL_AC_TABLE[(word>>55) as usize];
+                    let bits=u32::from(hit.meta&15);
+                    if bits!=0 {
+                        bs.drop_buffered(bits);
+                        if hit.v0!=0 {
+                            let s=if pos<threshold{low}else{high};
+                            coeff[pos]=(i32::from(hit.v0)*s) as i16;
+                            extent=pos+1;
+                        }
+                        if hit.meta>=0x80 { return Ok(extent); }
+                        if hit.v1!=0 {
+                            let s=if pos+1<threshold{low}else{high};
+                            coeff[pos+1]=(i32::from(hit.v1)*s) as i16;
+                            extent=pos+2;
+                        }
+                        if hit.v2!=0 {
+                            let s=if pos+2<threshold{low}else{high};
+                            coeff[pos+2]=(i32::from(hit.v2)*s) as i16;
+                            extent=pos+3;
+                        }
+                        pos+=usize::from((hit.meta>>4)&7);
+                        continue;
+                    }
+                }
+            } else {
+                // Leading '1': Rice-coded AC magnitude >= 2.
+                let after=word<<1;
+                let n=after.leading_ones();
+                if n<=10 {
+                    let (mag,sign,total)=if pos<=5 {
+                        if n<=3 {
+                            (2+((n as i32)<<2)+((after>>(61-n))&3) as i32,
+                             ((after>>(60-n))&1) as i32,n+5)
+                        } else {
+                            (18+(((n as i32)-4)<<3)+((after>>(60-n))&7) as i32,
+                             ((after>>(59-n))&1) as i32,n+6)
+                        }
+                    } else if n==0 {
+                        (2+((after>>62)&1) as i32,((after>>61)&1) as i32,4)
+                    } else if n==1 {
+                        (4+((after>>60)&3) as i32,((after>>59)&1) as i32,6)
+                    } else {
+                        ((((n as i32)<<3)|((after>>(60-n))&7) as i32)-8,
+                         ((after>>(59-n))&1) as i32,n+6)
+                    };
+                    if total<=avail {
+                        bs.drop_buffered(total);
+                        let signed_val=if sign!=0{-mag}else{mag};
+                        let s=if pos<threshold{low}else{high};
+                        coeff[pos]=(signed_val*s) as i16;
+                        extent=pos+1;
+                        pos+=1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match ac_fast(bs,pos,threshold)? {
+            Ac::End=>break,
+            Ac::Skip(n)=>pos+=n,
+            Ac::Value(v)=>{
+                let written=v as i16;
+                coeff[pos]=written;
+                if written!=0 { extent=pos+1; }
+                pos+=1;
+            }
+        }
+    }
+    Ok(extent)
 }
 
 /// Full AC: one buffered prefix lookup for zero, signed quant step,
@@ -250,6 +464,105 @@ mod tests{
         }
         assert_eq!(index,162);
         assert_eq!(symbol(&mut Bits::new(&[255,255])),Err(Error::InvalidCode));
+    }
+    #[test]
+    fn entropy_candidate_dc_fast_matches_reference_across_prefixes_offsets_truncation_and_long_runs(){
+        assert_eq!(std::mem::size_of_val(&DC_TABLE),512);
+        assert_eq!(std::mem::size_of_val(&FULL_AC_TABLE),1024);
+        for word in 0..=65535u32 {
+            for offset in 0..8u32 {
+                let raw=(word<<(16-offset)).to_be_bytes();
+                for len in [1usize,2,3,4] {
+                    let mut a=Bits::new(&raw[..len]);let mut b=Bits::new(&raw[..len]);
+                    if a.read(offset).is_err() { continue; }
+                    b.read(offset).unwrap();
+                    assert_eq!(dc(&mut a),dc_fast(&mut b),"word {word:x} offset {offset} len {len}");
+                    assert_eq!(a.remaining(),b.remaining());
+                }
+            }
+        }
+        // Long unary runs including n=11, n=12, and >8200 InvalidCode boundary.
+        for ones in [0usize,1,2,3,4,10,11,12,13,31,64,8200,8201] {
+            let mut bytes=vec![0u8;ones/8+4];
+            for i in 0..ones { bytes[i/8]|=1<<(7-i%8); }
+            // Set extra+sign bits after zero terminator.
+            let tail=ones+1;
+            for k in 0..4 {
+                if k%2==0 { bytes[(tail+k)/8]|=1<<(7-(tail+k)%8); }
+            }
+            for offset in 0..8u32 {
+                let mut shifted=vec![0u8;bytes.len()+2];
+                for i in 0..bytes.len()*8 {
+                    let bit=(bytes[i/8]>>(7-i%8))&1;
+                    let dst=i+offset as usize;
+                    shifted[dst/8]|=bit<<(7-dst%8);
+                }
+                let mut a=Bits::new(&shifted);let mut b=Bits::new(&shifted);
+                a.read(offset).unwrap();b.read(offset).unwrap();
+                assert_eq!(dc(&mut a),dc_fast(&mut b),"ones {ones} offset {offset}");
+                assert_eq!(a.remaining(),b.remaining());
+            }
+        }
+    }
+    #[test]
+    fn entropy_candidate_full_ac_fast_matches_reference_for_rice_skips_extreme_wrap_and_tails(){
+        fn check_stream(bytes:&[u8],offset:u32,threshold:usize){
+            let mut a=Bits::new(bytes);let mut b=Bits::new(bytes);
+            if a.read(offset).is_err(){return;}
+            b.read(offset).unwrap();
+            let mut ea=[0i16;64];ea[0]=-77;
+            let mut eb=ea;
+            let ra=(||->Result<usize,Error>{
+                let mut pos=1;let mut ext=1;
+                while pos<64 {
+                    match ac(&mut a,pos,threshold)? {
+                        Ac::End=>break,Ac::Skip(n)=>pos+=n,
+                        Ac::Value(v)=>{let w=v as i16;ea[pos]=w;if w!=0{ext=pos+1;}pos+=1;}
+                    }
+                }
+                Ok(ext)
+            })();
+            let rb=full_ac_fast(&mut b,threshold,&mut eb);
+            assert_eq!((rb,eb,b.remaining()),(ra,ea,a.remaining()),
+                "threshold {threshold} offset {offset} len {}",bytes.len());
+        }
+        // Exhaustive 16-bit prefix space across near/far and threshold boundaries.
+        for word in 0..=65535u32 {
+            let mut buf=[0u8;8];
+            buf[..2].copy_from_slice(&(word as u16).to_be_bytes());
+            buf[2]=0x20; // EOB after prefix
+            for threshold in [0usize,6,14,15,63] {
+                check_stream(&buf,word&7,threshold);
+            }
+        }
+        // Extreme Rice value wrapping to 0 in i16: near=false, threshold=0 -> step=16,
+        // need mag = 4096 -> n=513 (513*8 - 8 = 4096) with extra=0, sign=0 -> 4096*16 = 65536 -> 0i16!
+        let mut wrap=vec![0u8;80];
+        // Leading '1' + 513 ones + '0' + 3 extra '0' + sign '0' + EOB '0010'
+        for i in 0..514 { wrap[i/8]|=1<<(7-i%8); }
+        let eob_pos=514+1+3+1;
+        wrap[(eob_pos+2)/8]|=1<<(7-(eob_pos+2)%8);
+        for offset in 0..8u32 {
+            let mut shifted=vec![0u8;wrap.len()+2];
+            for i in 0..wrap.len()*8 {
+                let bit=(wrap[i/8]>>(7-i%8))&1;
+                let dst=i+offset as usize;
+                shifted[dst/8]|=bit<<(7-dst%8);
+            }
+            check_stream(&shifted,offset,0);
+            check_stream(&shifted,offset,15);
+        }
+        // Positions 61, 62, 63 boundary via long skips followed by every 8-bit tail.
+        for skip_prefix in [0x3fu8,0x20] {
+            let mut bytes=[0u8;16];
+            // Skip 60 positions (pos 1 -> 61) using 0011_11 + 7*7 + 5 = 6+54 = 60.
+            bytes[0]=skip_prefix;
+            for b in 0..=255u8 {
+                bytes[1]=b;bytes[2]=0x20;
+                check_stream(&bytes,0,15);
+                check_stream(&bytes[..3],0,6);
+            }
+        }
     }
     #[test]
     fn dc_zero_and_signed_and_eob(){

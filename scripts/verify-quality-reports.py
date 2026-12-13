@@ -146,14 +146,20 @@ def apk_identity(apk, expected):
     return identity
 
 
-def metadata(output, gradle_version, apk_metadata):
+def metadata(output, gradle_version, apk_metadata, source_sha=None):
     artifact = json.loads(apk_metadata.read_text(encoding="utf-8"))
     version = artifact["elements"][0]
     apk = apk_metadata.with_name(version["outputFile"])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    expected = os.environ.get("GITHUB_SHA")
+    control_sha = os.environ.get("GITHUB_SHA")
+    # Selective jobs check out an explicitly planned immutable source, not
+    # the control-branch commit that triggered the workflow.
+    expected = source_sha if source_sha is not None else control_sha
+    if source_sha is not None and (len(source_sha) != 40
+            or any(c not in "0123456789abcdef" for c in source_sha)):
+        raise ValueError("Expected a full immutable source SHA")
     if expected and commit != expected:
-        raise ValueError("The checked-out SHA differs from the workflow SHA")
+        raise ValueError("The checked-out SHA differs from the expected source SHA")
     java_output = subprocess.run(["java", "-version"], capture_output=True, text=True, check=True)
     version_lines = (java_output.stdout + java_output.stderr).splitlines()
     java = next((line for line in version_lines if line.startswith(("openjdk version ", "java version "))), None)
@@ -164,6 +170,7 @@ def metadata(output, gradle_version, apk_metadata):
     run = os.environ.get("GITHUB_RUN_ID")
     data = {
         "commitSha": commit,
+        "workflowCommitSha": control_sha,
         "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME")
         or subprocess.check_output(["git", "branch", "--show-current"], text=True).strip(),
         "workflowRunId": run,
@@ -297,6 +304,7 @@ def main():
     metadata_args.add_argument("output", type=Path)
     metadata_args.add_argument("gradle_version")
     metadata_args.add_argument("apk", type=Path)
+    metadata_args.add_argument("--source-sha")
     verify_args = commands.add_parser("verify-build")
     verify_args.add_argument("build", type=Path)
     verify_args.add_argument("expected_sha")
@@ -314,7 +322,7 @@ def main():
         return workflow_summary(args.log, args.build, args.destination)
     if args.command == "verify-build":
         return verify_build(args.build, args.expected_sha, args.run)
-    return metadata(args.output, args.gradle_version, args.apk)
+    return metadata(args.output, args.gradle_version, args.apk, args.source_sha)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 pub mod flat;
+mod tiled_staging;
 
 const SLOTS: usize = 3;
 pub const PIXEL_BUDGET: usize = 160 * 1024 * 1024;
@@ -166,6 +167,7 @@ impl PendingRefresh {
     }
 }
 
+#[derive(Default)]
 struct Version {
     sequence: u64,
     entries: Vec<Entry>,
@@ -435,6 +437,9 @@ pub struct Store {
     versions: [Arc<Version>; SLOTS],
     current: usize,
     working: Option<usize>,
+    // Own the retired table's vectors only while the transaction is open.
+    // Their original Arc stays empty and cannot be acquired by the reader.
+    draft: Version,
     dirty: Vec<usize>,
     row: Vec<u32>,
     trust: Trust,
@@ -487,7 +492,7 @@ impl Store {
         ];
         let mut row = capacity(width)?;
         row.resize(width, 0);
-        Ok(Self { g, pool, versions, current: 0, working: None, dirty: capacity(n)?, row,
+        Ok(Self { g, pool, versions, current: 0, working: None, draft: Version::default(), dirty: capacity(n)?, row,
             trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
             version_stats: VersionStats::default(), pending_refresh,
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
@@ -545,7 +550,11 @@ impl Store {
             }
         }
         let i = free.ok_or(Error::Busy)?;
-        Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table").sequence += 1;
+        // Move the table headers, never the pixels. Check exclusivity once
+        // here and once on return instead of atomically on every tile write.
+        let table = Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table");
+        self.draft = std::mem::take(table);
+        self.draft.sequence += 1;
         self.working = Some(i);
         self.trust.begin();
         self.dirty.clear();
@@ -554,8 +563,8 @@ impl Store {
     }
 
     fn writable(&mut self, tile: usize, overwrite: bool) -> Result<&mut Block, Error> {
-        let i = self.working.ok_or(Error::NoTransaction)?;
-        let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
+        self.working.ok_or(Error::NoTransaction)?;
+        let v = &mut self.draft;
         let entry = &mut v.entries[tile];
         // begin() assigns current+1 after refreshing every retired table.
         // Only a first write assigns that sequence to an entry; abort clears
@@ -616,8 +625,8 @@ impl Store {
         // Geometry guarantees power-of-two block dimensions >=8. An aligned
         // complete 8x8 rectangle is wholly within a single (possibly edge) block.
         let (tile,b,d0)=self.g.mvs_span(r);
-        let i = self.working.ok_or(Error::NoTransaction)?;
-        let old = &self.versions[i].entries[tile].block.pixels;
+        self.working.ok_or(Error::NoTransaction)?;
+        let old = &self.draft.entries[tile].block.pixels;
         // Fixed eight-row loop; no variable-width chunks iterator or
         // division in the unchanged-tile path.
         let unchanged = if b.w == 64 {
@@ -629,7 +638,7 @@ impl Store {
         if unchanged {
             return Ok(());
         }
-        let sequence=self.versions[i].sequence;
+        let sequence=self.draft.sequence;
         self.write_changed_mvs(tile,b,r,d0,src,sequence)
     }
 
@@ -642,7 +651,16 @@ impl Store {
     fn matches_mvs_64(old:&[u32],start:usize,src:&[u32;64])->bool {
         let span:&[u32;Self::MVS_64_SPAN]=old[start..start+Self::MVS_64_SPAN]
             .try_into().expect("validated aligned tile span");
-        (0..8).all(|y|span[y*64..y*64+8]==src[y*8..y*8+8])
+        // Keep the first-row exit for changed tiles. On cache hits, let the
+        // other seven independent comparisons proceed without a midpoint branch.
+        span[0..8]==src[0..8]
+            && ((span[64..72]==src[8..16])
+                & (span[128..136]==src[16..24])
+                & (span[192..200]==src[24..32])
+                & (span[256..264]==src[32..40])
+                & (span[320..328]==src[40..48])
+                & (span[384..392]==src[48..56])
+                & (span[448..456]==src[56..64]))
     }
 
     #[inline]
@@ -654,15 +672,25 @@ impl Store {
         }
     }
 
+    // d0 is a validated, 8x8-aligned tile offset in a 64-wide block.
+    // Eight column bands precede the row bands, including clipped bottom blocks.
+    #[inline]
+    fn mvs_64_bands(d0:usize)->(usize,usize) {
+        ((d0 & 63) >> 3, 8 + (d0 >> 9))
+    }
+
     #[inline]
     fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32;64],sequence:u64)->Result<(),Error> {
         let block = self.writable(tile, b == r)?;
         // Aligned 8x8 changes exactly one column and one row damage band.
-        block.bands[(r.x-b.x)/8] = sequence;
-        block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
         if b.w==64 {
+            let (column,row)=Self::mvs_64_bands(d0);
+            block.bands[column]=sequence;
+            block.bands[row]=sequence;
             Self::copy_mvs_64(&mut block.pixels,d0,src);
         }else{
+            block.bands[(r.x-b.x)/8] = sequence;
+            block.bands[b.w.div_ceil(8)+(r.y-b.y)/8] = sequence;
             for (row,pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)){
                 row[..8].copy_from_slice(pixels);
             }
@@ -673,7 +701,7 @@ impl Store {
 
     fn write_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         self.g.check(r)?;
-        let i = self.working.ok_or(Error::NoTransaction)?;
+        self.working.ok_or(Error::NoTransaction)?;
         if stride < r.w || (r.h - 1).checked_mul(stride).and_then(|n| n.checked_add(r.w))
             .is_none_or(|n| n > src.len()) { return Err(Error::Bounds); }
         for ty in r.y / self.g.th..=(r.y + r.h - 1) / self.g.th {
@@ -686,10 +714,10 @@ impl Store {
                 let h = (r.y + r.h).min(b.y + b.h) - y;
                 let s0 = (y - r.y) * stride + x - r.x;
                 let d0 = (y - b.y) * b.w + x - b.x;
-                let old = &self.versions[i].entries[tile].block.pixels;
+                let old = &self.draft.entries[tile].block.pixels;
                 if (0..h).all(|row| old[d0 + row*b.w..d0 + row*b.w+w]
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
-                let sequence = self.versions[i].sequence;
+                let sequence = self.draft.sequence;
                 let write = Rect { x, y, w, h };
                 let block = self.writable(tile, b == write)?;
                 // Full overwrite marks every band; partial COW preserves the
@@ -708,7 +736,8 @@ impl Store {
     /// Reads the current working state (including prior rectangles in this transaction).
     pub fn read_row(&self, x: usize, y: usize, dst: &mut [u32]) -> Result<(), Error> {
         self.g.check(Rect { x, y, w: dst.len(), h: 1 })?;
-        let v = &self.versions[self.working.ok_or(Error::NoTransaction)?];
+        self.working.ok_or(Error::NoTransaction)?;
+        let v = &self.draft;
         self.trust.check_source(Rect { x, y, w: dst.len(), h: 1 })?;
         let mut pos = 0;
         while pos < dst.len() {
@@ -752,8 +781,7 @@ impl Store {
         let y = source.y-b.y;
         if x+8>b.w || y+8>b.h { return false; }
         // Caller already validated the whole source and working transaction.
-        let i = self.working.expect("checked working transaction");
-        let src = &self.versions[i].entries[tile].block.pixels;
+        let src = &self.draft.entries[tile].block.pixels;
         let start = y*b.w+x;
         for (row, dst) in src[start..].chunks(b.w).take(8).zip(pixels.chunks_exact_mut(8)) {
             dst.copy_from_slice(&row[..8]);
@@ -764,22 +792,68 @@ impl Store {
     /// Compare aligned match tiles directly before creating a temporary
     /// snapshot. On a difference, snapshot once before mutation (including
     /// same-block copies) and write without repeating the comparison.
+    // Both aligned spans were already validated by Geometry and copy_inner.
+    // Fixed row offsets remove per-row variable-stride checks on the common
+    // 64-wide storage geometry. Keep the first mismatch cheap.
+    #[inline]
+    fn matches_mvs_spans_64(src:&[u32],s0:usize,dst:&[u32],d0:usize)->bool {
+        let a:&[u32;Self::MVS_64_SPAN]=src[s0..s0+Self::MVS_64_SPAN]
+            .try_into().expect("validated source tile span");
+        let b:&[u32;Self::MVS_64_SPAN]=dst[d0..d0+Self::MVS_64_SPAN]
+            .try_into().expect("validated destination tile span");
+        a[0..8]==b[0..8]
+            && ((a[64..72]==b[64..72]) & (a[128..136]==b[128..136]) & (a[192..200]==b[192..200]))
+            && ((a[256..264]==b[256..264]) & (a[320..328]==b[320..328])
+                & (a[384..392]==b[384..392]) & (a[448..456]==b[448..456]))
+    }
+
+    #[inline]
+    fn snapshot_mvs_64(src:&[u32],start:usize,pixels:&mut[u32;64]) {
+        let span:&[u32;Self::MVS_64_SPAN]=src[start..start+Self::MVS_64_SPAN]
+            .try_into().expect("validated source tile span");
+        for y in 0..8 {
+            pixels[y*8..y*8+8].copy_from_slice(&span[y*64..y*64+8]);
+        }
+    }
+
     #[inline]
     fn copy_aligned_mvs(&mut self,source:Rect,dst:Rect)->Result<(),Error> {
         let (st,sb,s0)=self.g.mvs_span(source);
         let (dt,db,d0)=self.g.mvs_span(dst);
-        let i=self.working.ok_or(Error::NoTransaction)?;
-        let v=&self.versions[i];
+        self.working.ok_or(Error::NoTransaction)?;
+        let v=&self.draft;
         let src=&v.entries[st].block.pixels;
         let old=&v.entries[dt].block.pixels;
-        if (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8]) {
+        let unchanged=if sb.w==64 && db.w==64 {
+            Self::matches_mvs_spans_64(src,s0,old,d0)
+        }else{
+            (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8])
+        };
+        if unchanged { return Ok(()); }
+        let sequence=v.sequence;
+        if st==dt && sb.w==64 {
+            // Distinct aligned 8x8 spans within the same block never overlap.
+            // A first write may move to a different COW block, but writable
+            // preserves every source pixel (this cannot be a whole-block write).
+            let block=self.writable(dt,false)?;
+            let (column,row)=Self::mvs_64_bands(d0);
+            block.bands[column]=sequence;
+            block.bands[row]=sequence;
+            for y in 0..8 {
+                let from=s0+y*64;
+                block.pixels.copy_within(from..from+8,d0+y*64);
+            }
+            self.traffic.written_bytes+=256;
             return Ok(());
         }
         let mut pixels=[0u32;64];
-        for (y,row) in pixels.chunks_exact_mut(8).enumerate() {
-            row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
+        if sb.w==64 {
+            Self::snapshot_mvs_64(src,s0,&mut pixels);
+        }else{
+            for (y,row) in pixels.chunks_exact_mut(8).enumerate() {
+                row.copy_from_slice(&src[s0+y*sb.w..s0+y*sb.w+8]);
+            }
         }
-        let sequence=v.sequence;
         self.write_changed_mvs(dt,db,dst,d0,&pixels,sequence)
     }
 
@@ -819,8 +893,8 @@ impl Store {
         result
     }
 
-    fn return_blocks(&mut self, i: usize, committed: bool) {
-        let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
+    fn return_table(&mut self, i: usize, committed: bool) {
+        let v = &mut self.draft;
         for tile in self.dirty.drain(..) {
             let e = &mut v.entries[tile];
             if committed {
@@ -829,6 +903,8 @@ impl Store {
             }
             self.pool[tile][e.slot] = Some(e.block.clone());
         }
+        if !committed { v.entries.clear(); }
+        *Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table") = std::mem::take(v);
     }
 
     /// Called ONLY after the entire enclosing protocol update is validated. Before the
@@ -858,7 +934,7 @@ impl Store {
                 if j!=i{changes.record(&self.dirty);}
             }
         }
-        self.return_blocks(i, true);
+        self.return_table(i, true);
         self.working = None;
         self.current = i;
         self.trust.commit(complete_baseline);
@@ -874,8 +950,7 @@ impl Store {
     pub fn abort(&mut self) -> Result<(), Error> {
         let i = self.working.take().ok_or(Error::NoTransaction)?;
         self.trust.abort();
-        self.return_blocks(i, false);
-        Arc::get_mut(&mut self.versions[i]).expect("exclusive aborted table").entries.clear();
+        self.return_table(i, false);
         self.version_stats.aborts += 1;
         Ok(())
     }
@@ -986,6 +1061,61 @@ impl Lease {
         Ok((damage, token))
     }
 
+    /// GPU clipped region enumeration. Keep the measured CPU
+    /// damage_bounds fast path unchanged until a shared traversal is qualified.
+    /// The callback receives absolute clipped rectangles from the immutable
+    /// version, including skipped commits. A missing identity forces full seed.
+    #[inline(never)]
+    pub(crate) fn visit_gpu_damage(&self, previous: Option<Applied>, output: u64, crop: Rect,
+                                  mut visit: impl FnMut(Rect)) -> Result<Applied, Error> {
+        let g = self.owner.geometry;
+        g.check(crop)?;
+        let v = self.version.as_ref().unwrap();
+        let token = Applied { identity: self.owner.identity, output, sequence: v.sequence };
+        let since = previous.filter(|p| p.identity == token.identity && p.output == output
+            && p.sequence <= v.sequence).map(|p| p.sequence);
+        let Some(since) = since else { visit(crop); return Ok(token); };
+        if since == v.sequence { return Ok(token); }
+        let crop_right = crop.x + crop.w;
+        let crop_bottom = crop.y + crop.h;
+        let first_col = crop.x / g.tw;
+        let last_col = (crop_right - 1) / g.tw;
+        let row_x = first_col * g.tw;
+        for ty in crop.y / g.th..=(crop_bottom - 1) / g.th {
+            if v.row_versions[ty] <= since { continue; }
+            let base = ty * g.cols;
+            let y = ty * g.th;
+            let h = g.th.min(g.height - y);
+            let entries = &v.entries[base + first_col..=base + last_col];
+            // Consecutive rectangles with identical vertical extent form one
+            // exact horizontal run. Walk the validated row slice instead of
+            // recovering row/column by division for every changed tile.
+            let mut run: Option<Rect> = None;
+            for (offset, entry) in entries.iter().enumerate() {
+                if entry.version <= since { continue; }
+                let x = row_x + offset * g.tw;
+                let tile = Rect { x, y, w: g.tw.min(g.width - x), h };
+                let r = entry.block.damage(tile, since).unwrap_or(tile);
+                let x = r.x.max(crop.x);
+                let y = r.y.max(crop.y);
+                let right = (r.x + r.w).min(crop_right);
+                let bottom = (r.y + r.h).min(crop_bottom);
+                if x < right && y < bottom {
+                    let next = Rect { x, y, w: right - x, h: bottom - y };
+                    if let Some(last) = run.as_mut() {
+                        if last.y == next.y && last.h == next.h && last.x + last.w == next.x {
+                            last.w += next.w;
+                            continue;
+                        }
+                    }
+                    if let Some(last) = run.replace(next) { visit(last); }
+                }
+            }
+            if let Some(last) = run { visit(last); }
+        }
+        Ok(token)
+    }
+
     #[cfg(test)]
     /// Reference for differential tests: native output damage only. Keep the original whole-tile visitor for
     /// direct-buffer and reference outputs, whose copy contracts are unchanged.
@@ -1007,6 +1137,71 @@ impl Lease {
             }
         }
         Applied { identity: self.owner.identity, output, sequence: v.sequence }
+    }
+
+    /// Visit exact contiguous source spans for a tightly packed BGRA staging
+    /// rectangle. Destination offsets are relative to the region, in pixels.
+    /// A validated region is covered once; no publication lock or allocation.
+    pub(crate) fn visit_gpu_copy_spans(&self, region: Rect,
+                                     mut visit: impl FnMut(usize, &[u32])) -> Result<usize, Error> {
+        let g = self.owner.geometry;
+        g.check(region)?;
+        let v = self.version.as_ref().unwrap();
+        let right = region.x + region.w;
+        let bottom = region.y + region.h;
+        let first_col = region.x / g.tw;
+        let last_col = (right - 1) / g.tw;
+        let first_x = first_col * g.tw;
+        let last_x = last_col * g.tw;
+        let left_offset = region.x - first_x;
+        let first_width = g.tw - left_offset;
+        let last_tile_w = g.tw.min(g.width - last_x);
+        let last_width = right - last_x;
+        let mut copied = 0;
+        for ty in region.y / g.th..=(bottom - 1) / g.th {
+            let tile_y = ty * g.th;
+            let tile_h = g.th.min(g.height - tile_y);
+            let top = region.y.max(tile_y);
+            let rows = bottom.min(tile_y + tile_h) - top;
+            let source_row = top - tile_y;
+            let base = ty * g.cols;
+            let entries = &v.entries[base + first_col..=base + last_col];
+            if first_col == last_col {
+                // A single column retains the original contiguous fast path.
+                let source = source_row * last_tile_w + left_offset;
+                let span = &entries[0].block.pixels[
+                    source..source + (rows - 1)*last_tile_w + region.w];
+                if region.w == last_tile_w {
+                    visit(copied, span);
+                    copied += span.len();
+                } else {
+                    for pixels in span.chunks(last_tile_w) {
+                        visit(copied, &pixels[..region.w]);
+                        copied += region.w;
+                    }
+                }
+            } else {
+                // Destination row-major order keeps writes to mapped staging
+                // monotonically adjacent. Only the two edge columns are clipped.
+                let first = &entries[0].block.pixels;
+                let last = &entries[entries.len()-1].block.pixels;
+                let middle = &entries[1..entries.len()-1];
+                for row in source_row..source_row+rows {
+                    let source = row*g.tw;
+                    let start = source + left_offset;
+                    visit(copied, &first[start..start+first_width]);
+                    copied += first_width;
+                    for entry in middle {
+                        visit(copied, &entry.block.pixels[source..source+g.tw]);
+                        copied += g.tw;
+                    }
+                    let tail = row*last_tile_w;
+                    visit(copied, &last[tail..tail+last_width]);
+                    copied += last_width;
+                }
+            }
+        }
+        Ok(copied)
     }
 
     /// Restore the system-expanded dirty rectangle from the immutable version.
@@ -1405,6 +1600,223 @@ mod tests {
     }
 
     #[test]
+    fn gpu_region_visitor_matches_bounds_and_covers_skipped_commits_in_crop() {
+        for incremental in [false, true] {
+            let (w,h) = (257,129);
+            let mut store = Store::new_with_refresh(id(),w,h,32,32,PIXEL_BUDGET,incremental).unwrap();
+            let reader = store.reader();
+            let full = rect(0,0,w,h);
+            let crop = rect(1,1,255,127);
+            store.begin().unwrap();
+            store.write_rect(full,&vec![1;w*h],w).unwrap();
+            store.commit(true).unwrap();
+            let first = reader.acquire().unwrap();
+            let mut seed = Vec::new();
+            let token = first.visit_gpu_damage(None,9,crop,|r| seed.push(r)).unwrap();
+            assert_eq!(seed, vec![crop]);
+            drop(first);
+            let changes = [rect(1,1,1,1), rect(255,127,1,1), rect(40,96,3,2)];
+            for r in changes {
+                store.begin().unwrap();
+                store.write_rect(r,&vec![2;r.w*r.h],r.w).unwrap();
+                store.commit(true).unwrap();
+            }
+            store.begin().unwrap();
+            store.write_rect(rect(1,32,1,1),&[5],1).unwrap();
+            store.abort().unwrap();
+            store.begin().unwrap();
+            store.commit(true).unwrap();
+            let latest = reader.acquire().unwrap();
+            let mut regions = Vec::new();
+            let next = latest.visit_gpu_damage(Some(token),9,crop,|r| regions.push(r)).unwrap();
+            assert!(regions.len() >= 2);
+            assert!(regions.iter().all(|r| r.x >= crop.x && r.y >= crop.y
+                && r.x+r.w <= crop.x+crop.w && r.y+r.h <= crop.y+crop.h));
+            for r in changes {
+                for y in r.y..r.y+r.h {
+                    for x in r.x..r.x+r.w {
+                        assert!(regions.iter().any(|v| x >= v.x && x < v.x+v.w && y >= v.y && y < v.y+v.h));
+                    }
+                }
+            }
+            assert!(!regions.iter().any(|r| r.x <= 1 && r.x+r.w > 1 && r.y <= 32 && r.y+r.h > 32));
+            let bounds = latest.damage_bounds(Some(token),9,crop).unwrap().0.unwrap();
+            let left = regions.iter().map(|r| r.x).min().unwrap();
+            let top = regions.iter().map(|r| r.y).min().unwrap();
+            let right = regions.iter().map(|r| r.x+r.w).max().unwrap();
+            let bottom = regions.iter().map(|r| r.y+r.h).max().unwrap();
+            assert_eq!(bounds,rect(left,top,right-left,bottom-top));
+            let mut none = Vec::new();
+            latest.visit_gpu_damage(Some(next),9,crop,|r| none.push(r)).unwrap();
+            assert!(none.is_empty());
+            let mut stale = Vec::new();
+            latest.visit_gpu_damage(Some(next),10,crop,|r| stale.push(r)).unwrap();
+            assert_eq!(stale,vec![crop]);
+        }
+    }
+
+    #[test]
+    fn gpu_damage_dense_runs_keep_exact_crop_and_sparse_holes() {
+        let (w,h)=(513,129);
+        let mut store=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        let reader=store.reader();
+        let full=rect(0,0,w,h);
+        let crop=rect(3,5,w-4,h-6);
+        store.begin().unwrap();
+        store.write_rect(full,&vec![1;w*h],w).unwrap();
+        store.commit(true).unwrap();
+        let first=reader.acquire().unwrap();
+        let baseline=first.visit_gpu_damage(None,9,crop,|r| assert_eq!(r,crop)).unwrap();
+        drop(first);
+        store.begin().unwrap();
+        store.write_rect(full,&vec![2;w*h],w).unwrap();
+        store.commit(true).unwrap();
+        let dense=reader.acquire().unwrap();
+        let mut runs=Vec::new();
+        let next=dense.visit_gpu_damage(Some(baseline),9,crop,|r|runs.push(r)).unwrap();
+        assert_eq!(runs,vec![rect(3,5,w-4,27),rect(3,32,w-4,32),
+            rect(3,64,w-4,32),rect(3,96,w-4,32)]);
+        drop(dense);
+        store.begin().unwrap();
+        for r in [rect(56,40,8,8),rect(64,40,8,8),rect(192,40,8,8),rect(248,48,8,8),rect(256,56,8,8)] {
+            store.write_rect(r,&[3;64],8).unwrap();
+        }
+        store.commit(true).unwrap();
+        let sparse=reader.acquire().unwrap();
+        runs.clear();
+        sparse.visit_gpu_damage(Some(next),9,crop,|r|runs.push(r)).unwrap();
+        // Adjacent equal-height rectangles coalesce; gaps and unequal vertical
+        // extents never get filled by the exact-run pass.
+        assert_eq!(runs,vec![rect(56,40,16,8),rect(192,40,64,16),rect(256,56,8,8)]);
+        // The middle block's band envelope already includes both writes.
+        // The coalescer must not extend that envelope into the next tile.
+    }
+
+    #[test]
+    fn gpu_staging_spans_cover_exact_pixels_without_overlap_or_padding_writes() {
+        let mut state = 0xe37a_45c1_u32;
+        let mut random = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as usize) % limit
+        };
+        for (tw,th) in [(8,8),(16,32),(64,32),(128,64)] {
+            for (w,h) in [(1,1),(259,133),(67,39)] {
+                let mut store = Store::new_with_refresh(id(),w,h,tw,th,PIXEL_BUDGET,true).unwrap();
+                let reader = store.reader();
+                let full = rect(0,0,w,h);
+                let pixels: Vec<u32> = (0..w*h).map(|i| 0x7f00_0000 | i as u32).collect();
+                store.begin().unwrap();
+                store.write_rect(full,&pixels,w).unwrap();
+                store.commit(true).unwrap();
+                let old = reader.acquire().unwrap();
+                // An immutable retained lease must still copy its own version
+                // after a newer full replacement has been committed.
+                store.begin().unwrap();
+                store.write_rect(full,&vec![0xff11_2233;w*h],w).unwrap();
+                store.commit(true).unwrap();
+                for trial in 0..64 {
+                    let x = random(w);
+                    let y = random(h);
+                    let region = if trial == 0 { full } else {
+                        rect(x,y,1+random(w-x),1+random(h-y))
+                    };
+                    let len = region.w*region.h;
+                    let sentinel = 0xdead_beef;
+                    let mut target = vec![sentinel;len+2];
+                    let mut seen = vec![false;len];
+                    let mut next = 0;
+                    let copied = old.visit_gpu_copy_spans(region, |offset,span| {
+                        // The mapped target is written once in strictly contiguous order.
+                        assert_eq!(offset,next);
+                        let end = offset+span.len();
+                        next = end;
+                        assert!(end <= len);
+                        assert!(seen[offset..end].iter().all(|&v| !v));
+                        seen[offset..end].fill(true);
+                        target[offset+1..end+1].copy_from_slice(span);
+                    }).unwrap();
+                    assert_eq!(copied,len);
+                    assert_eq!(next,len);
+                    assert!(seen.iter().all(|&v| v));
+                    assert_eq!(target[0],sentinel);
+                    assert_eq!(target[len+1],sentinel);
+                    for row in 0..region.h {
+                        let start=(region.y+row)*w+region.x;
+                        assert_eq!(&target[1+row*region.w..1+(row+1)*region.w],
+                                   &pixels[start..start+region.w]);
+                    }
+                }
+                assert_eq!(old.visit_gpu_copy_spans(rect(w,0,1,1), |_,_| panic!("invalid span")), Err(Error::Bounds));
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_row_walk_matches_reference_for_odd_crops_and_skipped_versions() {
+        let mut state = 0x54a8_1bd3_u32;
+        let mut random = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as usize) % limit
+        };
+        for (tw, th) in [(8, 8), (16, 32), (64, 32), (128, 64)] {
+            for incremental in [false, true] {
+                let (w, h) = (259, 133);
+                let full = rect(0, 0, w, h);
+                let mut store = Store::new_with_refresh(id(), w, h, tw, th, PIXEL_BUDGET, incremental).unwrap();
+                let reader = store.reader();
+                store.begin().unwrap();
+                store.write_rect(full, &vec![1; w*h], w).unwrap();
+                store.commit(true).unwrap();
+                let old = reader.acquire().unwrap();
+                let baseline = old.visit_gpu_damage(None, 9, full, |_| {}).unwrap();
+                // Retain the old lease while several committed/aborted
+                // transactions build newer band versions.
+                for step in 0..16 {
+                    let x = random(w);
+                    let y = random(h);
+                    let rw = 1 + random((w-x).min(49));
+                    let rh = 1 + random((h-y).min(37));
+                    store.begin().unwrap();
+                    store.write_rect(rect(x,y,rw,rh), &vec![step+2; rw*rh], rw).unwrap();
+                    if step % 5 == 2 { store.abort().unwrap(); }
+                    else { store.commit(true).unwrap(); }
+                }
+                drop(old);
+                let lease = reader.acquire().unwrap();
+                for trial in 0..64 {
+                    let x = random(w);
+                    let y = random(h);
+                    let crop = if trial == 0 { full } else {
+                        rect(x, y, 1+random(w-x), 1+random(h-y))
+                    };
+                    let mut expected: Vec<Rect> = Vec::new();
+                    // Independent whole-table visitor uses Geometry::rect and
+                    // no row skip; clip and coalesce its exact output.
+                    let reference = lease.visit_damage(Some(baseline), 9, |r| {
+                        let x = r.x.max(crop.x);
+                        let y = r.y.max(crop.y);
+                        let right = (r.x+r.w).min(crop.x+crop.w);
+                        let bottom = (r.y+r.h).min(crop.y+crop.h);
+                        if x >= right || y >= bottom { return; }
+                        let next = rect(x,y,right-x,bottom-y);
+                        if let Some(last) = expected.last_mut() {
+                            if last.y == next.y && last.h == next.h && last.x+last.w == next.x {
+                                last.w += next.w;
+                                return;
+                            }
+                        }
+                        expected.push(next);
+                    });
+                    let mut actual = Vec::new();
+                    let token = lease.visit_gpu_damage(Some(baseline), 9, crop, |r| actual.push(r)).unwrap();
+                    assert_eq!(token, reference);
+                    assert_eq!(actual, expected, "geometry {tw}x{th}, crop {crop:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn damage_row_index_preserves_skipped_versions_abort_and_retained_lease() {
         for incremental in [false, true] {
             let (w,h,tw,th)=(257,129,32,32);
@@ -1606,6 +2018,57 @@ mod tests {
     }
 
     #[test]
+    fn mvs_same_block_copy_first_cow_matches_snapshot_oracle() {
+        let (w,h)=(128,32);
+        let initial:Vec<u32>=(0..w*h).map(|i| (i as u32).wrapping_mul(7919)).collect();
+        let mut fast=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        let mut oracle=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,true).unwrap();
+        for s in [&mut fast,&mut oracle] {
+            s.begin().unwrap();
+            s.write_rect(rect(0,0,w,h),&initial,w).unwrap();
+            s.commit(true).unwrap();
+        }
+        let old_fast=fast.reader().acquire().unwrap();
+        let old_oracle=oracle.reader().acquire().unwrap();
+        for frame in 0..4 {
+            fast.begin().unwrap();oracle.begin().unwrap();
+            let moves=if frame%2==0 {
+                [(0,0,8,0),(16,0,8,0),(0,0,0,8),(0,16,0,8),(56,0,64,0)]
+            }else{
+                [(8,0,0,0),(8,0,16,0),(0,8,0,0),(0,8,0,16),(64,0,56,0)]
+            };
+            for (sx,sy,dx,dy) in moves {
+                let dst=rect(dx,dy,8,8);
+                fast.copy_mvs_tile(sx,sy,dst).unwrap();
+                oracle.copy_rect(sx,sy,dst).unwrap();
+                assert_eq!(fast.traffic(),oracle.traffic());
+                // Repeating an already equal copy must not publish another change.
+                let before=fast.traffic();
+                fast.copy_mvs_tile(sx,sy,dst).unwrap();
+                oracle.copy_rect(sx,sy,dst).unwrap();
+                assert_eq!(fast.traffic(),before);
+                assert_eq!(fast.traffic(),oracle.traffic());
+            }
+            if frame==1 {
+                fast.abort().unwrap();oracle.abort().unwrap();
+            }else{
+                assert_eq!(fast.commit(true),oracle.commit(true));
+            }
+        }
+        let mut a=vec![0;w*h];let mut b=a.clone();
+        let ta=snapshot(&old_fast,&mut a,None,1);
+        let tb=snapshot(&old_oracle,&mut b,None,1);
+        assert_eq!(a,initial);assert_eq!(a,b);
+        drop(old_fast);drop(old_oracle);
+        let fa=fast.reader().acquire().unwrap();let fb=oracle.reader().acquire().unwrap();
+        let mut da=Vec::new();let mut db=Vec::new();
+        assert_eq!(fa.visit_damage(Some(ta),1,|r|da.push(r)),fb.visit_damage(Some(tb),1,|r|db.push(r)));
+        assert_eq!(da,db);
+        snapshot(&fa,&mut a,Some(ta),1);snapshot(&fb,&mut b,Some(tb),1);
+        assert_eq!(a,b);
+    }
+
+    #[test]
     fn small_match_copy_preserves_overlap_and_edge_pixels() {
         let mut s=store();
         let mut expected:Vec<u32>=(0..67*39).collect();
@@ -1623,6 +2086,129 @@ mod tests {
         let mut output=vec![0;67*39];
         snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
         assert_eq!(output,expected);
+    }
+
+    #[test]
+    fn mvs_fast_path_full_coverage_and_every_single_hole_have_exact_traffic() {
+        for incremental in [false, true] {
+            // 32 aligned tiles cover a 64x32 block. One unchanged tile leaves
+            // a real hole even when every row and column damage band is dirty.
+            for hole in 0..=32 {
+                let mut store=Store::new_with_refresh(id(),64,32,64,32,PIXEL_BUDGET,incremental).unwrap();
+                let initial:Vec<u32>=(1..=64*32).collect();
+                let mut expected=initial.clone();
+                store.begin().unwrap();
+                store.write_rect(rect(0,0,64,32),&initial,64).unwrap();
+                store.commit(true).unwrap();
+                let reader=store.reader();
+                let held=reader.acquire().unwrap();
+                let mut output=vec![0;64*32];
+                let previous=snapshot(&held,&mut output,None,1);
+                let before=store.traffic();
+                store.begin().unwrap();
+                for step in 0..32 {
+                    // A permutation visits each tile once, independently of wire order.
+                    let tile=(step*13+7)%32;
+                    let r=rect(tile%8*8,tile/8*8,8,8);
+                    let mut pixels=[0;64];
+                    for row in 0..8 {
+                        let start=(r.y+row)*64+r.x;
+                        let span=&mut expected[start..start+8];
+                        if tile!=hole { for p in span.iter_mut() { *p^=0x00ff0080; } }
+                        pixels[row*8..row*8+8].copy_from_slice(span);
+                    }
+                    store.write_mvs_tile(r,&pixels,8).unwrap();
+                    let after=store.traffic();
+                    store.write_mvs_tile(r,&pixels,8).unwrap();
+                    assert_eq!(store.traffic(),after);
+                }
+                assert_eq!(store.commit(true),Ok(2));
+                let traffic=store.traffic();
+                assert_eq!(traffic.changed_tiles-before.changed_tiles,1);
+                assert_eq!(traffic.written_bytes-before.written_bytes,if hole==32 {8192} else {7936});
+                // Eager COW baseline. The future coverage experiment must
+                // account for any saved bytes separately from pixel identity.
+                assert_eq!(traffic.cow_bytes-before.cow_bytes,8192);
+                assert_eq!(held.sequence(),1);
+                snapshot(&held,&mut output,None,1);
+                assert_eq!(output,initial);
+                assert!(reader.acquire().is_none());
+                drop(held);
+                let latest=reader.acquire().unwrap();
+                let block=&latest.version.as_ref().unwrap().entries[0].block;
+                assert_eq!(block.bands.as_ref(),&[2;12]);
+                snapshot(&latest,&mut output,Some(previous),1);
+                assert_eq!(output,expected,"hole {hole}, incremental {incremental}");
+            }
+        }
+    }
+
+    #[test]
+    fn mvs_fast_path_reads_working_holes_and_rejects_aborted_coverage() {
+        for incremental in [false,true] {
+            let (w,h)=(67,39);
+            let mut store=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,incremental).unwrap();
+            let initial:Vec<u32>=(1..=(w*h) as u32).collect();
+            let mut expected=initial.clone();
+            let mut output=vec![0;w*h];
+            store.begin().unwrap();
+            store.write_rect(rect(0,0,w,h),&initial,w).unwrap();
+            store.commit(true).unwrap();
+            let reader=store.reader();
+            let held=reader.acquire().unwrap();
+            let prior=snapshot(&held,&mut output,None,1);
+            assert_eq!(store.retire_for_resize(),Err(Error::Busy));
+
+            // A poisoned, fully overwritten block must supply no coverage or
+            // pixels when the slot and working sequence are reused.
+            store.begin().unwrap();
+            for y in (0..32).step_by(8) {
+                for x in (0..64).step_by(8) {
+                    store.write_mvs_tile(rect(x,y,8,8),&[u32::MAX;64],8).unwrap();
+                }
+            }
+            assert_eq!(store.write_mvs_tile(rect(64,32,8,8),&[0;64],8),Err(Error::Bounds));
+            assert_eq!(store.commit(true),Err(Error::Poisoned));
+            store.abort().unwrap();
+
+            let before=store.traffic();
+            store.begin().unwrap();
+            store.write_mvs_tile(rect(8,0,8,8),&[9000;64],8).unwrap();
+            for y in 0..8 { expected[y*w+8..y*w+16].fill(9000); }
+            // Match reads an untouched source, then an already overwritten one.
+            for (sx,dx) in [(0,16),(8,24)] {
+                store.copy_mvs_tile(sx,0,rect(dx,8,8,8)).unwrap();
+                for y in 0..8 { expected.copy_within(y*w+sx..y*w+sx+8,(y+8)*w+dx); }
+            }
+            // Overlapping CopyRect straddles changed and inherited pixels.
+            store.copy_rect(4,0,rect(5,1,20,9)).unwrap();
+            for y in (0..9).rev() { expected.copy_within(y*w+4..y*w+24,(y+1)*w+5); }
+            for r in [rect(64,0,3,8),rect(0,32,8,7),rect(64,32,3,7)] {
+                store.write_mvs_tile(r,&[8000;64],8).unwrap();
+                for y in r.y..r.y+r.h { expected[y*w+r.x..y*w+r.x+r.w].fill(8000); }
+            }
+            for (y,row) in expected.chunks_exact(w).enumerate() {
+                let mut working=[0;67];
+                store.read_row(0,y,&mut working).unwrap();
+                assert_eq!(working,row);
+            }
+            assert_eq!(store.commit(true),Ok(2));
+            // Bottom right is wholly replaced. Right and bottom inherit
+            // clipped rows or columns and have no hidden pitch padding.
+            assert_eq!(store.traffic().cow_bytes-before.cow_bytes,4*(64*32+3*32+64*7));
+            assert_eq!(store.traffic().changed_tiles-before.changed_tiles,4);
+            snapshot(&held,&mut output,None,1);
+            assert_eq!(output,initial);
+            drop(held);
+            let latest=reader.acquire().unwrap();
+            snapshot(&latest,&mut output,Some(prior),1);
+            assert_eq!(output,expected);
+            assert_eq!(latest.damage_bounds(Some(prior),1,rect(48,16,16,16)).unwrap().0,None);
+            assert_eq!(latest.damage_bounds(Some(prior),1,rect(65,33,2,6)).unwrap().0,Some(rect(65,33,2,6)));
+            drop(latest);
+            store.retire_for_resize().unwrap();
+            assert!(reader.acquire().is_none());
+        }
     }
 
     #[test]
@@ -1681,8 +2267,30 @@ mod tests {
             for y in (0..height).step_by(8) {
                 for x in (0..64).step_by(8) {
                     let start=y*64+x;
+                    assert_eq!(Store::mvs_64_bands(start),(x/8,8+y/8));
                     let original:[u32;64]=std::array::from_fn(|i|initial[start+i/8*64+i%8]);
                     assert!(Store::matches_mvs_64(&initial,start,&original));
+                    let mut snapshot=[0;64];
+                    Store::snapshot_mvs_64(&initial,start,&mut snapshot);
+                    assert_eq!(snapshot,original);
+                    // Compare different legal offsets, including the bottom/right edge.
+                    let other=(height-8-y)*64+(56-x);
+                    let mut paired=initial.clone();
+                    Store::copy_mvs_64(&mut paired,other,&original);
+                    assert!(Store::matches_mvs_spans_64(&initial,start,&paired,other));
+                    for i in 0..64 {
+                        let pixel=other+i/8*64+i%8;
+                        paired[pixel]^=0xffffffff;
+                        assert!(!Store::matches_mvs_spans_64(&initial,start,&paired,other));
+                        paired[pixel]^=0xffffffff;
+                    }
+                    // Independent mismatch in every position, including the last
+                    // row of the last legal span, not cumulative mutations.
+                    for i in 0..64 {
+                        let mut changed=original;
+                        changed[i]^=0xffffffff;
+                        assert!(!Store::matches_mvs_64(&initial,start,&changed));
+                    }
                     let mut changed=original;
                     for i in [0,7,56,63] {
                         changed[i]^=0xffffffff;
@@ -1759,5 +2367,85 @@ mod tests {
         assert_eq!(l.sequence(),2);
         drop(l);
         assert!(reader.acquire().is_none());
+    }
+
+    #[test]
+    fn cow_preserves_full_overwrite_single_hole_held_lease_overlap_copy_and_abort_rollback() {
+        let (w, h) = (128, 64);
+        let mut s = Store::new(id(), w, h, 64, 32, PIXEL_BUDGET).unwrap();
+        let mut oracle = flat::FlatStore::new(id(), w, h, 64, 32, PIXEL_BUDGET).unwrap();
+        let reader = s.reader();
+        let init: Vec<u32> = (0..w * h).map(|i| 0xff10_0000 | (i as u32)).collect();
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        s.write_rect(rect(0, 0, w, h), &init, w).unwrap();
+        oracle.write_rect(rect(0, 0, w, h), &init, w).unwrap();
+        assert_eq!(s.commit(true), Ok(1));
+        assert_eq!(oracle.commit(true), Ok(1));
+
+        // 1. Hold old lease while fully overwriting block (0,0) via 32 MVS tiles.
+        let held = reader.acquire().unwrap();
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        for ty in 0..4 {
+            for tx in 0..8 {
+                let r = rect(tx * 8, ty * 8, 8, 8);
+                let fill = [0xff20_0000 | ((ty * 8 + tx) as u32); 64];
+                s.write_mvs_tile(r, &fill, 8).unwrap();
+                oracle.write_rect(r, &fill, 8).unwrap();
+            }
+        }
+        assert_eq!(s.commit(true), Ok(2));
+        assert_eq!(oracle.commit(true), Ok(2));
+        let mut snap = vec![0u32; w * h];
+        snapshot(&held, &mut snap, None, 1);
+        assert_eq!(snap, init);
+        drop(held);
+
+        // 2. Partial overwrite + unchanged tile + unaligned & aligned overlapping copy + read_row.
+        let held2 = reader.acquire().unwrap();
+        let mut snap2 = vec![0u32; w * h];
+        snapshot(&held2, &mut snap2, None, 1);
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        s.write_mvs_tile(rect(0, 0, 8, 8), &[0xff30_0001; 64], 8).unwrap();
+        oracle.write_rect(rect(0, 0, 8, 8), &[0xff30_0001; 64], 8).unwrap();
+        s.write_mvs_tile(rect(8, 0, 8, 8), &[0xff30_0002; 64], 8).unwrap();
+        oracle.write_rect(rect(8, 0, 8, 8), &[0xff30_0002; 64], 8).unwrap();
+        s.write_mvs_tile(rect(16, 0, 8, 8), &[0xff20_0002; 64], 8).unwrap();
+        oracle.write_rect(rect(16, 0, 8, 8), &[0xff20_0002; 64], 8).unwrap();
+        s.copy_mvs_tile(4, 0, rect(12, 0, 8, 8)).unwrap();
+        oracle.copy_rect(4, 0, rect(12, 0, 8, 8)).unwrap();
+        s.copy_mvs_tile(56, 24, rect(0, 8, 8, 8)).unwrap();
+        oracle.copy_rect(56, 24, rect(0, 8, 8, 8)).unwrap();
+        let mut row_s = vec![0u32; 64];
+        let mut row_o = vec![0u32; 64];
+        s.read_row(0, 0, &mut row_s).unwrap();
+        oracle.read_row(0, 0, &mut row_o).unwrap();
+        assert_eq!(row_s, row_o);
+        assert_eq!(s.commit(true), Ok(3));
+        assert_eq!(oracle.commit(true), Ok(3));
+        snapshot(&held2, &mut snap, None, 1);
+        assert_eq!(snap, snap2);
+        drop(held2);
+        let mut cur_s = vec![0u32; w * h];
+        let mut cur_o = vec![0u32; w * h];
+        snapshot(&reader.acquire().unwrap(), &mut cur_s, None, 1);
+        oracle.reader().acquire().unwrap().apply(None, 1, |r, p, stride| {
+            for y in 0..r.h {
+                let d = (r.y + y) * w + r.x;
+                cur_o[d..d + r.w].copy_from_slice(&p[y * stride..y * stride + r.w]);
+            }
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(cur_s, cur_o);
+
+        // 3. Abort rollback leaves committed state and subsequent leases clean.
+        s.begin().unwrap();
+        s.write_mvs_tile(rect(64, 0, 8, 8), &[0xff99_9999; 64], 8).unwrap();
+        s.abort().unwrap();
+        let mut after_abort = vec![0u32; w * h];
+        snapshot(&reader.acquire().unwrap(), &mut after_abort, None, 1);
+        assert_eq!(after_abort, cur_o);
     }
 }

@@ -283,20 +283,21 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         }
         self.last=idx;
         let generation=quant.generation();
-        // HASHED is also a one-way cache; avoid the generic set scan
-        // and replacement RNG for the production single-line policy.
+        // Only load_borrowed calls this resolver. For valid single-way
+        // references its fast path has already excluded a hit, and the only
+        // intervening mutation can allocate an empty render table. Rechecking
+        // a tag here is redundant. Retain attribution for diagnostic modes.
         let line=if MODE==DIRECT || MODE==HASHED {
             let line=Self::set(idx);
-            if let Some(hit)=self.render.get(line){
-                if hit.slot==idx as u32&&hit.generation==generation{
-                    self.hits+=1;return Ok(Some(line));
-                }
-                if ATTR{
+            debug_assert!(!self.render.get(line).is_some_and(|hit|
+                hit.slot==idx as u32&&hit.generation==generation));
+            if ATTR{
+                if let Some(hit)=self.render.get(line){
                     if hit.slot==0{self.causes.empty+=1;}
                     else if hit.slot==idx as u32{self.causes.stale_quant+=1;}
                     else{self.causes.other_tag+=1;}
-                }
-            }else if ATTR{self.causes.unavailable+=1;}
+                }else{self.causes.unavailable+=1;}
+            }
             line
         }else{
             let start=Self::set(idx);
@@ -326,19 +327,27 @@ impl<const MODE:u8,const ATTR:bool,const COMPUTE:bool,const COLOR:bool> Cache<MO
         };
         self.misses+=1;
         let entry=&self.coeff[idx];
-        let pixels=if COMPUTE{quant.render_packed_with::<COLOR>(entry,optimized)}else{
+        if let Some(target)=self.render.get_mut(line){
+            // Write directly into the selected cache line rather than assemble
+            // a second RenderLine. Publish its tag after the complete render.
+            target.pixels=Self::render_entry(entry,quant,optimized);
+            target.slot=idx as u32;
+            target.generation=generation;
+            Ok(Some(line))
+        }else{
+            *scratch=Self::render_entry(entry,quant,optimized);
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn render_entry(entry:&[i8;ENTRY],quant:&Quant,optimized:bool)->[u32;64]{
+        if COMPUTE{quant.render_packed_with::<COLOR>(entry,optimized)}else{
             let mut coeff=[0i16;192];
             for i in 0..64{coeff[i]=i16::from(entry[i]);}
             for i in 0..15{coeff[128+i]=i16::from(entry[64+i]);}
             for i in 0..20{coeff[64+i]=i16::from(entry[79+i]);}
             quant.render_with::<COLOR>(&coeff,optimized)
-        };
-        if let Some(target)=self.render.get_mut(line){
-            *target=RenderLine{slot:idx as u32,generation:quant.generation(),pixels};
-            Ok(Some(line))
-        }else{
-            *scratch=pixels;
-            Ok(None)
         }
     }
 
@@ -380,6 +389,48 @@ mod tests{
         let s=c.attribution();assert_eq!(c.misses,s.empty+s.other_tag+s.stale_quant+s.unavailable);
         assert!(c.bytes()<=budget);
         assert_eq!(c.render_entries(),if MODE==UNCACHED{0}else{RENDER_SLOTS});
+    }
+
+    #[test]
+    fn single_way_borrowed_resolver_preserves_attribution_and_budget(){
+        fn check<const M:u8>(){
+            let mut cache=Cache::<M,true,true,true>::default();
+            let mut oracle=Cache::<M,true,true,true>::default();
+            let mut q=Quant::default();
+            let minimum=Cache::<M,true,true,true>::coefficient_budget();
+            let full=minimum+Cache::<M,true,true,true>::render_budget();
+            let mut scratch=[0;64];
+            for i in 1..SLOTS{
+                let mut entry=[0i8;ENTRY];entry[0]=(i%47) as i8-23;
+                entry[1]=(i%13) as i8;entry[79]=(i%19) as i8;
+                cache.insert(entry,minimum).unwrap();oracle.insert(entry,minimum).unwrap();
+            }
+            let mut seed=0x26d15c11u32;
+            for i in 0..4096{
+                let budget=if i<8{minimum}else{full};
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let idx=match i%5{0=>1,1=>16385,2=>32769,3=>cache.next(),_=>1+seed as usize%(SLOTS-1)};
+                assert_eq!(*cache.load_borrowed(idx,&q,true,budget,&mut scratch).unwrap(),
+                           oracle.load(idx,&q,true,budget).unwrap());
+                assert_eq!(cache.next(),oracle.next());
+                assert_eq!((cache.refs,cache.hits,cache.misses,cache.attribution()),
+                           (oracle.refs,oracle.hits,oracle.misses,oracle.attribution()));
+                if i%127==0{
+                    let mut p=[i as u8;129];p[0]=2;assert!(q.update(&p));
+                }
+                if i%11==0{
+                    let mut entry=[0;ENTRY];entry[0]=seed as i8;
+                    cache.insert(entry,budget).unwrap();oracle.insert(entry,budget).unwrap();
+                }
+            }
+            for idx in [0,SLOTS,usize::MAX]{
+                assert_eq!(cache.load_borrowed(idx,&q,true,full,&mut scratch),Err(Error::Invalid));
+                assert_eq!(oracle.load(idx,&q,true,full),Err(Error::Invalid));
+            }
+            assert_eq!(cache.invalid_refs,oracle.invalid_refs);
+            assert!(cache.bytes()<=full);
+        }
+        check::<DIRECT>();check::<HASHED>();
     }
 
     #[test]

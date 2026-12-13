@@ -25,6 +25,12 @@ def verify(data, expected_class, expected_machine):
     assert loads
 
 with zipfile.ZipFile(sys.argv[1]) as apk:
+    from pathlib import Path
+    expect_vulkan = Path("native/jni/vulkan_session.c").is_file()
+    if expect_vulkan:
+        for abi, (elf_class, machine) in ABIS.items():
+            verify(apk.read(f"lib/{abi}/libexternal_vnc_vulkan.so"), elf_class, machine)
+            print(f"PASS {abi}: packaged Vulkan ELF ABI and 16 KiB PT_LOAD alignment")
     for abi, (elf_class, machine) in ABIS.items():
         verify(apk.read(f"lib/{abi}/libexternal_vnc_core.so"), elf_class, machine)
         print(f"PASS {abi}: packaged ELF ABI and 16 KiB PT_LOAD alignment")

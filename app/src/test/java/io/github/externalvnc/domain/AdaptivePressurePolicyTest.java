@@ -130,6 +130,25 @@ public class AdaptivePressurePolicyTest {
         assertFalse(result.request());
     }
 
+    @Test public void nativeNearTargetWithMeasuredFreshDeliveryIsNotRenderPressure() {
+        showOutput(false);
+        pipeline.recordGenerationChanged(1, now.get());
+        pipeline.recordNativeFrameCommitted(io.github.externalvnc.common.FrameMetadata.trusted(
+                1, 1, 1, now.get(), now.get(), true, false, true, 0), 1);
+        metrics.timings().presentationTarget(60);
+        recordFrames(118, 2, 12);
+        for (int i = 0; i < 118; i++) {
+            metrics.timings().recordStage(SessionMetrics.Stage.DRAW, 12 * MS);
+            metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, 25 * MS);
+            metrics.timings().recordStage(SessionMetrics.Stage.PRESENTATION_INTERVAL, 17 * MS);
+        }
+        advance();
+        var window = metrics.controlWindowAfter(0);
+        assertTrue(NativePresentationCapacity.proven(window.rates(), window.stages(), pipeline.snapshot()));
+        var result = new TrafficPressureEvaluator().assess(window, null, null, pipeline.snapshot(), 60, 60, now.get());
+        assertFalse(result.evidence().contains(Bottleneck.NATIVE_PRESENTATION_PRESSURE));
+    }
+
     private void showOutput(boolean switching) {
         pipeline.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, true, switching, now.get());
     }

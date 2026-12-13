@@ -2,6 +2,10 @@ package io.github.externalvnc.controller;
 
 import android.content.Context;
 import android.widget.FrameLayout;
+import android.widget.Toast;
+import io.github.externalvnc.R;
+import io.github.externalvnc.app.VncApplication;
+import io.github.externalvnc.common.LogLevel;
 import java.util.function.Consumer;
 import io.github.externalvnc.common.BusinessException;
 
@@ -10,7 +14,8 @@ final class DesktopOutput extends FrameLayout {
     final RemoteFrameView frame;
     final RemoteCursorView cursor;
     private final DesktopImage image;
-    private final NativeSurfaceOutput nativeOutput;
+    private NativeSurfaceOutput nativeOutput;
+    private final Runnable nativeChanged;
 
     DesktopOutput(Context context, DesktopImage image, Consumer<BusinessException> errors, RemoteFrameView.DrawListener drawn) {
         this(context, image, errors, drawn, () -> { });
@@ -20,7 +25,11 @@ final class DesktopOutput extends FrameLayout {
                   RemoteFrameView.DrawListener drawn, Runnable nativeChanged) {
         super(context);
         this.image = image;
-        nativeOutput = new NativeSurfaceOutput(context, () -> { if (isShown()) nativeChanged.run(); });
+        this.nativeChanged = nativeChanged;
+        if (context.getApplicationContext() instanceof VncApplication app) {
+            image.vulkan.initialize(app.experimentalVulkan());
+        } else image.vulkan.initialize(false);
+        nativeOutput = createSurfaceOutput();
         addView(nativeOutput, new LayoutParams(-1, -1));
         frame = new RemoteFrameView(context, image, errors, drawn);
         cursor = new RemoteCursorView(context, image);
@@ -28,10 +37,67 @@ final class DesktopOutput extends FrameLayout {
         addView(cursor, new LayoutParams(-1, -1));
     }
 
-    NativeSurfaceTarget prepareNative(io.github.externalvnc.service.SessionService.Frame delivery) {
+    private NativeSurfaceOutput createSurfaceOutput() {
+        return new NativeSurfaceOutput(getContext(), image.vulkan.enabled(), this::surfaceChanged,
+                this::gpuFailed, this::gpuInvalidated);
+    }
+
+    private void surfaceChanged(NativeSurfaceOutput source) {
+        if (source == nativeOutput && isShown()) nativeChanged.run();
+    }
+
+    /** Replacing the View creates a new BufferQueue, not a new wrapper around
+     * a potentially still-owned Vulkan producer. Old callbacks cannot rebind it. */
+    private void replaceSurfaceOutput() {
+        NativeSurfaceOutput previous = nativeOutput;
+        previous.dispose();
+        nativeOutput = createSurfaceOutput();
+        removeView(previous);
+        addView(nativeOutput, 0, new LayoutParams(-1, -1));
+        image.nativeFrame = false;
+    }
+
+    /** Pause is an intentional producer transition, not a failed experiment.
+     * Retire before the service cancels its flight; a fresh View also fences
+     * any failure notification already queued on the UI thread. */
+    boolean retireGpuForPause() {
+        if (!nativeOutput.gpuMode()) return false;
+        replaceSurfaceOutput();
+        return true;
+    }
+
+    // An invalidated flight cannot prove its old texture, but this is not a
+    // capability/driver failure. Keep the viewer's Compute selection and
+    // create a new Surface identity, even when a delayed callback is hidden.
+    void gpuInvalidated(NativeSurfaceOutput source) {
+        if (source != nativeOutput) return;
+        if (getContext().getApplicationContext() instanceof VncApplication app)
+            app.diagnostics().log(LogLevel.INFO, "VULKAN", "Rebuild Vulkan Compute: stale flight");
+        replaceSurfaceOutput();
+        if (isShown()) {
+            redraw();
+            nativeChanged.run();
+        }
+    }
+
+    private void gpuFailed(NativeSurfaceOutput source, String reason) {
+        if (source != nativeOutput || !isShown()) return;
+        image.vulkan.disable();
+        if (getContext().getApplicationContext() instanceof VncApplication app)
+            app.diagnostics().log(LogLevel.WARN, "VULKAN", "Fallback CPU_NATIVE: " + reason);
+        replaceSurfaceOutput();
+        redraw();
+        nativeChanged.run();
+        Toast.makeText(getContext(), R.string.vulkan_fallback, Toast.LENGTH_SHORT).show();
+    }
+
+    NativeSurfaceTarget prepareNative(io.github.externalvnc.service.SessionService.Frame delivery, long revision) {
+        if (nativeOutput.requiresFreshFrame(delivery.epoch, delivery.generation, revision)) replaceSurfaceOutput();
         image.prepareNative(delivery);
         frame.nativeMode(true);
-        return configureNative() ? nativeOutput.target() : null;
+        if (!configureNative()) return null;
+        nativeOutput.bindFrame(delivery.epoch, delivery.generation, revision);
+        return nativeOutput.target();
     }
 
     boolean owns(NativeSurfaceTarget target) { return nativeOutput.target() == target; }
@@ -43,13 +109,21 @@ final class DesktopOutput extends FrameLayout {
             return false;
         }
         frame.nativeMode(true);
-        return nativeOutput.configure(NativeSurfaceGeometry.of(image.viewport(getWidth(), getHeight()),
-                getWidth(), getHeight()));
+        NativeSurfaceGeometry next = NativeSurfaceGeometry.of(image.viewport(getWidth(), getHeight()),
+                getWidth(), getHeight());
+        if (next == null) return false;
+        if (nativeOutput.requiresFresh(image.vulkan.enabled(), next)) replaceSurfaceOutput();
+        return nativeOutput.configure(next);
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         if (image.nativeMode) post(this::redraw);
+    }
+
+    /** Handles 180-degree changes which may not trigger a View size callback. */
+    void displayChanged(int displayId) {
+        if (nativeOutput.displayRotationChanged(displayId)) redraw();
     }
 
     void redraw() {

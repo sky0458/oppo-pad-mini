@@ -1,6 +1,8 @@
 package io.github.externalvnc.controller;
 
 import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.PresentationContinuation;
+import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
 
 /** Immutable output identity; retirement drains a producer before Surface destruction returns.
@@ -8,16 +10,44 @@ import java.util.function.BooleanSupplier;
 final class NativeSurfaceTarget {
     private final Object surface;
     private final NativeSurfaceGeometry crop;
+    private final VulkanSurfaceProducer gpu;
     private volatile boolean retired;
     private FrameDelivery.SurfaceWindow window;
 
     NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop) {
+        this(surface, crop, null);
+    }
+
+    /** Only for an exclusively GPU-selected Surface; CPU post remains forbidden. */
+    NativeSurfaceTarget(Object surface, NativeSurfaceGeometry crop, VulkanSurfaceProducer gpu) {
         this.surface = surface;
         this.crop = crop;
+        this.gpu = gpu;
+    }
+
+    boolean usesGpu() { return gpu != null; }
+    boolean isRetired() { return retired; }
+
+    VulkanOutputOwner.State gpuState() { return gpu == null ? null : gpu.state(); }
+
+    boolean prepareGpu(Executor worker, BooleanSupplier current) {
+        return prepareGpuStep(worker, current) == VulkanSurfaceProducer.Preparation.READY;
+    }
+
+    VulkanSurfaceProducer.Preparation prepareGpuStep(Executor worker, BooleanSupplier current) {
+        if (gpu == null || retired) return VulkanSurfaceProducer.Preparation.FAILED;
+        return gpu.tryPrepare(worker, () -> !retired && current.getAsBoolean());
+    }
+
+    void failGpu() { if (gpu != null && !retired) gpu.fail(); }
+
+    PresentationContinuation continueWorker(FrameDelivery delivery, BooleanSupplier current) {
+        if (gpu == null) return null;
+        return gpu.start(delivery, () -> !retired && current.getAsBoolean());
     }
 
     synchronized long post(FrameDelivery delivery, BooleanSupplier current) {
-        if (retired || !current.getAsBoolean()) return -1;
+        if (gpu != null || retired || !current.getAsBoolean()) return -1;
         long copied = -1;
         try {
             if (window == null) {
@@ -42,6 +72,11 @@ final class NativeSurfaceTarget {
         // Publish retirement intent before waiting for the current producer.
         // The monitor still drains any post already admitted before retirement.
         retired = true;
+        // GPU retirement drains only an admitted synchronous step, not a fence.
+        if (gpu != null) {
+            gpu.retire();
+            return;
+        }
         synchronized (this) {
             var previous = window;
             window = null;

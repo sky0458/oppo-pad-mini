@@ -16,15 +16,35 @@ public final class NativeSocketIo {
     }
     public static boolean available() { return AVAILABLE; }
 
+    private static final String[] ERROR_MESSAGES = {
+            "Native socket receive failed",
+            "Native socket receive failed",
+            "Native socket receive failed",
+            "native receive: ECONNABORTED",
+            "native receive: ECONNRESET",
+            "native receive: ETIMEDOUT",
+            "native receive: ENETUNREACH",
+            "native receive: EHOSTUNREACH",
+            "native receive: EPIPE",
+            "native receive: ENOTCONN",
+            "native receive: EPERM",
+            "native receive: ENETDOWN"
+    };
+
     /** 0 is a bounded poll timeout, -1 EOF; caller owns cancellation. */
     public static int read(int fd, ByteBuffer target) throws IOException {
         if (!AVAILABLE || fd < 0 || !target.isDirect() || target.isReadOnly()
                 || target.remaining() <= 0 || target.remaining() > 65536)
             throw new IOException("Invalid native socket receive");
         int count = nativeReceive(fd, target, target.position(), target.remaining());
-        if (count < -1 || count > target.remaining()) throw new IOException("Native socket receive failed");
+        if (count < -1 || count > target.remaining()) throw new IOException(errorMessage(count));
         if (count > 0) target.position(target.position() + count);
         return count;
+    }
+
+    static String errorMessage(int code) {
+        int index = -code;
+        return index >= 0 && index < ERROR_MESSAGES.length ? ERROR_MESSAGES[index] : ERROR_MESSAGES[0];
     }
 
     /** Local TCP metrics, not remote sender congestion or Tailscale relay RTT. */

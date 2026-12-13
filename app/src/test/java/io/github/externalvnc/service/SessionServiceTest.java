@@ -343,6 +343,7 @@ public class SessionServiceTest {
                 viewer.setForeground(true);
                 time.advance(0);
                 dispatchUntil(() -> output.frame.epoch > previousEpoch);
+                viewer.frameApplied(output.frame, 0);
                 assertEquals(2, server.authentications.get());
                 assertEquals(logical, viewer.id());
                 for (String event : List.of("TRANSPORT_END", "READER_RETURN", "TRANSPORT_END_ENQUEUED",
@@ -352,6 +353,10 @@ public class SessionServiceTest {
                 }
                 assertTrue(lifecycle.stream().anyMatch(message -> message.contains("backgroundMs=360000")));
                 assertTrue(lifecycle.stream().anyMatch(message -> message.contains("schedulerLateMs=0")));
+                assertTrue(lifecycle.stream().anyMatch(message -> message.contains("event=TRANSPORT_END")
+                        && message.contains("source=") && message.contains("foreground=false")));
+                assertTrue(lifecycle.stream().anyMatch(message -> message.contains("event=FOREGROUND_RECOVERED")
+                        && message.contains("backgroundMs=360000")));
             } finally {
                 viewer.disconnect();
             }
