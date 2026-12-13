@@ -68,8 +68,11 @@ unsafe fn column_pass(block:&[i32;64],col:usize)->[int32x4_t;8] {
     unsafe {
         let v=std::array::from_fn(|r| vld1q_s32(block.as_ptr().add(r*8+col)));
         let ac=v[1..].iter().copied().fold(vdupq_n_s32(0),|a,b|vorrq_s32(a,b));
-        let flat=vceqq_s32(ac,vdupq_n_s32(0));
         let dc=vshlq_n_s32::<2>(v[0]);
+        // Horizontal detail may leave all vertical AC coefficients zero in
+        // one four-column group. Unsigned reduction also catches i32::MIN.
+        if vmaxvq_u32(vreinterpretq_u32_s32(ac))==0 { return [dc;8]; }
+        let flat=vceqq_s32(ac,vdupq_n_s32(0));
         transform(v,vdupq_n_s32(-11),vdupq_n_s32(1<<10)).map(|x|vbslq_s32(flat,dc,x))
     }
 }
@@ -100,6 +103,21 @@ pub unsafe fn idct(block: &[i32;64]) -> [i32;64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vertical_dc_groups_and_single_ac_lanes_match_wrapping_reference() {
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        let mut block=[0;64];
+        block[..8].copy_from_slice(&[i32::MAX,-9,0,21,i32::MIN,-1,100,2]);
+        assert_eq!(crate::idct_optimized(&block),crate::idct(&block));
+        for index in 8..64 {
+            for value in [1,-1,i32::MIN,i32::MAX,0x4000] {
+                block[index]=value;
+                assert_eq!(crate::idct_optimized(&block),crate::idct(&block),"lane {index} AC {value}");
+            }
+            block[index]=0;
+        }
+    }
+
     #[test]
     fn vector_range_and_transpose_match_scalar_for_every_residue() {
         assert!(std::arch::is_aarch64_feature_detected!("neon"));
