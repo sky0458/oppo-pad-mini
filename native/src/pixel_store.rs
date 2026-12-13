@@ -125,6 +125,37 @@ struct Entry {
     block: Arc<Block>,
 }
 
+/// Writer-private deferred COW state for aligned 8x8-tile storage blocks
+/// (at most 32 8x8 sub-tiles, covering 64x32 and 64x16 UHD blocks).
+/// Never visible to readers or leases: commit() materializes any uncovered
+/// holes before publication and abort() drops all retained references.
+/// Invariant: uncovered != 0 iff previous.is_some().
+#[derive(Default)]
+struct DeferredBlock {
+    previous: Option<Arc<Block>>,
+    uncovered: u32,
+}
+
+#[inline]
+fn deferred_mask(b: Rect) -> Option<u32> {
+    if b.w <= 64 && b.h <= 32 && ((b.w | b.h) & 7) == 0 {
+        let count = (b.w >> 3) * (b.h >> 3);
+        Some(if count == 32 { u32::MAX } else { (1u32 << count) - 1 })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn subtile_bit(b: Rect, r: Rect, d0: usize) -> u32 {
+    let idx = if b.w == 64 {
+        ((d0 >> 6) & 24) | ((d0 >> 3) & 7)
+    } else {
+        ((r.y - b.y) >> 3) * (b.w >> 3) + ((r.x - b.x) >> 3)
+    };
+    1u32 << idx
+}
+
 /// Writer-private change index for a table, including a table held by the reader.
 /// Deduplicated entries are bounded by a quarter of the geometry (minimum one).
 /// Saturation discards the index, never the information that full refresh is needed.
@@ -311,6 +342,7 @@ impl Geometry {
         let band_bytes = (self.tw.div_ceil(DAMAGE_BAND)+self.th.div_ceil(DAMAGE_BAND))*size_of::<u64>();
         let per_tile = size_of::<[Option<Arc<Block>>; SLOTS]>()
             + SLOTS * (size_of::<Entry>() + size_of::<Block>() + 2 * size_of::<usize>() + 128 + band_bytes + 128)
+            + size_of::<DeferredBlock>()
             + size_of::<usize>();
         pixels.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
             // One fixed row index per version, including retired/leased tables.
@@ -440,6 +472,7 @@ pub struct Store {
     // Own the retired table's vectors only while the transaction is open.
     // Their original Arc stays empty and cannot be acquired by the reader.
     draft: Version,
+    deferred_count: usize,
     dirty: Vec<usize>,
     row: Vec<u32>,
     trust: Trust,
@@ -447,6 +480,7 @@ pub struct Store {
     traffic: Traffic,
     version_stats: VersionStats,
     pending_refresh: Option<[PendingRefresh; SLOTS]>,
+    deferred: Vec<DeferredBlock>,
 }
 
 impl Store {
@@ -490,9 +524,12 @@ impl Store {
             Arc::new(Version::new(capacity(n)?, g.rows)?),
             Arc::new(Version::new(capacity(n)?, g.rows)?),
         ];
+        let mut deferred = capacity(n)?;
+        for _ in 0..n { deferred.push(DeferredBlock::default()); }
         let mut row = capacity(width)?;
         row.resize(width, 0);
-        Ok(Self { g, pool, versions, current: 0, working: None, draft: Version::default(), dirty: capacity(n)?, row,
+        Ok(Self { g, pool, versions, current: 0, working: None, draft: Version::default(),
+            deferred, deferred_count: 0, dirty: capacity(n)?, row,
             trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
             version_stats: VersionStats::default(), pending_refresh,
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
@@ -594,6 +631,146 @@ impl Store {
         Ok(next)
     }
 
+    fn writable_deferred(&mut self, tile: usize, bit: u32, full_mask: u32) -> Result<&mut Block, Error> {
+        self.working.ok_or(Error::NoTransaction)?;
+        let v = &mut self.draft;
+        let entry = &mut v.entries[tile];
+        if entry.version == v.sequence {
+            debug_assert!(self.pool[tile][entry.slot].is_none());
+            let def = &mut self.deferred[tile];
+            let unc = def.uncovered;
+            if unc != 0 {
+                let rem = unc & !bit;
+                def.uncovered = rem;
+                if rem == 0 {
+                    def.previous = None;
+                    self.deferred_count -= 1;
+                }
+            }
+            return Ok(Arc::get_mut(&mut entry.block).expect("exclusive working block"));
+        }
+        let slots = &mut self.pool[tile];
+        debug_assert!(slots[entry.slot].is_some());
+        let slot = slots.iter().position(|s| s.as_ref().is_some_and(|b| Arc::strong_count(b) == 1))
+            .ok_or(Error::Busy)?;
+        let block = slots[slot].take().expect("free slot");
+        let previous = std::mem::replace(entry, Entry { slot, version: v.sequence, block });
+        v.row_versions[tile / self.g.cols] = v.sequence;
+        self.dirty.push(tile);
+        self.traffic.changed_tiles += 1;
+        let next = Arc::get_mut(&mut entry.block).expect("exclusive free block");
+        let rem = full_mask & !bit;
+        if rem != 0 && next.committed_version != Some(previous.version) {
+            // Preserve previous damage bands immediately (96B for 64x32); defer
+            // pixel copy until commit or an incompatible read/write so full
+            // overwrites skip COW completely and holes copy only uncovered tiles.
+            next.bands.copy_from_slice(&previous.block.bands);
+            self.deferred[tile] = DeferredBlock { previous: Some(previous.block), uncovered: rem };
+            self.deferred_count += 1;
+        }
+        next.committed_version = None;
+        Ok(next)
+    }
+
+    fn materialize(&mut self, tile: usize) {
+        let Some(prev) = self.deferred[tile].previous.take() else { return; };
+        let uncovered = self.deferred[tile].uncovered;
+        self.deferred[tile].uncovered = 0;
+        self.deferred_count -= 1;
+        let b = self.g.rect(tile);
+        let cols = b.w >> 3;
+        let rows = b.h >> 3;
+        let row_full_mask = (1u32 << cols) - 1;
+        let block = Arc::get_mut(&mut self.draft.entries[tile].block).expect("exclusive working block");
+        let mut copied_pixels = 0usize;
+        if b.w == 64 {
+            for ry in 0..rows {
+                let row_uncov = (uncovered >> (ry * 8)) & 0xff;
+                if row_uncov == 0 { continue; }
+                let y_base = ry * 512;
+                if row_uncov == 0xff {
+                    block.pixels[y_base..y_base + 512].copy_from_slice(&prev.pixels[y_base..y_base + 512]);
+                    copied_pixels += 512;
+                    continue;
+                }
+                let mut rem = row_uncov;
+                while rem != 0 {
+                    let start_col = rem.trailing_zeros() as usize;
+                    let run_cols = (rem >> start_col).trailing_ones() as usize;
+                    rem &= !(((1u32 << run_cols) - 1) << start_col);
+                    let x0 = start_col * 8;
+                    if run_cols == 1 {
+                        let start = y_base + x0;
+                        let s: &[u32; Self::MVS_64_SPAN] = prev.pixels[start..start + Self::MVS_64_SPAN]
+                            .try_into().expect("validated source tile span");
+                        let d: &mut [u32; Self::MVS_64_SPAN] = (&mut block.pixels[start..start + Self::MVS_64_SPAN])
+                            .try_into().expect("validated dst tile span");
+                        for y in 0..8 { d[y * 64..y * 64 + 8].copy_from_slice(&s[y * 64..y * 64 + 8]); }
+                        copied_pixels += 64;
+                    } else {
+                        let w_px = run_cols * 8;
+                        for y in 0..8 {
+                            let off = y_base + y * 64 + x0;
+                            block.pixels[off..off + w_px].copy_from_slice(&prev.pixels[off..off + w_px]);
+                        }
+                        copied_pixels += w_px * 8;
+                    }
+                }
+            }
+        } else {
+            for ry in 0..rows {
+                let row_uncov = (uncovered >> (ry * cols)) & row_full_mask;
+                if row_uncov == 0 { continue; }
+                let y_base = ry * 8 * b.w;
+                if row_uncov == row_full_mask {
+                    let len = 8 * b.w;
+                    block.pixels[y_base..y_base + len].copy_from_slice(&prev.pixels[y_base..y_base + len]);
+                    copied_pixels += len;
+                    continue;
+                }
+                let mut rem = row_uncov;
+                while rem != 0 {
+                    let start_col = rem.trailing_zeros() as usize;
+                    let run_cols = (rem >> start_col).trailing_ones() as usize;
+                    rem &= !(((1u32 << run_cols) - 1) << start_col);
+                    let x0 = start_col * 8;
+                    let w_px = run_cols * 8;
+                    for y in 0..8 {
+                        let off = y_base + y * b.w + x0;
+                        block.pixels[off..off + w_px].copy_from_slice(&prev.pixels[off..off + w_px]);
+                    }
+                    copied_pixels += w_px * 8;
+                }
+            }
+        }
+        self.traffic.cow_bytes += (copied_pixels * size_of::<u32>()) as u64;
+    }
+
+    fn materialize_all(&mut self) {
+        if self.deferred_count == 0 { return; }
+        for idx in 0..self.dirty.len() {
+            let tile = self.dirty[idx];
+            if self.deferred[tile].uncovered != 0 {
+                self.materialize(tile);
+                if self.deferred_count == 0 { break; }
+            }
+        }
+        debug_assert_eq!(self.deferred_count, 0);
+    }
+
+    fn clear_deferred(&mut self) {
+        if self.deferred_count == 0 { return; }
+        for &tile in &self.dirty {
+            if self.deferred[tile].uncovered != 0 {
+                self.deferred[tile].previous = None;
+                self.deferred[tile].uncovered = 0;
+                self.deferred_count -= 1;
+                if self.deferred_count == 0 { break; }
+            }
+        }
+        debug_assert_eq!(self.deferred_count, 0);
+    }
+
     /// A validated source rectangle; src stride counts u32 pixels. Bounds are checked
     /// before mutation. Full tile replacement avoids reading/copying the previous tile.
     /// An identical span does not take ownership or advance its tile version.
@@ -625,7 +802,9 @@ impl Store {
         // Geometry guarantees power-of-two block dimensions >=8. An aligned
         // complete 8x8 rectangle is wholly within a single (possibly edge) block.
         let (tile,b,d0)=self.g.mvs_span(r);
-        self.working.ok_or(Error::NoTransaction)?;
+        if self.deferred_count != 0 {
+            return self.write_mvs_with_deferred(tile, b, r, d0, src);
+        }
         let old = &self.draft.entries[tile].block.pixels;
         // Fixed eight-row loop; no variable-width chunks iterator or
         // division in the unchanged-tile path.
@@ -640,6 +819,82 @@ impl Store {
         }
         let sequence=self.draft.sequence;
         self.write_changed_mvs(tile,b,r,d0,src,sequence)
+    }
+
+    #[inline(never)]
+    fn write_mvs_with_deferred(&mut self, tile: usize, b: Rect, r: Rect, d0: usize, src: &[u32; 64]) -> Result<(), Error> {
+        let sequence = self.draft.sequence;
+        let entry = &self.draft.entries[tile];
+        if entry.version != sequence || self.deferred[tile].uncovered == 0 {
+            let old = &entry.block.pixels;
+            let unchanged = if b.w == 64 {
+                Self::matches_mvs_64(old, d0, src)
+            } else {
+                old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+                    .all(|(row, pixels)| &row[..8] == pixels)
+            };
+            if unchanged {
+                return Ok(());
+            }
+            return self.write_changed_mvs(tile, b, r, d0, src, sequence);
+        }
+        let bit = subtile_bit(b, r, d0);
+        let unc = self.deferred[tile].uncovered;
+        let uncovered = (unc & bit) != 0;
+        let old = if uncovered {
+            &self.deferred[tile].previous.as_ref().unwrap().pixels
+        } else {
+            &entry.block.pixels
+        };
+        let unchanged = if b.w == 64 {
+            Self::matches_mvs_64(old, d0, src)
+        } else {
+            old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+                .all(|(row, pixels)| &row[..8] == pixels)
+        };
+        if unchanged {
+            if uncovered {
+                // Fill the uncovered hole inline while src is L1-hot without
+                // marking damage bands or counting it as a logical write.
+                let block = Arc::get_mut(&mut self.draft.entries[tile].block).expect("exclusive working block");
+                if b.w == 64 {
+                    Self::copy_mvs_64(&mut block.pixels, d0, src);
+                } else {
+                    for (row, pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)) {
+                        row[..8].copy_from_slice(pixels);
+                    }
+                }
+                self.traffic.cow_bytes += 256;
+                let rem = unc & !bit;
+                self.deferred[tile].uncovered = rem;
+                if rem == 0 {
+                    self.deferred[tile].previous = None;
+                    self.deferred_count -= 1;
+                }
+            }
+            return Ok(());
+        }
+        let rem = unc & !bit;
+        self.deferred[tile].uncovered = rem;
+        if rem == 0 {
+            self.deferred[tile].previous = None;
+            self.deferred_count -= 1;
+        }
+        let block = Arc::get_mut(&mut self.draft.entries[tile].block).expect("exclusive working block");
+        if b.w == 64 {
+            let (column, row) = Self::mvs_64_bands(d0);
+            block.bands[column] = sequence;
+            block.bands[row] = sequence;
+            Self::copy_mvs_64(&mut block.pixels, d0, src);
+        } else {
+            block.bands[(r.x - b.x) / 8] = sequence;
+            block.bands[b.w.div_ceil(8) + (r.y - b.y) / 8] = sequence;
+            for (row, pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)) {
+                row[..8].copy_from_slice(pixels);
+            }
+        }
+        self.traffic.written_bytes += 256;
+        Ok(())
     }
 
     // Production 64-wide storage blocks dominate aligned MVS writes.
@@ -681,7 +936,15 @@ impl Store {
 
     #[inline]
     fn write_changed_mvs(&mut self,tile:usize,b:Rect,r:Rect,d0:usize,src:&[u32;64],sequence:u64)->Result<(),Error> {
-        let block = self.writable(tile, b == r)?;
+        let block = if b != r {
+            if let Some(mask) = deferred_mask(b) {
+                self.writable_deferred(tile, subtile_bit(b, r, d0), mask)?
+            } else {
+                self.writable(tile, false)?
+            }
+        } else {
+            self.writable(tile, true)?
+        };
         // Aligned 8x8 changes exactly one column and one row damage band.
         if b.w==64 {
             let (column,row)=Self::mvs_64_bands(d0);
@@ -714,6 +977,9 @@ impl Store {
                 let h = (r.y + r.h).min(b.y + b.h) - y;
                 let s0 = (y - r.y) * stride + x - r.x;
                 let d0 = (y - b.y) * b.w + x - b.x;
+                if self.deferred_count > 0 && self.deferred[tile].uncovered != 0 {
+                    self.materialize(tile);
+                }
                 let old = &self.draft.entries[tile].block.pixels;
                 if (0..h).all(|row| old[d0 + row*b.w..d0 + row*b.w+w]
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
@@ -746,6 +1012,26 @@ impl Store {
             let local = x + pos - b.x;
             let take = (b.w - local).min(dst.len() - pos);
             let start = (y - b.y) * b.w + local;
+            if self.deferred_count > 0 && self.deferred[tile].uncovered != 0 {
+                let prev = self.deferred[tile].previous.as_ref().unwrap();
+                let ry = (y - b.y) >> 3;
+                let cols = b.w >> 3;
+                let uncovered = self.deferred[tile].uncovered;
+                let mut off = 0usize;
+                while off < take {
+                    let col = (local + off) >> 3;
+                    let seg = (8 - ((local + off) & 7)).min(take - off);
+                    let src_pixels = if ((uncovered >> (ry * cols + col)) & 1) == 0 {
+                        &v.entries[tile].block.pixels
+                    } else {
+                        &prev.pixels
+                    };
+                    dst[pos + off..pos + off + seg].copy_from_slice(&src_pixels[start + off..start + off + seg]);
+                    off += seg;
+                }
+                pos += take;
+                continue;
+            }
             dst[pos..pos + take].copy_from_slice(&v.entries[tile].block.pixels[start..start + take]);
             pos += take;
         }
@@ -780,8 +1066,29 @@ impl Store {
         let x = source.x-b.x;
         let y = source.y-b.y;
         if x+8>b.w || y+8>b.h { return false; }
-        // Caller already validated the whole source and working transaction.
-        let src = &self.draft.entries[tile].block.pixels;
+        let src = if self.deferred_count > 0 && self.deferred[tile].uncovered != 0 {
+            let cols = b.w >> 3;
+            let c0 = x >> 3;
+            let c1 = (x + 7) >> 3;
+            let r0 = y >> 3;
+            let r1 = (y + 7) >> 3;
+            let mut touch = 0u32;
+            for ry in r0..=r1 {
+                for cx in c0..=c1 {
+                    touch |= 1u32 << (ry * cols + cx);
+                }
+            }
+            let masked = self.deferred[tile].uncovered & touch;
+            if masked == 0 {
+                &self.draft.entries[tile].block.pixels
+            } else if masked == touch {
+                &self.deferred[tile].previous.as_ref().unwrap().pixels
+            } else {
+                return false;
+            }
+        } else {
+            &self.draft.entries[tile].block.pixels
+        };
         let start = y*b.w+x;
         for (row, dst) in src[start..].chunks(b.w).take(8).zip(pixels.chunks_exact_mut(8)) {
             dst.copy_from_slice(&row[..8]);
@@ -822,26 +1129,98 @@ impl Store {
         let (dt,db,d0)=self.g.mvs_span(dst);
         self.working.ok_or(Error::NoTransaction)?;
         let v=&self.draft;
-        let src=&v.entries[st].block.pixels;
-        let old=&v.entries[dt].block.pixels;
+        let sequence=v.sequence;
+        let src_from_prev = self.deferred_count>0 && v.entries[st].version==sequence
+            && self.deferred[st].uncovered != 0
+            && (self.deferred[st].uncovered & subtile_bit(sb,source,s0)) != 0;
+        let src=if src_from_prev {
+            &self.deferred[st].previous.as_ref().unwrap().pixels
+        } else {
+            &v.entries[st].block.pixels
+        };
+        let dst_entry=&v.entries[dt];
+        let dst_deferred = self.deferred_count>0 && dst_entry.version==sequence && self.deferred[dt].uncovered != 0;
+        let d_bit = subtile_bit(db,dst,d0);
+        let dst_uncovered = dst_deferred && (self.deferred[dt].uncovered & d_bit) != 0;
+        let old = if dst_uncovered {
+            &self.deferred[dt].previous.as_ref().unwrap().pixels
+        } else {
+            &dst_entry.block.pixels
+        };
         let unchanged=if sb.w==64 && db.w==64 {
             Self::matches_mvs_spans_64(src,s0,old,d0)
         }else{
             (0..8).all(|y|src[s0+y*sb.w..s0+y*sb.w+8]==old[d0+y*db.w..d0+y*db.w+8])
         };
         if unchanged { return Ok(()); }
-        let sequence=v.sequence;
         if st==dt && sb.w==64 {
             // Distinct aligned 8x8 spans within the same block never overlap.
-            // A first write may move to a different COW block, but writable
-            // preserves every source pixel (this cannot be a whole-block write).
+            let was_working = self.draft.entries[dt].version == sequence;
+            let can_defer = if was_working {
+                self.deferred[dt].uncovered != 0
+            } else {
+                deferred_mask(db).is_some()
+            };
+            if can_defer {
+                let s_bit = subtile_bit(sb,source,s0);
+                let source_in_prev = if was_working {
+                    (self.deferred[dt].uncovered & s_bit) != 0
+                } else {
+                    true
+                };
+                if !was_working {
+                    let mask = deferred_mask(db).expect("deferred block mask");
+                    let _ = self.writable_deferred(dt, d_bit, mask)?;
+                }
+                let (column,row) = Self::mvs_64_bands(d0);
+                let block = Arc::get_mut(&mut self.draft.entries[dt].block).expect("exclusive working block");
+                block.bands[column] = sequence;
+                block.bands[row] = sequence;
+                if source_in_prev {
+                    if let Some(prev) = self.deferred[dt].previous.as_ref() {
+                        let s_span: &[u32; Self::MVS_64_SPAN] = prev.pixels[s0..s0 + Self::MVS_64_SPAN]
+                            .try_into().expect("validated source span");
+                        let d_span: &mut [u32; Self::MVS_64_SPAN] = (&mut block.pixels[d0..d0 + Self::MVS_64_SPAN])
+                            .try_into().expect("validated dst span");
+                        for y in 0..8 {
+                            d_span[y * 64..y * 64 + 8].copy_from_slice(&s_span[y * 64..y * 64 + 8]);
+                        }
+                    } else {
+                        for y in 0..8 {
+                            let from = s0 + y * 64;
+                            let to = d0 + y * 64;
+                            let row: [u32; 8] = block.pixels[from..from + 8].try_into().expect("validated row");
+                            block.pixels[to..to + 8].copy_from_slice(&row);
+                        }
+                    }
+                } else {
+                    for y in 0..8 {
+                        let from = s0 + y * 64;
+                        let to = d0 + y * 64;
+                        let row: [u32; 8] = block.pixels[from..from + 8].try_into().expect("validated row");
+                        block.pixels[to..to + 8].copy_from_slice(&row);
+                    }
+                }
+                if was_working && self.deferred[dt].uncovered != 0 {
+                    let rem = self.deferred[dt].uncovered & !d_bit;
+                    self.deferred[dt].uncovered = rem;
+                    if rem == 0 {
+                        self.deferred[dt].previous = None;
+                        self.deferred_count -= 1;
+                    }
+                }
+                self.traffic.written_bytes += 256;
+                return Ok(());
+            }
             let block=self.writable(dt,false)?;
             let (column,row)=Self::mvs_64_bands(d0);
             block.bands[column]=sequence;
             block.bands[row]=sequence;
             for y in 0..8 {
                 let from=s0+y*64;
-                block.pixels.copy_within(from..from+8,d0+y*64);
+                let to=d0+y*64;
+                let row:[u32;8]=block.pixels[from..from+8].try_into().expect("validated row");
+                block.pixels[to..to+8].copy_from_slice(&row);
             }
             self.traffic.written_bytes+=256;
             return Ok(());
@@ -934,6 +1313,7 @@ impl Store {
                 if j!=i{changes.record(&self.dirty);}
             }
         }
+        self.materialize_all();
         self.return_table(i, true);
         self.working = None;
         self.current = i;
@@ -950,6 +1330,7 @@ impl Store {
     pub fn abort(&mut self) -> Result<(), Error> {
         let i = self.working.take().ok_or(Error::NoTransaction)?;
         self.trust.abort();
+        self.clear_deferred();
         self.return_table(i, false);
         self.version_stats.aborts += 1;
         Ok(())
@@ -1889,7 +2270,7 @@ mod tests {
             s.begin().unwrap();
             s.write_mvs_tile(rect(8,0,8,8),&[3;64],8).unwrap();
             s.commit(true).unwrap();
-            assert_eq!(s.traffic().cow_bytes-start,(w*h*4) as u64);
+            assert_eq!(s.traffic().cow_bytes-start,(w*h*4 - 256) as u64);
             for y in 0..8 {expected[y*w+8..y*w+16].fill(3);}
             let old=reader.acquire().unwrap();
             let old_expected=expected.clone();
@@ -1946,9 +2327,11 @@ mod tests {
             drop(old);
             s.begin().unwrap();
             s.write_mvs_tile(rect(8,0,8,8),&[7;64],8).unwrap();
-            // The first eligible slot was polluted by the aborted write.
-            assert_eq!(s.traffic().cow_bytes,(w*h*4) as u64);
+            // The first eligible slot was polluted by the aborted write;
+            // deferred COW materializes the 31 uncovered tiles on commit.
+            assert_eq!(s.traffic().cow_bytes,0);
             s.commit(true).unwrap();
+            assert_eq!(s.traffic().cow_bytes,(w*h*4 - 256) as u64);
             let mut output=vec![0;w*h];
             snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
             for y in 0..h {for x in 0..w {
@@ -2041,13 +2424,16 @@ mod tests {
                 let dst=rect(dx,dy,8,8);
                 fast.copy_mvs_tile(sx,sy,dst).unwrap();
                 oracle.copy_rect(sx,sy,dst).unwrap();
-                assert_eq!(fast.traffic(),oracle.traffic());
+                assert_eq!(fast.traffic().written_bytes,oracle.traffic().written_bytes);
+                assert_eq!(fast.traffic().changed_tiles,oracle.traffic().changed_tiles);
+                assert!(fast.traffic().cow_bytes<=oracle.traffic().cow_bytes);
                 // Repeating an already equal copy must not publish another change.
                 let before=fast.traffic();
                 fast.copy_mvs_tile(sx,sy,dst).unwrap();
                 oracle.copy_rect(sx,sy,dst).unwrap();
                 assert_eq!(fast.traffic(),before);
-                assert_eq!(fast.traffic(),oracle.traffic());
+                assert_eq!(fast.traffic().written_bytes,oracle.traffic().written_bytes);
+                assert_eq!(fast.traffic().changed_tiles,oracle.traffic().changed_tiles);
             }
             if frame==1 {
                 fast.abort().unwrap();oracle.abort().unwrap();
@@ -2126,9 +2512,9 @@ mod tests {
                 let traffic=store.traffic();
                 assert_eq!(traffic.changed_tiles-before.changed_tiles,1);
                 assert_eq!(traffic.written_bytes-before.written_bytes,if hole==32 {8192} else {7936});
-                // Eager COW baseline. The future coverage experiment must
-                // account for any saved bytes separately from pixel identity.
-                assert_eq!(traffic.cow_bytes-before.cow_bytes,8192);
+                // Deferred COW copies zero bytes on full overwrite and only
+                // the single 8x8 hole (256 bytes) when 31 of 32 tiles change.
+                assert_eq!(traffic.cow_bytes-before.cow_bytes,if hole==32 {0} else {256});
                 assert_eq!(held.sequence(),1);
                 snapshot(&held,&mut output,None,1);
                 assert_eq!(output,initial);
@@ -2193,9 +2579,10 @@ mod tests {
                 assert_eq!(working,row);
             }
             assert_eq!(store.commit(true),Ok(2));
-            // Bottom right is wholly replaced. Right and bottom inherit
-            // clipped rows or columns and have no hidden pitch padding.
-            assert_eq!(store.traffic().cow_bytes-before.cow_bytes,4*(64*32+3*32+64*7));
+            // Bottom right is wholly replaced. Block (0,0) had 3 covered tiles
+            // before copy_rect materialized its 29 uncovered tiles (7424 B).
+            // Right and bottom clipped edges use eager COW with no pitch padding.
+            assert_eq!(store.traffic().cow_bytes-before.cow_bytes,29*256+4*(3*32+64*7));
             assert_eq!(store.traffic().changed_tiles-before.changed_tiles,4);
             snapshot(&held,&mut output,None,1);
             assert_eq!(output,initial);
@@ -2242,7 +2629,9 @@ mod tests {
                     fast.copy_mvs_tile(sx,sy,dst).unwrap();
                     slow.copy_rect(sx,sy,dst).unwrap();
                 }
-                assert_eq!(fast.traffic(),slow.traffic());
+                assert_eq!(fast.traffic().written_bytes,slow.traffic().written_bytes);
+                assert_eq!(fast.traffic().changed_tiles,slow.traffic().changed_tiles);
+                assert!(fast.traffic().cow_bytes<=slow.traffic().cow_bytes);
                 if frame%7==0{fast.abort().unwrap();slow.abort().unwrap();}
                 else{assert_eq!(fast.commit(true),slow.commit(true));}
             }
@@ -2333,6 +2722,102 @@ mod tests {
         assert_eq!(s.traffic(),Traffic::default());
         assert_eq!(s.commit_auto(),Ok(1));
         assert!(s.reader().acquire().is_some());
+    }
+
+    #[test]
+    fn deferred_cow_preserves_full_overwrite_single_hole_held_lease_overlap_copy_and_abort_rollback() {
+        let (w, h) = (128, 64);
+        let mut s = Store::new(id(), w, h, 64, 32, PIXEL_BUDGET).unwrap();
+        let mut oracle = flat::FlatStore::new(id(), w, h, 64, 32, PIXEL_BUDGET).unwrap();
+        let reader = s.reader();
+        let init: Vec<u32> = (0..w * h).map(|i| 0xff10_0000 | (i as u32)).collect();
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        s.write_rect(rect(0, 0, w, h), &init, w).unwrap();
+        oracle.write_rect(rect(0, 0, w, h), &init, w).unwrap();
+        assert_eq!(s.commit(true), Ok(1));
+        assert_eq!(oracle.commit(true), Ok(1));
+
+        // 1. Hold old lease while doing full overwrite of block (0,0) -> 0 COW bytes.
+        let held = reader.acquire().unwrap();
+        let before = s.traffic();
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        for ty in 0..4 {
+            for tx in 0..8 {
+                let r = rect(tx * 8, ty * 8, 8, 8);
+                let fill = [0xff20_0000 | ((ty * 8 + tx) as u32); 64];
+                s.write_mvs_tile(r, &fill, 8).unwrap();
+                oracle.write_rect(r, &fill, 8).unwrap();
+            }
+        }
+        assert_eq!(s.deferred_count, 0);
+        assert_eq!(s.commit(true), Ok(2));
+        assert_eq!(oracle.commit(true), Ok(2));
+        assert_eq!(s.traffic().cow_bytes - before.cow_bytes, 0);
+        let mut snap = vec![0u32; w * h];
+        snapshot(&held, &mut snap, None, 1);
+        assert_eq!(snap, init);
+        drop(held);
+
+        // 2. Single uncovered hole + mixed unchanged inline hole + unaligned overlap copy.
+        let held2 = reader.acquire().unwrap();
+        let mut snap2 = vec![0u32; w * h];
+        snapshot(&held2, &mut snap2, None, 1);
+        let before2 = s.traffic();
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        // Change sub-tiles (0,0) and (1,0), write unchanged sub-tile (2,0), leave rest uncovered.
+        s.write_mvs_tile(rect(0, 0, 8, 8), &[0xff30_0001; 64], 8).unwrap();
+        oracle.write_rect(rect(0, 0, 8, 8), &[0xff30_0001; 64], 8).unwrap();
+        s.write_mvs_tile(rect(8, 0, 8, 8), &[0xff30_0002; 64], 8).unwrap();
+        oracle.write_rect(rect(8, 0, 8, 8), &[0xff30_0002; 64], 8).unwrap();
+        let unchanged_tile = [0xff20_0002u32; 64];
+        s.write_mvs_tile(rect(16, 0, 8, 8), &unchanged_tile, 8).unwrap();
+        oracle.write_rect(rect(16, 0, 8, 8), &unchanged_tile, 8).unwrap();
+        // Unaligned overlapping copy spanning covered (8..16) and uncovered (16..24, 0..8 -> 4..12).
+        s.copy_mvs_tile(4, 0, rect(12, 0, 8, 8)).unwrap();
+        oracle.copy_rect(4, 0, rect(12, 0, 8, 8)).unwrap();
+        // Aligned same-block copy from uncovered sub-tile (7,3) -> (0,1).
+        s.copy_mvs_tile(56, 24, rect(0, 8, 8, 8)).unwrap();
+        oracle.copy_rect(56, 24, rect(0, 8, 8, 8)).unwrap();
+        // read_row across covered + uncovered boundary in deferred block.
+        let mut row_s = vec![0u32; 64];
+        let mut row_o = vec![0u32; 64];
+        s.read_row(0, 0, &mut row_s).unwrap();
+        oracle.read_row(0, 0, &mut row_o).unwrap();
+        assert_eq!(row_s, row_o);
+        assert_eq!(s.commit(true), Ok(3));
+        assert_eq!(oracle.commit(true), Ok(3));
+        assert_eq!(s.deferred_count, 0);
+        assert!(s.traffic().cow_bytes > before2.cow_bytes);
+        snapshot(&held2, &mut snap, None, 1);
+        assert_eq!(snap, snap2);
+        drop(held2);
+        let mut cur_s = vec![0u32; w * h];
+        let mut cur_o = vec![0u32; w * h];
+        snapshot(&reader.acquire().unwrap(), &mut cur_s, None, 1);
+        oracle.reader().acquire().unwrap().apply(None, 1, |r, p, stride| {
+            for y in 0..r.h {
+                let d = (r.y + y) * w + r.x;
+                cur_o[d..d + r.w].copy_from_slice(&p[y * stride..y * stride + r.w]);
+            }
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(cur_s, cur_o);
+
+        // 3. Abort rollback on partially covered deferred block leaks 0 COW and restores clean state.
+        let before3 = s.traffic();
+        s.begin().unwrap();
+        s.write_mvs_tile(rect(64, 0, 8, 8), &[0xff99_9999; 64], 8).unwrap();
+        assert_eq!(s.deferred_count, 1);
+        assert_eq!(s.traffic().cow_bytes, before3.cow_bytes);
+        s.abort().unwrap();
+        assert_eq!(s.deferred_count, 0);
+        assert_eq!(s.traffic().cow_bytes, before3.cow_bytes);
+        let mut after_abort = vec![0u32; w * h];
+        snapshot(&reader.acquire().unwrap(), &mut after_abort, None, 1);
+        assert_eq!(after_abort, cur_o);
     }
 
     #[test]
