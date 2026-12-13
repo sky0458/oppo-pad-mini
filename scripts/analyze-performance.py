@@ -43,6 +43,7 @@ COUNTERS = (
     "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
 GAUGES = (
+    "gpuCadenceRevision", "gpuCadenceGeneration",
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",
     "outstandingLeaseCount", "peakOutstandingLeaseCount", "codecStateBytes", "peakCodecStateBytes",
     "baselineSlabs", "baselineSlabBytes", "cacheSlots", "quantGeneration", "lastPostOutputRevision",
@@ -65,6 +66,7 @@ TIMINGS = (
     "postReturnInterval", "targetRetireWait", "windowRelease", "packetRead", "jniDecode",
     "largeRead", "largeDecode",
     "gpuPreviousWakeGap", "gpuStandaloneWakeGap", "gpuWsiWakeGap",
+    "gpuAcceptedInterval", "gpuComputeFillUnder4MiB", "gpuComputeFill4To16MiB", "gpuComputeFill16To32MiB",
     "gpuPlanHost", "gpuBeginHost", "gpuUploadHost", "gpuCommitHost", "gpuPresentHost", "gpuAckHost",
     "gpuLogicalSubmitElapsed", "gpuBusyWakeGap", "gpuAcceptedLeaseAge", "gpuUploadNativeFillHost",
     "gpuUploadNativeFlushHost", "gpuUploadNativeRecordHost", "gpuUploadNativeSubmitHost",

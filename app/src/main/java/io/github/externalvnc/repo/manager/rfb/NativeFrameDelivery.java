@@ -19,7 +19,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
     private volatile PresentationRoute route;
-    private long gpuUploadedBytes = -1;
+    private long gpuUploadedBytes = -1, computeFillNs = -1;
     private NativeGpuMetrics gpuMetrics;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
@@ -123,11 +123,18 @@ final class NativeFrameDelivery implements FrameDelivery {
     @Override public synchronized long gpuUploadedBytes() { return gpuUploadedBytes; }
 
     @Override public synchronized void recordGpuTiming(long[] timing) {
-        if (!finished && gpuMetrics != null && gpuUploadedBytes >= 0) gpuMetrics.proof(timing);
+        if (!finished && gpuMetrics != null && gpuUploadedBytes >= 0) computeFillNs = gpuMetrics.proof(timing);
     }
 
     @Override public synchronized void recordGpuAllocation(long imageBytes, long stagingBytes, long capacity, long format) {
         if (!finished && gpuMetrics != null) gpuMetrics.allocation(imageBytes, stagingBytes, capacity, format);
+    }
+
+    private void finishGpu(boolean acknowledged) {
+        long now = System.nanoTime();
+        gpuMetrics.finished(acknowledged, gpuUploadedBytes, now - acquiredAtNs);
+        if (acknowledged && gpuUploadedBytes > 0)
+            gpuMetrics.acceptedChange(now, output, metadata.frameGeneration(), gpuUploadedBytes, computeFillNs);
     }
 
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }
@@ -146,7 +153,7 @@ final class NativeFrameDelivery implements FrameDelivery {
         } finally {
             if (!acknowledged) metrics.routes.failed(route);
             metrics.applied(acknowledged);
-            if (gpuMetrics != null) gpuMetrics.finished(acknowledged, gpuUploadedBytes, System.nanoTime() - acquiredAtNs);
+            if (gpuMetrics != null) finishGpu(acknowledged);
             callback.accept(this, acknowledged);
         }
         return acknowledged;

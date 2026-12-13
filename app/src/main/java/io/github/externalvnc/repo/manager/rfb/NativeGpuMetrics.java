@@ -20,6 +20,7 @@ final class NativeGpuMetrics {
     private final NativeLatencySamples leaseAge = new NativeLatencySamples();
     private long lastReport, lastAccepted, lastUnchanged;
     private volatile Allocation allocation;
+    private volatile NativeGpuCadence cadence;
 
     NativeGpuMetrics() {
         for (int i = 0; i < stages.length; i++) stages[i] = new NativeLatencySamples();
@@ -53,17 +54,19 @@ final class NativeGpuMetrics {
                 + " gpuSystemSwapchainBytes=unavailable gpuActualHeapBudget=unavailable";
     }
 
-    void proof(long[] sample) {
-        if (sample == null || sample.length != GpuPresentationTiming.LENGTH) return;
+    /** Return validated Compute fill time for the owning delivery, pending scheduler acceptance. */
+    long proof(long[] sample) {
+        if (sample == null || sample.length != GpuPresentationTiming.LENGTH) return -1;
+        long fill = -1;
         long kind = sample[GpuPresentationTiming.KIND];
-        if (kind < 0 || kind > 2) return;
-        for (long value : sample) if (value < 0) return;
+        if (kind < 0 || kind > 2) return -1;
+        for (long value : sample) if (value < 0) return -1;
         stages[GpuPresentationTiming.PLAN].record(sample[GpuPresentationTiming.PLAN]);
         stages[GpuPresentationTiming.ACK].record(sample[GpuPresentationTiming.ACK]);
         if (kind != 0) {
             recordChangedStages(sample);
             (kind == 2 ? seeds : deltas).incrementAndGet();
-            recordUploadStages(sample);
+            fill = recordUploadStages(sample);
             damage.record(sample, kind);
             waits.record(sample);
         }
@@ -72,6 +75,7 @@ final class NativeGpuMetrics {
         busy.addAndGet(sample[GpuPresentationTiming.BUSY_COUNT]);
         chunks.addAndGet(sample[GpuPresentationTiming.CHUNKS]);
         proofs.incrementAndGet();
+        return fill;
     }
 
     private void recordChangedStages(long[] sample) {
@@ -81,19 +85,24 @@ final class NativeGpuMetrics {
         if (fused) fusedProofs.incrementAndGet();
     }
 
-    private void recordUploadStages(long[] sample) {
+    private long recordUploadStages(long[] sample) {
         long count = sample[GpuPresentationTiming.NATIVE_CHUNKS];
         long fused = sample[GpuPresentationTiming.NATIVE_FUSED];
         if (sample[GpuPresentationTiming.NATIVE_VALID] != 1 || count <= 0 || fused > 1
                 || fused != sample[GpuPresentationTiming.FUSED_ROUTE]
                 || count != sample[GpuPresentationTiming.CHUNKS]
-                || count - fused != sample[GpuPresentationTiming.NATIVE_FENCES]) return;
+                || count - fused != sample[GpuPresentationTiming.NATIVE_FENCES]) return -1;
         // Fused record/submit includes the actual draw; its final fence was
         // deliberately not waited before ACK. Never record a fake zero wait.
         int observed = count == fused ? uploadStages.length - 1 : uploadStages.length;
         for (int i = 0; i < observed; i++)
             uploadStages[i].record(sample[GpuPresentationTiming.NATIVE_FILL + i]);
         recordStages.record(sample);
+        return sample[GpuPresentationTiming.COMPUTE_CHUNKS] == count
+                && sample[GpuPresentationTiming.COMPUTE_FIXED_DRAWS] == fused
+                && sample[GpuPresentationTiming.RECORD_CACHE_HITS] == 0
+                && sample[GpuPresentationTiming.RECORD_CACHE_BUILDS] == 0
+                ? sample[GpuPresentationTiming.NATIVE_FILL] : -1;
     }
 
     private String uploadReport() {
@@ -117,6 +126,20 @@ final class NativeGpuMetrics {
             accepted.incrementAndGet();
         }
         leaseAge.record(ageNs);
+    }
+
+    void acceptedChange(long now, long output, long generation, long uploaded, long computeFillNs) {
+        NativeGpuCadence current = cadence;
+        if (current == null || !current.matches(output, generation)) {
+            current = new NativeGpuCadence(output, generation);
+            cadence = current;
+        }
+        current.changed(now, uploaded, computeFillNs);
+    }
+
+    private String cadenceReport() {
+        NativeGpuCadence current = cadence;
+        return current == null ? "" : current.report();
     }
 
     NativeGpuSoakSummary.Counts soakCounts() {
@@ -150,6 +173,6 @@ final class NativeGpuMetrics {
                 + " gpuAckHost=" + stages[GpuPresentationTiming.ACK].summary()
                 + " gpuLogicalSubmitElapsed=" + elapsed.summary() + " gpuBusyWakeGap=" + busyGap.summary()
                 + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable"
-                + uploadReport() + damage.report() + waits.report() + allocationReport();
+                + uploadReport() + damage.report() + waits.report() + allocationReport() + cadenceReport();
     }
 }

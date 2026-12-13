@@ -5,6 +5,35 @@ import org.junit.Test;
 import static org.junit.Assert.assertTrue;
 
 public class NativeGpuMetricsTest {
+    @Test public void cadenceSeparatesOutputsGeometryAndValidatedComputePayloads() {
+        var metrics = new NativeGpuMetrics();
+        long[] sample = new long[GpuPresentationTiming.LENGTH];
+        sample[GpuPresentationTiming.KIND] = 1;
+        sample[GpuPresentationTiming.NATIVE_VALID] = 1;
+        sample[GpuPresentationTiming.NATIVE_CHUNKS] = 1;
+        sample[GpuPresentationTiming.CHUNKS] = 1;
+        sample[GpuPresentationTiming.NATIVE_FENCES] = 1;
+        sample[GpuPresentationTiming.NATIVE_FILL] = 3000;
+        long mib = 1024 * 1024;
+        metrics.acceptedChange(1, 7, 2, mib, metrics.proof(sample)); // Transfer
+        sample[GpuPresentationTiming.COMPUTE_CHUNKS] = 1;
+        metrics.acceptedChange(1001, 7, 2, 4 * mib - 4, metrics.proof(sample));
+        metrics.acceptedChange(2001, 7, 2, 4 * mib, metrics.proof(sample));
+        metrics.acceptedChange(3001, 7, 2, 16 * mib, metrics.proof(sample));
+        metrics.acceptedChange(4001, 7, 2, 32 * mib, metrics.proof(sample));
+        sample[GpuPresentationTiming.NATIVE_VALID] = 0;
+        metrics.acceptedChange(5001, 7, 2, 16 * mib, metrics.proof(sample));
+        String result = metrics.report(1);
+        assertTrue(result.contains("gpuAcceptedInterval=5/1/1/1"));
+        assertTrue(result.contains("gpuComputeFillUnder4MiB=1/3/3/3"));
+        assertTrue(result.contains("gpuComputeFill4To16MiB=1/3/3/3"));
+        assertTrue(result.contains("gpuComputeFill16To32MiB=2/3/3/3"));
+        metrics.acceptedChange(8001, 8, 2, mib, 1000);
+        assertTrue(metrics.report(2).contains("gpuAcceptedInterval=0/-1/-1/-1"));
+        metrics.acceptedChange(9001, 8, 3, 16 * mib, 1000);
+        assertTrue(metrics.report(3).contains("gpuComputeFillUnder4MiB=0/-1/-1/-1"));
+    }
+
     @Test public void proofAndFinalAcceptanceRemainSeparateWithNoopExcludedFromSubmitRate() {
         var metrics = new NativeGpuMetrics();
         long[] sample = new long[GpuPresentationTiming.LENGTH];

@@ -236,6 +236,16 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(result, result, "A", "A")["status"])
         self.assertEqual(rows[0], analysis.parse_line(json.dumps(rows[0])))
 
+    def test_cadence_fields_preserve_units_and_exclude_empty_buckets(self):
+        row = analysis.parse_line(line(0, 1, extra="gpuCadenceRevision=7 gpuCadenceGeneration=1 "
+              "gpuAcceptedInterval=256/14567/16667/18789 gpuComputeFillUnder4MiB=0/-1/-1/-1 "
+              "gpuComputeFill16To32MiB=2/1200/2700/2700"))
+        self.assertEqual(7, row["metrics"]["gpuCadenceRevision"])
+        self.assertNotIn("gpuComputeFillUnder4MiB", row["metrics"])
+        group = analysis.report([row])["groups"][0]
+        self.assertEqual(18789, group["reportedWindowP99"]["gpuAcceptedInterval"]["maxReportedUs"])
+        self.assertEqual(2700, group["reportedWindowQuantiles"]["gpuComputeFill16To32MiB"]["medianReportedValue"])
+
     def test_scene_windows_merge_exact_duplicates_but_never_infer_player_state(self):
         prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
                   "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 "
