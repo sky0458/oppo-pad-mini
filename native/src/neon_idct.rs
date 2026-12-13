@@ -77,14 +77,15 @@ unsafe fn column_pass(block:&[i32;64],col:usize)->[int32x4_t;8] {
     }
 }
 
+/// Emit each range-limited eight-pixel row in two NEON registers, without
+/// materializing an intermediate plane. The consumer is monomorphized.
+#[inline]
 #[target_feature(enable = "neon")]
-pub unsafe fn idct(block: &[i32;64]) -> [i32;64] {
-    // SAFETY: fixed 8x8 input/output, only complete four-lane loads/stores.
-    // Every transform retains the existing wrapping operations and DC mask.
+pub(crate) unsafe fn idct_rows(block: &[i32;64], mut emit: impl FnMut(usize,int32x4_t,int32x4_t)) {
+    // SAFETY: caller establishes NEON availability; fixed input and row bounds.
     unsafe {
         let left=column_pass(block,0);
         let right=column_pass(block,4);
-        let mut out=[0i32;64];
         for row in [0,4] {
             let [a,b,c,d]=transpose4([left[row],left[row+1],left[row+2],left[row+3]]);
             let [e,f,g,h]=transpose4([right[row],right[row+1],right[row+2],right[row+3]]);
@@ -92,12 +93,23 @@ pub unsafe fn idct(block: &[i32;64]) -> [i32;64] {
             let lo=transpose4([result[0],result[1],result[2],result[3]]);
             let hi=transpose4([result[4],result[5],result[6],result[7]]);
             for i in 0..4 {
-                vst1q_s32(out.as_mut_ptr().add((row+i)*8),lo[i]);
-                vst1q_s32(out.as_mut_ptr().add((row+i)*8+4),hi[i]);
+                emit((row+i)*8,lo[i],hi[i]);
             }
         }
-        out
     }
+}
+
+#[target_feature(enable = "neon")]
+pub unsafe fn idct(block: &[i32;64]) -> [i32;64] {
+    let mut out=[0i32;64];
+    // SAFETY: fixed output, idct_rows emits complete rows at 0,8,...,56.
+    unsafe {
+        idct_rows(block,|offset,lo,hi|{
+            vst1q_s32(out.as_mut_ptr().add(offset),lo);
+            vst1q_s32(out.as_mut_ptr().add(offset+4),hi);
+        });
+    }
+    out
 }
 
 #[cfg(test)]

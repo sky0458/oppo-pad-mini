@@ -51,10 +51,35 @@ impl Quant{
     /// that invariant via full_coeff; the public generic render remains reference.
     pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
+        #[cfg(target_arch="aarch64")]
+        if COLOR&&optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+            // SAFETY: feature checked, Full DCT chroma AC is parser-proven zero.
+            return unsafe{self.render_full_neon(coeff)};
+        }
         let y=plane(&coeff[..64],&self.luma,optimized);
         let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
         let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
         finish_packed::<COLOR>(&y,&cb,&cr,optimized)
+    }
+
+    /// The full tile already guarantees DC-only chroma. Keep the IDCT rows
+    /// in NEON registers until their final packed BGRA store.
+    #[cfg(target_arch="aarch64")]
+    #[target_feature(enable="neon")]
+    unsafe fn render_full_neon(&self,coeff:&[i16;192])->[u32;64]{
+        let cb=range_limit((i32::from(coeff[64])*i32::from(self.chroma[0])).wrapping_add(4)>>3);
+        let cr=range_limit((i32::from(coeff[128])*i32::from(self.chroma[0])).wrapping_add(4)>>3);
+        // Preserve the distinct scalar all-DC contract, including wrapping.
+        if coeff[1..64].iter().all(|&v|v==0){
+            let dc=i32::from(coeff[0])*i32::from(self.luma[0]);
+            return [argb(range_limit(dc.wrapping_add(4)>>3),cb,cr);64];
+        }
+        let mut dq=[0i32;64];
+        for (&v,&n) in coeff[..64].iter().zip(&ZIGZAG){
+            dq[n]=i32::from(v)*i32::from(self.luma[n]);
+        }
+        // SAFETY: complete natural-order coefficient block and range-limited chroma.
+        unsafe{color_neon_idct(&dq,cb,cr)}
     }
 
     /// The Partial decoder retains complete i16 coefficients, including
@@ -225,41 +250,82 @@ unsafe fn color_neon(y:&Plane,cb:&Plane,cr:&Plane)->[u32;64]{
     }
 }
 
-/// Full DCT and some partial/cache renders have one Cb and Cr sample per
-/// tile. Hoist exact signed contributions once instead of materializing
-/// chroma planes and repeating chroma multiplies per four pixels.
+/// Shared flat-chroma offsets and eight-pixel BGRA store for materialized
+/// and fused IDCT rows. Values are range-limited to 0..255 before packing.
+#[cfg(target_arch="aarch64")]
+struct FlatChromaNeon {
+    r:std::arch::aarch64::int16x8_t,
+    g:std::arch::aarch64::int16x8_t,
+    b:std::arch::aarch64::int16x8_t,
+    alpha:std::arch::aarch64::uint8x8_t,
+}
+
+#[cfg(target_arch="aarch64")]
+impl FlatChromaNeon{
+    #[inline]
+    #[target_feature(enable="neon")]
+    unsafe fn new(cb:i32,cr:i32)->Self{
+        use std::arch::aarch64::*;
+        debug_assert!((0..=255).contains(&cb)&&(0..=255).contains(&cr));
+        let cb=cb-128;let cr=cr-128;
+        // SAFETY: feature checked by caller; bounded signed chroma offsets.
+        unsafe{
+            Self{
+                r:vdupq_n_s16(((91881*cr+32768)>>16) as i16),
+                g:vdupq_n_s16(((-22554*cb+32768-46802*cr)>>16) as i16),
+                b:vdupq_n_s16(((116130*cb+32768)>>16) as i16),
+                alpha:vdup_n_u8(255),
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable="neon")]
+    unsafe fn store(&self,out:&mut [u32;64],offset:usize,
+                    lo:std::arch::aarch64::int32x4_t,hi:std::arch::aarch64::int32x4_t){
+        use std::arch::aarch64::*;
+        // Both callers emit complete range-limited rows at 0,8,...,56.
+        // Chroma contributions fit i16, so final unsigned saturation is exact.
+        debug_assert!(offset<=56&&offset%8==0);
+        // SAFETY: caller establishes NEON and a complete row within out.
+        unsafe{
+            let luma=vcombine_s16(vmovn_s32(lo),vmovn_s32(hi));
+            let r=vqmovun_s16(vaddq_s16(luma,self.r));
+            let g=vqmovun_s16(vaddq_s16(luma,self.g));
+            let b=vqmovun_s16(vaddq_s16(luma,self.b));
+            vst4_u8(out.as_mut_ptr().add(offset).cast::<u8>(),uint8x8x4_t(b,g,r,self.alpha));
+        }
+    }
+}
+
+/// Full DCT and some partial/cache renders have one Cb and Cr sample per tile.
 #[cfg(target_arch="aarch64")]
 #[target_feature(enable="neon")]
 unsafe fn color_neon_flat_chroma(y:&[i32;64],cb:i32,cr:i32)->[u32;64]{
     use std::arch::aarch64::*;
-    // All plane samples are range-limited to 0..255. The signed chroma
-    // contributions are within +/- 256; luma plus any contribution fits i16.
-    // Keep the exact signed i32 coefficient products and arithmetic shift.
-    debug_assert!((0..=255).contains(&cb) && (0..=255).contains(&cr));
     debug_assert!(y.iter().all(|v|(0..=255).contains(v)));
-    let cb=cb-128;
-    let cr=cr-128;
-    // SAFETY: NEON feature is checked by the caller; every load is a complete
-    // four-lane span, every interleaved store writes eight complete u32 pixels.
+    let mut out=[0u32;64];
+    // SAFETY: NEON checked by caller; every load and store is a complete row.
     unsafe{
-        let r_offset=vdupq_n_s16(((91881*cr+32768)>>16) as i16);
-        let g_offset=vdupq_n_s16(((-22554*cb+32768-46802*cr)>>16) as i16);
-        let b_offset=vdupq_n_s16(((116130*cb+32768)>>16) as i16);
-        let alpha=vdup_n_u8(255);
-        let mut out=[0u32;64];
+        let chroma=FlatChromaNeon::new(cb,cr);
         for i in (0..64).step_by(8){
-            let lo=vmovn_s32(vld1q_s32(y.as_ptr().add(i)));
-            let hi=vmovn_s32(vld1q_s32(y.as_ptr().add(i+4)));
-            let luma=vcombine_s16(lo,hi);
-            let r=vqmovun_s16(vaddq_s16(luma,r_offset));
-            let g=vqmovun_s16(vaddq_s16(luma,g_offset));
-            let b=vqmovun_s16(vaddq_s16(luma,b_offset));
-            vst4_u8(out.as_mut_ptr().add(i).cast::<u8>(),uint8x8x4_t(b,g,r,alpha));
+            chroma.store(&mut out,i,vld1q_s32(y.as_ptr().add(i)),vld1q_s32(y.as_ptr().add(i+4)));
         }
-        // Native BGRA bytes represent ARGB u32 on little-endian Android.
-        // This is an identity conversion on every supported Android ABI.
-        out.map(u32::from_le)
     }
+    out.map(u32::from_le)
+}
+
+#[cfg(target_arch="aarch64")]
+#[target_feature(enable="neon")]
+unsafe fn color_neon_idct(dq:&[i32;64],cb:i32,cr:i32)->[u32;64]{
+    let mut out=[0u32;64];
+    // SAFETY: fixed block and feature checked by caller; IDCT emits complete,
+    // range-limited rows and the shared store writes only those rows.
+    unsafe{
+        let chroma=FlatChromaNeon::new(cb,cr);
+        crate::neon_idct::idct_rows(dq,|i,lo,hi|chroma.store(&mut out,i,lo,hi));
+    }
+    out.map(u32::from_le)
 }
 
 #[cfg(test)]
@@ -379,6 +445,30 @@ mod tests{
             assert_eq!(q.render_full_with::<false>(&coeff,true),q.render(&coeff,false));
         }
     }
+    #[cfg(target_arch="aarch64")]
+    #[test]
+    fn fused_full_rows_match_reference_for_every_ac_position_and_quant_extreme(){
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        let mut q=Quant::default();
+        for quant in [0,1,16,255]{
+            let mut packet=[quant;129];packet[0]=2;
+            assert!(q.update(&packet));
+            for dc in [i16::MIN,-1,0,1,i16::MAX]{
+                let mut coeff=[0i16;192];
+                coeff[0]=dc;coeff[64]=dc.wrapping_neg();coeff[128]=dc;
+                assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false));
+                for j in 1..64{
+                    for value in [i16::MIN,-1,1,i16::MAX]{
+                        coeff[j]=value;
+                        assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false),
+                            "quant {quant} dc {dc} ac {j} value {value}");
+                    }
+                    coeff[j]=0;
+                }
+            }
+        }
+    }
+
     #[test]
     fn scalar_and_optimized_render_match(){
         let mut q=Quant::default();
