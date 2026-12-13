@@ -562,6 +562,7 @@ static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_spar
         r=evnc_sparse_advance(s,&worker_bridge,o,capture);
         if(r==EVNC_LIVE_BUSY){require(before==s->remaining,"worker BUSY does not advance");pause_poll();continue;}
         require(r==EVNC_LIVE_OK || r==EVNC_SPARSE_FINAL,"worker advance");
+        require(evnc_vk_live_submission_pending(o),"accepted batch owns queue fence until poll");
         require(s->remaining<before,"worker advances exact bytes");
         ++batches;
         if(r==EVNC_SPARSE_FINAL)break;

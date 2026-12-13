@@ -10,6 +10,7 @@ final class NativeGpuMetrics {
     private final NativeLatencySamples[] stages = new NativeLatencySamples[GpuPresentationTiming.STAGE_COUNT];
     private final NativeLatencySamples[] uploadStages = new NativeLatencySamples[5];
     private final NativeGpuRecordMetrics recordStages = new NativeGpuRecordMetrics();
+    private final NativeGpuWaitMetrics waits = new NativeGpuWaitMetrics();
     private final NativeGpuDamageMetrics damage = new NativeGpuDamageMetrics();
     private final NativeLatencySamples elapsed = new NativeLatencySamples(), busyGap = new NativeLatencySamples();
     private final AtomicLong proofs = new AtomicLong(), seeds = new AtomicLong(), deltas = new AtomicLong();
@@ -64,6 +65,7 @@ final class NativeGpuMetrics {
             (kind == 2 ? seeds : deltas).incrementAndGet();
             recordUploadStages(sample);
             damage.record(sample, kind);
+            waits.record(sample);
         }
         elapsed.record(sample[GpuPresentationTiming.ELAPSED]);
         busyGap.record(sample[GpuPresentationTiming.BUSY_GAP]);
@@ -148,6 +150,6 @@ final class NativeGpuMetrics {
                 + " gpuAckHost=" + stages[GpuPresentationTiming.ACK].summary()
                 + " gpuLogicalSubmitElapsed=" + elapsed.summary() + " gpuBusyWakeGap=" + busyGap.summary()
                 + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable"
-                + uploadReport() + damage.report() + allocationReport();
+                + uploadReport() + damage.report() + waits.report() + allocationReport();
     }
 }

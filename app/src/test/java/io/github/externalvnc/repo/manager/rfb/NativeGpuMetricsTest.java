@@ -155,6 +155,25 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuSystemSwapchainBytes=unavailable"));
     }
 
+    @Test public void sparseWaitsExcludeIdleReasonsAndRejectInconsistentTotals() {
+        var metrics = new NativeGpuMetrics();
+        long[] s = new long[GpuPresentationTiming.LENGTH];
+        s[GpuPresentationTiming.KIND] = 1;
+        s[GpuPresentationTiming.BUSY_COUNT] = 3;
+        s[GpuPresentationTiming.BUSY_GAP] = 9000;
+        s[GpuPresentationTiming.PREVIOUS_POLLS] = 2;
+        s[GpuPresentationTiming.PREVIOUS_GAP] = 8000;
+        s[GpuPresentationTiming.WSI_POLLS] = 1;
+        s[GpuPresentationTiming.WSI_GAP] = 1000;
+        metrics.proof(s);
+        s[GpuPresentationTiming.PREVIOUS_GAP]++;
+        metrics.proof(s);
+        String report = metrics.report(1);
+        assertTrue(report.contains("gpuPreviousPolls=2 gpuPreviousWakeNs=8000 gpuPreviousWakeGap=1/8/8/8"));
+        assertTrue(report.contains("gpuStandalonePolls=0 gpuStandaloneWakeNs=0 gpuStandaloneWakeGap=0/-1/-1/-1"));
+        assertTrue(report.contains("gpuWsiPolls=1 gpuWsiWakeNs=1000 gpuWsiWakeGap=1/1/1/1"));
+    }
+
     @Test public void uhdBudgetIsTiedToTheAdmittedPayloadAndDoesNotLeakToFallback() {
         var metrics = new NativeGpuMetrics();
         long mib = 1024L * 1024;

@@ -82,7 +82,7 @@ public class VulkanLeasePumpTest {
             calls.add("sparseBegin");
             if (busySparseBegin > 0) {
                 busySparseBegin--;
-                return VulkanSurfaceSession.BUSY;
+                return VulkanSurfaceSession.SPARSE_QUEUE_BUSY;
             }
             return VulkanSurfaceSession.OK;
         }
@@ -242,6 +242,43 @@ public class VulkanLeasePumpTest {
         assertEquals(List.of("sparsePlan", "ack"), backend.calls);
         assertEquals(List.of(0L), unchanged.acknowledgements);
         assertEquals(0, unchanged.timing[GpuPresentationTiming.FUSED_ROUTE]);
+    }
+
+    @Test public void sparseBusyGapsPartitionByObservedBlockerAndResetOnNextLease() {
+        var backend = new Backend();
+        backend.sparse = true;
+        backend.busySparseBegin = 1;
+        backend.sparseSteps.addAll(List.of(VulkanSurfaceSession.OK, VulkanSurfaceSession.SPARSE_QUEUE_BUSY,
+                VulkanSurfaceSession.SPARSE_QUEUE_BUSY, VulkanSurfaceSession.BUSY, VulkanSurfaceSession.SPARSE_FINAL));
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var pump = new VulkanLeasePump(backend, CROP, 48, () -> clock.addAndGet(1000));
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        for (int i = 0; i < 9; i++) {
+            var expected = switch (i) {
+                case 1, 4, 5, 6 -> VulkanLeasePump.Result.BUSY;
+                case 8 -> VulkanLeasePump.Result.APPLIED;
+                default -> VulkanLeasePump.Result.PROGRESS;
+            };
+            assertEquals(expected, pump.advance(() -> true));
+        }
+        assertEquals(2, lease.timing[GpuPresentationTiming.CHUNKS]);
+        assertEquals(4, lease.timing[GpuPresentationTiming.BUSY_COUNT]);
+        assertEquals(4000, lease.timing[GpuPresentationTiming.BUSY_GAP]);
+        assertEquals(1, lease.timing[GpuPresentationTiming.PREVIOUS_POLLS]);
+        assertEquals(1000, lease.timing[GpuPresentationTiming.PREVIOUS_GAP]);
+        assertEquals(2, lease.timing[GpuPresentationTiming.STANDALONE_POLLS]);
+        assertEquals(2000, lease.timing[GpuPresentationTiming.STANDALONE_GAP]);
+        assertEquals(1, lease.timing[GpuPresentationTiming.WSI_POLLS]);
+        assertEquals(1000, lease.timing[GpuPresentationTiming.WSI_GAP]);
+
+        var next = new Lease();
+        backend.sparseSteps.add(VulkanSurfaceSession.SPARSE_FINAL);
+        assertTrue(pump.start(next));
+        for (int i = 0; i < 3; i++) assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.APPLIED, pump.advance(() -> true));
+        for (int i = GpuPresentationTiming.PREVIOUS_POLLS; i < GpuPresentationTiming.LENGTH; i++)
+            assertEquals(0, next.timing[i]);
     }
 
     @Test public void sparseSeedWaitsForNativeFinalAndRejectsStaleOrFailedProof() {

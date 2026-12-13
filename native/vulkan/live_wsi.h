@@ -48,6 +48,8 @@ struct evnc_vk_upload_batch {
     struct evnc_vk_tile_grid grid; /* zero for linear Transfer */
 };
 bool evnc_vk_live_is_compute(const struct evnc_vk_live_wsi *);
+/* Last observed queue state on this worker. No poll or driver query. */
+bool evnc_vk_live_submission_pending(const struct evnc_vk_live_wsi *);
 struct evnc_vk_upload {
     uint32_t x, y, width, height;
     size_t stride, length;

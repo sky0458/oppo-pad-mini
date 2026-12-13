@@ -29,8 +29,10 @@ public class VulkanSurfaceSessionTest {
         assertFalse(VulkanSurfaceSession.acceptsAbi(12));
         assertFalse(VulkanSurfaceSession.acceptsAbi(13));
         assertFalse(VulkanSurfaceSession.acceptsAbi(14));
-        assertTrue(VulkanSurfaceSession.acceptsAbi(15));
-        assertFalse(VulkanSurfaceSession.acceptsAbi(16));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(15));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(16));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(17));
+        assertEquals(33_553_408, VulkanSurfaceSession.payloadCapacity(33_554_432, true));
         assertEquals(16777216, VulkanSurfaceSession.payloadCapacity(16777216, false));
         assertEquals(16776192, VulkanSurfaceSession.payloadCapacity(16777216, true));
         assertTrue(session(7).supportsSparseUpload());

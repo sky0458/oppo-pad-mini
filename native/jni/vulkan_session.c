@@ -96,7 +96,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 15;
+    return 16;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -109,7 +109,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
-    /* ABI 15 selects V4 for the entire experimental owner lifetime. Resolve
+    /* ABI 16 selects V4 for the entire experimental owner lifetime. Resolve
      * the exact Core bridge before acquiring a window or any budget ticket.
      * Missing symbols certify no GPU/window allocation, not a driver failure. */
     if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
@@ -237,7 +237,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     pthread_mutex_unlock(&gate);
     return answer;
 }
-/* ABI-8 V2 worker calls. The Java selector uses V2 for an admitted owner.
+/* Sparse V4 worker calls for the lifetime of an admitted owner.
  * Only five metadata longs cross JNI; descriptors stay on worker stack. */
 JNIEXPORT jint JNICALL JNI_NAME(nativePlanSparse)(JNIEnv *env,jclass type,jlong id,jlong capture,
         jint x,jint y,jint width,jint height,jlongArray destination) {
@@ -260,16 +260,25 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanSparse)(JNIEnv *env,jclass type,jlong 
     }
     pthread_mutex_unlock(&gate);return answer;
 }
+/* ABI 16. A pending queue fence takes precedence over a simultaneous WSI
+ * wait. BEGIN precedes all uploads, so its queue wait belongs to the prior
+ * flight. Once BEGIN succeeds, only a standalone batch can own that fence. */
+#define SPARSE_QUEUE_BUSY 6
+static jint sparse_worker_result(int status) {
+    if (status == EVNC_LIVE_BUSY && evnc_vk_live_submission_pending(owner))
+        return SPARSE_QUEUE_BUSY;
+    return (jint)status;
+}
 JNIEXPORT jint JNICALL JNI_NAME(nativeBeginSparse)(JNIEnv *env,jclass type,jlong id,jlong capture) {
     UNUSED;
     if (capture<=0 || !enter(id)) return INVALID;
-    int r=evnc_sparse_begin(&sparse,owner,(uint64_t)capture);
+    jint r=sparse_worker_result(evnc_sparse_begin(&sparse,owner,(uint64_t)capture));
     pthread_mutex_unlock(&gate);return (jint)r;
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlong id,jlong capture) {
     UNUSED;
     if (capture<=0 || !enter(id)) return INVALID;
-    int r=evnc_sparse_advance(&sparse,&sparse_bridge,owner,(uint64_t)capture);
+    jint r=sparse_worker_result(evnc_sparse_advance(&sparse,&sparse_bridge,owner,(uint64_t)capture));
     pthread_mutex_unlock(&gate);return (jint)r;
 }
 /* ABI v7: append bounded native upload attribution to the existing ACK.
@@ -277,7 +286,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlo
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jlongArray timing) {
     (void)type;
-    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 42) || !enter(id))
+    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 48) || !enter(id))
         return JNI_FALSE;
     struct evnc_vk_texture_stats stats;
     struct evnc_vk_live_stats live;

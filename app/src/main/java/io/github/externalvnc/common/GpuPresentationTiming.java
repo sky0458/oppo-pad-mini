@@ -27,5 +27,9 @@ public final class GpuPresentationTiming {
     // ABI 15: conservative disjoint source damage, merged plan and its
     // bounding rectangle. The first three counts are bytes, not changed pixels.
     public static final int DAMAGE_SOURCE = 38, DAMAGE_PLANNED = 39,
-            DAMAGE_BOUNDING = 40, DAMAGE_REGIONS = 41, LENGTH = 42;
+            DAMAGE_BOUNDING = 40, DAMAGE_REGIONS = 41;
+    // ABI 16. Worker-owned BUSY counts and host wake gaps, accumulated per flight.
+    public static final int PREVIOUS_POLLS = 42, PREVIOUS_GAP = 43,
+            STANDALONE_POLLS = 44, STANDALONE_GAP = 45,
+            WSI_POLLS = 46, WSI_GAP = 47, LENGTH = 48;
 }

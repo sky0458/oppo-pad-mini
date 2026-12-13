@@ -122,8 +122,7 @@ final class VulkanLeasePump {
         long began = timing.begin();
         Result result = switch (step) {
                 case PLAN -> plan();
-                case BEGIN -> transition(sparseUpload ? backend.beginSparse(capture)
-                        : backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
+                case BEGIN -> beginUpload();
                 case UPLOAD -> sparseUpload ? uploadSparse() : upload();
                 case COMMIT -> transition(backend.commit(), Phase.PRESENT);
                 case PRESENT -> transition(backend.present(), Phase.ACK);
@@ -156,9 +155,23 @@ final class VulkanLeasePump {
         return Result.PROGRESS;
     }
 
+    private Result beginUpload() {
+        if (!sparseUpload) return transition(backend.begin(plan[0], plan[1], kind == 2), Phase.UPLOAD);
+        int status = backend.beginSparse(capture);
+        if (sparseBusy(status)) return Result.BUSY;
+        return transition(status, Phase.UPLOAD);
+    }
+
+    private boolean sparseBusy(int status) {
+        boolean queued = status == VulkanSurfaceSession.SPARSE_QUEUE_BUSY;
+        if (!queued && status != VulkanSurfaceSession.BUSY) return false;
+        timing.sparseWait(queued, phase == Phase.BEGIN);
+        return true;
+    }
+
     private Result uploadSparse() {
         int status = backend.advanceSparse(capture);
-        if (status == VulkanSurfaceSession.BUSY) return Result.BUSY;
+        if (sparseBusy(status)) return Result.BUSY;
         if (status == VulkanSurfaceSession.SPARSE_FINAL) {
             timing.markFused();
             phase = Phase.ACK;

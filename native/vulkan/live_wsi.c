@@ -812,6 +812,9 @@ void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *o, struct evnc_vk
     *timing = o->upload_timing;
     timing->transfer_api = o->texture.transfer_api;
 }
+bool evnc_vk_live_submission_pending(const struct evnc_vk_live_wsi *o) {
+    return o && o->flight;
+}
 bool evnc_vk_live_is_compute(const struct evnc_vk_live_wsi *o) {
     return o && o->textured && o->texture.compute;
 }
