@@ -643,14 +643,13 @@ impl Store {
     fn matches_mvs_64(old:&[u32],start:usize,src:&[u32;64])->bool {
         let span:&[u32;Self::MVS_64_SPAN]=old[start..start+Self::MVS_64_SPAN]
             .try_into().expect("validated aligned tile span");
-        // A changed first row still exits immediately. In the common unchanged
-        // case, compare fixed rows in two groups to reduce dependent branches.
-        // Bitwise AND combines booleans only; every slice is within the checked span.
+        // Keep the first-row exit for changed tiles. On cache hits, let the
+        // other seven independent comparisons proceed without a midpoint branch.
         span[0..8]==src[0..8]
             && ((span[64..72]==src[8..16])
                 & (span[128..136]==src[16..24])
-                & (span[192..200]==src[24..32]))
-            && ((span[256..264]==src[32..40])
+                & (span[192..200]==src[24..32])
+                & (span[256..264]==src[32..40])
                 & (span[320..328]==src[40..48])
                 & (span[384..392]==src[48..56])
                 & (span[448..456]==src[56..64]))

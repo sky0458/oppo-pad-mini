@@ -46,6 +46,8 @@ A8E_CHROMA = "252bf4971137fc5effc94f16d5ca8bc0467f0403"
 A8F_COPY = "492e026c23c68980169807770fe4f8d1c5dd0d00"
 A9A_PASSED = "7203c34c5cd7e29e33129ec8272c3bcd4359ff87"
 A9B_TEST_ONLY = "b9642fb56e2aca395bec82715307c8b034c26dd0"
+A9D_PASSED = "e407800ef4c89ada18831eb90c296fbdc0c0ca07"
+A9E_PROOF = "bffb82d4535298784d1ceb5c9daaa5d2e795b949"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def text_digest(binary):
     # Observational code-section digest, not a comparison override.
@@ -70,7 +72,8 @@ def main():
                  "pre-counter": PRE_COUNTER, "counter-only": COUNTER_ONLY,
                  "cow-rect": COW_RECT, "a8c-passed": A8C_PASSED, "a8d-prefix": A8D_PREFIX,
                  "a8e-chroma": A8E_CHROMA, "a8f-copy": A8F_COPY,
-                 "a9a-passed": A9A_PASSED, "a9b-test-only": A9B_TEST_ONLY, "candidate": head}
+                 "a9a-passed": A9A_PASSED, "a9b-test-only": A9B_TEST_ONLY,
+                 "a9d-passed": A9D_PASSED, "a9e-proof": A9E_PROOF, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -91,6 +94,14 @@ def main():
         writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *gate.FIELDS])
         writer.writeheader()
         with gate.pinned_cpu():
+            # #338 passed, #339 missed three hot P99 limits. Retain a direct
+            # control on this CPU alongside both comparisons to the candidate.
+            stage = "a9d-passed-to-a9e-proof"
+            pairs = gate.collect_pairs(
+                {stage: binaries["a9d-passed"], "candidate": binaries["a9e-proof"]},
+                {stage: A9D_PASSED, "candidate": A9E_PROOF}, stage, "hot", writer, out)
+            print(f"exact_stage before=a9d-passed after=a9e-proof scene=hot pairs={len(pairs)}", flush=True)
+            gate.compare(pairs)
             # Isolate exact successive Native changes on the same runner.
             # Do not infer the counter cost from a different historical binary.
             # Every raw pair retains both immutable revisions in the CSV.
@@ -170,7 +181,7 @@ def main():
                 if scene == "hot":
                     # #318 missed two historical P99 limits. Attribute against
                     # the exact #317 passing source on the same runner.
-                    references += ("0192", "pass-0201-neon")
+                    references += ("0192", "0193", "pass-0201-neon", "a9d-passed", "a9e-proof")
                 if scene == "conflict":
                     # Compare the exact formally passing #315, not a waiver.
                     references += ("pre-0201-neon", "pass-0201-formal")
