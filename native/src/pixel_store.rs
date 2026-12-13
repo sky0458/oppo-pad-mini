@@ -167,6 +167,7 @@ impl PendingRefresh {
     }
 }
 
+#[derive(Default)]
 struct Version {
     sequence: u64,
     entries: Vec<Entry>,
@@ -436,6 +437,9 @@ pub struct Store {
     versions: [Arc<Version>; SLOTS],
     current: usize,
     working: Option<usize>,
+    // Own the retired table's vectors only while the transaction is open.
+    // Their original Arc stays empty and cannot be acquired by the reader.
+    draft: Version,
     dirty: Vec<usize>,
     row: Vec<u32>,
     trust: Trust,
@@ -488,7 +492,7 @@ impl Store {
         ];
         let mut row = capacity(width)?;
         row.resize(width, 0);
-        Ok(Self { g, pool, versions, current: 0, working: None, dirty: capacity(n)?, row,
+        Ok(Self { g, pool, versions, current: 0, working: None, draft: Version::default(), dirty: capacity(n)?, row,
             trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
             version_stats: VersionStats::default(), pending_refresh,
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
@@ -546,7 +550,11 @@ impl Store {
             }
         }
         let i = free.ok_or(Error::Busy)?;
-        Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table").sequence += 1;
+        // Move the table headers, never the pixels. Check exclusivity once
+        // here and once on return instead of atomically on every tile write.
+        let table = Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table");
+        self.draft = std::mem::take(table);
+        self.draft.sequence += 1;
         self.working = Some(i);
         self.trust.begin();
         self.dirty.clear();
@@ -555,8 +563,8 @@ impl Store {
     }
 
     fn writable(&mut self, tile: usize, overwrite: bool) -> Result<&mut Block, Error> {
-        let i = self.working.ok_or(Error::NoTransaction)?;
-        let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
+        self.working.ok_or(Error::NoTransaction)?;
+        let v = &mut self.draft;
         let entry = &mut v.entries[tile];
         // begin() assigns current+1 after refreshing every retired table.
         // Only a first write assigns that sequence to an entry; abort clears
@@ -617,8 +625,8 @@ impl Store {
         // Geometry guarantees power-of-two block dimensions >=8. An aligned
         // complete 8x8 rectangle is wholly within a single (possibly edge) block.
         let (tile,b,d0)=self.g.mvs_span(r);
-        let i = self.working.ok_or(Error::NoTransaction)?;
-        let old = &self.versions[i].entries[tile].block.pixels;
+        self.working.ok_or(Error::NoTransaction)?;
+        let old = &self.draft.entries[tile].block.pixels;
         // Fixed eight-row loop; no variable-width chunks iterator or
         // division in the unchanged-tile path.
         let unchanged = if b.w == 64 {
@@ -630,7 +638,7 @@ impl Store {
         if unchanged {
             return Ok(());
         }
-        let sequence=self.versions[i].sequence;
+        let sequence=self.draft.sequence;
         self.write_changed_mvs(tile,b,r,d0,src,sequence)
     }
 
@@ -693,7 +701,7 @@ impl Store {
 
     fn write_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         self.g.check(r)?;
-        let i = self.working.ok_or(Error::NoTransaction)?;
+        self.working.ok_or(Error::NoTransaction)?;
         if stride < r.w || (r.h - 1).checked_mul(stride).and_then(|n| n.checked_add(r.w))
             .is_none_or(|n| n > src.len()) { return Err(Error::Bounds); }
         for ty in r.y / self.g.th..=(r.y + r.h - 1) / self.g.th {
@@ -706,10 +714,10 @@ impl Store {
                 let h = (r.y + r.h).min(b.y + b.h) - y;
                 let s0 = (y - r.y) * stride + x - r.x;
                 let d0 = (y - b.y) * b.w + x - b.x;
-                let old = &self.versions[i].entries[tile].block.pixels;
+                let old = &self.draft.entries[tile].block.pixels;
                 if (0..h).all(|row| old[d0 + row*b.w..d0 + row*b.w+w]
                     == src[s0 + row*stride..s0 + row*stride+w]) { continue; }
-                let sequence = self.versions[i].sequence;
+                let sequence = self.draft.sequence;
                 let write = Rect { x, y, w, h };
                 let block = self.writable(tile, b == write)?;
                 // Full overwrite marks every band; partial COW preserves the
@@ -728,7 +736,8 @@ impl Store {
     /// Reads the current working state (including prior rectangles in this transaction).
     pub fn read_row(&self, x: usize, y: usize, dst: &mut [u32]) -> Result<(), Error> {
         self.g.check(Rect { x, y, w: dst.len(), h: 1 })?;
-        let v = &self.versions[self.working.ok_or(Error::NoTransaction)?];
+        self.working.ok_or(Error::NoTransaction)?;
+        let v = &self.draft;
         self.trust.check_source(Rect { x, y, w: dst.len(), h: 1 })?;
         let mut pos = 0;
         while pos < dst.len() {
@@ -772,8 +781,7 @@ impl Store {
         let y = source.y-b.y;
         if x+8>b.w || y+8>b.h { return false; }
         // Caller already validated the whole source and working transaction.
-        let i = self.working.expect("checked working transaction");
-        let src = &self.versions[i].entries[tile].block.pixels;
+        let src = &self.draft.entries[tile].block.pixels;
         let start = y*b.w+x;
         for (row, dst) in src[start..].chunks(b.w).take(8).zip(pixels.chunks_exact_mut(8)) {
             dst.copy_from_slice(&row[..8]);
@@ -812,8 +820,8 @@ impl Store {
     fn copy_aligned_mvs(&mut self,source:Rect,dst:Rect)->Result<(),Error> {
         let (st,sb,s0)=self.g.mvs_span(source);
         let (dt,db,d0)=self.g.mvs_span(dst);
-        let i=self.working.ok_or(Error::NoTransaction)?;
-        let v=&self.versions[i];
+        self.working.ok_or(Error::NoTransaction)?;
+        let v=&self.draft;
         let src=&v.entries[st].block.pixels;
         let old=&v.entries[dt].block.pixels;
         let unchanged=if sb.w==64 && db.w==64 {
@@ -885,8 +893,8 @@ impl Store {
         result
     }
 
-    fn return_blocks(&mut self, i: usize, committed: bool) {
-        let v = Arc::get_mut(&mut self.versions[i]).expect("exclusive working table");
+    fn return_table(&mut self, i: usize, committed: bool) {
+        let v = &mut self.draft;
         for tile in self.dirty.drain(..) {
             let e = &mut v.entries[tile];
             if committed {
@@ -895,6 +903,8 @@ impl Store {
             }
             self.pool[tile][e.slot] = Some(e.block.clone());
         }
+        if !committed { v.entries.clear(); }
+        *Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table") = std::mem::take(v);
     }
 
     /// Called ONLY after the entire enclosing protocol update is validated. Before the
@@ -924,7 +934,7 @@ impl Store {
                 if j!=i{changes.record(&self.dirty);}
             }
         }
-        self.return_blocks(i, true);
+        self.return_table(i, true);
         self.working = None;
         self.current = i;
         self.trust.commit(complete_baseline);
@@ -940,8 +950,7 @@ impl Store {
     pub fn abort(&mut self) -> Result<(), Error> {
         let i = self.working.take().ok_or(Error::NoTransaction)?;
         self.trust.abort();
-        self.return_blocks(i, false);
-        Arc::get_mut(&mut self.versions[i]).expect("exclusive aborted table").entries.clear();
+        self.return_table(i, false);
         self.version_stats.aborts += 1;
         Ok(())
     }
@@ -2077,6 +2086,129 @@ mod tests {
         let mut output=vec![0;67*39];
         snapshot(&s.reader().acquire().unwrap(),&mut output,None,1);
         assert_eq!(output,expected);
+    }
+
+    #[test]
+    fn mvs_fast_path_full_coverage_and_every_single_hole_have_exact_traffic() {
+        for incremental in [false, true] {
+            // 32 aligned tiles cover a 64x32 block. One unchanged tile leaves
+            // a real hole even when every row and column damage band is dirty.
+            for hole in 0..=32 {
+                let mut store=Store::new_with_refresh(id(),64,32,64,32,PIXEL_BUDGET,incremental).unwrap();
+                let initial:Vec<u32>=(1..=64*32).collect();
+                let mut expected=initial.clone();
+                store.begin().unwrap();
+                store.write_rect(rect(0,0,64,32),&initial,64).unwrap();
+                store.commit(true).unwrap();
+                let reader=store.reader();
+                let held=reader.acquire().unwrap();
+                let mut output=vec![0;64*32];
+                let previous=snapshot(&held,&mut output,None,1);
+                let before=store.traffic();
+                store.begin().unwrap();
+                for step in 0..32 {
+                    // A permutation visits each tile once, independently of wire order.
+                    let tile=(step*13+7)%32;
+                    let r=rect(tile%8*8,tile/8*8,8,8);
+                    let mut pixels=[0;64];
+                    for row in 0..8 {
+                        let start=(r.y+row)*64+r.x;
+                        let span=&mut expected[start..start+8];
+                        if tile!=hole { for p in span.iter_mut() { *p^=0x00ff0080; } }
+                        pixels[row*8..row*8+8].copy_from_slice(span);
+                    }
+                    store.write_mvs_tile(r,&pixels,8).unwrap();
+                    let after=store.traffic();
+                    store.write_mvs_tile(r,&pixels,8).unwrap();
+                    assert_eq!(store.traffic(),after);
+                }
+                assert_eq!(store.commit(true),Ok(2));
+                let traffic=store.traffic();
+                assert_eq!(traffic.changed_tiles-before.changed_tiles,1);
+                assert_eq!(traffic.written_bytes-before.written_bytes,if hole==32 {8192} else {7936});
+                // Eager COW baseline. The future coverage experiment must
+                // account for any saved bytes separately from pixel identity.
+                assert_eq!(traffic.cow_bytes-before.cow_bytes,8192);
+                assert_eq!(held.sequence(),1);
+                snapshot(&held,&mut output,None,1);
+                assert_eq!(output,initial);
+                assert!(reader.acquire().is_none());
+                drop(held);
+                let latest=reader.acquire().unwrap();
+                let block=&latest.version.as_ref().unwrap().entries[0].block;
+                assert_eq!(block.bands.as_ref(),&[2;12]);
+                snapshot(&latest,&mut output,Some(previous),1);
+                assert_eq!(output,expected,"hole {hole}, incremental {incremental}");
+            }
+        }
+    }
+
+    #[test]
+    fn mvs_fast_path_reads_working_holes_and_rejects_aborted_coverage() {
+        for incremental in [false,true] {
+            let (w,h)=(67,39);
+            let mut store=Store::new_with_refresh(id(),w,h,64,32,PIXEL_BUDGET,incremental).unwrap();
+            let initial:Vec<u32>=(1..=(w*h) as u32).collect();
+            let mut expected=initial.clone();
+            let mut output=vec![0;w*h];
+            store.begin().unwrap();
+            store.write_rect(rect(0,0,w,h),&initial,w).unwrap();
+            store.commit(true).unwrap();
+            let reader=store.reader();
+            let held=reader.acquire().unwrap();
+            let prior=snapshot(&held,&mut output,None,1);
+            assert_eq!(store.retire_for_resize(),Err(Error::Busy));
+
+            // A poisoned, fully overwritten block must supply no coverage or
+            // pixels when the slot and working sequence are reused.
+            store.begin().unwrap();
+            for y in (0..32).step_by(8) {
+                for x in (0..64).step_by(8) {
+                    store.write_mvs_tile(rect(x,y,8,8),&[u32::MAX;64],8).unwrap();
+                }
+            }
+            assert_eq!(store.write_mvs_tile(rect(64,32,8,8),&[0;64],8),Err(Error::Bounds));
+            assert_eq!(store.commit(true),Err(Error::Poisoned));
+            store.abort().unwrap();
+
+            let before=store.traffic();
+            store.begin().unwrap();
+            store.write_mvs_tile(rect(8,0,8,8),&[9000;64],8).unwrap();
+            for y in 0..8 { expected[y*w+8..y*w+16].fill(9000); }
+            // Match reads an untouched source, then an already overwritten one.
+            for (sx,dx) in [(0,16),(8,24)] {
+                store.copy_mvs_tile(sx,0,rect(dx,8,8,8)).unwrap();
+                for y in 0..8 { expected.copy_within(y*w+sx..y*w+sx+8,(y+8)*w+dx); }
+            }
+            // Overlapping CopyRect straddles changed and inherited pixels.
+            store.copy_rect(4,0,rect(5,1,20,9)).unwrap();
+            for y in (0..9).rev() { expected.copy_within(y*w+4..y*w+24,(y+1)*w+5); }
+            for r in [rect(64,0,3,8),rect(0,32,8,7),rect(64,32,3,7)] {
+                store.write_mvs_tile(r,&[8000;64],8).unwrap();
+                for y in r.y..r.y+r.h { expected[y*w+r.x..y*w+r.x+r.w].fill(8000); }
+            }
+            for (y,row) in expected.chunks_exact(w).enumerate() {
+                let mut working=[0;67];
+                store.read_row(0,y,&mut working).unwrap();
+                assert_eq!(working,row);
+            }
+            assert_eq!(store.commit(true),Ok(2));
+            // Bottom right is wholly replaced. Right and bottom inherit
+            // clipped rows or columns and have no hidden pitch padding.
+            assert_eq!(store.traffic().cow_bytes-before.cow_bytes,4*(64*32+3*32+64*7));
+            assert_eq!(store.traffic().changed_tiles-before.changed_tiles,4);
+            snapshot(&held,&mut output,None,1);
+            assert_eq!(output,initial);
+            drop(held);
+            let latest=reader.acquire().unwrap();
+            snapshot(&latest,&mut output,Some(prior),1);
+            assert_eq!(output,expected);
+            assert_eq!(latest.damage_bounds(Some(prior),1,rect(48,16,16,16)).unwrap().0,None);
+            assert_eq!(latest.damage_bounds(Some(prior),1,rect(65,33,2,6)).unwrap().0,Some(rect(65,33,2,6)));
+            drop(latest);
+            store.retire_for_resize().unwrap();
+            assert!(reader.acquire().is_none());
+        }
     }
 
     #[test]

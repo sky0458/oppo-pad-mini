@@ -356,9 +356,10 @@ jobs:
           set -euo pipefail
           set -o pipefail
           python3 -m unittest discover -s scripts -p test_compare_native_releases.py
-          RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
+          RUSTUP_TOOLCHAIN=1.85.1 python3 scripts/compare-native-releases.py "$RUNNER_TEMP/native-release-pairs.csv" "$RUNNER_TEMP/native-stage-controls.csv" | tee "$RUNNER_TEMP/native-release-gate.log"
           test -s "$RUNNER_TEMP/native-release-pairs.csv"
           test -s "$RUNNER_TEMP/native-release-gate.log"
+          test -s "$RUNNER_TEMP/native-stage-controls.csv"
       - name: Gate / release-loopback-0190
         if: matrix.task == 'release-loopback-0190'
         shell: bash

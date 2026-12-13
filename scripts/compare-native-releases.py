@@ -138,6 +138,53 @@ def collect_scene_pairs(binaries, revisions, scene, writer, out):
     return pairs
 
 
+def binary_layout(name, binary):
+    """Record exact host sections and hot symbol layout without changing the executable."""
+    with tempfile.TemporaryDirectory(prefix="evnc-sections-") as temp:
+        for section in (".text", ".rodata"):
+            raw = pathlib.Path(temp) / section
+            subprocess.run(["objcopy", "-O", "binary", "--only-section=" + section,
+                            str(binary), str(raw)], check=True, capture_output=True)
+            data = raw.read_bytes()
+            if not data:
+                raise ValueError(f"Missing section {section} in {name}")
+            print(f"section version={name} name={section} bytes={len(data)} "
+                  f"sha256={hashlib.sha256(data).hexdigest()}", flush=True)
+    symbols = subprocess.check_output(["nm", "-S", "--demangle", str(binary)], text=True)
+    for line in symbols.splitlines():
+        if any(key in line for key in ("mvs::packet::full", "mvs::packet::partial",
+                                      "FullDctState", "mvs::state::Cache", "pixel_store::Store::")):
+            print(f"symbol version={name} {line}", flush=True)
+
+
+def stage_controls(root, driver, candidate, head, path):
+    # Run only after all formal observations, on the same pinned CPU. Keep
+    # timings in a separate file. Correctness mismatches are still fatal.
+    controls = {
+        "a9n": "ea5b1d254c3f90fa4733c434d57aef470d658687",
+        "a10a": "cbbcb625fc8d416657b2dff7749203db5ba6a606",
+        "a10c": "2cfa50c9092a4251153aa27e5952f2eb5fca35ce",
+    }
+    with path.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
+        writer.writeheader()
+        for name, revision in controls.items():
+            binary = build(root / name, revision, driver)
+            binary_layout(name, binary)
+            binaries = {name: binary, "candidate": candidate}
+            revisions = {name: revision, "candidate": head}
+            for scene in ("conflict", "match", "hot", "dense"):
+                pairs = collect_pairs(binaries, revisions, name, scene, writer, out)
+                print(f"stage_control baseline={name} scene={scene} pairs={len(pairs)}", flush=True)
+                for metric in LIMITS:
+                    ratios = [b[metric] / a[metric] for a, b in pairs]
+                    print(f"control_metric {metric} median_ratio={statistics.median(ratios):.4f}", flush=True)
+                for version, executable in binaries.items():
+                    phases = subprocess.check_output([str(executable), "--release-breakdown", scene],
+                                                     text=True).strip()
+                    print(f"control_phase version={version} scene={scene} {phases}", flush=True)
+
+
 def runner_evidence(label):
     # Observational only: no filtering, reruns or gate overrides based on host state.
     cpu = max(os.sched_getaffinity(0))
@@ -228,6 +275,7 @@ def main():
         with pinned_cpu():
             writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
             writer.writeheader()
+            print(f"driver_sha256={hashlib.sha256(driver).hexdigest()}", flush=True)
             print(subprocess.check_output(["lscpu"], text=True), flush=True)
             print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
             print("sampling_order=blocked-rotation-v1 pairs_per_reference=20", flush=True)
@@ -255,6 +303,10 @@ def main():
                 # Fixed A/A for every scene, including successful scenes.
                 # Never substitute these samples for A/B or alter the outcome.
                 diagnose_aa(binaries["candidate"], scene)
+            if len(sys.argv) == 3:
+                for name, binary in binaries.items():
+                    binary_layout(name, binary)
+                stage_controls(root, driver, binaries["candidate"], head, pathlib.Path(sys.argv[2]))
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")

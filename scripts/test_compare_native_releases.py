@@ -59,6 +59,25 @@ class BenchmarkIsolationTest(unittest.TestCase):
                 raise RuntimeError("test")
         self.assertEqual(os.sched_getaffinity(0), allowed)
 
+    def test_controls_use_separate_csv_and_never_rescore_the_gate(self):
+        import csv
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            samples = root / "controls.csv"
+            row = dict.fromkeys(gate.FIELDS, 1)
+            with patch.object(gate, "build", return_value=root / "old"), \
+                    patch.object(gate, "binary_layout"), patch.object(gate, "sample", return_value=row), \
+                    patch.object(gate.subprocess, "check_output", return_value="phases"), \
+                    patch.object(gate, "compare") as score, redirect_stdout(StringIO()):
+                gate.stage_controls(root, b"driver", root / "candidate", "head", samples)
+                score.assert_not_called()
+            with samples.open() as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual(3 * 4 * 20 * 2, len(rows))
+            self.assertEqual({"a9n", "a10a", "a10c"}, {r["baseline"] for r in rows})
+            self.assertEqual({"conflict", "match", "hot", "dense"}, {r["scene"] for r in rows})
+            self.assertEqual(["a9n", "candidate", "candidate", "a9n"], [r["version"] for r in rows[:4]])
+
     def test_clean_same_path_independent_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = pathlib.Path(tmp)
