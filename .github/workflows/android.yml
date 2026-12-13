@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -12,6 +12,10 @@ on:
       tasks:
         description: Comma-separated task IDs (control branch only)
         type: string
+      deep_native_diagnostics:
+        description: Run all seven independent native history diagnostic shards (0202)
+        type: boolean
+        default: false
       publish_0200:
         description: Publish the current exact-SHA 0200 candidate only after real-device acceptance
         type: boolean
@@ -39,19 +43,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Select immutable source and explicit task set
         id: plan
         shell: bash
         env:
           INPUT_SHA: ${{ inputs.source_sha }}
           INPUT_TASKS: ${{ inputs.tasks }}
+          INPUT_DEEP_DIAGNOSTICS: ${{ inputs.deep_native_diagnostics }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, re
+          import json, os, re, subprocess
           from pathlib import Path
           full = ["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk"]
           allowed = set(["native-preflight","presentation-smoke","native-differential","native-ownership","arm64-idct","arm64-core","arm64-packets","arm64-tests","native-jni","frozen-loopback","zlib-damage","native-release","release-loopback-0190","release-loopback-0192","release-loopback-0193","release-loopback-0194","android-quality","release-apk","benchmark-harness","rust-tests","host-jni","debug-apk","vulkan-budget","native-release-diagnostic","vulkan-host-probe","vulkan-android-probe","vulkan-texture-oracle","vulkan-wsi","vulkan-sampled-wsi","vulkan-live-wsi","vulkan-live-texture","vulkan-compute-upload"])
+          diagnostic_shards = ["native-release-diagnostic-" + scene for scene in
+                               ("hot", "mixed", "match", "conflict", "dense", "dct-short", "dct-long")]
+          allowed.update(diagnostic_shards)
           ref, event = os.environ["GITHUB_REF"], os.environ["GITHUB_EVENT_NAME"]
           cleanup = False
           version_name, version_code = "", ""
@@ -89,7 +98,7 @@ jobs:
               if event in ("push", "workflow_dispatch"):
                   if ref == "refs/heads/feat/native-network-rfb-v0.19.5":
                       mode = "release"
-                  elif ref in ("refs/heads/feat/gpu-pipeline-v0.20.0", "refs/heads/feat/gpu-performance-v0.20.1"):
+                  elif ref in ("refs/heads/feat/gpu-pipeline-v0.20.0", "refs/heads/feat/gpu-performance-v0.20.1", "refs/heads/feat/pipeline-performance-v0.20.2"):
                       mode = "candidate"
               build = Path("app/build.gradle").read_text()
               names = re.findall(r"(?m)^\s*versionName\s+'([^']+)'\s*$", build)
@@ -97,16 +106,40 @@ jobs:
               if len(names) != 1 or len(codes) != 1:
                   raise SystemExit("Expected exact tracked version identity")
               version_name, version_code = names[0], codes[0]
-              if (version_name, version_code) not in {("0.19.5", "36"), ("0.20.0", "37"), ("0.20.1", "38")}:
+              if (version_name, version_code) not in {("0.19.5", "36"), ("0.20.0", "37"), ("0.20.1", "38"), ("0.20.2", "39")}:
                   raise SystemExit("Unapproved candidate version")
               if mode == "release" and (version_name, version_code) != ("0.19.5", "36"):
                   raise SystemExit("0195 publication identity mismatch")
               if mode == "candidate":
-                  expected = ("0.20.1", "38") if ref == "refs/heads/feat/gpu-performance-v0.20.1" else ("0.20.0", "37")
+                  expected = {
+                      "refs/heads/feat/gpu-pipeline-v0.20.0": ("0.20.0", "37"),
+                      "refs/heads/feat/gpu-performance-v0.20.1": ("0.20.1", "38"),
+                      "refs/heads/feat/pipeline-performance-v0.20.2": ("0.20.2", "39"),
+                  }[ref]
                   if (version_name, version_code) != expected:
                       raise SystemExit("GPU test candidate identity mismatch")
               if mode == "candidate":
-                  tasks = tasks + ["native-release-diagnostic"]
+                  if ref == "refs/heads/feat/pipeline-performance-v0.20.2":
+                      # Historical attribution is not the 126-metric release gate.
+                      # Audit its changes automatically; otherwise run on explicit request.
+                      deep = os.environ.get("INPUT_DEEP_DIAGNOSTICS") == "true"
+                      if event == "push":
+                          payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+                          before = payload.get("before", "")
+                          if not re.fullmatch(r"[0-9a-f]{40}", before) or before == "0" * 40:
+                              deep = True
+                          else:
+                              diff = subprocess.run(["git", "diff", "--quiet", before, sha, "--",
+                                                     "scripts/diagnose-vulkan-foundation.py",
+                                                     "scripts/test_diagnose_vulkan_foundation.py",
+                                                     "scripts/compare-native-releases.py",
+                                                     ".github/workflows/android.yml"])
+                              # Fail closed to the complete audit on unknown history.
+                              deep = deep or diff.returncode != 0
+                      if deep:
+                          tasks += diagnostic_shards
+                  else:
+                      tasks += ["native-release-diagnostic"]
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Expected immutable full source SHA")
           if not isinstance(tasks, list) or any(not isinstance(t, str) or t not in allowed for t in tasks) or len(tasks) != len(set(tasks)) or (not tasks and not cleanup):
@@ -229,13 +262,14 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripts -p test_ci_stage.py
+          python3 -m unittest discover -s scripts -p test_diagnose_vulkan_foundation.py
           set -o pipefail
           # Use a separate errexit shell: a brace group on the left of a pipe can
           # otherwise mask an intermediate failing command.
           bash -e -o pipefail <<'NATIVE_PREFLIGHT' | tee "$RUNNER_TEMP/native-preflight.log"
             # Run every release-mode library test before the expensive Android build.
             # Explicit debug filters below retain their original coverage too.
-            RUSTUP_TOOLCHAIN=1.85.1 cargo test --release --locked --lib --manifest-path native/Cargo.toml
+            RUSTUP_TOOLCHAIN=1.85.1 cargo test --release --locked --manifest-path native/Cargo.toml
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml surface_tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs_fast_path_
@@ -250,7 +284,6 @@ jobs:
             RUSTUP_TOOLCHAIN=1.85.1 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-full-benchmark -- --verify
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml mvs::profile::tests::
             RUSTUP_TOOLCHAIN=1.85.1 cargo test --locked --lib --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
-            RUSTUP_TOOLCHAIN=1.85.1 bash scripts/check-native-jni.sh --correctness-only
           NATIVE_PREFLIGHT
           test -s "$RUNNER_TEMP/native-preflight.log"
       - name: Gate / presentation-smoke
@@ -530,20 +563,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml surface_tests::
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml fine_damage_survives_skipped_commits_abort_and_old_lease
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs_fast_path_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml version_refresh_counters_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml incremental_refresh_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml cache_policy_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml compute_candidate_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml entropy_candidate_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml color_candidate_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml codec_policy_transport_
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml mvs::profile::tests::
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml neon_idct::tests::
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml resize_fences_old_readers_and_preserves_quant_state
-          cargo test --locked --release --lib --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml
+          # One complete suite, including integration/binary tests formerly run by IDCT.
+          cargo test --locked --release --target aarch64-unknown-linux-gnu --manifest-path native/Cargo.toml
       - name: Gate / benchmark-harness
         if: matrix.task == 'benchmark-harness'
         shell: bash
@@ -554,11 +575,15 @@ jobs:
           python3 -m unittest discover -s scripts -p test_verify_quality_reports.py
           python3 -m unittest discover -s scripts -p test_analyze_performance.py
       - name: Diagnostic / same-runner released 0195 and prior A0
-        if: matrix.task == 'native-release-diagnostic'
+        if: matrix.task == 'native-release-diagnostic' || startsWith(matrix.task, 'native-release-diagnostic-')
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/diagnose-vulkan-foundation.py "$RUNNER_TEMP/vulkan-foundation-pairs.csv" | tee "$RUNNER_TEMP/vulkan-foundation-diagnostic.log"
+          args=()
+          if [[ "$TASK" != native-release-diagnostic ]]; then
+            args=(--scene "${TASK#native-release-diagnostic-}")
+          fi
+          python3 scripts/diagnose-vulkan-foundation.py "$RUNNER_TEMP/vulkan-foundation-pairs.csv" "${args[@]}" | tee "$RUNNER_TEMP/vulkan-foundation-diagnostic.log"
           test -s "$RUNNER_TEMP/vulkan-foundation-pairs.csv"
       - name: Install software Vulkan and validation layers
         if: matrix.task == 'vulkan-host-probe' || matrix.task == 'vulkan-texture-oracle'
@@ -774,7 +799,7 @@ jobs:
         if: matrix.task == 'release-apk' && needs.plan.outputs.mode != 'selective'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
+          name: ${{ needs.plan.outputs.version_name == '0.20.2' && 'external-vnc-0202-unsigned' || needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           overwrite: true
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
@@ -838,7 +863,7 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.selected.result == 'success' &&
       ((needs.plan.outputs.mode == 'release' && github.ref == 'refs/heads/feat/native-network-rfb-v0.19.5') ||
-      (needs.plan.outputs.mode == 'candidate' && (github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' || github.ref == 'refs/heads/feat/gpu-performance-v0.20.1')))
+      (needs.plan.outputs.mode == 'candidate' && (github.ref == 'refs/heads/feat/gpu-pipeline-v0.20.0' || github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' || github.ref == 'refs/heads/feat/pipeline-performance-v0.20.2')))
     runs-on: ubuntu-latest
     environment: android-test-signing
     env:
@@ -908,7 +933,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
+          name: ${{ needs.plan.outputs.version_name == '0.20.2' && 'external-vnc-0202-unsigned' || needs.plan.outputs.version_name == '0.20.1' && 'external-vnc-0201-unsigned' || needs.plan.outputs.version_name == '0.20.0' && 'external-vnc-0200-unsigned' || 'external-vnc-0195-unsigned' }}
           path: build/candidate-input
       - name: Verify unsigned Release provenance before signing
         shell: bash

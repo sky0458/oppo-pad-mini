@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fixed-count diagnostic; never overrides the original release gate."""
+import argparse
 import csv
 import hashlib
 import importlib.util
@@ -65,10 +66,11 @@ def text_digest(binary):
         except (OSError, subprocess.CalledProcessError):
             return "unavailable"
 
-def main():
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
-    revisions = {"0195": RELEASE, "prior-a0": PRIOR_A0, "prior-passed": PRIOR_PASSED,
+ALL_SCENES = ("hot", "mixed", "match", "conflict", "dense", "dct-short", "dct-long")
+
+
+def revision_map(head):
+    return {"0195": RELEASE, "prior-a0": PRIOR_A0, "prior-passed": PRIOR_PASSED,
                  "0194": DENSE_REFERENCE, "0190": gate.BASES["0190"],
                  "0192": gate.BASES["0192"], "0193": gate.BASES["0193"], "failed-candidate": FAILED_CANDIDATE,
                  "pre-optimization": PRE_OPTIMIZATION, "packed-candidate": PACKED_CANDIDATE,
@@ -80,9 +82,80 @@ def main():
                  "a9d-passed": A9D_PASSED, "a9e-proof": A9E_PROOF,
                  "a9g-passed": A9G_PASSED, "a9l-native-miss": A9L_NATIVE_MISS,
                  "a9n-passed": A9N_PASSED, "a10a-fusion": A10A_FUSION, "candidate": head}
+
+
+def comparison_plan():
+    """Immutable comparisons: before, after, scene, phase breakdown, historical."""
+    yield ("a9d-passed", "a9e-proof", "hot", False, False)
+    fusion = ("conflict", "mixed", "dense", "dct-short", "dct-long")
+    for before, after, scenes, phase in (
+            ("a9g-passed", "a9l-native-miss", ("mixed", "dense"), True),
+            ("a9l-native-miss", "candidate", ("mixed", "dense"), True),
+            ("a9n-passed", "a10a-fusion", fusion, True),
+            ("a10a-fusion", "candidate", fusion, True),
+            ("pre-counter", "counter-only", ("mixed", "dense", "conflict", "hot"), True),
+            ("counter-only", "cow-rect", ("mixed", "dense", "conflict", "hot"), True),
+            ("pre-counter", "candidate", ("mixed", "dense", "conflict", "hot"), True),
+            ("a8c-passed", "a8d-prefix", ("conflict", "mixed", "match", "dct-short", "dct-long"), True),
+            ("a8d-prefix", "a8e-chroma", ("conflict", "mixed", "match", "dct-short", "dct-long"), True),
+            ("a8c-passed", "candidate", ("conflict", "mixed", "match", "dct-short", "dct-long"), True),
+            ("a8c-passed", "a8f-copy", ("match", "hot", "conflict"), True),
+            ("a8f-copy", "candidate", ("match", "hot", "conflict"), True),
+            ("a9a-passed", "a9b-test-only", ("hot", "mixed", "conflict"), False),
+            ("a9a-passed", "candidate", ("hot", "mixed", "conflict"), False)):
+        for scene in scenes:
+            yield (before, after, scene, phase, False)
+    for scene in ("hot", *SCENES, "dense", "dct-short", "dct-long"):
+        references = {
+            "hot": ("0195", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "pre-match-64", "pre-full-prefix"),
+            "mixed": ("0195", "0194", "0191", "prior-a0", "prior-passed", "0190", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pre-full-prefix"),
+            "match": ("0195", "prior-a0", "0193", "0194", "pass-a4d6", "pre-match-64", "pre-full-prefix"),
+            "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct", "pre-partial", "pre-hot-compare", "pre-band-compare", "pre-full-prefix"),
+            "dct-short": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
+            "dct-long": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
+            "conflict": ("0190", "0191", "0192", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-match-64", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
+        }[scene]
+        # Exact parent attribution for the #314 hot/mixed/match failures;
+        # NEON is ARM-only, and the later damage visitor is GPU-only.
+        # Do not conflate any host binary layout changes with ARM speed.
+        if scene in ("hot", "mixed", "match", "dct-short", "dct-long"):
+            references += ("pre-0201-neon",)
+        if scene == "hot":
+            # #318 missed two historical P99 limits. Attribute against
+            # the exact #317 passing source on the same runner.
+            references += ("0192", "0193", "pass-0201-neon", "a9d-passed", "a9e-proof")
+        if scene == "conflict":
+            # Compare the exact formally passing #315, not a waiver.
+            references += ("pre-0201-neon", "pass-0201-formal")
+        for baseline in references:
+            yield (baseline, "candidate", scene, True, True)
+
+
+def selected_plan(scene=None):
+    return [row for row in comparison_plan() if scene is None or row[2] == scene]
+
+
+def required_revisions(plan):
+    return {"candidate", *(name for before, after, *_ in plan for name in (before, after))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("--scene", choices=ALL_SCENES)
+    args = parser.parse_args()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
+    plan = selected_plan(args.scene)
+    needed = required_revisions(plan)
+    revisions = {name: sha for name, sha in revision_map(head).items() if name in needed}
+    if set(revisions) != needed or not plan:
+        raise ValueError("Incomplete diagnostic plan")
+    print(f"diagnostic_scene={args.scene or 'all'} comparisons={len(plan)} binaries={len(revisions)}",
+          flush=True)
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
-    with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
+    with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, args.output.open("w", newline="") as out:
         root = pathlib.Path(tmp)
         binaries = {name: gate.build(root / name, revision, driver)
                     for name, revision in revisions.items()}
@@ -101,129 +174,26 @@ def main():
         writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *gate.FIELDS])
         writer.writeheader()
         with gate.pinned_cpu():
-            # #338 passed, #339 missed three hot P99 limits. Retain a direct
-            # control on this CPU alongside both comparisons to the candidate.
-            stage = "a9d-passed-to-a9e-proof"
-            pairs = gate.collect_pairs(
-                {stage: binaries["a9d-passed"], "candidate": binaries["a9e-proof"]},
-                {stage: A9D_PASSED, "candidate": A9E_PROOF}, stage, "hot", writer, out)
-            print(f"exact_stage before=a9d-passed after=a9e-proof scene=hot pairs={len(pairs)}", flush=True)
-            gate.compare(pairs)
-            # #341 passed all formal metrics; #343 missed mixed P95 and dense
-            # CPU on AMD, while #344 passed on Intel with exactly #343's Native
-            # tree. Compare exact revisions on this CPU and keep all raw pairs.
-            # #346 missed conflict and mixed after #345 passed. Observe the
-            # exact ARM-only change on the host, including both Full DCT cases.
-            fusion_scenes = ("conflict", "mixed", "dense", "dct-short", "dct-long")
-            for before, after, scenes in (
-                    ("a9g-passed", "a9l-native-miss", ("mixed", "dense")),
-                    ("a9l-native-miss", "candidate", ("mixed", "dense")),
-                    ("a9n-passed", "a10a-fusion", fusion_scenes),
-                    ("a10a-fusion", "candidate", fusion_scenes)):
-                stage = f"{before}-to-{after}"
-                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
-                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
-                for scene in scenes:
+            for before, after, scene, phase, historical in plan:
+                label = before if historical else f"{before}-to-{after}"
+                if historical:
+                    print(f"diagnostic baseline={before} scene={scene} pairs={gate.PAIRS}", flush=True)
+                else:
                     print(f"exact_stage before={before} after={after} scene={scene} "
                           f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
-                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
-                    gate.compare(pairs)
+                pairs = gate.collect_pairs(
+                    {label: binaries[before], "candidate": binaries[after]},
+                    {label: revisions[before], "candidate": revisions[after]},
+                    label, scene, writer, out)
+                gate.compare(pairs)
+                if phase:
                     for name in (before, after):
-                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
-                                                         text=True).strip()
-                        print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
-            # Isolate exact successive Native changes on the same runner.
-            # Do not infer the counter cost from a different historical binary.
-            # Every raw pair retains both immutable revisions in the CSV.
-            for before, after in (("pre-counter", "counter-only"),
-                                  ("counter-only", "cow-rect"),
-                                  ("pre-counter", "candidate")):
-                stage = f"{before}-to-{after}"
-                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
-                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
-                for scene in ("mixed", "dense", "conflict", "hot"):
-                    print(f"exact_stage before={before} after={after} scene={scene} "
-                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
-                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
-                    gate.compare(pairs)
-                    for name in (before, after):
-                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
-                                                         text=True).strip()
-                        print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
-            # Isolate the exact A8d and A8e revisions from the fully passed A8c.
-            # These observations never waive an original failed formal gate.
-            for before, after in (("a8c-passed", "a8d-prefix"),
-                                  ("a8d-prefix", "a8e-chroma"),
-                                  ("a8c-passed", "candidate")):
-                stage = f"{before}-to-{after}"
-                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
-                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
-                for scene in ("conflict", "mixed", "match", "dct-short", "dct-long"):
-                    print(f"exact_stage before={before} after={after} scene={scene} "
-                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
-                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
-                    gate.compare(pairs)
-                    for name in (before, after):
-                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
-                                                         text=True).strip()
-                        print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
-            # #333 Native tree exactly equals #330; isolate the GPU-only A8f
-            # change and this test-only candidate against their exact parent.
-            for before, after in (("a8c-passed", "a8f-copy"), ("a8f-copy", "candidate")):
-                stage = f"{before}-to-{after}"
-                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
-                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
-                for scene in ("match", "hot", "conflict"):
-                    print(f"exact_stage before={before} after={after} scene={scene} "
-                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
-                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
-                    gate.compare(pairs)
-                    for name in (before, after):
-                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
-                                                         text=True).strip()
-                        print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
-            # The A9b module was cfg(test) only, but its formal gate still
-            # failed. Compare it to the exact passed A9a on the same CPU.
-            for before, after in (("a9a-passed", "a9b-test-only"), ("a9a-passed", "candidate")):
-                stage = f"{before}-to-{after}"
-                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
-                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
-                for scene in ("hot", "mixed", "conflict"):
-                    print(f"exact_stage before={before} after={after} scene={scene} "
-                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
-                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
-                    gate.compare(pairs)
-            for scene in ("hot", *SCENES, "dense", "dct-short", "dct-long"):
-                references = {
-                    "hot": ("0195", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "pre-match-64", "pre-full-prefix"),
-                    "mixed": ("0195", "0194", "0191", "prior-a0", "prior-passed", "0190", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pre-full-prefix"),
-                    "match": ("0195", "prior-a0", "0193", "0194", "pass-a4d6", "pre-match-64", "pre-full-prefix"),
-                    "dense": ("0195", "prior-passed", "0194", "pre-optimization", "pre-dct", "pre-partial", "pre-hot-compare", "pre-band-compare", "pre-full-prefix"),
-                    "dct-short": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
-                    "dct-long": ("pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
-                    "conflict": ("0190", "0191", "0192", "0193", "0194", "0195", "failed-candidate", "pre-optimization", "packed-candidate", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-match-64", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment"),
-                }[scene]
-                # Exact parent attribution for the #314 hot/mixed/match failures;
-                # NEON is ARM-only, and the later damage visitor is GPU-only.
-                # Do not conflate any host binary layout changes with ARM speed.
-                if scene in ("hot", "mixed", "match", "dct-short", "dct-long"):
-                    references += ("pre-0201-neon",)
-                if scene == "hot":
-                    # #318 missed two historical P99 limits. Attribute against
-                    # the exact #317 passing source on the same runner.
-                    references += ("0192", "0193", "pass-0201-neon", "a9d-passed", "a9e-proof")
-                if scene == "conflict":
-                    # Compare the exact formally passing #315, not a waiver.
-                    references += ("pre-0201-neon", "pass-0201-formal")
-                for baseline in references:
-                    pairs = gate.collect_pairs(binaries, revisions, baseline, scene, writer, out)
-                    print(f"diagnostic baseline={baseline} scene={scene} pairs={len(pairs)}", flush=True)
-                    # Results are diagnostic, not substitutes for the unchanged 126 metrics.
-                    gate.compare(pairs)
-                    for name in (baseline, "candidate"):
-                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene], text=True).strip()
+                        phases = subprocess.check_output(
+                            [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
                         print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
+            for scene in ((args.scene,) if args.scene else ALL_SCENES):
                 gate.diagnose_aa(binaries["candidate"], scene)
+
 
 if __name__ == "__main__":
     main()

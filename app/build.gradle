@@ -35,8 +35,8 @@ android {
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
-        versionCode 38
-        versionName '0.20.1'
+        versionCode 39
+        versionName '0.20.2'
         buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'false'
         manifestPlaceholders.appLabel = '@string/app_name'
     }

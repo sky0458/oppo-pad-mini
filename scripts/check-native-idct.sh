@@ -9,7 +9,6 @@ javac -d "$scratch" \
 java -cp "$scratch" MvsIdctDifferential "$scratch/input" "$scratch/expected"
 target=()
 if [[ -n ${NATIVE_TEST_TARGET:-} ]]; then target=(--target "$NATIVE_TEST_TARGET"); fi
-cargo test --release --locked --manifest-path native/Cargo.toml "${target[@]}"
 cargo run --quiet --locked --release --manifest-path native/Cargo.toml --bin mvs-idct-prototype "${target[@]}" \
     < "$scratch/input" > "$scratch/actual"
 cmp "$scratch/expected" "$scratch/actual"
