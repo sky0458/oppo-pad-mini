@@ -22,10 +22,12 @@ impl From<crate::pixel_store::Error> for Error{fn from(e:crate::pixel_store::Err
 
 pub trait Surface{
     fn write(&mut self,r:Rect,pixels:&[u32],stride:usize)->Result<(),Error>;
+    fn write_cached(&mut self,r:Rect,pixels:&[u32],stride:usize)->Result<(),Error>{self.write(r,pixels,stride)}
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>;
 }
 impl Surface for Store{
     fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_mvs_tile(r,p,stride)?)}
+    fn write_cached(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_mvs_cached_tile(r,p,stride)?)}
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_mvs_tile(x,y,dst)?)}
 }
 impl Surface for FlatStore{
@@ -447,10 +449,10 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
                             let scratch=&mut cache_scratch;let cache=&mut *cache;
                             move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
                         })?;
-                        profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;
+                        profile.measure(sampled,Stage::StoreWrite,||target.write_cached(d,pixels,8))?;
                     }else{
                         let pixels=profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?;
-                        profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
+                        profile.measure(sampled,Stage::StoreWrite,||target.write_cached(d,&pixels,8))?;
                     }
                 }
                 _=>return Err(Error::Invalid),
@@ -567,10 +569,10 @@ fn partial<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,co
                         let scratch=&mut cache_scratch;let cache=&mut *cache;
                         move ||cache.load_borrowed(idx,quant,optimized,budget,scratch)
                     })?;
-                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,pixels,8))?;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write_cached(d,pixels,8))?;
                 }else{
                     let pixels=profile.measure(sampled,Stage::CacheLoad,||cache.load(idx,quant,optimized,budget))?;
-                    profile.measure(sampled,Stage::StoreWrite,||target.write(d,&pixels,8))?;
+                    profile.measure(sampled,Stage::StoreWrite,||target.write_cached(d,&pixels,8))?;
                 }
                 true
             }

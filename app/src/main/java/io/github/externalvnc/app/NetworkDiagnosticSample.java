@@ -27,7 +27,7 @@ final class NetworkDiagnosticSample {
 
     private static String networkFields(ConnectivityManager connectivity) {
         if (connectivity == null) return " netValidated=unknown netTransports=UNKNOWN bgRestrict=UNKNOWN";
-        String validated = "unknown";
+        String validated;
         String transports = "NONE";
         String bgRestrict = restrictStatus(connectivity);
         try {

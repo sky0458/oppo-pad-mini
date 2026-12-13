@@ -791,6 +791,69 @@ impl Store {
         self.trust.record_write(r, result)
     }
 
+    /// Cache-replay MVS aligned 8x8 write. Cache references frequently hit
+    /// partially unchanged blocks where eager sequential 8 KiB COW outperforms
+    /// deferred scattered hole fills on both x86_64 and ARM64.
+    #[inline]
+    pub fn write_mvs_cached_tile(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let result = self.write_mvs_eager_inner(r, src, stride);
+        self.trust.record_write(r, result)
+    }
+
+    #[inline]
+    fn write_mvs_eager_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
+        if r.w != 8 || r.h != 8 || stride != 8 || (r.x | r.y) & 7 != 0 {
+            return self.write_inner(r, src, stride);
+        }
+        self.g.check(r)?;
+        let src: &[u32;64] = src.get(..64).ok_or(Error::Bounds)?
+            .try_into().expect("checked complete tile");
+        let (tile, b, d0) = self.g.mvs_span(r);
+        if self.deferred_count != 0 {
+            self.materialize_if_deferred(tile);
+        }
+        let old = &self.draft.entries[tile].block.pixels;
+        let unchanged = if b.w == 64 {
+            Self::matches_mvs_64(old, d0, src)
+        } else {
+            old[d0..].chunks(b.w).take(8).zip(src.chunks_exact(8))
+                .all(|(row, pixels)| &row[..8] == pixels)
+        };
+        if unchanged {
+            return Ok(());
+        }
+        let sequence = self.draft.sequence;
+        self.write_changed_mvs_eager(tile, b, r, d0, src, sequence)
+    }
+
+    #[inline(never)]
+    fn materialize_if_deferred(&mut self, tile: usize) {
+        if self.draft.entries[tile].version == self.draft.sequence && self.deferred[tile].uncovered != 0 {
+            self.materialize(tile);
+        }
+    }
+
+    #[inline]
+    fn write_changed_mvs_eager(&mut self, tile: usize, b: Rect, r: Rect, d0: usize, src: &[u32; 64], sequence: u64) -> Result<(), Error> {
+        let block = self.writable(tile, b == r)?;
+        if b.w == 64 {
+            let (column, row) = Self::mvs_64_bands(d0);
+            block.bands[column] = sequence;
+            block.bands[row] = sequence;
+            Self::copy_mvs_64(&mut block.pixels, d0, src);
+        } else {
+            block.bands[(r.x - b.x) / 8] = sequence;
+            block.bands[b.w.div_ceil(8) + (r.y - b.y) / 8] = sequence;
+            for (row, pixels) in block.pixels[d0..].chunks_mut(b.w).take(8).zip(src.chunks_exact(8)) {
+                row[..8].copy_from_slice(pixels);
+            }
+        }
+        self.traffic.written_bytes += 256;
+        Ok(())
+    }
+
     #[inline]
     fn write_mvs_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         if r.w != 8 || r.h != 8 || stride != 8 || (r.x | r.y) & 7 != 0 {
@@ -2818,6 +2881,31 @@ mod tests {
         let mut after_abort = vec![0u32; w * h];
         snapshot(&reader.acquire().unwrap(), &mut after_abort, None, 1);
         assert_eq!(after_abort, cur_o);
+
+        // 4. Mixing deferred write_mvs_tile and eager write_mvs_cached_tile in the same block.
+        let held4 = reader.acquire().unwrap();
+        s.begin().unwrap();
+        oracle.begin().unwrap();
+        s.write_mvs_tile(rect(64, 0, 8, 8), &[0xff44_0001; 64], 8).unwrap();
+        oracle.write_rect(rect(64, 0, 8, 8), &[0xff44_0001; 64], 8).unwrap();
+        assert_eq!(s.deferred_count, 1);
+        s.write_mvs_cached_tile(rect(72, 0, 8, 8), &[0xff44_0002; 64], 8).unwrap();
+        oracle.write_rect(rect(72, 0, 8, 8), &[0xff44_0002; 64], 8).unwrap();
+        assert_eq!(s.deferred_count, 0);
+        assert_eq!(s.commit(true), Ok(4));
+        assert_eq!(oracle.commit(true), Ok(4));
+        snapshot(&held4, &mut snap, None, 1);
+        assert_eq!(snap, cur_o);
+        drop(held4);
+        snapshot(&reader.acquire().unwrap(), &mut cur_s, None, 1);
+        oracle.reader().acquire().unwrap().apply(None, 1, |r, p, stride| {
+            for y in 0..r.h {
+                let d = (r.y + y) * w + r.x;
+                cur_o[d..d + r.w].copy_from_slice(&p[y * stride..y * stride + r.w]);
+            }
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(cur_s, cur_o);
     }
 
     #[test]
