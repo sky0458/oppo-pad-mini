@@ -15,6 +15,25 @@ import static org.junit.Assert.assertTrue;
 public class VulkanLeasePumpTest {
     private static final NativeSurfaceGeometry CROP = new NativeSurfaceGeometry(7, 11, 4, 5, 0, 0, 4, 5);
 
+    @Test public void admissionRejectsInvalidSourceGeometryAndInsufficientStaging() {
+        var invalid = List.of(
+                new NativeSurfaceGeometry(-1, 0, 4, 5, 0, 0, 4, 5),
+                new NativeSurfaceGeometry(0, -1, 4, 5, 0, 0, 4, 5),
+                new NativeSurfaceGeometry(0, 0, 0, 5, 0, 0, 4, 5),
+                new NativeSurfaceGeometry(0, 0, 4, 0, 0, 0, 4, 5),
+                new NativeSurfaceGeometry(Integer.MAX_VALUE, 0, 4, 5, 0, 0, 4, 5),
+                new NativeSurfaceGeometry(0, Integer.MAX_VALUE, 4, 5, 0, 0, 4, 5));
+        for (var geometry : invalid) {
+            org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                    () -> new VulkanLeasePump(new Backend(), geometry, 32));
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> new VulkanLeasePump(new Backend(), CROP, 15));
+        var backend = new Backend();
+        new VulkanLeasePump(backend, CROP, 16);
+        assertTrue(backend.calls.isEmpty());
+    }
+
     private static final class Backend implements VulkanOutputOwner.Backend {
         final List<String> calls = new ArrayList<>();
         final long[] plan = {0, 8, 0, 0, 4, 5};

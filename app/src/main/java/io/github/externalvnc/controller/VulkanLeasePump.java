@@ -63,12 +63,7 @@ final class VulkanLeasePump {
         this.backend = Objects.requireNonNull(backend);
         timing = new VulkanFlightTiming(Objects.requireNonNull(clock));
         this.crop = Objects.requireNonNull(crop);
-        if (crop.x() < 0 || crop.y() < 0 || crop.width() <= 0 || crop.height() <= 0
-                || (long) crop.x() + crop.width() > Integer.MAX_VALUE
-                || (long) crop.y() + crop.height() > Integer.MAX_VALUE
-                || stagingBytes < (long) crop.width() * 4) {
-            throw new IllegalArgumentException("Invalid crop or staging capacity");
-        }
+        crop.requireVulkanStaging(stagingBytes);
         this.stagingBytes = stagingBytes;
         fusedUpload = backend.supportsFusedUpload();
         sparseUpload = backend.supportsSparseUpload();
