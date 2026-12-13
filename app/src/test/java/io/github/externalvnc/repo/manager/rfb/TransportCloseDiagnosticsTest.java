@@ -60,6 +60,21 @@ public class TransportCloseDiagnosticsTest {
         detail(deep, "UNKNOWN");
     }
 
+    @Test public void exactMessageAliasesAndTypedPrecedenceArePreserved() {
+        detail(new IOException("SOCKET CLOSED"), "SOCKET_CLOSED");
+        detail(new IOException("socket is closed"), "SOCKET_CLOSED");
+        detail(new IOException("connection reset"), "CONNECTION_RESET");
+        detail(new IOException("write failed: EPIPE (Broken pipe)"), "BROKEN_PIPE");
+        detail(new IOException("connection timed out"), "TIMEOUT");
+        detail(new IOException("network is unreachable"), "NETWORK_UNREACHABLE");
+        detail(new IOException(), "UNKNOWN");
+        detail(new EOFException("connection reset"), "END_OF_STREAM");
+        detail(new SocketTimeoutException("broken pipe"), "TIMEOUT");
+        IOException deep = new IOException("connection reset");
+        for (int i = 0; i < 7; i++) deep = new IOException("wrapper", deep);
+        detail(deep, "CONNECTION_RESET");
+    }
+
     @Test public void preservesRequestedCloseAndProtocolAttribution() {
         TransportCloseDiagnostics.record(observer, progress, null, TransportCloseReason.USER_DISCONNECT,
                 TransportCloseReason.USER_DISCONNECT);

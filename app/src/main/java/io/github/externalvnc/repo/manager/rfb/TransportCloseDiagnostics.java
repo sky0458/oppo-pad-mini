@@ -9,10 +9,35 @@ import java.net.SocketTimeoutException;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 final class TransportCloseDiagnostics {
+    // Exact messages only. The immutable dictionary avoids a growing control-flow tree
+    // and never returns arbitrary exception text.
+    private static final Map<String, String> MESSAGE_CATEGORIES = messageCategories();
+
+    private static Map<String, String> messageCategories() {
+        Map<String, String> categories = new HashMap<>(32);
+        categories.put("socket closed", "SOCKET_CLOSED");
+        categories.put("socket is closed", "SOCKET_CLOSED");
+        categories.put("connection reset", "CONNECTION_RESET");
+        categories.put("connection reset by peer", "CONNECTION_RESET");
+        categories.put("read failed: econnreset (connection reset by peer)", "CONNECTION_RESET");
+        categories.put("broken pipe", "BROKEN_PIPE");
+        categories.put("write failed: epipe (broken pipe)", "BROKEN_PIPE");
+        categories.put("software caused connection abort", "CONNECTION_ABORTED");
+        categories.put("read failed: econnaborted (software caused connection abort)", "CONNECTION_ABORTED");
+        categories.put("connection timed out", "TIMEOUT");
+        categories.put("read failed: etimedout (connection timed out)", "TIMEOUT");
+        categories.put("network is unreachable", "NETWORK_UNREACHABLE");
+        categories.put("read failed: enetunreach (network is unreachable)", "NETWORK_UNREACHABLE");
+        return Collections.unmodifiableMap(categories);
+    }
+
     private TransportCloseDiagnostics() { }
 
     static TransportCloseReason protocolFailure(BusinessException failure) {
@@ -54,16 +79,7 @@ final class TransportCloseDiagnostics {
         if (cause instanceof AsynchronousCloseException) return "CHANNEL_ASYNC_CLOSED";
         if (cause instanceof ClosedChannelException) return "CHANNEL_CLOSED";
         String message = cause.getMessage();
-        return switch (message == null ? "" : message.toLowerCase(Locale.ROOT)) {
-            case "socket closed", "socket is closed" -> "SOCKET_CLOSED";
-            case "connection reset", "connection reset by peer",
-                    "read failed: econnreset (connection reset by peer)" -> "CONNECTION_RESET";
-            case "broken pipe", "write failed: epipe (broken pipe)" -> "BROKEN_PIPE";
-            case "software caused connection abort",
-                    "read failed: econnaborted (software caused connection abort)" -> "CONNECTION_ABORTED";
-            case "connection timed out", "read failed: etimedout (connection timed out)" -> "TIMEOUT";
-            case "network is unreachable", "read failed: enetunreach (network is unreachable)" -> "NETWORK_UNREACHABLE";
-            default -> "UNKNOWN";
-        };
+        return message == null ? "UNKNOWN" : MESSAGE_CATEGORIES.getOrDefault(
+                message.toLowerCase(Locale.ROOT), "UNKNOWN");
     }
 }
