@@ -118,6 +118,28 @@ class BenchmarkIsolationTest(unittest.TestCase):
             self.assertFalse((parent / "build").exists())
 
 class FixedReleaseSamplingTest(unittest.TestCase):
+    def test_artifact_must_match_the_whole_ordered_schedule(self):
+        import csv
+        schedule = [("0201", "match", n, gate.RELEASE_0201, "head") for n in (1, 2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "pairs.csv"
+            row = dict.fromkeys(gate.FIELDS, 1)
+            row["packets"] = 1024
+            with path.open("w") as out, patch.object(gate, "sample", return_value=row):
+                writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *gate.FIELDS])
+                writer.writeheader()
+                for name, scene, trial, old, new in schedule:
+                    binaries = {name: old, "candidate": new}
+                    gate.collect_pair(binaries, binaries, name, scene, trial, writer, out)
+            gate.validate_rows(path, schedule)
+            lines = path.read_text().splitlines(keepends=True)
+            for invalid in (lines[:-1], lines + lines[-1:], lines[:1] + lines[1:3][::-1] + lines[3:],
+                            [s.replace("head", "stale") for s in lines],
+                            [s.replace("match", "dense") for s in lines]):
+                path.write_text("".join(invalid))
+                with self.assertRaises(ValueError):
+                    gate.validate_rows(path, schedule)
+
     def test_fixed_count_balanced_order_and_all_rows_retained(self):
         row = dict.fromkeys(gate.FIELDS, 1)
         row["packets"] = 1024

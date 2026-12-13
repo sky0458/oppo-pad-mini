@@ -193,6 +193,9 @@ def main():
                         print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
             for scene in ((args.scene,) if args.scene else ALL_SCENES):
                 gate.diagnose_aa(binaries["candidate"], scene)
+        gate.validate_rows(args.output, (
+            (before if historical else f"{before}-to-{after}", scene, trial, revisions[before], revisions[after])
+            for before, after, scene, _, historical in plan for trial in range(1, gate.PAIRS + 1)))
 
 
 if __name__ == "__main__":

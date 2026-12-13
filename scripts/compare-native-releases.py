@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 
 BASES = {"0190": "722961a968720f4885f125cd29777a560e0b0d9d",
          "0191": "017988ce6e76854786e085962c2ed5d9ecd2bacb",
@@ -28,6 +29,43 @@ LIMITS = {"cpu_ns": 1.02, "p95_ns": 1.03, "p99_ns": 1.05}
 PAIRS = 20
 AA_PAIRS = 10
 EXACT_FIELDS = ("crc", "hits", "misses", "packets", "decoded", "written_bytes", "changed_blocks")
+
+RELEASE_0201 = "80c3aa99dc6efce3959265d1bea9c69971e55c0b"
+
+
+@contextlib.contextmanager
+def timing(phase, detail="all"):
+    start = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        print(f"native_timing phase={phase} detail={detail} elapsed_ns={time.monotonic_ns()-start}", flush=True)
+
+
+def validate_rows(path, schedule):
+    """Replay the fixed schedule against the actual artifact, including order and identity."""
+    with path.open(newline="") as source:
+        rows = csv.DictReader(source)
+        if rows.fieldnames != ["baseline", "scene", "trial", "version", "revision", *FIELDS]:
+            raise ValueError("Invalid sample schema")
+        for name, scene, trial, before, after in schedule:
+            first = None
+            order = [(name, before), ("candidate", after)]
+            for version, revision in order[::1 if trial % 2 else -1]:
+                row = next(rows, None)
+                expected = dict(baseline=name, scene=scene, trial=str(trial), version=version, revision=revision)
+                if not row or None in row or any(row[k] != v for k, v in expected.items()):
+                    raise ValueError(f"Missing or mismatched observation {expected}")
+                if (not row["crc"] or row["packets"] != "1024"
+                        or any(int(row[k]) < 0 for k in FIELDS if k != "crc")
+                        or any(int(row[k]) == 0 for k in LIMITS)):
+                    raise ValueError(f"Invalid observation {expected}")
+                if first and any(first[k] != row[k] for k in EXACT_FIELDS):
+                    raise ValueError(f"Exact fields differ {expected}")
+                first = row
+        if next(rows, None) is not None:
+            raise ValueError("Unexpected extra observation")
+
 
 def build(root, revision, driver):
     root.mkdir()
@@ -185,6 +223,31 @@ def stage_controls(root, driver, candidate, head, path):
                     print(f"control_phase version={version} scene={scene} {phases}", flush=True)
 
 
+def independent(mode, path, head, driver):
+    with tempfile.TemporaryDirectory(prefix="evnc-control-") as tmp:
+        root = pathlib.Path(tmp)
+        print(f"head={head} driver_sha256={hashlib.sha256(driver).hexdigest()}", flush=True)
+        print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
+        print(subprocess.check_output(["lscpu"], text=True), flush=True)
+        candidate = build(root / "candidate", head, driver)
+        binary_layout("candidate", candidate)
+        with pinned_cpu(), timing(mode):
+            if mode == "--stage-controls":
+                stage_controls(root, driver, candidate, head, path)
+                return
+            revisions = {"0201": RELEASE_0201, "candidate": head}
+            binaries = {"0201": build(root / "0201", RELEASE_0201, driver), "candidate": candidate}
+            binary_layout("0201", binaries["0201"])
+            with path.open("w", newline="") as out:
+                writer = csv.DictWriter(out, fieldnames=["baseline", "scene", "trial", "version", "revision", *FIELDS])
+                writer.writeheader()
+                for scene in SCENES:
+                    print(f"incremental baseline={RELEASE_0201} scene={scene}", flush=True)
+                    compare(collect_pairs(binaries, revisions, "0201", scene, writer, out))
+            validate_rows(path, (("0201", scene, trial, RELEASE_0201, head)
+                                 for scene in SCENES for trial in range(1, PAIRS + 1)))
+
+
 def runner_evidence(label):
     # Observational only: no filtering, reruns or gate overrides based on host state.
     cpu = max(os.sched_getaffinity(0))
@@ -263,11 +326,15 @@ def main():
         return
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
+    if len(sys.argv) == 3 and sys.argv[1] in ("--stage-controls", "--compare-0201"):
+        independent(sys.argv[1], pathlib.Path(sys.argv[2]), head, driver)
+        return
     failures = []
     with tempfile.TemporaryDirectory(prefix="evnc-release-") as tmp, open(sys.argv[1], "w", newline="") as out:
         root = pathlib.Path(tmp)
         revisions = {**BASES, "candidate": head}
-        binaries = {name: build(root / name, sha, driver) for name, sha in revisions.items()}
+        with timing("build"):
+            binaries = {name: build(root / name, sha, driver) for name, sha in revisions.items()}
         for name, sha in revisions.items():
             tree = subprocess.check_output(["git", "rev-parse", f"{sha}:native"], text=True).strip()
             digest = hashlib.sha256(binaries[name].read_bytes()).hexdigest()
@@ -281,7 +348,8 @@ def main():
             print("sampling_order=blocked-rotation-v1 pairs_per_reference=20", flush=True)
             for scene in SCENES:
                 runner_evidence(f"{scene}:before")
-                collected = collect_scene_pairs(binaries, revisions, scene, writer, out)
+                with timing("formal", scene):
+                    collected = collect_scene_pairs(binaries, revisions, scene, writer, out)
                 runner_evidence(f"{scene}:after")
                 for baseline in BASES:
                     pairs = collected[baseline]
@@ -296,17 +364,22 @@ def main():
                         # Diagnostic run after all gate samples, never an additional
                         # gate sample. It
                         # includes timing overhead and cannot rescue a failure.
-                        for name in (baseline, "candidate"):
-                            phases = subprocess.check_output(
-                                [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
-                            print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
+                        with timing("breakdown", f"{scene}-{baseline}"):
+                            for name in (baseline, "candidate"):
+                                phases = subprocess.check_output(
+                                    [str(binaries[name]), "--release-breakdown", scene], text=True).strip()
+                                print(f"phase_diagnostic version={name} scene={scene} {phases}", flush=True)
                 # Fixed A/A for every scene, including successful scenes.
                 # Never substitute these samples for A/B or alter the outcome.
-                diagnose_aa(binaries["candidate"], scene)
+                with timing("aa", scene):
+                    diagnose_aa(binaries["candidate"], scene)
+            validate_rows(pathlib.Path(sys.argv[1]), (
+                (name, scene, trial, BASES[name], head) for scene in SCENES for trial, name in scene_schedule()))
+            for name, binary in binaries.items():
+                binary_layout(name, binary)
             if len(sys.argv) == 3:
-                for name, binary in binaries.items():
-                    binary_layout(name, binary)
-                stage_controls(root, driver, binaries["candidate"], head, pathlib.Path(sys.argv[2]))
+                with timing("stage_controls"):
+                    stage_controls(root, driver, binaries["candidate"], head, pathlib.Path(sys.argv[2]))
     if failures:
         raise SystemExit("Release performance gate not passed: " + ", ".join(failures))
     print("PASS direct native release comparison (synthetic host only)")
