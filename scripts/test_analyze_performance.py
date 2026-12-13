@@ -275,6 +275,21 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual(1, gap["sampleGaps"])
         self.assertIn("SAMPLE_GAP", gap["flags"])
 
+    def test_soak_weights_by_elapsed_time_and_excludes_unobserved_gpu_windows(self):
+        prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 "
+                  "outputRevision=3 visibleAtEnd=true observedIdentityOrVisibilityChanges=0 ")
+        rows = [analysis.parse_line(prefix + "sampledAtNs=30000000000 elapsedNs=30000000000 "
+                                    "gpuSoak=transport gpuSubmitsDelta=1200"),
+                analysis.parse_line(prefix + "sampledAtNs=40000000000 elapsedNs=10000000000 "
+                                    "gpuSoak=transport gpuSubmitsDelta=600"),
+                analysis.parse_line(prefix + "sampledAtNs=50000000000 elapsedNs=10000000000 gpuSoak=unavailable")]
+        revision = analysis.soak_window_evidence(rows)["byOutputRevision"]["3"]
+        self.assertEqual(50, revision["gpuSubmitFpsMedian"])
+        self.assertEqual(45, revision["weightedGpuSubmitFps"])
+        self.assertEqual(1800, revision["gpuSubmits"])
+        self.assertEqual(40_000_000_000, revision["gpuElapsedNs"])
+
     def test_gpu_rate_or_soak_evidence_blocks_cpu_only_comparison(self):
         rows = [analysis.parse_line(line(i * 80, i * 2_000_000_000, extra="lastPostOutputRevision=1"))
                 for i in range(1, 7)]
@@ -322,6 +337,32 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         legacy = analysis.report([row(1, ""), row(2, "")])["groups"][0]["gpuReplayEvidence"]
         self.assertIsNone(legacy["hitsPerReportedProofChunk"])
         self.assertEqual(1, legacy["missingWindows"])
+
+    def test_compute_damage_uses_its_own_proofs_and_separates_admitted_payloads(self):
+        def row(i, cap, source, waits):
+            return analysis.parse_line(line(0, i * 2_000_000_000, extra=(
+                f"outputRevision=3 gpuUploadChunks={i * 6} gpuComputeChunks={i * 6} "
+                f"gpuComputeFixedDraws={i * 4} gpuTransferChunks=0 gpuRecordCacheHits=0 gpuRecordCacheBuilds=0 "
+                f"gpuAcceptedSubmissions={i * 4} gpuRejectedLeases=0 gpuStagingCapacityBytes={cap} "
+                f"gpuDamageProofs={i * 3} gpuDamageSourceBytes={source} gpuDamagePlannedBytes={i * 100} "
+                f"gpuDamageBoundingBytes={i * 120} gpuDamageRegions={i * 5} "
+                f"gpuPreviousPolls={waits} gpuPreviousWakeNs={i * 1000} gpuPreviousWakeGap=1/1/1/1 "
+                "gpuStandalonePolls=0 gpuStandaloneWakeNs=0 gpuWsiPolls=0 gpuWsiWakeNs=0")))
+        rows = [row(1, 16776192, 80, 1), row(2, 16776192, 160, 2),
+                row(3, 33553408, 240, 3), row(4, 33553408, 320, 4),
+                row(5, 33553408, 460, 3), row(6, 33553408, 0, 3)]
+        evidence = analysis.report(rows)["groups"][0]["gpuRouteEvidence"]
+        self.assertEqual(1, evidence["excluded"]["stagingChange"])
+        small, wide = evidence["routes"]
+        self.assertEqual(1.5, small["chunksPerAcceptedSubmit"])
+        self.assertEqual(33553408, wide["stagingCapacityBytes"])
+        self.assertEqual(1, wide["damage"]["windows"])
+        self.assertEqual(2, wide["damage"]["inconsistent"])
+        self.assertEqual(0.2, wide["damage"]["extraFractionOfPlan"])
+        self.assertAlmostEqual(100 / 3, wide["damage"]["plannedBytesPerProof"])
+        self.assertEqual(1000, wide["waits"]["gpuPreviousWakeNs"])
+        self.assertEqual(2, wide["waits"]["inconsistent"])
+        self.assertEqual(rows[0], analysis.parse_line(json.dumps(rows[0])))
 
     def test_gpu_route_proof_requires_same_revision_and_excludes_mixed_or_racing_windows(self):
         def row(t, revision, chunks, compute, fixed, hits, builds, submits, failures=0, transfer=None):

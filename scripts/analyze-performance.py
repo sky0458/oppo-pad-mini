@@ -30,6 +30,8 @@ COUNTERS = (
     "profileSelectedTiles", "profileSelectedPackets",
     "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
+    "gpuDamageProofs", "gpuDamageSourceBytes", "gpuDamagePlannedBytes", "gpuDamageBoundingBytes",
+    "gpuDamageRegions", "fullType5", "largeRectangles",
     "gpuPreviousPolls", "gpuStandalonePolls", "gpuWsiPolls",
     "gpuPreviousWakeNs", "gpuStandaloneWakeNs", "gpuWsiWakeNs",
     "gpuBusyPolls", "gpuFusedUploadProofs", "gpuRecordCacheHits", "gpuRecordCacheBuilds",
@@ -58,6 +60,7 @@ TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",
     "damagePlan", "windowOpen", "windowAcquire", "windowLock", "pixelConvertCopy", "windowPost",
     "postReturnInterval", "targetRetireWait", "windowRelease", "packetRead", "jniDecode",
+    "largeRead", "largeDecode",
     "gpuPreviousWakeGap", "gpuStandaloneWakeGap", "gpuWsiWakeGap",
     "gpuPlanHost", "gpuBeginHost", "gpuUploadHost", "gpuCommitHost", "gpuPresentHost", "gpuAckHost",
     "gpuLogicalSubmitElapsed", "gpuBusyWakeGap", "gpuAcceptedLeaseAge", "gpuUploadNativeFillHost",
@@ -234,7 +237,7 @@ def sampled_soak_phases(records):
 def soak_window_evidence(records):
     """Independent transport windows, never infer renderer activity or display FPS."""
     selected, gpu_rates, cpu_rates = [], [], []
-    revisions = defaultdict(lambda: {"cpu": [], "gpu": [], "windows": 0})
+    revisions = defaultdict(lambda: {"cpu": [], "gpu": [], "windows": 0, "submits": 0, "gpuNs": 0})
     previous_end = None
     overlap = invalid = 0
     for record in records:
@@ -262,6 +265,8 @@ def soak_window_evidence(records):
             rate = v["gpuSubmitsDelta"] * 1e9 / elapsed
             gpu_rates.append(rate)
             revision["gpu"].append(rate)
+            revision["submits"] += v["gpuSubmitsDelta"]
+            revision["gpuNs"] += elapsed
     return {
         "scope": "observed stable visible transport windows; renderer activity and physical display not established",
         "eligibleVisibleWindows": len(selected), "overlapRejectedWindows": overlap,
@@ -273,6 +278,9 @@ def soak_window_evidence(records):
                   "cpuPostWindows": len(v["cpu"]),
                   "cpuPostFpsMedian": statistics.median(v["cpu"]) if v["cpu"] else None,
                   "gpuSubmitWindows": len(v["gpu"]),
+                  "gpuSubmits": v["submits"] if v["gpu"] else None,
+                  "gpuElapsedNs": v["gpuNs"] if v["gpu"] else None,
+                  "weightedGpuSubmitFps": v["submits"] * 1e9 / v["gpuNs"] if v["gpuNs"] else None,
                   "gpuSubmitFpsMedian": statistics.median(v["gpu"]) if v["gpu"] else None}
             for key, v in sorted(revisions.items())
         },
@@ -347,6 +355,35 @@ def gpu_budget_exceeded(values):
     return max(image + staging, allocated) > (76 if wide else 56) * mib
 
 
+DAMAGE_FIELDS = ("gpuDamageProofs", "gpuDamageSourceBytes", "gpuDamagePlannedBytes",
+                 "gpuDamageBoundingBytes", "gpuDamageRegions")
+WAIT_FIELDS = ("gpuPreviousPolls", "gpuStandalonePolls", "gpuWsiPolls",
+               "gpuPreviousWakeNs", "gpuStandaloneWakeNs", "gpuWsiWakeNs")
+
+
+def accumulate_gpu_details(entry, old, current):
+    """Damage proofs and scheduler accepts have independent sampling boundaries."""
+    for group, fields in (("damage", DAMAGE_FIELDS), ("waits", WAIT_FIELDS)):
+        counts = entry.setdefault(group, {"windows": 0, "missing": 0, "inconsistent": 0})
+        if any(not isinstance(v.get(k), int) for k in fields for v in (old, current)):
+            counts["missing"] += 1
+            continue
+        delta = [current[k] - old[k] for k in fields]
+        if group == "damage":
+            proofs, source, planned, bounding, regions = delta
+            valid = (0 < proofs <= regions <= 32 * proofs
+                     and 0 < source <= planned <= bounding <= 16_777_216 * 4 * proofs
+                     and (source | planned | bounding) % 4 == 0)
+        else:
+            valid = min(delta) >= 0 and all(n or not gap for n, gap in zip(delta[:3], delta[3:]))
+        if not valid:
+            counts["inconsistent"] += 1
+            continue
+        counts["windows"] += 1
+        for k, d in zip(fields, delta):
+            counts[k] = counts.get(k, 0) + d
+
+
 def gpu_route_evidence(records):
     """Use adjacent counters and current output revision, never CPU post identity.
     Independently sampled renderer and scheduler counters are descriptive only.
@@ -403,7 +440,13 @@ def gpu_route_evidence(records):
         else:
             rejected["mixedOrUnconfirmed"] += 1
             continue
-        entry = routes[(revision, route)]
+        capacity = v.get("gpuStagingCapacityBytes")
+        if capacity != old.get("gpuStagingCapacityBytes") or (capacity is not None
+                and (not isinstance(capacity, int) or capacity <= 0)):
+            rejected["stagingChange"] += 1
+            continue
+        entry = routes[(revision, route, capacity or 0)]
+        accumulate_gpu_details(entry, old, v)
         entry["windows"] += 1
         for name, value in (("chunks", chunks), ("computeChunks", compute), ("fixedDraws", fixed), ("transferChunks", transfer),
                             ("cacheHits", hits), ("cacheBuilds", builds), ("submits", submits),
@@ -411,9 +454,20 @@ def gpu_route_evidence(records):
             entry[name] += value
         entry["fps"].append(submits * 1e9 / elapsed)
     result = []
-    for (revision, route), entry in sorted(routes.items()):
+    for (revision, route, capacity), entry in sorted(routes.items()):
         rates = entry.pop("fps")
+        damage = entry["damage"]
+        if damage["windows"]:
+            proofs = damage["gpuDamageProofs"]
+            planned = damage["gpuDamagePlannedBytes"]
+            source = damage["gpuDamageSourceBytes"]
+            damage.update(sourceBytesPerProof=source / proofs, plannedBytesPerProof=planned / proofs,
+                          boundingBytesPerProof=damage["gpuDamageBoundingBytes"] / proofs,
+                          regionsPerProof=damage["gpuDamageRegions"] / proofs,
+                          extraFractionOfPlan=(planned - source) / planned)
         result.append({"outputRevision": revision, "route": route, **entry,
+                       "stagingCapacityBytes": capacity or None,
+                       "chunksPerAcceptedSubmit": entry["chunks"] / entry["submits"],
                        "medianAcceptedSubmitFps": statistics.median(rates),
                        "weightedAcceptedSubmitFps": entry["submits"] * 1e9 / entry["elapsedNs"],
                        "transferCacheHitProxy": entry["cacheHits"] / entry["chunks"] if route == "TRANSFER" else None})
