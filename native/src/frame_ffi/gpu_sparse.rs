@@ -53,7 +53,9 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v4(id:u64,epoch:u64,base:u64,
         if previous.is_none()&&base!=0&&target<=base{return INVALID;}
         let Ok(mut state)=c.owner.gpu_sparse.lock() else{return FAILED;};
         if state.is_some(){return INVALID;}
-        let Some(mut planner)=Planner::new(w,h,region_cost) else{return INVALID;};
+        let planner=if layout==1 { Planner::new_compute(w,h,region_cost) }
+            else { Planner::new(w,h,region_cost) };
+        let Some(mut planner)=planner else{return INVALID;};
         let mut valid=true;
         // The Lease visitor emits pairwise disjoint clipped tile damage
         // (possibly conservative within each tile), before planner merging.

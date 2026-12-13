@@ -67,7 +67,56 @@ impl Plan {
     pub fn bounding_rect(&self) -> Option<Rect> { self.bounds }
 }
 
-/// Fixed memory (32 * 16-byte descriptors plus small scalar state).
+/// An alternative cover for fragmented Compute damage. Keep the tight
+/// bounds of each horizontal band. Clipping at every band boundary makes
+/// the emitted rectangles pairwise disjoint even for overlapping input.
+struct DamageBands {
+    bands: [Rect; MAX_REGIONS],
+    rows: u32,
+}
+
+impl DamageBands {
+    fn new(height: u32) -> Self {
+        Self { bands: [Rect::default(); MAX_REGIONS],
+            rows: height.div_ceil(MAX_REGIONS as u32) }
+    }
+
+    fn add(&mut self, r: Rect) {
+        let mut y = r.y;
+        let mut index = y / self.rows;
+        while y < r.bottom() {
+            let bottom = r.bottom().min((index + 1) * self.rows);
+            let clipped = Rect { y, h: bottom - y, ..r };
+            let band = &mut self.bands[index as usize];
+            *band = if band.w == 0 { clipped } else { band.union(clipped) };
+            y = bottom;
+            index += 1;
+        }
+    }
+
+    fn select(self, plan: &mut Plan, cost: u64) {
+        let mut bytes = 0;
+        let mut count = 0;
+        for band in &self.bands {
+            if band.w != 0 {
+                bytes += band.bytes();
+                count += 1;
+            }
+        }
+        let original = plan.bytes();
+        if bytes < original && bytes + count * cost < original + plan.len as u64 * cost {
+            plan.len = 0;
+            for band in self.bands {
+                if band.w != 0 {
+                    plan.regions[plan.len] = band;
+                    plan.len += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Fixed memory. Compute may track a second set of 32 bounds under pressure.
 /// Region cost is a caller-provided byte-equivalent heuristic, not a measured
 /// driver time. Every accepted rectangle contributes to the canonical bounds.
 /// The output is pairwise disjoint, deterministic for a given input order and
@@ -76,6 +125,8 @@ pub struct Planner {
     width: u32,
     height: u32,
     region_cost: u64,
+    compute: bool,
+    bands: Option<DamageBands>,
     plan: Plan,
 }
 
@@ -86,8 +137,15 @@ impl Planner {
         Some(Self {
             width, height,
             region_cost: u64::from(region_cost_bytes),
+            compute: false, bands: None,
             plan: Plan { regions: [Rect::default(); MAX_REGIONS], len: 0, bounds: None },
         })
+    }
+
+    pub fn new_compute(width: u32, height: u32, region_cost_bytes: u32) -> Option<Self> {
+        let mut planner = Self::new(width, height, region_cost_bytes)?;
+        planner.compute = true;
+        Some(planner)
     }
 
     /// Invalid input is rejected before any state is modified.
@@ -95,8 +153,17 @@ impl Planner {
     pub fn add(&mut self, rect: Rect) -> bool {
         if !rect.valid(self.width, self.height) { return false; }
         self.plan.bounds = Some(self.plan.bounds.map_or(rect, |r| r.union(rect)));
+        if let Some(bands) = &mut self.bands { bands.add(rect); }
         let mut candidate = self.coalesce(rect);
         if self.plan.len == MAX_REGIONS {
+            // Start only at the first forced merge. The existing 32 regions
+            // already cover the entire prefix. Never revisit the Lease.
+            if self.compute && self.bands.is_none() {
+                let mut bands = DamageBands::new(self.height);
+                for &r in self.plan.regions() { bands.add(r); }
+                bands.add(candidate);
+                self.bands = Some(bands);
+            }
             // Capacity pressure: merge with the least additional upload bytes.
             // This is an intentionally bounded streaming heuristic, not a
             // globally optimal partition. Recheck overlaps after expansion.
@@ -126,6 +193,13 @@ impl Planner {
         let cost_pixels = (self.region_cost / 4) as u32;
         while index < self.plan.len {
             let other = self.plan.regions[index];
+            // With a zero byte-equivalent threshold, a strict gap in either
+            // axis precludes both overlap and an exact rectangular union.
+            if cost_pixels == 0 && (other.bottom() < candidate.y || other.y > candidate.bottom()
+                || other.right() < candidate.x || other.x > candidate.right()) {
+                index += 1;
+                continue;
+            }
             let merged = candidate.union(other);
             let merged_area = merged.area();
             if candidate.overlaps(other)
@@ -151,6 +225,7 @@ impl Planner {
                 self.plan.len = 1;
             }
         }
+        if let Some(bands) = self.bands { bands.select(&mut self.plan, self.region_cost); }
         self.plan.regions[..self.plan.len].sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
         self.plan
     }
@@ -208,6 +283,10 @@ mod tests {
         assert_eq!(output.regions(), reference.regions());
         assert_eq!(output.bounding_rect(), reference.bounding_rect());
         assert_eq!(output.bytes(), reference.bytes());
+        coverage(width, height, cost, input, output);
+    }
+
+    fn coverage(width: u32, height: u32, cost: u32, input: &[Rect], output: &Plan) {
         let mut required = vec![false; (width * height) as usize];
         let mut covered = vec![false; required.len()];
         for r in input {
@@ -308,6 +387,63 @@ mod tests {
             assert!(!planner.add(invalid));
         }
         assert_eq!(planner.finish().regions(), &[valid]);
+    }
+
+    fn compute_plan(w: u32, h: u32, cost: u32, input: &[Rect]) -> Plan {
+        let mut p = Planner::new_compute(w, h, cost).unwrap();
+        for &r in input { assert!(p.add(r)); }
+        p.finish()
+    }
+
+    #[test]
+    fn compute_only_switches_to_a_smaller_cover_under_pressure() {
+        let input: Vec<_> = (0..64).map(|i| {
+            let y = i * 4;
+            rect(if i % 2 == 0 { 0 } else { 240 }, y, 8, 2)
+        }).collect();
+        for end in [0, 1, 32] {
+            let a = plan(256, 256, 0, &input[..end]);
+            let b = compute_plan(256, 256, 0, &input[..end]);
+            assert_eq!(a.regions(), b.regions());
+        }
+        // Outliers after 32 small runs must not force a huge upload.
+        let mut input: Vec<_> = (0..32).map(|i| rect(i * 7, 1, 2, 4)).collect();
+        input.push(rect(250, 251, 6, 5));
+        let a = plan(256, 256, 0, &input);
+        let b = compute_plan(256, 256, 0, &input);
+        assert!(b.bytes() < a.bytes());
+        assert_eq!(b.regions(), &[rect(0, 1, 219, 4), rect(250, 251, 6, 5)]);
+        coverage(256, 256, 0, &input, &b);
+    }
+
+    #[test]
+    fn compute_pressure_preserves_clipped_bands_and_never_increases_original_bytes() {
+        let mut state = 0x215c_927au32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 16
+        };
+        for (w,h) in [(257, 133), (133, 257), (197, 31), (1, 257)] {
+            for cost in [0, 3, 25, 4096, u32::MAX] {
+                for _ in 0..12 {
+                    let mut input = Vec::new();
+                    for _ in 0..110 {
+                        let x = next() % w;
+                        let y = next() % h;
+                        input.push(rect(x, y, (1 + next() % 5).min(w-x), (1 + next() % 9).min(h-y)));
+                    }
+                    input.extend([rect(w-1, h-1, 1, 1), rect(w/2, 0, 1, h)]);
+                    let original = byte_reference(w,h,cost,&input);
+                    let result = compute_plan(w,h,cost,&input);
+                    coverage(w,h,cost,&input,&result);
+                    assert_eq!(result.bounding_rect(), original.bounding_rect());
+                    assert!(result.bytes() <= original.bytes());
+                    assert!(result.bytes() + result.regions().len() as u64 * u64::from(cost)
+                        <= original.bytes() + original.regions().len() as u64 * u64::from(cost));
+                    assert_eq!(result.regions(), compute_plan(w,h,cost,&input).regions());
+                }
+            }
+        }
     }
 
     #[test]
