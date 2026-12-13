@@ -50,7 +50,7 @@ GAUGES = (
     "sampledPostCpuNs", "sampledPostWallNs", "sampledPostOffCpuNs",
     "gpuAcceptedSubmitFps", "gpuLogicalAckFps", "gpuImageAllocationBytes",
     "gpuStagingAllocationBytes", "gpuStagingCapacityBytes", "gpuAppAllocationBytes", "gpuTextureFormat",
-    "peakNativeBytes", "peakLease",
+    "gpuAppBudgetLimitBytes", "gpuCombinedLimitBytes", "peakNativeBytes", "peakLease",
 )
 TIMINGS = (
     "nativePresentation", "presentationWorkerQueue", "leaseAcquire", "leaseAgeAtPostReturn",
@@ -330,6 +330,20 @@ def gpu_replay_evidence(records):
     }
 
 
+def gpu_budget_exceeded(values):
+    """Check each owner separately. Never grant a fallback the previous owner's cap."""
+    mib = 1024 * 1024
+    image = values.get("gpuImageAllocationBytes", 0)
+    staging = values.get("gpuStagingAllocationBytes", 0)
+    allocated = values.get("gpuAppAllocationBytes", 0)
+    wide = (values.get("gpuStagingCapacityBytes") == 32 * mib - 1024
+            and values.get("gpuAppBudgetLimitBytes") == 76 * mib
+            and values.get("gpuCombinedLimitBytes") == 236 * mib
+            and image >= 3840 * 2160 * 4 and staging >= 32 * mib
+            and image + staging == allocated)
+    return max(image + staging, allocated) > (76 if wide else 56) * mib
+
+
 def gpu_route_evidence(records):
     """Use adjacent counters and current output revision, never CPU post identity.
     Independently sampled renderer and scheduler counters are descriptive only.
@@ -483,7 +497,7 @@ def summarize_group(records, sparse=False):
         flags.add("NATIVE_PIXEL_BUDGET_EXCEEDED")
     if peaks.get("codecStateBytes", 0) > 64 * 1024 * 1024 or peaks.get("peakCodecStateBytes", 0) > 64 * 1024 * 1024:
         flags.add("CODEC_BUDGET_EXCEEDED")
-    if peaks.get("gpuAppAllocationBytes", 0) > 56 * 1024 * 1024:
+    if any(gpu_budget_exceeded(r["metrics"]) for r in records):
         flags.add("GPU_APP_BUDGET_EXCEEDED")
     if peaks.get("peakNativeBytes", 0) > 160 * 1024 * 1024:
         flags.add("NATIVE_PIXEL_BUDGET_EXCEEDED")

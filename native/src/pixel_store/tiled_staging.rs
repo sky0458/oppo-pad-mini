@@ -190,18 +190,19 @@ mod tests {
         let mut row_spans=0;
         assert_eq!(lease.visit_gpu_copy_spans(full,|_,_|row_spans+=1).unwrap(),w*h);
         assert_eq!(row_spans,h*w.div_ceil(tw));
-        // 16MiB staging minus existing 1024-byte metadata tail. Splits need
-        // not coincide with a tile row; all offsets restart at each batch.
-        let max_rows=((16*1024*1024-1024)/4)/w;
-        let mut y=0;
-        let mut batches=0;
-        while y<h {
-            let rows=max_rows.min(h-y);
-            check(&lease,rect(0,y,w,rows),full,tw,th);
-            batches+=1;
-            y+=rows;
+        // Preserve the metadata tail in both the one-batch and split paths.
+        for (mib,expected) in [(16,2),(32,1)] {
+            let max_rows=((mib*1024*1024-1024)/4)/w;
+            let mut y=0;
+            let mut batches=0;
+            while y<h {
+                let rows=max_rows.min(h-y);
+                check(&lease,rect(0,y,w,rows),full,tw,th);
+                batches+=1;
+                y+=rows;
+            }
+            assert_eq!(batches,expected);
         }
-        assert_eq!(batches,2);
     }
 
     // Non-gating fixed-count host evidence. Pixel generation, verification,

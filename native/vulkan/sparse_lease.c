@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "sparse_lease.h"
+#include "staging_policy.h"
 
 _Static_assert(sizeof(struct evnc_sparse_lease) <= 1536, "bounded sparse worker metadata");
 _Static_assert(EVNC_GPU_MAX_CHUNKS_V4 == EVNC_VK_MAX_BATCH_REGIONS, "matching batch limits");
@@ -20,14 +21,16 @@ int evnc_sparse_plan(struct evnc_sparse_lease *s, const struct evnc_sparse_bridg
     if (!s || !b || !b->plan || !b->peek || !b->copy || !b->ack || !o || !plan
             || s->phase != EVNC_SPARSE_EMPTY || s->capture || !capture || !epoch
             || !width || !height || (uint64_t)width*height > 16777216u
-            || (uint64_t)width*4 > capacity || capacity > 16u*1024*1024) return -1;
+            || (uint64_t)width*4 > capacity) return -1;
+    const bool tiled=evnc_vk_live_is_compute(o);
+    if (!evnc_staging_allowed(width, height, tiled,
+            (uint64_t)capacity + (tiled ? EVNC_COMPUTE_META_BYTES : 0))) return -1;
     struct evnc_vk_texture_stats texture;
     struct evnc_vk_live_stats live;
     evnc_vk_live_texture_stats(o,&texture);
     evnc_vk_live_stats(o,&live);
     if (texture.transaction || !live.accepting || live.blocked) return -1;
     uint64_t base=texture.valid ? texture.committed_version : 0;
-    const bool tiled=evnc_vk_live_is_compute(o);
     int64_t values[EVNC_GPU_PLAN_FIELDS_V4];
     int64_t kind=b->plan(capture,epoch,base,x,y,width,height,cost,tiled?1u:0u,
         values,EVNC_GPU_PLAN_FIELDS_V4);

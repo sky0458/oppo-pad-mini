@@ -11,11 +11,12 @@
 #include <string.h>
 
 #include "probe_internal.h"
+#include "staging_policy.h"
 
 #define MAX_DEVICES 32u
 #define MAX_QUEUES 128u
 #define MAX_EXTENSIONS 512u
-#define MAX_STAGING_BYTES (16ull * 1024 * 1024)
+
 #define MAX_PIXELS 16777216ull
 
 /* The loader path is fixed in production, never supplied by the network or UI. */
@@ -85,7 +86,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!width || !height || (uint64_t)width * height > MAX_PIXELS
-            || !staging_bytes || staging_bytes > MAX_STAGING_BYTES) {
+            || !evnc_staging_allowed(width, height, compute, staging_bytes)) {
         return EVNC_VK_INVALID_ARGUMENT;
     }
     enum evnc_vk_status status = EVNC_VK_MISSING_ENTRY;
@@ -211,7 +212,8 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         get_properties(candidate.physical, &candidate.properties);
         if (candidate.properties.apiVersion < VK_API_VERSION_1_1
                 || width > candidate.properties.limits.maxImageDimension2D
-                || height > candidate.properties.limits.maxImageDimension2D) continue;
+                || height > candidate.properties.limits.maxImageDimension2D
+                || (compute && staging_bytes > candidate.properties.limits.maxStorageBufferRange)) continue;
 
         uint32_t queue_count = 0;
         get_queues(candidate.physical, &queue_count, NULL);

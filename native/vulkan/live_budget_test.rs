@@ -8,6 +8,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use vulkan_budget::{GpuPlan, GpuLedger, AllocationKind, AllocationTicket, CPU_LIMIT};
 
 struct Owner {
+    uhd_compute: bool,
     cpu: u64,
     calls: u32,
     releases: u32,
@@ -16,7 +17,11 @@ struct Owner {
 }
 #[no_mangle]
 pub extern "C" fn evnc_test_budget_new(cpu_ok: u32) -> *mut c_void {
-    Box::into_raw(Box::new(Owner {cpu: CPU_LIMIT + u64::from(cpu_ok == 0),
+    evnc_test_compute_budget_new(cpu_ok, 0)
+}
+#[no_mangle]
+pub extern "C" fn evnc_test_compute_budget_new(cpu_ok: u32, uhd: u32) -> *mut c_void {
+    Box::into_raw(Box::new(Owner {uhd_compute: uhd == 1, cpu: CPU_LIMIT + u64::from(cpu_ok == 0),
         calls: 0, releases: 0, tickets: None, peak: 0})).cast()
 }
 #[no_mangle]
@@ -27,7 +32,12 @@ pub extern "C" fn evnc_test_budget_reserve(ctx: *mut c_void, image: u64, staging
         let o = unsafe { &mut *ctx.cast::<Owner>() };
         o.calls += 1;
         if o.tickets.is_some() {return -1;}
-        let Ok(plan) = GpuPlan::from_requirements(o.cpu, image, staging, 0) else {return -1;};
+        let plan = if o.uhd_compute {
+            GpuPlan::for_uhd_compute(o.cpu, image, staging)
+        } else {
+            GpuPlan::from_requirements(o.cpu, image, staging, 0)
+        };
+        let Ok(plan) = plan else {return -1;};
         let ledger = GpuLedger::new(plan);
         let Ok(a) = ledger.reserve(AllocationKind::DesktopTexture, image) else {return -1;};
         let Ok(b) = ledger.reserve(AllocationKind::Staging, staging) else {return -1;};

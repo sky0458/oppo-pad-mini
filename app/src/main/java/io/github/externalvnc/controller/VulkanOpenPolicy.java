@@ -16,10 +16,11 @@ final class VulkanOpenPolicy {
 
     private VulkanOpenPolicy() { }
 
-    /** Try two half-frame bands for 4K-class crops. This is only a cold-path
-     * request: actual allocation requirements and the unchanged 56 MiB
-     * Native budget/headroom remain authoritative. Larger crops keep 8 MiB. */
+    /** Compute only. A full UHD seed fits one upload including the 1 KiB tail.
+     * Native still admits the actual image and buffer requirements together. */
     static long requestedCapacity(int width, int height) {
+        if ((width == 3840 && height == 2160) || (width == 2160 && height == 3840))
+            return 32 * MIB;
         long pixels = (long) width * height;
         return pixels > 16 * MIB / Integer.BYTES && pixels <= 32 * MIB / Integer.BYTES
                 ? 16 * MIB : 8 * MIB;

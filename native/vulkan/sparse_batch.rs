@@ -4,7 +4,8 @@
 use super::sparse_damage::{Plan, Rect};
 
 const MAX_CHUNKS: usize = 32;
-const MAX_STAGING: u32 = 16 * 1024 * 1024;
+// Largest usable pixel range. Only the UHD tiled bridge may request it.
+pub(super) const MAX_STAGING: u32 = 32 * 1024 * 1024 - 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureKey {
@@ -140,7 +141,7 @@ mod tests {
 
     #[test]
     fn seed_bands_respect_actual_staging_capacity() {
-        for (capacity, expected) in [(16 << 20, 2), (8 << 20, 4), (2 << 20, 16)] {
+        for (capacity, expected) in [(MAX_STAGING, 1), ((16 << 20) - 1024, 2), (16 << 20, 2), (8 << 20, 4), (2 << 20, 16)] {
             let mut t = transaction(3840, 2160, &[rect(0, 0, 3840, 2160)]);
             let mut rows = 0;
             let mut bytes = 0;

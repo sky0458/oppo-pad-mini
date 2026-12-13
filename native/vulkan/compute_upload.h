@@ -4,7 +4,7 @@
 #include "live_wsi.h"
 #include <stdbool.h>
 
-#define EVNC_COMPUTE_META_BYTES 1024u
+#include "staging_policy.h"
 /* Pixel words are native little-endian BGRA8; shader stores RGBA8.
  * std430 uint array layout, shared by the shader and indirect command.
  * The fixed tail of the existing mapped staging allocation holds metadata. */

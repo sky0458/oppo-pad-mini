@@ -25,19 +25,25 @@ final class NativeGpuMetrics {
         for (int i = 0; i < uploadStages.length; i++) uploadStages[i] = new NativeLatencySamples();
     }
 
-    private record Allocation(long image, long staging, long capacity, long format) {
+    private static final long MIB = 1024L * 1024;
+
+    private record Allocation(long image, long staging, long capacity, long format, long limit) {
         String report() {
             return " gpuAllocationScope=lastAdmittedOwner gpuImageAllocationBytes=" + image
                     + " gpuStagingAllocationBytes=" + staging + " gpuStagingCapacityBytes=" + capacity
-                    + " gpuAppAllocationBytes=" + (image + staging) + " gpuTextureFormat=" + format;
+                    + " gpuAppAllocationBytes=" + (image + staging) + " gpuTextureFormat=" + format
+                    + " gpuAppBudgetLimitBytes=" + limit + " gpuCombinedLimitBytes=" + (160 * MIB + limit);
         }
     }
 
     void allocation(long image, long staging, long capacity, long format) {
-        long limit = 56L * 1024 * 1024;
+        // The worker reports usable pixel capacity after the Compute metadata tail.
+        boolean uhd = capacity == 32 * MIB - 1024 && staging >= 32 * MIB
+                && image >= 3840L * 2160 * Integer.BYTES;
+        long limit = (uhd ? 76 : 56) * MIB;
         if (image <= 0 || staging <= 0 || capacity <= 0 || capacity > staging
                 || image > limit || staging > limit - image || format <= 0) return;
-        allocation = new Allocation(image, staging, capacity, format);
+        allocation = new Allocation(image, staging, capacity, format, limit);
     }
 
     private String allocationReport() {

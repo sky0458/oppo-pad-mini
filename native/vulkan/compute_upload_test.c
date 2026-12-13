@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern void *evnc_test_budget_new(uint32_t);
+extern void *evnc_test_compute_budget_new(uint32_t,uint32_t);
 extern int32_t evnc_test_budget_reserve(void *,uint64_t,uint64_t);
 extern void evnc_test_budget_release(void *);
 extern int32_t evnc_test_budget_finish(void *,uint32_t);
@@ -189,7 +189,7 @@ static enum evnc_vk_status oracle(struct evnc_vk_resources *r,void *budget,VkRes
     return EVNC_VK_OK;
 }
 static void run(uint32_t w,uint32_t h,uint64_t bytes,bool admit) {
-    struct evnc_vk_report report={0};void *budget=evnc_test_budget_new(admit);require(budget!=NULL,"budget");
+    struct evnc_vk_report report={0};void *budget=evnc_test_compute_budget_new(admit,bytes==EVNC_UHD_STAGING_BYTES);require(budget!=NULL,"budget");
     enum evnc_vk_status status=evnc_vk_with_compute_resources(w,h,bytes,&report,oracle,budget);
     require(status==(admit?EVNC_VK_OK:EVNC_VK_BUDGET_REJECTED),"compute oracle status");
     require(evnc_test_budget_finish(budget,admit)==0,"budget release");
@@ -230,6 +230,13 @@ int main(void) {
     q[1].offset=324;q[1].x=0;q[1].y=0;require(!evnc_compute_meta_build(100,100,2048,&b,&m),"overlap");
     q[1].x=100;require(!evnc_compute_meta_build(100,100,2048,&b,&m),"bounds");
     q[1].x=20;q[1].y=20;b.bytes=396;require(!evnc_compute_meta_build(100,100,2048,&b,&m),"byte mismatch");
+    require(!evnc_staging_allowed(3840,2160,false,EVNC_UHD_STAGING_BYTES),"Transfer stays bounded");
+    require(!evnc_staging_allowed(3841,2160,true,EVNC_UHD_STAGING_BYTES),"wrong geometry");
+    require(!evnc_staging_allowed(3840,2160,true,EVNC_UHD_STAGING_BYTES-4),"wrong allocation size");
+    require(evnc_staging_allowed(2160,3840,true,EVNC_UHD_STAGING_BYTES),"rotated UHD");
+    run(3840,2160,EVNC_UHD_STAGING_BYTES,true);
+    run(2160,3840,EVNC_UHD_STAGING_BYTES,true);
+    run(3840,2160,EVNC_UHD_STAGING_BYTES,false);
     run(1,1,65536,true);run(637,371,65536,true);run(3840,2160,16ull*1024*1024,true);run(637,371,65536,false);
     puts("PASS immutable tile-packed compute: exact pixels, clipped phases, sparse reorder, seed, and budget");
     return 0;

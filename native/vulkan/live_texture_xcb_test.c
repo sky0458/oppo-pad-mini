@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #define MIB (1024u * 1024u)
 extern void *evnc_test_budget_new(uint32_t);
+extern void *evnc_test_compute_budget_new(uint32_t,uint32_t);
 extern int32_t evnc_test_budget_reserve(void *, uint64_t, uint64_t);
 extern void evnc_test_budget_release(void *);
 extern uint64_t evnc_test_budget_usage(void *);
@@ -590,7 +591,7 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     require(evnc_frame_commit_auto(session)==1,"V4 seed version");
     struct evnc_vk_live_wsi *owner=NULL;
     int32_t vk=0;
-    void *budget=evnc_test_budget_new(1);
+    void *budget=evnc_test_compute_budget_new(1,compute && capacity==32*MIB);
     struct evnc_vk_memory_owner admission={budget,evnc_test_budget_reserve,evnc_test_budget_release};
     require((compute ? evnc_vk_live_open_compute_texture : evnc_vk_live_open_texture)
         (w,h,capacity,VK_KHR_XCB_SURFACE_EXTENSION_NAME,create_xcb,&window,NULL,
@@ -613,6 +614,9 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     else {
         require(evnc_vk_live_begin_batch(owner,0,1,1,(uint64_t)plan[2])==EVNC_LIVE_OK,"V4 begin seed");
         seed_batches=sparse_upload(owner,capture,epoch,1,capacity,(uint64_t)plan[2],true,fused);
+    }
+    if (compute && w==3840 && h==2160) {
+        require(seed_batches==(capacity>=plan[2]?1u:2u),"UHD compute seed batch count");
     }
     struct region changes[2]={{1,1,7,9},{w-12,h-13,7,9}};
     uint64_t pixels=verify_regions(owner,w,h,changes,2,false,fused,compute);
@@ -1037,6 +1041,7 @@ int main(void) {
         run_sparse(c,it.data,637,371,64*1024,8,8,mode);
         run_sparse(c,it.data,3840,2160,16*MIB,0,0,mode);
     }
+    run_sparse(c,it.data,3840,2160,32*MIB,0,0,3);
     run_sparse(c,it.data,259,133,64*1024,7,11,3);
     xcb_disconnect(c);
     return 0;

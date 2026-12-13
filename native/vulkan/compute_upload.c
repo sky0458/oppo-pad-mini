@@ -11,7 +11,7 @@ _Static_assert(sizeof(struct evnc_compute_meta) <= EVNC_COMPUTE_META_BYTES, "bou
 bool evnc_compute_meta_build(uint32_t width, uint32_t height, uint64_t staging_bytes,
         const struct evnc_vk_upload_batch *batch, struct evnc_compute_meta *out) {
     if (!out || !width || !height || (uint64_t)width*height > 16777216ull
-            || staging_bytes <= EVNC_COMPUTE_META_BYTES || staging_bytes > 16ull*1024*1024
+            || staging_bytes <= EVNC_COMPUTE_META_BYTES || !evnc_staging_allowed(width, height, true, staging_bytes)
             || staging_bytes % 4 || !batch || !batch->regions || !batch->count
             || batch->count > EVNC_VK_MAX_BATCH_REGIONS || !batch->bytes
             || batch->bytes > staging_bytes-EVNC_COMPUTE_META_BYTES
@@ -38,7 +38,7 @@ bool evnc_compute_meta_build(uint32_t width, uint32_t height, uint64_t staging_b
     }
     if (offset != batch->bytes || !groups) return false;
     // Vulkan 1.1 guarantees at least 65535 groups on each axis and 64 invocations.
-    // With <=4M texels in staging, y<=4096 even for the worst thin regions.
+    // With <=8 Mi texels in staging, y<=8192 even for the worst thin regions.
     meta.dispatch[0] = groups < 1024 ? (uint32_t)groups : 1024;
     meta.dispatch[1] = (uint32_t)((groups+meta.dispatch[0]-1)/meta.dispatch[0]);
     if (meta.dispatch[1] > 65535) return false;
@@ -79,7 +79,8 @@ enum evnc_vk_status evnc_compute_upload_create(struct evnc_compute_upload *c,
         VkDevice device, uint32_t family, PFN_vkGetDeviceProcAddr get, VkImage image, VkBuffer staging,
         uint64_t staging_bytes, VkResult *result) {
     if (!c || !device || !get || !image || !staging || !result
-            || staging_bytes <= EVNC_COMPUTE_META_BYTES || staging_bytes > 16ull*1024*1024
+            || staging_bytes <= EVNC_COMPUTE_META_BYTES || (staging_bytes > EVNC_STANDARD_STAGING_BYTES
+                && staging_bytes != EVNC_UHD_STAGING_BYTES)
             || staging_bytes % 4) return EVNC_VK_INVALID_ARGUMENT;
     c->device = device;
 #define FIELD(type, field) c->field = (PFN_##type)get(device, #type); if (!c->field) return EVNC_VK_MISSING_ENTRY

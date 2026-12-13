@@ -14,7 +14,7 @@
 #include "../vulkan/compute_upload.h"
 #include "../vulkan/sparse_lease.h"
 
-extern void *evnc_gpu_budget_new(void);
+extern void *evnc_gpu_budget_new(uint32_t uhd_compute);
 extern int32_t evnc_gpu_budget_reserve(void *, uint64_t, uint64_t);
 extern void evnc_gpu_budget_release(void *);
 extern int32_t evnc_gpu_budget_dispose(void *);
@@ -103,7 +103,8 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
         jint width, jint height, jlong staging, jboolean compute) {
     (void)type;
-    if (!surface || width <= 0 || height <= 0 || staging <= 0 || staging > 16 * MIB
+    if (!surface || width <= 0 || height <= 0 || staging <= 0
+            || !evnc_staging_allowed(width, height, compute != 0, (uint64_t)staging)
             || (uint64_t)width * height > 16777216ull) return -101;
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
@@ -119,7 +120,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
         answer = -201;
         goto done;
     }
-    budget = evnc_gpu_budget_new();
+    budget = evnc_gpu_budget_new(staging == EVNC_UHD_STAGING_BYTES);
     if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
     const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
     int32_t vk_result = 0;

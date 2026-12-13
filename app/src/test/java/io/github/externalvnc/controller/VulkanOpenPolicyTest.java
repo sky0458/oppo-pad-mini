@@ -20,9 +20,11 @@ public class VulkanOpenPolicyTest {
         assertFalse(result.rolledBack());
     }
 
-    @Test public void fourKRequestsSixteenMiBButActualNativeBudgetCanDowngrade() {
-        assertEquals(16 * MIB, VulkanOpenPolicy.requestedCapacity(3840, 2160));
-        assertEquals(16 * MIB, VulkanOpenPolicy.requestedCapacity(2160, 3840));
+    @Test public void onlyExactUhdRequestsOneBatchAndBudgetCanDowngrade() {
+        assertEquals(32 * MIB, VulkanOpenPolicy.requestedCapacity(3840, 2160));
+        assertEquals(32 * MIB, VulkanOpenPolicy.requestedCapacity(2160, 3840));
+        assertEquals(16 * MIB, VulkanOpenPolicy.requestedCapacity(3839, 2160));
+        assertEquals(16 * MIB, VulkanOpenPolicy.requestedCapacity(3840, 2161));
         assertEquals(8 * MIB, VulkanOpenPolicy.requestedCapacity(4740, 2160));
         assertEquals(8 * MIB, VulkanOpenPolicy.requestedCapacity(1920, 1080));
         var attempts = new ArrayList<Long>();
@@ -30,7 +32,7 @@ public class VulkanOpenPolicyTest {
             attempts.add(capacity);
             return capacity == 8 * MIB ? 7 : -210;
         });
-        assertEquals(List.of(16 * MIB, 8 * MIB), attempts);
+        assertEquals(List.of(32 * MIB, 16 * MIB, 8 * MIB), attempts);
         assertEquals(8 * MIB, result.capacity());
         assertEquals(7, result.result());
     }
@@ -50,11 +52,11 @@ public class VulkanOpenPolicyTest {
 
     @Test public void allProvenBudgetRejectionsStopAtTwoMiB() {
         var attempts = new ArrayList<Long>();
-        var result = VulkanOpenPolicy.open(4740, 8 * MIB, capacity -> {
+        var result = VulkanOpenPolicy.open(3840, 32 * MIB, capacity -> {
             attempts.add(capacity);
             return -209;
         });
-        assertEquals(List.of(8 * MIB, 4 * MIB, 2 * MIB), attempts);
+        assertEquals(List.of(32 * MIB, 16 * MIB, 8 * MIB, 4 * MIB, 2 * MIB), attempts);
         assertTrue(result.rolledBack());
         assertEquals(-209, result.result());
     }

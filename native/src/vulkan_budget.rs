@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 pub const MIB: u64 = 1024 * 1024;
 pub const CPU_LIMIT: u64 = 160 * MIB;
 pub const GPU_LIMIT: u64 = 56 * MIB;
+pub const UHD_COMPUTE_LIMIT: u64 = 76 * MIB;
 pub const TOTAL_LIMIT: u64 = CPU_LIMIT + GPU_LIMIT;
 const ALIGNMENT: u64 = 4 * MIB;
 
@@ -31,6 +32,20 @@ impl GpuPlan {
     pub fn from_requirements(
         cpu: u64, texture: u64, staging: u64, auxiliary: u64,
     ) -> Result<Self, BudgetError> {
+        Self::checked(cpu, texture, staging, auxiliary, GPU_LIMIT)
+    }
+
+    /// Only for the single 32 MiB staging request admitted by the UHD Compute
+    /// owner. Driver padding may increase either requirement, never reduce it.
+    pub fn for_uhd_compute(cpu: u64, texture: u64, staging: u64) -> Result<Self, BudgetError> {
+        if texture < 3840 * 2160 * 4 || staging < 32 * MIB {
+            return Err(BudgetError::Invalid);
+        }
+        Self::checked(cpu, texture, staging, 0, UHD_COMPUTE_LIMIT)
+    }
+
+    fn checked(cpu: u64, texture: u64, staging: u64, auxiliary: u64, limit: u64)
+        -> Result<Self, BudgetError> {
         if cpu == 0 || texture == 0 || staging == 0 {
             return Err(BudgetError::Invalid);
         }
@@ -44,7 +59,7 @@ impl GpuPlan {
         let with_margin = required.checked_add(margin).ok_or(BudgetError::Overflow)?;
         let budget = with_margin.checked_add(ALIGNMENT - 1).ok_or(BudgetError::Overflow)?
             / ALIGNMENT * ALIGNMENT;
-        if budget > GPU_LIMIT {
+        if budget > limit {
             return Err(BudgetError::Limit);
         }
         Ok(Self { cpu, required, budget })
@@ -141,6 +156,21 @@ mod tests {
 
     fn plan(texture: u64, staging: u64, auxiliary: u64) -> GpuPlan {
         GpuPlan::from_requirements(144 * MIB, texture, staging, auxiliary).unwrap()
+    }
+
+    #[test]
+    fn uhd_compute_keeps_headroom_and_cpu_cap() {
+        let image = 33_316_864;
+        let staging = 32 * MIB;
+        let plan = GpuPlan::for_uhd_compute(CPU_LIMIT, image, staging).unwrap();
+        assert_eq!(plan.gpu_required(), image + staging);
+        assert_eq!(plan.gpu_budget(), 76 * MIB);
+        assert_eq!(plan.combined_limit(), 236 * MIB);
+        assert_eq!(GpuPlan::from_requirements(CPU_LIMIT, image, staging, 0), Err(BudgetError::Limit));
+        assert_eq!(GpuPlan::for_uhd_compute(CPU_LIMIT + 1, image, staging), Err(BudgetError::Limit));
+        assert_eq!(GpuPlan::for_uhd_compute(CPU_LIMIT, 35 * MIB, staging), Err(BudgetError::Limit));
+        assert_eq!(GpuPlan::for_uhd_compute(CPU_LIMIT, image, staging - 1), Err(BudgetError::Invalid));
+        assert_eq!(GpuPlan::for_uhd_compute(CPU_LIMIT, u64::MAX, staging), Err(BudgetError::Overflow));
     }
 
     #[test]

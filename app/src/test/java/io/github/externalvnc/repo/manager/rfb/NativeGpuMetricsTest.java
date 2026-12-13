@@ -155,6 +155,19 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuSystemSwapchainBytes=unavailable"));
     }
 
+    @Test public void uhdBudgetIsTiedToTheAdmittedPayloadAndDoesNotLeakToFallback() {
+        var metrics = new NativeGpuMetrics();
+        long mib = 1024L * 1024;
+        metrics.allocation(33_316_864, 32 * mib, 32 * mib - 1024, 37);
+        metrics.allocation(33_316_864, 32 * mib, 16 * mib - 1024, 37);
+        String report = metrics.report(10);
+        assertTrue(report.contains("gpuStagingCapacityBytes=33553408"));
+        assertTrue(report.contains("gpuAppBudgetLimitBytes=" + 76 * mib));
+        assertTrue(report.contains("gpuCombinedLimitBytes=" + 236 * mib));
+        metrics.allocation(33_316_864, 16 * mib, 16 * mib - 1024, 37);
+        assertTrue(metrics.report(20).contains("gpuAppBudgetLimitBytes=" + 56 * mib));
+    }
+
     @Test public void conservativeSourceDamageIsSeparateFromPlannerExpansionAndAcceptance() {
         var metrics = new NativeGpuMetrics();
         long[] s = new long[GpuPresentationTiming.LENGTH];

@@ -11,7 +11,10 @@ use sparse_damage::Planner;
 const MAX_CHUNKS: usize = 32;
 const PLAN_FIELDS: usize = 9;
 const BATCH_FIELDS: usize = 2;
-const MAX_STAGING: usize = 16 * 1024 * 1024;
+fn valid_capacity(crop: Rect, tiled: bool, capacity: u32) -> bool {
+    capacity <= 16 * 1024 * 1024 || (capacity == sparse_batch::MAX_STAGING && tiled
+        && matches!((crop.w, crop.h), (3840, 2160) | (2160, 3840)))
+}
 
 pub(super) struct State {
     key: CaptureKey,
@@ -100,6 +103,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_peek_v4(id:u64,epoch:u64,target:u64,capa
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let Ok(state)=c.owner.gpu_sparse.lock() else{return FAILED;};
         let Some(state)=state.as_ref().filter(|s|s.matches(id,epoch,target)) else{return INVALID;};
+        if !valid_capacity(state.crop,state.tiled,capacity){return INVALID;}
         let Ok(batch)=state.transaction.preview(capacity) else{return INVALID;};
         let Some(batch)=batch else{
             unsafe{std::ptr::copy_nonoverlapping([0u32,0].as_ptr(),meta,BATCH_FIELDS);}
@@ -124,7 +128,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v4(id:u64,epoch:u64,target:u64,capa
     boundary(||{
         if !cfg!(target_endian="little")||input.is_null()||!input.is_aligned()
             ||count==0||count>MAX_CHUNKS||dst.is_null()||!dst.is_aligned()
-            ||len==0||len>MAX_STAGING||format>2{return INVALID;}
+            ||len==0||len>capacity as usize||format>2{return INVALID;}
         let Some(c)=capture(id) else{return INVALID;};
         let Ok(held)=c.held.lock() else{return FAILED;};
         if held.finished||held.attempted||!held.gpu.is_some_and(|p|p.sparse&&!p.confirmed)
@@ -133,7 +137,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v4(id:u64,epoch:u64,target:u64,capa
         let Some(state)=state.as_mut().filter(|s|s.matches(id,epoch,target)) else{return INVALID;};
         // A capture is either linear Transfer or tiled Compute for its entire
         // lifetime. Wrong encodings fail before any destination byte is written.
-        if state.tiled!=(format==2){return INVALID;}
+        if state.tiled!=(format==2)||!valid_capacity(state.crop,state.tiled,capacity){return INVALID;}
         let Ok(Some(batch))=state.transaction.preview(capacity) else{return INVALID;};
         let input=unsafe{std::slice::from_raw_parts(input,count)};
         if batch.bytes() as usize!=len||batch.chunks()!=input{return INVALID;}
@@ -190,6 +194,19 @@ pub extern "C" fn evnc_frame_gpu_ack_v4(id:u64,epoch:u64,committed:u64,submitted
 pub(super) fn finish(c:&Capture,id:u64)->bool{
     let Ok(mut state)=c.owner.gpu_sparse.lock() else{return false;};
     state.take().is_some_and(|s|s.key.capture==id&&s.transaction.complete())
+}
+
+#[test]
+fn wide_payload_requires_uhd_compute_and_exact_metadata_reservation() {
+    let crop=Rect{x:0,y:0,w:3840,h:2160};
+    let wide=sparse_batch::MAX_STAGING;
+    assert!(valid_capacity(crop,true,wide));
+    assert!(valid_capacity(Rect{w:2160,h:3840,..crop},true,wide));
+    assert!(!valid_capacity(crop,false,wide));
+    assert!(!valid_capacity(Rect{w:3839,..crop},true,wide));
+    assert!(!valid_capacity(crop,true,wide+4));
+    assert!(!valid_capacity(crop,true,wide-4));
+    assert!(valid_capacity(crop,false,16<<20));
 }
 
 #[cfg(test)]

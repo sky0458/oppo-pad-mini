@@ -158,6 +158,15 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertIn("ORDINARY_UI_PREPARATION_OBSERVED_REQUIRES_CONTEXT", flags)
         self.assertEqual("NOT_ESTABLISHED", summary["deviceAcceptance"])
 
+    def test_wide_budget_evidence_cannot_raise_a_different_owners_limit(self):
+        wide = ("gpuImageAllocationBytes=33316864 gpuStagingAllocationBytes=33554432 "
+                "gpuAppAllocationBytes=66871296 gpuStagingCapacityBytes=33553408 "
+                "gpuAppBudgetLimitBytes=79691776 gpuCombinedLimitBytes=247463936")
+        rows = [analysis.parse_line(line(1, 1, extra=wide))]
+        self.assertNotIn("GPU_APP_BUDGET_EXCEEDED", analysis.report(rows)["groups"][0]["flags"])
+        rows.append(analysis.parse_line(line(2, 2, extra=wide.replace("33553408", "16776192"))))
+        self.assertIn("GPU_APP_BUDGET_EXCEEDED", analysis.report(rows)["groups"][0]["flags"])
+
     def test_configured_target_and_sampled_limit_are_independent(self):
         prefix = ("2026-12-08T12:00:00.000Z [DEBUG] [FRAME_PERFORMANCE] @v1 "
                   "buildSha=abc runId=r session=1 epoch=2 generation=1 | ")
