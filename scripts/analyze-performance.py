@@ -21,6 +21,8 @@ COUNTERS = (
     "surfacePosts", "surfaceUploadBytes", "surfaceFailures", "surfaceUnchanged",
     "nativeLeaseAcquired", "nativeLeaseApplied", "nativeLeaseFailed", "nativeLeaseRejected",
     "nativeWorkerRoutes", "uiNativePreparationCalls", "ordinaryUiNativePreparationCalls",
+    "ordinaryUiBaselinePending", "ordinaryUiOutputUnbound", "nativeFailedBeforeRoute",
+    "nativeFailedAfterUiRoute", "nativeFailedAfterWorkerRoute",
     "nativeCommittedVersions", "nativeAbortedUpdates", "nativeTransactions", "legacyCaptureAttempts",
     "surfaceRequestedDamagePixels", "surfaceExpandedDamagePixels", "nativeMvsPackets",
     "packetAttempts", "nativePayloadBytes", "completedWireBytes", "decodeFailures",

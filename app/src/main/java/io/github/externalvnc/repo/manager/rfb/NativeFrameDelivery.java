@@ -18,6 +18,7 @@ final class NativeFrameDelivery implements FrameDelivery {
     private BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
+    private volatile PresentationRoute route;
     private long gpuUploadedBytes = -1;
     private NativeGpuMetrics gpuMetrics;
 
@@ -65,8 +66,9 @@ final class NativeFrameDelivery implements FrameDelivery {
         }
     }
 
-    @Override public void recordPresentationRoute(boolean worker, boolean ordinary) {
-        metrics.presentationRoute(worker, ordinary);
+    @Override public void recordPresentationRoute(PresentationRoute selected) {
+        route = selected;
+        metrics.routes.selected(selected);
     }
 
     @Override public void recordWorkerQueue(long nanos) { metrics.workerQueue(nanos); }
@@ -142,6 +144,7 @@ final class NativeFrameDelivery implements FrameDelivery {
         try {
             acknowledged = held.lease().finish(applied) && applied;
         } finally {
+            if (!acknowledged) metrics.routes.failed(route);
             metrics.applied(acknowledged);
             if (gpuMetrics != null) gpuMetrics.finished(acknowledged, gpuUploadedBytes, System.nanoTime() - acquiredAtNs);
             callback.accept(this, acknowledged);

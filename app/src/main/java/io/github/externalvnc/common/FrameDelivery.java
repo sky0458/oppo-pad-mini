@@ -19,7 +19,8 @@ public interface FrameDelivery extends AutoCloseable {
         default void retire(long waitNs) { close(); }
     }
     /** Route telemetry is advisory and must not own a lease. */
-    default void recordPresentationRoute(boolean worker, boolean ordinary) { }
+    enum PresentationRoute { WORKER, UI_SPECIAL, UI_ORDINARY, UI_BASELINE_PENDING, UI_OUTPUT_UNBOUND }
+    default void recordPresentationRoute(PresentationRoute route) { }
     default void recordWorkerQueue(long nanos) { }
     default SurfaceWindow openNativeWindow(Object surface, int width, int height) { return null; }
     default long applyNativeWindow(SurfaceWindow window, int x, int y, int width, int height) { return -1; }

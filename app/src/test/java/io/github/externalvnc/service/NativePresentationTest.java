@@ -382,6 +382,7 @@ public class NativePresentationTest {
         assertTrue(h.presentation.workerEligible(ordinary));
         h.sync.setRecoverySuppression(true, false, true);
         assertFalse(h.presentation.workerEligible(ordinary));
+        assertEquals(FrameDelivery.PresentationRoute.UI_BASELINE_PENDING, ordinary.ordinaryUiRoute);
         h.sync.setRecoverySuppression(false, false, false);
         h.presentation.release(ordinary, false);
 

@@ -97,7 +97,9 @@ public class SessionPresentationTest {
 
     private static final class GpuLease implements FrameDelivery {
         long bytes = -1;
+        PresentationRoute route;
         int finishes;
+        @Override public void recordPresentationRoute(PresentationRoute selected) { route = selected; }
         boolean accepted, finalAck = true;
         @Override public FrameMetadata metadata() { return FrameMetadata.legacy(2, 1, 2, false, NOW); }
         @Override public int width() { return 8; }
@@ -111,7 +113,7 @@ public class SessionPresentationTest {
     private static final class GpuObserver implements SessionService.Observer {
         final GpuLease lease;
         final long proof;
-        boolean enabled = true;
+        boolean enabled = true, ready = true;
         int gpuCalls, cpuCalls;
         NativePostResult prepared;
         GpuObserver(GpuLease lease, long proof) { this.lease = lease; this.proof = proof; }
@@ -127,7 +129,7 @@ public class SessionPresentationTest {
             done.accept(prepared);
             return true;
         }
-        @Override public boolean nativeWorkerReady(long revision) { return revision == 7; }
+        @Override public boolean nativeWorkerReady(long revision) { return ready && revision == 7; }
         @Override public boolean nativeContinuationReady(long revision) { return enabled && revision == 7; }
         @Override public long onNativeFrameWorker(SessionService.Frame frame, long revision, BooleanSupplier current) {
             cpuCalls++;
@@ -161,6 +163,20 @@ public class SessionPresentationTest {
         return new SessionPresentation.Batch(binding, observer.lease, delivery.prepare(2, observer.lease));
     }
 
+    @Test public void ordinaryUiReasonComesFromAdmissionEvenWhenTheOutputBecomesReady() {
+        var lease = new GpuLease();
+        var observer = new GpuObserver(lease, -1);
+        observer.prepared = new NativePostResult(-1, null);
+        var batch = gpuBatch(observer, new ArrayList<>());
+        observer.ready = false;
+        assertFalse(presentation.workerEligible(batch));
+        observer.ready = true;
+        presentation.applyAsync(batch, Runnable::run, applied -> assertFalse(applied));
+        assertEquals(FrameDelivery.PresentationRoute.UI_OUTPUT_UNBOUND, lease.route);
+        assertFalse(presentation.releaseAccepted(batch, false));
+        assertEquals(1, lease.finishes);
+    }
+
     @Test public void gpuOrdinaryProofPublishesOnlyAfterSoleLeaseRelease() {
         var lease = new GpuLease();
         var observer = new GpuObserver(lease, 32);
@@ -169,6 +185,7 @@ public class SessionPresentationTest {
         assertTrue(presentation.workerEligible(batch));
         var continuation = presentation.workerContinuation(batch);
         assertEquals(PresentationContinuation.Step.APPLIED, continuation.advance());
+        assertEquals(FrameDelivery.PresentationRoute.WORKER, lease.route);
         assertEquals(0, lease.finishes);
         assertEquals(0, pipeline.snapshot().appliedSequence());
         assertTrue(presentation.releaseAccepted(batch, true));

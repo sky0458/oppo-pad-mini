@@ -30,7 +30,7 @@ final class NativePlaneMetrics {
     private final NativeLatencySamples windowClose = new NativeLatencySamples();
     private final NativeLatencySamples targetRetire = new NativeLatencySamples();
     private final NativeLatencySamples workerQueue = new NativeLatencySamples();
-    private final AtomicLong workerRoutes = new AtomicLong(), uiRoutes = new AtomicLong(), ordinaryUiRoutes = new AtomicLong();
+    final NativeRouteMetrics routes = new NativeRouteMetrics();
     private final AtomicLong outstanding = new AtomicLong(), peakOutstanding = new AtomicLong();
     private long lastRateReport, lastReportedPosts, lastReportedApplied, lastReportedCommits, lastReportedUnchanged;
     private final NativeSoakSummary soak = new NativeSoakSummary();
@@ -132,21 +132,12 @@ final class NativePlaneMetrics {
         else windowOpenFailed.incrementAndGet();
     }
 
-    void presentationRoute(boolean worker, boolean ordinary) {
-        if (worker) workerRoutes.incrementAndGet();
-        else {
-            uiRoutes.incrementAndGet();
-            if (ordinary) ordinaryUiRoutes.incrementAndGet();
-        }
-    }
-
     void workerQueue(long nanos) { workerQueue.record(nanos); }
     void windowClosed(long nanos) { windowClose.record(nanos); }
     void targetRetireWait(long nanos) { targetRetire.record(nanos); }
 
     private String lifecycleReport() {
-        return " nativeWorkerRoutes=" + workerRoutes.get() + " uiNativePreparationCalls=" + uiRoutes.get()
-                + " ordinaryUiNativePreparationCalls=" + ordinaryUiRoutes.get()
+        return routes.report()
                 + " outstandingLeaseCount=" + outstanding.get() + " peakOutstandingLeaseCount=" + peakOutstanding.get()
                 + " targetRetireWait=" + targetRetire.summary() + " windowRelease=" + windowClose.summary();
     }

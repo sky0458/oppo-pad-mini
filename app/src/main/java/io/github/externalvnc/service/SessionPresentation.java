@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.FrameDelivery;
+import io.github.externalvnc.common.FrameDelivery.PresentationRoute;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameRegion;
@@ -29,6 +30,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         final Frame frame;
         long enqueuedAt;
         boolean workerOwned, gpuWorker;
+        PresentationRoute ordinaryUiRoute = PresentationRoute.UI_ORDINARY;
         long workerStartedAt;
         NativePostResult preparedPost;
         long workerBytes = -1, workerDuration, workerPostReturnedAt, retryDelayNs, sampledCpuNs = -1;
@@ -219,7 +221,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             return;
         }
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
-        batch.capture.recordPresentationRoute(false, ordinary(frame));
+        batch.capture.recordPresentationRoute(ordinary(frame) ? batch.ordinaryUiRoute : PresentationRoute.UI_SPECIAL);
         if (batch.output.delivery().nativeOutput.prepareNative(frame, batch.output.revision(), worker, () -> valid(batch),
                 result -> preparedResult(batch, result, done))) return;
         batch.output.delivery().applyAsync(frame, worker, () -> batch.output.equals(output.get()),
@@ -243,8 +245,18 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     @Override public boolean workerEligible(Batch batch) {
         Frame frame = batch.frame;
-        return frame.nativeDelivery != null && ordinary(frame) && !frameSync.needsBaseline(frame.generation)
-                && batch.output.delivery().nativeOutput.workerReady(batch.output.revision());
+        if (frame.nativeDelivery == null || !ordinary(frame)) return false;
+        // Preserve the scheduler's decision. The binding may already have
+        // changed by the time the UI dequeues the preparation request.
+        if (frameSync.needsBaseline(frame.generation)) {
+            batch.ordinaryUiRoute = PresentationRoute.UI_BASELINE_PENDING;
+            return false;
+        }
+        if (!batch.output.delivery().nativeOutput.workerReady(batch.output.revision())) {
+            batch.ordinaryUiRoute = PresentationRoute.UI_OUTPUT_UNBOUND;
+            return false;
+        }
+        return true;
     }
 
     private static boolean ordinary(Frame frame) {
@@ -262,7 +274,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         private boolean postCpu(Batch batch) {
             batch.workerOwned = true;
             if (!valid(batch)) return false;
-            batch.capture.recordPresentationRoute(true, true);
+            batch.capture.recordPresentationRoute(PresentationRoute.WORKER);
             long started = clock.getAsLong();
             long cpuStart = trace.cpu().begin(started);
             batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
@@ -283,7 +295,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             batch.workerOwned = batch.gpuWorker = true;
             batch.workerStartedAt = started;
             try {
-                batch.capture.recordPresentationRoute(true, true);
+                batch.capture.recordPresentationRoute(PresentationRoute.WORKER);
             } catch (RuntimeException | LinkageError error) {
                 continuation.cancel();
                 throw error;
