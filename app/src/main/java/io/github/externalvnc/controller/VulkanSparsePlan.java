@@ -1,6 +1,6 @@
 package io.github.externalvnc.controller;
 
-/** V2 metadata only; the Native worker retains region descriptors and coverage proof. */
+/** V3 metadata only; the Native worker retains region descriptors and coverage proof. */
 final class VulkanSparsePlan {
     static final int LENGTH = 5, BYTES = 2;
     private static final int MAX_REGIONS = 32;

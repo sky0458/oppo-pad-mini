@@ -12,9 +12,10 @@ impl Lease {
             ((crop.x & (g.tw-1)) | ((crop.y & (g.th-1)) << 16)) as u32])
     }
 
-    /// Pack each clipped canonical block in row-major order within that block,
-    /// then advance to the next block (row of blocks, then column of blocks).
-    /// Offsets are relative to this rectangle and are monotonically contiguous.
+    /// Pack clipped blocks contiguously, row of blocks then column of blocks.
+    /// Precompute the two column edges once per region; the interior loop
+    /// only slices contiguous rows. Offsets are relative to this region.
+    #[inline(never)]
     pub(crate) fn visit_gpu_tiled_spans(&self, region: Rect,
                              mut visit: impl FnMut(usize, &[u32])) -> Result<usize, Error> {
         let g = self.owner.geometry;
@@ -22,8 +23,11 @@ impl Lease {
         let v = self.version.as_ref().unwrap();
         let right = region.x + region.w;
         let bottom = region.y + region.h;
-        let left = region.x >> g.tw_shift;
+        let first = region.x >> g.tw_shift;
         let last = (right - 1) >> g.tw_shift;
+        let left_offset = region.x & (g.tw - 1);
+        let last_width = right - last * g.tw;
+        let last_tile_w = g.tw.min(g.width - last * g.tw);
         let mut copied = 0;
         for ty in region.y >> g.th_shift..=(bottom - 1) >> g.th_shift {
             let tile_y = ty * g.th;
@@ -31,27 +35,46 @@ impl Lease {
             let rows = bottom.min(tile_y + g.th) - top;
             let source_row = top - tile_y;
             let base = ty * g.cols;
-            let mut tile_x = left * g.tw;
-            for entry in &v.entries[base + left..=base + last] {
-                let tile_w = g.tw.min(g.width - tile_x);
-                let x = region.x.max(tile_x);
-                let width = right.min(tile_x + tile_w) - x;
-                let start = source_row * tile_w + x - tile_x;
-                let pixels = &entry.block.pixels[start..start + (rows - 1)*tile_w + width];
-                if width == tile_w {
-                    // A full-width block (even clipped top/bottom) is one span.
-                    visit(copied, pixels);
-                    copied += pixels.len();
-                } else {
-                    for row in pixels.chunks(tile_w) {
-                        visit(copied, &row[..width]);
-                        copied += width;
-                    }
-                }
-                tile_x += g.tw;
+            let entries = &v.entries[base + first..=base + last];
+            // Single-column crops may end in a short physical edge tile.
+            if first == last {
+                visit_edge(&entries[0].block.pixels, last_tile_w, left_offset,
+                           region.w, source_row, rows, &mut copied, &mut visit);
+                continue;
             }
+            // The first and last column are the only possible horizontal
+            // clips. A full interior block requires exactly one source span.
+            let first_width = g.tw - left_offset;
+            visit_edge(&entries[0].block.pixels, g.tw, left_offset,
+                       first_width, source_row, rows, &mut copied, &mut visit);
+            let start = source_row * g.tw;
+            let end = start + rows * g.tw;
+            for entry in &entries[1..entries.len()-1] {
+                let pixels = &entry.block.pixels[start..end];
+                visit(copied, pixels);
+                copied += pixels.len();
+            }
+            visit_edge(&entries[entries.len()-1].block.pixels, last_tile_w, 0,
+                       last_width, source_row, rows, &mut copied, &mut visit);
         }
         Ok(copied)
+    }
+}
+
+#[inline]
+fn visit_edge(pixels: &[u32], tile_w: usize, x: usize, width: usize,
+              source_row: usize, rows: usize, copied: &mut usize,
+              visit: &mut impl FnMut(usize, &[u32])) {
+    let start = source_row * tile_w + x;
+    let span = &pixels[start..start + (rows - 1)*tile_w + width];
+    if width == tile_w {
+        visit(*copied, span);
+        *copied += span.len();
+    } else {
+        for row in span.chunks(tile_w) {
+            visit(*copied, &row[..width]);
+            *copied += width;
+        }
     }
 }
 
@@ -180,4 +203,61 @@ mod tests {
         }
         assert_eq!(batches,2);
     }
+
+    // Non-gating fixed-count host evidence. Pixel generation, verification,
+    // and allocation are outside timed sections. Not Android mapped-memory
+    // bandwidth; never promote a candidate based on this test alone.
+    #[test]
+    #[ignore = "explicit release-mode staging diagnostic"]
+    fn staging_copy_paired_host_diagnostic() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let (w,h,tw,th)=(3840,2160,64,32);
+        let (_store,reader)=seed(w,h,tw,th);
+        let lease=reader.acquire().unwrap();
+        for region in [rect(0,0,3840,1092),rect(7,11,1901,971),
+                       rect(64,32,2048,1024),rect(5,7,63,29)] {
+            let count=region.w*region.h;
+            let mut row=vec![0u32;count];
+            let mut tile=vec![0u32;count];
+            let mut row_copy=||{
+                lease.visit_gpu_copy_spans(region,|at,src|
+                    row[at..at+src.len()].copy_from_slice(src)).unwrap()
+            };
+            let mut tile_copy=||{
+                lease.visit_gpu_tiled_spans(region,|at,src|
+                    tile[at..at+src.len()].copy_from_slice(src)).unwrap()
+            };
+            // One untimed warmup and exact oracle.
+            assert_eq!(row_copy(),count);
+            assert_eq!(tile_copy(),count);
+            drop(row_copy);drop(tile_copy);
+            for y in 0..region.h {
+                for x in 0..region.w {
+                    assert_eq!(row[y*region.w+x],colour(region.x+x,region.y+y));
+                    assert_eq!(tile[shader_index(x,y,region,region,tw,th)],
+                               row[y*region.w+x]);
+                }
+            }
+            for trial in 0..20 {
+                let mut times=[0u128;2];
+                for layout in if trial%2==0{[0,1]}else{[1,0]} {
+                    let start=Instant::now();
+                    if layout==0 {
+                        assert_eq!(lease.visit_gpu_copy_spans(region,|at,src|
+                            row[at..at+src.len()].copy_from_slice(src)).unwrap(),count);
+                        black_box(&row);
+                    }else{
+                        assert_eq!(lease.visit_gpu_tiled_spans(region,|at,src|
+                            tile[at..at+src.len()].copy_from_slice(src)).unwrap(),count);
+                        black_box(&tile);
+                    }
+                    times[layout]=start.elapsed().as_nanos();
+                }
+                println!("staging_pair region={},{},{}x{} trial={} bytes={} row_ns={} tile_ns={}",
+                         region.x,region.y,region.w,region.h,trial+1,count*4,times[0],times[1]);
+            }
+        }
+    }
+
 }

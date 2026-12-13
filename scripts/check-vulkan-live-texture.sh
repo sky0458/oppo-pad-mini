@@ -12,6 +12,10 @@ rustc +1.85.1 --edition=2021 --crate-type staticlib -C opt-level=3 native/vulkan
 # The real Rust frame registry stays in a separate DSO, exactly as on Android.
 # Test DSO exposes fixture creation functions too; shipping core hides Rust.
 cargo +1.85.1 build --locked --release --lib --manifest-path native/Cargo.toml
+# Fixed paired staging observation; correctness is mandatory, timing is
+# diagnostic only. Run after compiling the same production Lease walker.
+cargo +1.85.1 test --locked --release --lib --manifest-path native/Cargo.toml \
+    staging_copy_paired_host_diagnostic -- --ignored --nocapture --test-threads=1
 java_home="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 cat > "$work/core.exports" <<'MAP'
 {

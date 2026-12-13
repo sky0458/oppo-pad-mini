@@ -649,12 +649,12 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     require(stats.committed_version==3 && stats.submitted_version==3 &&
         stats.uploaded_bytes==(uint64_t)w*h*4+delta,"exact V2 submitted version and bytes");
     require((worker_mode ? evnc_sparse_ack(&worker,&worker_bridge,owner,capture)
-        : evnc_gpu_lease_ack_v3(capture,epoch,3,3)==0) && evnc_frame_finish(capture,1)==0,"V2 delta ACK");
+        : evnc_gpu_lease_ack_v3(capture,epoch,3,3)==0) && evnc_frame_finish(capture,1)==0,"V3 delta ACK");
     capture=evnc_frame_acquire(session,72);
     require(capture>0 && (worker_mode ? evnc_sparse_plan(&worker,&worker_bridge,owner,capture,epoch,capacity,ox,oy,w,h,0,plan)
         : evnc_gpu_lease_plan_v3(capture,epoch,3,ox,oy,w,h,0,0,plan,EVNC_GPU_PLAN_FIELDS_V3))==0 &&
         (worker_mode ? evnc_sparse_ack(&worker,&worker_bridge,owner,capture)
-        : evnc_gpu_lease_ack_v3(capture,epoch,3,3)==0) && evnc_frame_finish(capture,1)==0,"V2 unchanged no upload");
+        : evnc_gpu_lease_ack_v3(capture,epoch,3,3)==0) && evnc_frame_finish(capture,1)==0,"V3 unchanged no upload");
     require(evnc_frame_close(session)==0,"V2 source closed");
     evnc_vk_live_retire(owner);
     enum evnc_vk_live_result r=EVNC_LIVE_BUSY;
@@ -663,7 +663,7 @@ static void run_sparse(xcb_connection_t *c,xcb_screen_t *screen,uint16_t w,uint1
     }
     require(r==EVNC_LIVE_OK && !owner && evnc_test_budget_finish(budget,1)==0,"V2 retirement and budget");
     checked(c,xcb_destroy_window_checked(c,window.id));
-    printf("PASS V2 real sparse batch %ux%u crop=%u,%u pixels=%" PRIu64
+    printf("PASS V3 real sparse batch %ux%u crop=%u,%u pixels=%" PRIu64
         " seedBatches=%u deltaBatches=%u deltaBytes=%" PRIu64 " boundingBytes=%" PRIu64 " fused=%u worker=%u compute=%u\n",
         w,h,ox,oy,pixels,seed_batches,delta_batches,delta,bounds,(unsigned)fused,(unsigned)worker_mode,(unsigned)compute);
 }

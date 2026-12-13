@@ -98,7 +98,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
     @Override public boolean supportsFusedUpload() { return true; }
 
-    /** Successful ABI-13 admission proves the complete V2 bridge before allocating. */
+    /** Successful ABI-14 admission proves the complete V3 bridge before allocating. */
     @Override public boolean supportsSparseUpload() { return true; }
 
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
@@ -117,7 +117,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
-    /** ABI-13 experimental route. No mid-capture downgrade to V1. */
+    /** ABI-14 sparse route. No mid-capture downgrade to V1. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
                 destination, VulkanSparsePlan.LENGTH)) return -1;
@@ -164,8 +164,9 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         if (!owned() || destination == null || destination.length != STATS_COUNT
                 || !nativeStats(generation, destination)) return false;
         geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination)
-                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V2 uploadRoute=" + (compute ? "COMPUTE" : "TRANSFER")
-                + " stagingPixelOrder=" + (compute ? "NATIVE_BGRA" : "TEXTURE_FORMAT"));
+                + " workerAbi=" + SPARSE_ABI + " leaseRoute=SPARSE_V3 uploadRoute=" + (compute ? "COMPUTE" : "TRANSFER")
+                + " stagingPixelOrder=" + (compute ? "NATIVE_BGRA" : "TEXTURE_FORMAT")
+                + " stagingLayout=" + (compute ? "TILE_MAJOR" : "ROW_MAJOR"));
         return true;
     }
 
