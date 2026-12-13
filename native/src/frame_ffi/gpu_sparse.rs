@@ -1,5 +1,5 @@
-//! Versioned CPU-side GPU batch bridge. The old v1 and CPU routes remain
-//! selected until the WSI batch submission/renderer proof is integrated.
+//! Versioned CPU-side sparse GPU batch bridge. A capture binds its exact
+//! crop, grid, layout and immutable version until renderer-proven retirement.
 use super::*;
 #[path = "../../vulkan/sparse_damage.rs"]
 mod sparse_damage;
@@ -9,13 +9,14 @@ use sparse_batch::{CaptureKey, Chunk, Transaction};
 use sparse_damage::Planner;
 
 const MAX_CHUNKS: usize = 32;
-const PLAN_FIELDS: usize = 5;
+const PLAN_FIELDS: usize = 8;
 const BATCH_FIELDS: usize = 2;
 const MAX_STAGING: usize = 16 * 1024 * 1024;
 
 pub(super) struct State {
     key: CaptureKey,
     crop: Rect,
+    tiled: bool,
     transaction: Transaction,
 }
 
@@ -25,13 +26,14 @@ impl State {
     }
 }
 
-/// SAFETY: out provides exactly five writable i64 fields, not retained.
-/// [base, target, actual planned bytes, region count, bounding bytes].
+/// SAFETY: out provides exactly eight writable i64 fields, not retained.
+/// [base, target, planned bytes, region count, bounding bytes, tile width,
+/// tile height, packed crop phase]. Layout 0 is transfer, 1 is tiled compute.
 #[no_mangle]
-pub unsafe extern "C" fn evnc_frame_gpu_plan_v2(id:u64,epoch:u64,base:u64,
-    x:u32,y:u32,w:u32,h:u32,region_cost:u32,out:*mut i64,out_len:usize)->i64{
+pub unsafe extern "C" fn evnc_frame_gpu_plan_v3(id:u64,epoch:u64,base:u64,
+    x:u32,y:u32,w:u32,h:u32,region_cost:u32,layout:u32,out:*mut i64,out_len:usize)->i64{
     boundary(||{
-        if out.is_null()||!out.is_aligned()||out_len!=PLAN_FIELDS||epoch==0{return INVALID;}
+        if out.is_null()||!out.is_aligned()||out_len!=PLAN_FIELDS||epoch==0||layout>1{return INVALID;}
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
@@ -61,12 +63,14 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v2(id:u64,epoch:u64,base:u64,
         });
         let kind=if previous.is_none(){2}else if damage.is_some(){1}else{0};
         if kind==2&&damage!=Some(crop){return FAILED;}
+        let Ok(grid)=held.lease.gpu_tile_grid(crop) else{return FAILED;};
         let values=[if previous.is_some(){base as i64}else{0},target as i64,
-            plan.bytes() as i64,plan.regions().len() as i64,plan.bounding_bytes() as i64];
+            plan.bytes() as i64,plan.regions().len() as i64,plan.bounding_bytes() as i64,
+            i64::from(grid[0]),i64::from(grid[1]),i64::from(grid[2])];
         let key=CaptureKey{capture:id,epoch,target};
         let Some(transaction)=Transaction::new(key,plan) else{return FAILED;};
         let baseline=GpuBaseline{identity:c.identity,crop,output:c.output,epoch,sequence:target,token};
-        *state=Some(State{key,crop,transaction});
+        *state=Some(State{key,crop,tiled:layout==1,transaction});
         held.gpu=Some(GpuPlan{baseline,previous,damage,rows:0,confirmed:false,sparse:true});
         unsafe{std::ptr::copy_nonoverlapping(values.as_ptr(),out,PLAN_FIELDS);}
         kind
@@ -77,7 +81,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v2(id:u64,epoch:u64,base:u64,
 /// u32 fields [bytes, final_batch], with no aliases and no retained pointers.
 /// Zero means no further upload; negative means reject, never a partial plan.
 #[no_mangle]
-pub unsafe extern "C" fn evnc_frame_gpu_peek_v2(id:u64,epoch:u64,target:u64,capacity:u32,
+pub unsafe extern "C" fn evnc_frame_gpu_peek_v3(id:u64,epoch:u64,target:u64,capacity:u32,
     out:*mut Chunk,out_len:usize,meta:*mut u32,meta_len:usize)->i64{
     boundary(||{
         if out.is_null()||!out.is_aligned()||out_len!=MAX_CHUNKS
@@ -107,18 +111,21 @@ pub unsafe extern "C" fn evnc_frame_gpu_peek_v2(id:u64,epoch:u64,target:u64,capa
 /// exactly len writable mapped bytes, exclusive and disjoint from the Store.
 /// The worker must not submit any batch if the exact copied count is rejected.
 #[no_mangle]
-pub unsafe extern "C" fn evnc_frame_gpu_copy_v2(id:u64,epoch:u64,target:u64,capacity:u32,
+pub unsafe extern "C" fn evnc_frame_gpu_copy_v3(id:u64,epoch:u64,target:u64,capacity:u32,
     input:*const Chunk,count:usize,dst:*mut u32,len:usize,format:u32)->i64{
     boundary(||{
         if !cfg!(target_endian="little")||input.is_null()||!input.is_aligned()
             ||count==0||count>MAX_CHUNKS||dst.is_null()||!dst.is_aligned()
-            ||len==0||len>MAX_STAGING||format>1{return INVALID;}
+            ||len==0||len>MAX_STAGING||format>2{return INVALID;}
         let Some(c)=capture(id) else{return INVALID;};
         let Ok(held)=c.held.lock() else{return FAILED;};
         if held.finished||held.attempted||!held.gpu.is_some_and(|p|p.sparse&&!p.confirmed)
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let Ok(mut state)=c.owner.gpu_sparse.lock() else{return FAILED;};
         let Some(state)=state.as_mut().filter(|s|s.matches(id,epoch,target)) else{return INVALID;};
+        // A capture is either linear Transfer or tiled Compute for its entire
+        // lifetime. Wrong encodings fail before any destination byte is written.
+        if state.tiled!=(format==2){return INVALID;}
         let Ok(Some(batch))=state.transaction.preview(capacity) else{return INVALID;};
         let input=unsafe{std::slice::from_raw_parts(input,count)};
         if batch.bytes() as usize!=len||batch.chunks()!=input{return INVALID;}
@@ -129,8 +136,17 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v2(id:u64,epoch:u64,target:u64,capa
             let expected=u64::from(chunk.width)*u64::from(chunk.height)*4;
             // Exact offsets and dimensions derive from the trusted batch, not
             // the incoming C descriptors. All offsets are 4-byte aligned.
-            let Ok(bytes)=(unsafe{copy_gpu_pixels(&c,&held.lease,region,
-                dst.add(chunk.offset as usize/4),format)}) else{return FAILED;};
+            let destination=unsafe{dst.add(chunk.offset as usize/4)};
+            let result=if state.tiled {
+                // SAFETY: the trusted batch bounds this exclusive disjoint
+                // mapped range. Every immutable source span is copied once.
+                held.lease.visit_gpu_tiled_spans(region,|offset,src|{
+                    unsafe{std::ptr::copy_nonoverlapping(src.as_ptr(),destination.add(offset),src.len());}
+                }).map(|pixels|pixels as u64*4).map_err(|_|FAILED)
+            }else{
+                unsafe{copy_gpu_pixels(&c,&held.lease,region,destination,format)}
+            };
+            let Ok(bytes)=result else{return FAILED;};
             if bytes!=expected{return FAILED;}
             copied+=bytes;
         }
@@ -142,7 +158,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v2(id:u64,epoch:u64,target:u64,capa
 /// CPU-copy completion is necessary but never sufficient: the renderer must
 /// also supply the actual committed/submitted texture version, as in v1.
 #[no_mangle]
-pub extern "C" fn evnc_frame_gpu_ack_v2(id:u64,epoch:u64,committed:u64,submitted:u64)->i64{
+pub extern "C" fn evnc_frame_gpu_ack_v3(id:u64,epoch:u64,committed:u64,submitted:u64)->i64{
     boundary(||{
         let Some(c)=capture(id) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
@@ -183,9 +199,9 @@ pub(super) fn fixture(){
     assert_eq!(evnc_frame_commit_auto(id),1);
     let cap=evnc_frame_acquire(id,7) as u64;
     let mut plan=[0i64;PLAN_FIELDS];
-    assert_eq!(unsafe{evnc_frame_gpu_plan_v2(cap,9,0,1,1,CW,CH,0,plan.as_mut_ptr(),PLAN_FIELDS)},2);
-    assert_eq!(plan,[0,1,i64::from(CW*CH*4),1,i64::from(CW*CH*4)]);
-    assert_eq!(evnc_frame_gpu_ack_v2(cap,9,1,1),INVALID);
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v3(cap,9,0,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},2);
+    assert_eq!(plan,[0,1,i64::from(CW*CH*4),1,i64::from(CW*CH*4),32,32,65537]);
+    assert_eq!(evnc_frame_gpu_ack_v3(cap,9,1,1),INVALID);
     assert_eq!(evnc_frame_gpu_ack(cap,9,1,1),INVALID);
     let mut surface=[0i32;4];
     assert_eq!(unsafe{evnc_frame_surface_plan(cap,1,1,CW,CH,surface.as_mut_ptr())},INVALID);
@@ -194,18 +210,19 @@ pub(super) fn fixture(){
     assert_eq!(unsafe{evnc_frame_gpu_copy_region(cap,1,1,1,1,1,staging.as_mut_ptr(),4,0)},INVALID);
     let mut chunks=[Chunk::default();MAX_CHUNKS];
     let mut meta=[0u32;BATCH_FIELDS];
-    let n=unsafe{evnc_frame_gpu_peek_v2(cap,9,1,4096,chunks.as_mut_ptr(),MAX_CHUNKS,meta.as_mut_ptr(),BATCH_FIELDS)};
+    let n=unsafe{evnc_frame_gpu_peek_v3(cap,9,1,4096,chunks.as_mut_ptr(),MAX_CHUNKS,meta.as_mut_ptr(),BATCH_FIELDS)};
     assert_eq!(n,1);
     let first=chunks[0];
     chunks[0].offset=4;
-    assert_eq!(unsafe{evnc_frame_gpu_copy_v2(cap,9,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,0)},INVALID);
+    assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,9,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,0)},INVALID);
     chunks[0]=first;
-    assert_eq!(unsafe{evnc_frame_gpu_copy_v2(cap,10,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,0)},INVALID);
-    assert_eq!(unsafe{evnc_frame_gpu_copy_v2(cap,9,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize-4,0)},INVALID);
+    assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,9,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,2)},INVALID);
+    assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,10,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,0)},INVALID);
+    assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,9,1,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize-4,0)},INVALID);
     copy_all(cap,1,&mut output,&mut staging);
     assert!(output.iter().all(|&p|p==0xff333333));
-    assert_eq!(evnc_frame_gpu_ack_v2(cap,9,1,2),INVALID);
-    assert_eq!(evnc_frame_gpu_ack_v2(cap,9,1,1),0);
+    assert_eq!(evnc_frame_gpu_ack_v3(cap,9,1,2),INVALID);
+    assert_eq!(evnc_frame_gpu_ack_v3(cap,9,1,1),0);
     assert_eq!(evnc_frame_finish(cap,1),0);
 
     for (x,y,colour) in [(2,2,0x66u8),(125,93,0x77u8)]{
@@ -215,7 +232,7 @@ pub(super) fn fixture(){
         assert!(evnc_frame_commit_auto(id)>0);
     }
     let cap=evnc_frame_acquire(id,7) as u64;
-    assert_eq!(unsafe{evnc_frame_gpu_plan_v2(cap,9,1,1,1,CW,CH,0,plan.as_mut_ptr(),PLAN_FIELDS)},1);
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v3(cap,9,1,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},1);
     assert_eq!(plan[1],3);
     assert_eq!(plan[3],2);
     assert!(plan[2]<plan[4]);
@@ -226,22 +243,30 @@ pub(super) fn fixture(){
             assert_eq!(output[(y*CW+x) as usize],expected);
         }
     }
-    assert_eq!(evnc_frame_gpu_ack_v2(cap,9,3,3),0);
+    assert_eq!(evnc_frame_gpu_ack_v3(cap,9,3,3),0);
     assert_eq!(evnc_frame_finish(cap,1),0);
 
     let cap=evnc_frame_acquire(id,7) as u64;
-    assert_eq!(unsafe{evnc_frame_gpu_plan_v2(cap,9,3,1,1,CW,CH,0,plan.as_mut_ptr(),PLAN_FIELDS)},0);
-    assert_eq!(plan,[3,3,0,0,0]);
-    assert_eq!(evnc_frame_gpu_ack_v2(cap,9,3,3),0);
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v3(cap,9,3,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},0);
+    assert_eq!(plan,[3,3,0,0,0,32,32,65537]);
+    assert_eq!(evnc_frame_gpu_ack_v3(cap,9,3,3),0);
     assert_eq!(evnc_frame_finish(cap,1),0);
     assert_eq!(evnc_frame_begin(id),0);
     assert_eq!(unsafe{evnc_frame_raw(id,3,3,1,1,4,[0x55u8;4].as_ptr(),4)},0);
     assert_eq!(evnc_frame_commit_auto(id),4);
     let cap=evnc_frame_acquire(id,7) as u64;
-    assert_eq!(unsafe{evnc_frame_gpu_plan_v2(cap,9,3,1,1,CW,CH,0,plan.as_mut_ptr(),PLAN_FIELDS)},1);
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v3(cap,9,3,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},1);
     assert_eq!(evnc_frame_finish(cap,1),INVALID);
     let cap=evnc_frame_acquire(id,7) as u64;
-    assert_eq!(unsafe{evnc_frame_gpu_plan_v2(cap,9,0,1,1,CW,CH,0,plan.as_mut_ptr(),PLAN_FIELDS)},2);
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v3(cap,9,0,1,1,CW,CH,0,1,plan.as_mut_ptr(),PLAN_FIELDS)},2);
+    let n=unsafe{evnc_frame_gpu_peek_v3(cap,9,4,4096,chunks.as_mut_ptr(),MAX_CHUNKS,meta.as_mut_ptr(),BATCH_FIELDS)};
+    assert_eq!(n,1);
+    staging.fill(0xdead_beef);
+    for wrong in [0,1,3] {
+        assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,9,4,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,wrong)},INVALID);
+        assert!(staging.iter().all(|&p|p==0xdead_beef));
+    }
+    assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,9,4,4096,chunks.as_ptr(),1,staging.as_mut_ptr(),meta[0] as usize,2)},meta[0] as i64);
     assert_eq!(evnc_frame_finish(cap,0),0);
     assert_eq!(evnc_frame_close(id),0);
 }
@@ -253,11 +278,11 @@ fn copy_all(cap:u64,target:u64,output:&mut [u32],staging:&mut [u32]){
     let mut meta=[0u32;BATCH_FIELDS];
     let capacity=(staging.len()*4) as u32;
     loop{
-        let n=unsafe{evnc_frame_gpu_peek_v2(cap,9,target,capacity,chunks.as_mut_ptr(),MAX_CHUNKS,meta.as_mut_ptr(),BATCH_FIELDS)};
+        let n=unsafe{evnc_frame_gpu_peek_v3(cap,9,target,capacity,chunks.as_mut_ptr(),MAX_CHUNKS,meta.as_mut_ptr(),BATCH_FIELDS)};
         assert!(n>=0);
         if n==0{break;}
         let bytes=meta[0] as usize;
-        assert_eq!(unsafe{evnc_frame_gpu_copy_v2(cap,9,target,capacity,chunks.as_ptr(),n as usize,staging.as_mut_ptr(),bytes,0)},bytes as i64);
+        assert_eq!(unsafe{evnc_frame_gpu_copy_v3(cap,9,target,capacity,chunks.as_ptr(),n as usize,staging.as_mut_ptr(),bytes,0)},bytes as i64);
         for chunk in &chunks[..n as usize]{
             for row in 0..chunk.height as usize{
                 let src=chunk.offset as usize/4+row*chunk.width as usize;

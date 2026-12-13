@@ -12,7 +12,8 @@ struct evnc_compute_region {
     uint32_t x, y, width, height, pixel_word, end_group;
 };
 struct evnc_compute_meta {
-    uint32_t dispatch[3], total_groups, region_count, padding[3];
+    uint32_t dispatch[3], total_groups, region_count;
+    struct evnc_vk_tile_grid grid;
     struct evnc_compute_region regions[EVNC_VK_MAX_BATCH_REGIONS];
 };
 struct evnc_compute_upload {
@@ -33,7 +34,7 @@ struct evnc_compute_upload {
     PFN_vkDestroyPipeline destroy_pipeline;
     PFN_vkDestroyCommandPool destroy_pool;
 };
-/* No allocation, no driver calls; validates tightly packed, disjoint geometry.
+/* No allocation, no driver calls; validates exact tile grid, packed bytes and disjoint geometry.
  * The caller may publish output only after success and staging-reuse proof. */
 bool evnc_compute_meta_build(uint32_t width, uint32_t height, uint64_t staging_bytes,
         const struct evnc_vk_upload_batch *, struct evnc_compute_meta *);

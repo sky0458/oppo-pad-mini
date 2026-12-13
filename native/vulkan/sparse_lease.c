@@ -2,11 +2,11 @@
 #include "sparse_lease.h"
 
 _Static_assert(sizeof(struct evnc_sparse_lease) <= 1536, "bounded sparse worker metadata");
-_Static_assert(EVNC_GPU_MAX_CHUNKS_V2 == EVNC_VK_MAX_BATCH_REGIONS, "matching batch limits");
+_Static_assert(EVNC_GPU_MAX_CHUNKS_V3 == EVNC_VK_MAX_BATCH_REGIONS, "matching batch limits");
 
 static bool valid_plan(int64_t kind, const int64_t p[5], uint64_t full, uint64_t base) {
     if (kind < 0 || kind > 2 || p[0] < 0 || p[1] <= 0 || p[1] < p[0]
-            || p[2] < 0 || p[3] < 0 || p[3] > EVNC_GPU_MAX_CHUNKS_V2 || p[4] < p[2]
+            || p[2] < 0 || p[3] < 0 || p[3] > EVNC_GPU_MAX_CHUNKS_V3 || p[4] < p[2]
             || (uint64_t)p[4] > full || p[2] % 4 || p[4] % 4) return false;
     if (!kind) return base && (uint64_t)p[0] == base && !p[2] && !p[3] && !p[4];
     if (p[1] <= p[0] || !p[2] || !p[3]) return false;
@@ -27,13 +27,23 @@ int evnc_sparse_plan(struct evnc_sparse_lease *s, const struct evnc_sparse_bridg
     evnc_vk_live_stats(o,&live);
     if (texture.transaction || !live.accepting || live.blocked) return -1;
     uint64_t base=texture.valid ? texture.committed_version : 0;
-    int64_t kind=b->plan(capture,epoch,base,x,y,width,height,cost,plan,5);
+    const bool tiled=evnc_vk_live_is_compute(o);
+    int64_t values[EVNC_GPU_PLAN_FIELDS_V3];
+    int64_t kind=b->plan(capture,epoch,base,x,y,width,height,cost,tiled?1u:0u,
+        values,EVNC_GPU_PLAN_FIELDS_V3);
     if (kind < 0) return -1;
     /* Once a Rust plan exists, retain the capture even on validation failure.
      * Never try V1 or another plan on this Lease; caller must retire. */
     *s=(struct evnc_sparse_lease){.capture=capture,.epoch=epoch,.capacity=capacity,
         .phase=EVNC_SPARSE_FAILED};
-    if (!valid_plan(kind,plan,(uint64_t)width*height*4,base)) return -1;
+    if (!valid_plan(kind,values,(uint64_t)width*height*4,base)
+            || values[5]<0 || values[5]>UINT32_MAX || values[6]<0 || values[6]>UINT32_MAX
+            || values[7]<0 || values[7]>UINT32_MAX) return -1;
+    const struct evnc_vk_tile_grid grid={(uint32_t)values[5],(uint32_t)values[6],(uint32_t)values[7]};
+    if (!evnc_vk_tile_grid_valid(grid) || (grid.phase&65535u)!=(x&(grid.width-1))
+            || (grid.phase>>16)!=(y&(grid.height-1))) return -1;
+    if (tiled) s->grid=grid;
+    for (uint32_t i=0;i<5;++i) plan[i]=values[i];
     s->base=(uint64_t)plan[0];s->target=(uint64_t)plan[1];s->remaining=(uint64_t)plan[2];
     s->kind=(int32_t)kind;
     s->phase=kind ? EVNC_SPARSE_PLANNED : EVNC_SPARSE_ACK;
@@ -65,18 +75,20 @@ static int64_t fill(void *context,uint64_t version,uint32_t format,void *dst,siz
     const struct evnc_sparse_lease *s=f->lease;
     if (++f->calls!=1 || version!=s->target ||
             (format!=VK_FORMAT_B8G8R8A8_UNORM && format!=VK_FORMAT_R8G8B8A8_UNORM)) return -1;
+    if (s->grid.width && format!=VK_FORMAT_B8G8R8A8_UNORM) return -1;
+    const uint32_t encoding=s->grid.width ? 2u : (format==VK_FORMAT_B8G8R8A8_UNORM ? 0u : 1u);
     return f->bridge->copy(s->capture,s->epoch,version,s->capacity,s->batch.chunks,s->batch.count,
-        dst,bytes,format==VK_FORMAT_B8G8R8A8_UNORM ? 0u : 1u);
+        dst,bytes,encoding);
 }
 static bool prepare_batch(struct evnc_sparse_lease *s, const struct evnc_sparse_bridge *b) {
     struct evnc_sparse_batch_cache *cache=&s->batch;
     if (cache->count) return true;
     uint32_t meta[2]={0};
-    int64_t count=b->peek(s->capture,s->epoch,s->target,s->capacity,cache->chunks,EVNC_GPU_MAX_CHUNKS_V2,meta,2);
-    if (count<=0 || count>EVNC_GPU_MAX_CHUNKS_V2 || !meta[0] || meta[0]>s->capacity
+    int64_t count=b->peek(s->capture,s->epoch,s->target,s->capacity,cache->chunks,EVNC_GPU_MAX_CHUNKS_V3,meta,2);
+    if (count<=0 || count>EVNC_GPU_MAX_CHUNKS_V3 || !meta[0] || meta[0]>s->capacity
             || meta[0]>s->remaining || meta[1]>1 || (meta[1]!=0)!=(meta[0]==s->remaining)) return false;
     for (uint32_t i=0;i<(uint32_t)count;++i) {
-        const struct evnc_gpu_chunk_v2 *p=&cache->chunks[i];
+        const struct evnc_gpu_chunk_v3 *p=&cache->chunks[i];
         cache->regions[i]=(struct evnc_vk_batch_region){p->x,p->y,p->width,p->height,p->offset};
     }
     cache->bytes=meta[0];cache->final=meta[1]!=0;
@@ -93,7 +105,8 @@ int evnc_sparse_advance(struct evnc_sparse_lease *s, const struct evnc_sparse_br
      * or asking Rust to regenerate the same preview. */
     if (!prepare_batch(s,b)) return result_or_fail(s,EVNC_LIVE_INVALID);
     struct fill_context f={.lease=s,.bridge=b};
-    const struct evnc_vk_upload_batch batch={s->batch.regions,s->batch.count,s->batch.bytes};
+    const struct evnc_vk_upload_batch batch={.regions=s->batch.regions,.count=s->batch.count,
+        .bytes=s->batch.bytes,.grid=s->grid};
     const bool final=s->batch.final;
     enum evnc_vk_live_result r=final ? evnc_vk_live_finish_batch_fill(o,&batch,fill,&f)
         : evnc_vk_live_upload_batch_fill(o,&batch,fill,&f);

@@ -438,9 +438,8 @@ static enum evnc_vk_live_result stage_batch(struct evnc_vk_live_wsi *o,
     if (t->compute && !evnc_compute_meta_build(o->platform.surface.width, o->platform.surface.height,
             t->capacity + EVNC_COMPUTE_META_BYTES, batch, &meta))
         return retire_error(o, VK_ERROR_UNKNOWN);
-    /* Compute reads native little-endian BGRA words and swizzles in the
-     * existing shader. Avoid CPU RGBA conversion on every staging fill.
-     * Transfer still copies bytes in the actual texture format. */
+    /* Compute reads tile-packed little-endian BGRA words and swizzles in
+     * the shader. Transfer still uses linear bytes in actual texture format. */
     uint32_t staging_format = t->compute ? VK_FORMAT_B8G8R8A8_UNORM : o->platform.requirements.format;
     if (fill(context, t->target, staging_format, t->mapped, batch->bytes) != (int64_t)batch->bytes)
         return retire_error(o, VK_ERROR_UNKNOWN);
@@ -812,6 +811,9 @@ void evnc_vk_live_upload_timing(const struct evnc_vk_live_wsi *o, struct evnc_vk
             || o->upload_pending || o->upload_timing.chunks != o->upload_timing.fences + o->upload_timing.fused) return;
     *timing = o->upload_timing;
     timing->transfer_api = o->texture.transfer_api;
+}
+bool evnc_vk_live_is_compute(const struct evnc_vk_live_wsi *o) {
+    return o && o->textured && o->texture.compute;
 }
 void evnc_vk_live_geometry(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_geometry *geometry) {
     if (!geometry) return;

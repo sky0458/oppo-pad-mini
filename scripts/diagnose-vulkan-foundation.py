@@ -44,6 +44,8 @@ A8C_PASSED = "164aea54170efbdb52c6a77c2e5ea70295ff954f"
 A8D_PREFIX = "15209cd2a3ecc7de16e669d5b7973027da81ec93"
 A8E_CHROMA = "252bf4971137fc5effc94f16d5ca8bc0467f0403"
 A8F_COPY = "492e026c23c68980169807770fe4f8d1c5dd0d00"
+A9A_PASSED = "7203c34c5cd7e29e33129ec8272c3bcd4359ff87"
+A9B_TEST_ONLY = "b9642fb56e2aca395bec82715307c8b034c26dd0"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
 def text_digest(binary):
     # Observational code-section digest, not a comparison override.
@@ -67,7 +69,8 @@ def main():
                  "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "full-scalar-chroma-experiment": FULL_SCALAR_CHROMA_EXPERIMENT, "pre-0201-neon": PRE_0201_NEON, "pass-0201-formal": PASS_0201_FORMAL, "pass-0201-neon": PASS_0201_NEON,
                  "pre-counter": PRE_COUNTER, "counter-only": COUNTER_ONLY,
                  "cow-rect": COW_RECT, "a8c-passed": A8C_PASSED, "a8d-prefix": A8D_PREFIX,
-                 "a8e-chroma": A8E_CHROMA, "a8f-copy": A8F_COPY, "candidate": head}
+                 "a8e-chroma": A8E_CHROMA, "a8f-copy": A8F_COPY,
+                 "a9a-passed": A9A_PASSED, "a9b-test-only": A9B_TEST_ONLY, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -138,6 +141,17 @@ def main():
                         phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
                                                          text=True).strip()
                         print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
+            # The A9b module was cfg(test) only, but its formal gate still
+            # failed. Compare it to the exact passed A9a on the same CPU.
+            for before, after in (("a9a-passed", "a9b-test-only"), ("a9a-passed", "candidate")):
+                stage = f"{before}-to-{after}"
+                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
+                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
+                for scene in ("hot", "mixed", "conflict"):
+                    print(f"exact_stage before={before} after={after} scene={scene} "
+                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
+                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
+                    gate.compare(pairs)
             for scene in ("hot", *SCENES, "dense", "dct-short", "dct-long"):
                 references = {
                     "hot": ("0195", "pre-color-restore", "pre-hot-compare", "pre-band-compare", "pass-a4d6", "pre-match-64", "pre-full-prefix"),

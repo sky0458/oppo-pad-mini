@@ -18,19 +18,22 @@ typedef int64_t (*evnc_gpu_lease_ack_v1_fn)(uint64_t,uint64_t,uint64_t,uint64_t)
 int64_t evnc_gpu_lease_plan_v1(uint64_t,uint64_t,uint64_t,
     uint32_t,uint32_t,uint32_t,uint32_t,int64_t *);
 int64_t evnc_gpu_lease_ack_v1(uint64_t,uint64_t,uint64_t,uint64_t);
-/* V2 sparse batch bridge. Fixed-size descriptors; caller-owned mapped staging.
- * A preview is non-consuming; successful copy advances exactly one batch. */
-struct evnc_gpu_chunk_v2 {uint32_t x,y,width,height,offset;};
-#define EVNC_GPU_MAX_CHUNKS_V2 32
-typedef int64_t (*evnc_gpu_lease_plan_v2_fn)(uint64_t,uint64_t,uint64_t,
-    uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *,size_t);
-typedef int64_t (*evnc_gpu_lease_peek_v2_fn)(uint64_t,uint64_t,uint64_t,uint32_t,
-    struct evnc_gpu_chunk_v2 *,size_t,uint32_t *,size_t);
-typedef int64_t (*evnc_gpu_lease_copy_v2_fn)(uint64_t,uint64_t,uint64_t,uint32_t,
-    const struct evnc_gpu_chunk_v2 *,size_t,uint32_t *,size_t,uint32_t);
-typedef int64_t (*evnc_gpu_lease_ack_v2_fn)(uint64_t,uint64_t,uint64_t,uint64_t);
-int64_t evnc_gpu_lease_plan_v2(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *,size_t);
-int64_t evnc_gpu_lease_peek_v2(uint64_t,uint64_t,uint64_t,uint32_t,struct evnc_gpu_chunk_v2 *,size_t,uint32_t *,size_t);
-int64_t evnc_gpu_lease_copy_v2(uint64_t,uint64_t,uint64_t,uint32_t,const struct evnc_gpu_chunk_v2 *,size_t,uint32_t *,size_t,uint32_t);
-int64_t evnc_gpu_lease_ack_v2(uint64_t,uint64_t,uint64_t,uint64_t);
+/* V3 sparse batch bridge. Plan binds the crop grid and encoding; fixed-size
+ * descriptors and exact caller-owned mapped bytes. A preview is non-consuming.
+ * Layout 0 selects linear Transfer, 1 tiled BGRA Compute. Copy encoding:
+ * 0 linear BGRA, 1 linear RGBA, 2 tiled BGRA. No mixed-layout capture. */
+struct evnc_gpu_chunk_v3 {uint32_t x,y,width,height,offset;};
+#define EVNC_GPU_MAX_CHUNKS_V3 32
+#define EVNC_GPU_PLAN_FIELDS_V3 8
+typedef int64_t (*evnc_gpu_lease_plan_v3_fn)(uint64_t,uint64_t,uint64_t,
+    uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *,size_t);
+typedef int64_t (*evnc_gpu_lease_peek_v3_fn)(uint64_t,uint64_t,uint64_t,uint32_t,
+    struct evnc_gpu_chunk_v3 *,size_t,uint32_t *,size_t);
+typedef int64_t (*evnc_gpu_lease_copy_v3_fn)(uint64_t,uint64_t,uint64_t,uint32_t,
+    const struct evnc_gpu_chunk_v3 *,size_t,uint32_t *,size_t,uint32_t);
+typedef int64_t (*evnc_gpu_lease_ack_v3_fn)(uint64_t,uint64_t,uint64_t,uint64_t);
+int64_t evnc_gpu_lease_plan_v3(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *,size_t);
+int64_t evnc_gpu_lease_peek_v3(uint64_t,uint64_t,uint64_t,uint32_t,struct evnc_gpu_chunk_v3 *,size_t,uint32_t *,size_t);
+int64_t evnc_gpu_lease_copy_v3(uint64_t,uint64_t,uint64_t,uint32_t,const struct evnc_gpu_chunk_v3 *,size_t,uint32_t *,size_t,uint32_t);
+int64_t evnc_gpu_lease_ack_v3(uint64_t,uint64_t,uint64_t,uint64_t);
 #endif

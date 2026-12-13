@@ -14,8 +14,9 @@ bool evnc_compute_meta_build(uint32_t width, uint32_t height, uint64_t staging_b
             || staging_bytes <= EVNC_COMPUTE_META_BYTES || staging_bytes > 16ull*1024*1024
             || staging_bytes % 4 || !batch || !batch->regions || !batch->count
             || batch->count > EVNC_VK_MAX_BATCH_REGIONS || !batch->bytes
-            || batch->bytes > staging_bytes-EVNC_COMPUTE_META_BYTES) return false;
-    struct evnc_compute_meta meta = {0};
+            || batch->bytes > staging_bytes-EVNC_COMPUTE_META_BYTES
+            || !evnc_vk_tile_grid_valid(batch->grid)) return false;
+    struct evnc_compute_meta meta = {.grid=batch->grid};
     uint64_t offset = 0, groups = 0;
     for (uint32_t i = 0; i < batch->count; ++i) {
         const struct evnc_vk_batch_region *r = &batch->regions[i];

@@ -79,10 +79,10 @@ static bool resolve_sparse(void) {
     if (sparse_bridge.plan) return true;
     if (!resolve_core()) return false;
     struct evnc_sparse_bridge candidate={
-        (evnc_gpu_lease_plan_v2_fn)dlsym(core_library,"evnc_gpu_lease_plan_v2"),
-        (evnc_gpu_lease_peek_v2_fn)dlsym(core_library,"evnc_gpu_lease_peek_v2"),
-        (evnc_gpu_lease_copy_v2_fn)dlsym(core_library,"evnc_gpu_lease_copy_v2"),
-        (evnc_gpu_lease_ack_v2_fn)dlsym(core_library,"evnc_gpu_lease_ack_v2")};
+        (evnc_gpu_lease_plan_v3_fn)dlsym(core_library,"evnc_gpu_lease_plan_v3"),
+        (evnc_gpu_lease_peek_v3_fn)dlsym(core_library,"evnc_gpu_lease_peek_v3"),
+        (evnc_gpu_lease_copy_v3_fn)dlsym(core_library,"evnc_gpu_lease_copy_v3"),
+        (evnc_gpu_lease_ack_v3_fn)dlsym(core_library,"evnc_gpu_lease_ack_v3")};
     if (!candidate.plan || !candidate.peek || !candidate.copy || !candidate.ack) return false;
     sparse_bridge=candidate;
     return true;
@@ -96,7 +96,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 13;
+    return 14;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -108,7 +108,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
-    /* ABI 8 selects V2 for the entire experimental owner lifetime. Resolve
+    /* ABI 14 selects V3 for the entire experimental owner lifetime. Resolve
      * the exact Core bridge before acquiring a window or any budget ticket.
      * Missing symbols certify no GPU/window allocation, not a driver failure. */
     if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}

@@ -3,6 +3,7 @@
 #define EVNC_VULKAN_LIVE_WSI_H
 #include "wsi.h"
 #include <stddef.h>
+#include <stdbool.h>
 
 /* Worker-confined, process-wide single active or retiring owner. No calls
  * on UI/input/reader threads. Native handle is never freed by a timeout.
@@ -33,10 +34,20 @@ struct evnc_vk_memory_owner {
  * All descriptor and fill-context pointers are synchronous/borrowed. */
 #define EVNC_VK_MAX_BATCH_REGIONS 32u
 struct evnc_vk_batch_region {uint32_t x,y,width,height,offset;};
+/* A valid power-of-two canonical grid is required for Compute only.
+ * The packed phase is the crop's absolute origin modulo the grid. */
+struct evnc_vk_tile_grid {uint32_t width,height,phase;};
+static inline bool evnc_vk_tile_grid_valid(struct evnc_vk_tile_grid g) {
+    return g.width>=8 && g.width<=128 && !(g.width&(g.width-1))
+        && g.height>=8 && g.height<=128 && !(g.height&(g.height-1))
+        && (g.phase&65535u)<g.width && (g.phase>>16)<g.height;
+}
 struct evnc_vk_upload_batch {
     const struct evnc_vk_batch_region *regions;
     uint32_t count, bytes;
+    struct evnc_vk_tile_grid grid; /* zero for linear Transfer */
 };
+bool evnc_vk_live_is_compute(const struct evnc_vk_live_wsi *);
 struct evnc_vk_upload {
     uint32_t x, y, width, height;
     size_t stride, length;
@@ -84,7 +95,8 @@ enum evnc_vk_live_result evnc_vk_live_upload(struct evnc_vk_live_wsi *, const st
 /* Fill exclusively mapped staging after readiness proof. Return exact
  * bytes written; anything else rejects the chunk before submission.
  * Format describes staging bytes, not necessarily the image format:
- * compute requests BGRA8 (shader converts to RGBA8); transfer uses image format.
+ * compute requests tile-packed BGRA8 (shader converts to RGBA8); transfer uses
+ * linear bytes in image format. The batch grid binds the encoding.
  * Callback must not reenter the owner or retain its pointer. */
 typedef int64_t (*evnc_vk_fill_staging)(void *, uint64_t version, uint32_t format,
     void *destination, size_t length);

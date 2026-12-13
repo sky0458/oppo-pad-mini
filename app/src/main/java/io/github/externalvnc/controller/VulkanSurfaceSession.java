@@ -20,7 +20,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int INVALID = 4;
     static final int SPARSE_FINAL = 5;
     static final int STATS_COUNT = 21;
-    private static final int SPARSE_ABI = 13;
+    private static final int SPARSE_ABI = 14;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();

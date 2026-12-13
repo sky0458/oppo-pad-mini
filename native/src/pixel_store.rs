@@ -6,7 +6,6 @@ use std::mem::size_of;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 pub mod flat;
-#[cfg(test)]
 mod tiled_staging;
 
 const SLOTS: usize = 3;

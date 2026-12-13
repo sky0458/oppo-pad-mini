@@ -147,6 +147,10 @@ bool evnc_live_texture_check_batch(const struct evnc_live_texture *t,
             || !batch->count || batch->count > EVNC_VK_MAX_BATCH_REGIONS
             || !batch->bytes || batch->bytes > t->capacity || batch->bytes > t->batch_remaining)
         return false;
+    /* Reject an encoding mismatch before readiness, fill, or submission can
+     * consume a mapped staging range. Transfer descriptors carry no grid. */
+    const struct evnc_vk_tile_grid g=batch->grid;
+    if (t->compute ? !evnc_vk_tile_grid_valid(g) : (g.width || g.height || g.phase)) return false;
     const struct evnc_vk_surface_context *s = &t->platform->surface;
     uint64_t offset = 0;
     uint32_t next = t->next_row;
