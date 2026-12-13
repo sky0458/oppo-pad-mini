@@ -3,10 +3,13 @@ package io.github.externalvnc.service;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.domain.ReconnectBudget;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /** Owns the retry alarm on the UI dispatcher and parks automatic retries while the app is backgrounded. */
 final class SessionRetrySchedule {
+    private static final long FOREGROUND_PROBE_MS = 3_000L;
+    private static final long FOREGROUND_RECOVERY_WINDOW_MS = 15_000L;
     @FunctionalInterface
     interface Lifecycle { void log(String event, DiagnosticContext context, String detail); }
 
@@ -19,8 +22,10 @@ final class SessionRetrySchedule {
     private final Runnable retry;
     private Plan pending;
     private Runnable cancelAlarm;
-    private long alarmGeneration, backgroundAt;
-    private boolean foreground = true;
+    private long alarmGeneration;
+    private volatile long backgroundAt, foregroundAt;
+    private long recoveryStartNs, recoveryBackgroundMs;
+    private volatile boolean foreground = true;
 
     SessionRetrySchedule(ReconnectBudget budget, SessionService.DelayScheduler delays, LongSupplier clock,
                          Lifecycle lifecycle, Runnable retry) {
@@ -57,21 +62,90 @@ final class SessionRetrySchedule {
     }
 
     void foreground(boolean visible, DiagnosticContext context) {
+        foreground(visible, context, SessionService.State.IDLE, null);
+    }
+
+    void foreground(boolean visible, DiagnosticContext context, SessionService.State state, BooleanSupplier probe) {
         if (foreground == visible) return;
         foreground = visible;
         long now = clock.getAsLong();
         if (!visible) {
             backgroundAt = now;
+            recoveryStartNs = 0;
             lifecycle.log("APP_BACKGROUNDED", context, "");
             if (held()) park(now);
             return;
         }
-        lifecycle.log("APP_FOREGROUNDED", context, "backgroundMs=" + millisSince(backgroundAt));
+        long bgMs = millisSince(backgroundAt);
+        foregroundAt = now;
+        lifecycle.log("APP_FOREGROUNDED", context, "backgroundMs=" + bgMs);
         budget.resume(now);
         if (pending != null) {
+            // Returning to foreground after a parked background drop recovers immediately
+            // without waiting out leftover backoff, while still spending the bounded budget.
+            if (!pending.manual() && pending.dueNs() > now) {
+                pending = new Plan(pending.context(), now, false);
+            }
+            markForegroundRecovery(now, bgMs);
             lifecycle.log("RETRY_RESUMED", pending.context(), "delayMs=" + millisUntil(pending.dueNs()));
             schedule(pending);
+            return;
         }
+        resumeActiveConnection(context, state, probe, now, bgMs);
+    }
+
+    private void resumeActiveConnection(DiagnosticContext context, SessionService.State state,
+                                        BooleanSupplier probe, long now, long bgMs) {
+        if (state == SessionService.State.RECONNECT_WAIT
+                || state == SessionService.State.RECONNECTING
+                || state == SessionService.State.CONNECTING) {
+            markForegroundRecovery(now, bgMs);
+        } else if (state == SessionService.State.CONNECTED && probe != null && bgMs >= FOREGROUND_PROBE_MS) {
+            boolean sent = probe.getAsBoolean();
+            lifecycle.log("FOREGROUND_PROBE", context, "backgroundMs=" + bgMs + " sent=" + sent);
+        }
+    }
+
+    void noteAutomaticReconnect(DiagnosticContext context) {
+        long fgAge = foregroundAgeMs();
+        if (fgAge >= 0 && fgAge <= FOREGROUND_RECOVERY_WINDOW_MS) {
+            markForegroundRecovery(clock.getAsLong(), fgAge);
+        }
+        lifecycle.log("RECONNECT", context, "trigger=AUTOMATIC " + foregroundFields());
+    }
+
+    long backgroundAgeMs() {
+        return foreground || backgroundAt == 0 ? -1 : millisSince(backgroundAt);
+    }
+
+    long foregroundAgeMs() {
+        return !foreground || foregroundAt == 0 ? -1 : millisSince(foregroundAt);
+    }
+
+    String foregroundFields() {
+        return "foreground=" + foreground + " bgAgeMs=" + backgroundAgeMs();
+    }
+
+    private void markForegroundRecovery(long now, long backgroundMs) {
+        if (recoveryStartNs == 0) {
+            recoveryStartNs = now;
+            recoveryBackgroundMs = Math.max(0, backgroundMs);
+        }
+    }
+
+    void completeForegroundRecovery(DiagnosticContext context, long now, long generation, long sequence) {
+        if (recoveryStartNs == 0) return;
+        long recoveryMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0, now - recoveryStartNs));
+        long bgMs = recoveryBackgroundMs;
+        recoveryStartNs = 0;
+        lifecycle.log("FOREGROUND_RECOVERED", context, "recoveryMs=" + recoveryMs
+                + " backgroundMs=" + bgMs + " attempts=" + budget.attempts()
+                + " generation=" + generation + " sequence=" + sequence);
+    }
+
+    void resetAll() {
+        recoveryStartNs = 0;
+        cancel();
     }
 
     int secondsRemaining() {

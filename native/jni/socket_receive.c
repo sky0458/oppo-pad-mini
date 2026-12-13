@@ -11,15 +11,42 @@
 
 #define JNI_NAME(x) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeSocketIo_##x
 
+/* Bounded negative status codes for recv/poll failures. -1 is EOF; -2 stays
+ * the generic / POLLNVAL / EBADF error code for ABI compatibility. */
+static int map_receive_errno(int err) {
+    switch (err) {
+        case ECONNABORTED: return -3;
+        case ECONNRESET: return -4;
+        case ETIMEDOUT: return -5;
+        case ENETUNREACH: return -6;
+        case EHOSTUNREACH: return -7;
+        case EPIPE: return -8;
+        case ENOTCONN: return -9;
+        case EPERM:
+        case EACCES: return -10;
+        case ENETDOWN:
+        case ENETRESET: return -11;
+        default: return -2;
+    }
+}
+
 static int receive_chunk(int fd, void *dst, size_t len) {
     struct pollfd p = { .fd = fd, .events = POLLIN };
     int ready = poll(&p, 1, 100);
     if (ready == 0 || (ready < 0 && errno == EINTR)) return 0;
-    if (ready < 0 || (p.revents & POLLNVAL)) return -2;
+    if (ready < 0) return map_receive_errno(errno);
+    if (p.revents & POLLNVAL) return -2;
     ssize_t n = recv(fd, dst, len, MSG_DONTWAIT);
     if (n > 0) return (int)n;
     if (n == 0) return -1;
-    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -2;
+    int err = errno;
+    if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return 0;
+    if (err == 0 && (p.revents & POLLERR)) {
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err != 0) err = so_err;
+    }
+    return map_receive_errno(err);
 }
 
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {

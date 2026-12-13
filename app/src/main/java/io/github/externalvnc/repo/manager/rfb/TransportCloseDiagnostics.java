@@ -21,20 +21,36 @@ final class TransportCloseDiagnostics {
     private static final Map<String, String> MESSAGE_CATEGORIES = messageCategories();
 
     private static Map<String, String> messageCategories() {
-        Map<String, String> categories = new HashMap<>(32);
+        Map<String, String> categories = new HashMap<>(48);
         categories.put("socket closed", "SOCKET_CLOSED");
         categories.put("socket is closed", "SOCKET_CLOSED");
         categories.put("connection reset", "CONNECTION_RESET");
         categories.put("connection reset by peer", "CONNECTION_RESET");
         categories.put("read failed: econnreset (connection reset by peer)", "CONNECTION_RESET");
+        categories.put("recvfrom failed: econnreset (connection reset by peer)", "CONNECTION_RESET");
+        categories.put("native receive: econnreset", "CONNECTION_RESET");
         categories.put("broken pipe", "BROKEN_PIPE");
         categories.put("write failed: epipe (broken pipe)", "BROKEN_PIPE");
+        categories.put("recvfrom failed: epipe (broken pipe)", "BROKEN_PIPE");
+        categories.put("native receive: epipe", "BROKEN_PIPE");
         categories.put("software caused connection abort", "CONNECTION_ABORTED");
         categories.put("read failed: econnaborted (software caused connection abort)", "CONNECTION_ABORTED");
+        categories.put("recvfrom failed: econnaborted (software caused connection abort)", "CONNECTION_ABORTED");
+        categories.put("native receive: econnaborted", "CONNECTION_ABORTED");
         categories.put("connection timed out", "TIMEOUT");
         categories.put("read failed: etimedout (connection timed out)", "TIMEOUT");
+        categories.put("recvfrom failed: etimedout (connection timed out)", "TIMEOUT");
+        categories.put("native receive: etimedout", "TIMEOUT");
         categories.put("network is unreachable", "NETWORK_UNREACHABLE");
         categories.put("read failed: enetunreach (network is unreachable)", "NETWORK_UNREACHABLE");
+        categories.put("recvfrom failed: enetunreach (network is unreachable)", "NETWORK_UNREACHABLE");
+        categories.put("native receive: enetunreach", "NETWORK_UNREACHABLE");
+        categories.put("native receive: ehostunreach", "HOST_UNREACHABLE");
+        categories.put("native receive: enotconn", "NOT_CONNECTED");
+        categories.put("native receive: eperm", "NETWORK_RESTRICTED");
+        categories.put("native receive: enetdown", "NETWORK_DOWN");
+        categories.put("native receive cancelled", "NATIVE_CANCELLED");
+        categories.put("native socket receive failed", "NATIVE_IO");
         return Collections.unmodifiableMap(categories);
     }
 

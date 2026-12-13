@@ -79,6 +79,7 @@ public class TransportCloseDiagnosticsTest {
         TransportCloseDiagnostics.record(observer, progress, null, TransportCloseReason.USER_DISCONNECT,
                 TransportCloseReason.USER_DISCONNECT);
         assertEquals(TransportCloseReason.USER_DISCONNECT, lastClose.requested());
+        assertEquals("APP_USER_DISCONNECT", lastClose.closeSource());
         assertEquals("NONE", lastClose.detail());
         assertNull(lastClose.code());
         assertEquals(TransportCloseReason.AUTHENTICATION,
@@ -87,6 +88,30 @@ public class TransportCloseDiagnosticsTest {
                 TransportCloseDiagnostics.protocolFailure(new BusinessException(Code.PROTOCOL_ERROR)));
         assertEquals(TransportCloseReason.UNKNOWN,
                 TransportCloseDiagnostics.protocolFailure(new BusinessException(Code.INTERNAL_ERROR)));
+    }
+
+    @Test public void categorizesNativeReceiveErrnosAndCloseSources() {
+        detail(new IOException("native receive: ECONNABORTED"), "CONNECTION_ABORTED");
+        assertEquals("NETWORK_OR_OS", lastClose.closeSource());
+        detail(new IOException("native receive: ECONNRESET"), "CONNECTION_RESET");
+        assertEquals("NETWORK_OR_OS", lastClose.closeSource());
+        detail(new IOException("native receive: ETIMEDOUT"), "TIMEOUT");
+        detail(new IOException("native receive: ENETUNREACH"), "NETWORK_UNREACHABLE");
+        detail(new IOException("native receive: EHOSTUNREACH"), "HOST_UNREACHABLE");
+        detail(new IOException("native receive: EPIPE"), "BROKEN_PIPE");
+        detail(new IOException("native receive: ENOTCONN"), "NOT_CONNECTED");
+        detail(new IOException("native receive: EPERM"), "NETWORK_RESTRICTED");
+        assertEquals("OS_BG_RESTRICT", lastClose.closeSource());
+        detail(new IOException("native receive: ENETDOWN"), "NETWORK_DOWN");
+        detail(new IOException("Native receive cancelled"), "NATIVE_CANCELLED");
+        assertEquals("LOCAL_CLOSE", lastClose.closeSource());
+        detail(new IOException("Native socket receive failed"), "NATIVE_IO");
+        assertEquals("WRITER_IO", lastClose.closeSource());
+        detail(new IOException("recvfrom failed: ECONNABORTED (Software caused connection abort)"), "CONNECTION_ABORTED");
+        detail(new IOException("recvfrom failed: ECONNRESET (Connection reset by peer)"), "CONNECTION_RESET");
+        detail(new EOFException("eof"), "END_OF_STREAM");
+        assertEquals("PEER_EOF", lastClose.closeSource());
+        assertEquals("UNKNOWN", new TransportClose(null, null, null, "NONE", null, -1, -1).closeSource());
     }
 
     private void detail(IOException error, String expected) {

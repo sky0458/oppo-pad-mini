@@ -7,8 +7,17 @@ import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.service.SessionService;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+
 /** Android platform diagnostic bridge. No session policy or lifecycle ownership. */
 final class SessionDiagnosticAdapter implements SessionService.DiagnosticLog {
+    private static final Set<String> NETWORK_EVENTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "event=APP_BACKGROUNDED", "event=APP_FOREGROUNDED", "event=TRANSPORT_END",
+            "event=DEFAULT_NETWORK_CHANGED", "event=RECONNECT",
+            "event=FOREGROUND_PROBE", "event=FOREGROUND_RECOVERED")));
     private final Context context;
     private final AppLog diagnostics;
 
@@ -40,8 +49,17 @@ final class SessionDiagnosticAdapter implements SessionService.DiagnosticLog {
                     + " artGcCount=" + artStat("art.gc.gc-count")
                     + " artGcTimeMs=" + artStat("art.gc.gc-time")
                     + SustainedDeviceSample.fields(context);
+        } else if ("CONNECT".equals(category) && includes(level) && isNetworkEvent(message)) {
+            message += NetworkDiagnosticSample.fields(context);
         }
         diagnostics.log(level, category, identity, essential, message);
+    }
+
+    private static boolean isNetworkEvent(String message) {
+        if (message == null) return false;
+        int end = message.indexOf(' ');
+        String token = end > 0 ? message.substring(0, end) : message;
+        return NETWORK_EVENTS.contains(token);
     }
 
     private static String artStat(String name) {

@@ -67,4 +67,113 @@ public class SessionRetryScheduleTest {
         schedule.foreground(true, CONTEXT);
         assertEquals(1, counter.get());
     }
+
+    @Test public void backgroundDurationsParkWithoutStormAndRecoverImmediatelyOnForeground() {
+        long[] backgroundSeconds = {4, 6, 10, 30};
+        for (long bgSec : backgroundSeconds) {
+            var clock = new AtomicLong(10 * SECOND);
+            var budget = new ReconnectBudget(() -> .5);
+            budget.begin(clock.get());
+            var delays = new ArrayList<Long>();
+            var alarms = new ArrayList<Runnable>();
+            var events = new ArrayList<String>();
+            var calls = new AtomicInteger();
+            var schedule = new SessionRetrySchedule(budget, (delay, run) -> {
+                delays.add(delay);
+                alarms.add(run);
+                return () -> { };
+            }, clock::get, (event, context, detail) -> events.add(event + " " + detail), calls::incrementAndGet);
+
+            assertEquals("foreground=true bgAgeMs=-1", schedule.foregroundFields());
+            schedule.foreground(false, CONTEXT);
+            clock.addAndGet(2 * SECOND);
+            assertEquals("foreground=false bgAgeMs=2000", schedule.foregroundFields());
+            // Drop occurs while backgrounded with 8s backoff still ahead when returning.
+            var plan = schedule.prepare(CONTEXT, clock.get(), 8 * SECOND, false);
+            schedule.schedule(plan);
+            assertTrue("background drop must never arm a timer", alarms.isEmpty());
+            clock.addAndGet((bgSec - 2) * SECOND);
+            assertEquals(0, calls.get());
+
+            schedule.foreground(true, CONTEXT);
+            assertEquals(1, delays.size());
+            assertEquals(0L, delays.get(0).longValue());
+            alarms.get(0).run();
+            assertEquals(1, calls.get());
+            clock.addAndGet(150_000_000L);
+            schedule.completeForegroundRecovery(CONTEXT, clock.get(), 5, 12);
+            schedule.completeForegroundRecovery(CONTEXT, clock.get(), 5, 13);
+            assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
+            assertTrue(events.stream().anyMatch(e -> e.contains("FOREGROUND_RECOVERED recoveryMs=150 backgroundMs="
+                    + (bgSec * 1000))));
+        }
+    }
+
+    @Test public void foregroundProbeAndReconnectWindowRespectThresholdsAndReset() {
+        var clock = new AtomicLong(5 * SECOND);
+        var budget = new ReconnectBudget(() -> .5);
+        budget.begin(clock.get());
+        var events = new ArrayList<String>();
+        var probes = new AtomicInteger();
+        var schedule = new SessionRetrySchedule(budget, (delay, run) -> () -> { },
+                clock::get, (event, context, detail) -> events.add(event + " " + detail), () -> { });
+
+        // Short 2s background (< 3s threshold): no foreground probe.
+        schedule.foreground(false, CONTEXT, SessionService.State.CONNECTED, () -> {
+            probes.incrementAndGet();
+            return true;
+        });
+        clock.addAndGet(2 * SECOND);
+        schedule.foreground(true, CONTEXT, SessionService.State.CONNECTED, () -> {
+            probes.incrementAndGet();
+            return true;
+        });
+        assertEquals(0, probes.get());
+
+        // 6s background (>= 3s threshold): probes once when CONNECTED.
+        schedule.foreground(false, CONTEXT, SessionService.State.CONNECTED, null);
+        clock.addAndGet(6 * SECOND);
+        schedule.foreground(true, CONTEXT, SessionService.State.CONNECTED, () -> {
+            probes.incrementAndGet();
+            return true;
+        });
+        assertEquals(1, probes.get());
+        assertTrue(events.stream().anyMatch(e -> e.startsWith("FOREGROUND_PROBE backgroundMs=6000 sent=true")));
+
+        // Automatic disconnect within 15s of foreground return arms recovery tracking.
+        clock.addAndGet(2 * SECOND);
+        schedule.noteAutomaticReconnect(CONTEXT);
+        clock.addAndGet(100_000_000L);
+        schedule.completeForegroundRecovery(CONTEXT, clock.get(), 1, 2);
+        assertTrue(events.stream().anyMatch(e -> e.startsWith("FOREGROUND_RECOVERED recoveryMs=100")));
+
+        // Outside 15s window or while backgrounded, noteAutomaticReconnect does not arm stale recovery.
+        clock.addAndGet(20 * SECOND);
+        schedule.noteAutomaticReconnect(CONTEXT);
+        schedule.completeForegroundRecovery(CONTEXT, clock.get(), 1, 3);
+        assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
+
+        // Connecting / reconnecting / reconnect_wait foreground returns arm recovery, and resetAll clears it.
+        for (SessionService.State state : new SessionService.State[]{
+                SessionService.State.CONNECTING, SessionService.State.RECONNECTING, SessionService.State.RECONNECT_WAIT}) {
+            schedule.foreground(false, CONTEXT, state, null);
+            clock.addAndGet(4 * SECOND);
+            schedule.foreground(true, CONTEXT, state, null);
+            schedule.resetAll();
+            schedule.completeForegroundRecovery(CONTEXT, clock.get(), 1, 4);
+        }
+        assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
+
+        // Null probe when connected does not throw or emit probe event.
+        schedule.foreground(false, CONTEXT, SessionService.State.CONNECTED, null);
+        clock.addAndGet(5 * SECOND);
+        schedule.foreground(true, CONTEXT, SessionService.State.CONNECTED, null);
+        assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_PROBE ")).count());
+
+        // Background automatic reconnect logs background fields without arming foreground recovery.
+        schedule.foreground(false, CONTEXT, SessionService.State.CONNECTED, null);
+        clock.addAndGet(5 * SECOND);
+        schedule.noteAutomaticReconnect(CONTEXT);
+        assertTrue(events.stream().anyMatch(e -> e.contains("RECONNECT trigger=AUTOMATIC foreground=false bgAgeMs=5000")));
+    }
 }
