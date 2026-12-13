@@ -415,6 +415,19 @@
     <string name="feedback_capture_60">开始 60 秒采样（替换上次采样）</string>
     <string name="feedback_capture_120">开始 120 秒采样（替换上次采样）</string>
     <string name="feedback_capture_soak">开始 120 分钟持续采样（低频摘要及事件，替换上次采样）</string>
+    <string name="feedback_capture_mark">标记当前场景（继续采样）</string>
+    <string name="feedback_scene_title">远端当前场景</string>
+    <!-- Keep the order aligned with CaptureScene. -->
+    <string-array name="feedback_scenes">
+        <item>混合或不确定</item>
+        <item>全屏视频</item>
+        <item>小窗视频</item>
+        <item>静态桌面</item>
+        <item>文字滚动</item>
+        <item>交互操作</item>
+    </string-array>
+    <string name="feedback_scene_saved">已标记当前场景，采样继续。</string>
+    <string name="feedback_scene_unavailable">当前会话未在采样，或已达到 64 个标记的上限。</string>
     <string name="feedback_capture_status">查看采样状态</string>
     <string name="feedback_capture_stop">停止采样</string>
     <string name="feedback_capture_export">结束并导出采样</string>

@@ -17,6 +17,26 @@ public class PerformanceCaptureTest {
     private static final DiagnosticContext SESSION = new DiagnosticContext(1, 1, 1);
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
 
+    @Test public void sceneMarkersAreBoundedOrderedAndScopedToOneCapture() throws Exception {
+        var clock = new AtomicLong(100);
+        var capture = new PerformanceCapture(clock::get);
+        capture.start(7200, 1, "", Instant.EPOCH, 0);
+        assertFalse(capture.markScene(2, CaptureScene.MIXED));
+        assertTrue(capture.markScene(1, CaptureScene.WINDOWED_VIDEO));
+        clock.addAndGet(100);
+        assertTrue(capture.markScene(1, CaptureScene.FULLSCREEN_VIDEO));
+        for (int i = 2; i < 64; i++) assertTrue(capture.markScene(1, CaptureScene.SCROLL));
+        assertFalse(capture.markScene(1, CaptureScene.STATIC));
+        String text = capture.export(true, 0);
+        assertTrue(text.contains("Capture Scene: sampledAtNs=100 scene=WINDOWED_VIDEO\n"
+                + "Capture Scene: sampledAtNs=200 scene=FULLSCREEN_VIDEO\n"));
+        assertFalse(capture.markScene(1, CaptureScene.MIXED));
+        capture.start(30, 1, "", Instant.EPOCH, 0);
+        clock.addAndGet(30_000_000_000L);
+        assertFalse(capture.markScene(1, CaptureScene.STATIC));
+        assertFalse(capture.export(true, 0).contains("Capture Scene:"));
+    }
+
     @Test public void scopedCaptureExpiresWithoutTimerAndDoesNotRetainOtherCategories() throws Exception {
         var clock = new AtomicLong(1);
         var capture = new PerformanceCapture(clock::get);

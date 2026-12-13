@@ -236,6 +236,30 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual("INSUFFICIENT_EVIDENCE", analysis.compare(result, result, "A", "A")["status"])
         self.assertEqual(rows[0], analysis.parse_line(json.dumps(rows[0])))
 
+    def test_scene_windows_merge_exact_duplicates_but_never_infer_player_state(self):
+        prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 "
+                  "visibleAtEnd=true observedIdentityOrVisibilityChanges=0 outputRevision=7 "
+                  "gpuSoak=transport elapsedNs=1000000000 gpuSubmitsDelta=59 sampledAtNs=")
+        samples = "\n".join(prefix + str(i * 10**9) for i in range(1, 5))
+        marks = ("Capture Scene: sampledAtNs=1000000000 scene=WINDOWED_VIDEO\n"
+                 "Capture Scene: sampledAtNs=2500000000 scene=FULLSCREEN_VIDEO\n")
+        with tempfile.TemporaryDirectory() as temp:
+            old, new = Path(temp) / "old", Path(temp) / "new"
+            old.write_text(samples)
+            new.write_text(marks + samples)
+            rows = list(analysis.gpu_windows([new, old]))
+            self.assertEqual(rows, list(analysis.gpu_windows([old, new])))
+            self.assertEqual(["UNLABELLED", "WINDOWED_VIDEO", "TRANSITION", "FULLSCREEN_VIDEO"],
+                             [row["scene"] for row in rows])
+            self.assertEqual([59, 59, None, 59], [row["gpuAcceptedPerSecond"] for row in rows])
+            new.write_text(samples.replace("Delta=59", "Delta=1"))
+            with self.assertRaises(ValueError):
+                list(analysis.gpu_windows([old, new]))
+            new.write_text(marks.replace("WINDOWED_VIDEO", "UNKNOWN_VALUE"))
+            with self.assertRaises(ValueError):
+                analysis.read_capture(new)
+
     def test_soak_windows_reject_overlap_visibility_and_missing_gpu_evidence(self):
         prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
                   "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 ")

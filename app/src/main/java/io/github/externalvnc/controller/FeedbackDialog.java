@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.app.AppLog;
+import io.github.externalvnc.app.CaptureScene;
 import io.github.externalvnc.app.AppLog.Scope;
 import io.github.externalvnc.app.AppLog.Selection;
 import io.github.externalvnc.app.VncApplication;
@@ -99,7 +100,7 @@ final class FeedbackDialog {
     private void showPerformanceCapture() {
         int[] labels = {R.string.feedback_capture_30, R.string.feedback_capture_60, R.string.feedback_capture_120,
                 R.string.feedback_capture_status, R.string.feedback_capture_stop, R.string.feedback_capture_export,
-                R.string.feedback_capture_soak};
+                R.string.feedback_capture_soak, R.string.feedback_capture_mark};
         String[] actions = new String[labels.length];
         for (int i = 0; i < labels.length; i++) actions[i] = activity.getString(labels[i]);
         new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_performance)
@@ -112,12 +113,32 @@ final class FeedbackDialog {
                         case 4 -> captureStatus(true);
                         case 5 -> launch(CAPTURE);
                         case 6 -> startCapture(7200);
+                        case 7 -> selectScene(this::markScene);
                         default -> { }
                     }
                 }).setNegativeButton(R.string.feedback_close, null).show();
     }
 
+    private void selectScene(Consumer<CaptureScene> accept) {
+        new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_scene_title)
+                .setItems(R.array.feedback_scenes, (dialog, index) -> accept.accept(CaptureScene.values()[index]))
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void markScene(CaptureScene scene) {
+        DiagnosticContext context = application.sessions().exportSession();
+        background(BusinessException.Code.LOG_READ, () -> {
+            boolean saved = logs.markPerformanceScene(context, scene);
+            int message = saved ? R.string.feedback_scene_saved : R.string.feedback_scene_unavailable;
+            deliver(() -> Toast.makeText(activity, message, Toast.LENGTH_LONG).show());
+        });
+    }
+
     private void startCapture(int seconds) {
+        selectScene(scene -> startCapture(seconds, scene));
+    }
+
+    private void startCapture(int seconds, CaptureScene scene) {
         DiagnosticContext context = application.sessions().exportSession();
         if (context.sessionId() <= 0) {
             Toast.makeText(activity, R.string.feedback_capture_no_session, Toast.LENGTH_LONG).show();
@@ -129,7 +150,7 @@ final class FeedbackDialog {
         }
         String environment = captureEnvironment();
         background(BusinessException.Code.LOG_READ, () -> {
-            logs.startPerformanceCapture(seconds, context, environment);
+            logs.startPerformanceCapture(seconds, context, environment, scene);
             deliver(() -> Toast.makeText(activity, activity.getString(R.string.feedback_capture_started, seconds),
                     Toast.LENGTH_LONG).show());
         });

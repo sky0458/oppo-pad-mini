@@ -26,6 +26,11 @@ final class PerformanceCapture {
             "FRAME_PERFORMANCE", "INPUT_FEEDBACK", "INPUT_ACTIVITY", "FRAME_HEALTH", "PRESENTER_CPU", "NETWORK_RECEIVE");
     private static final Set<String> SOAK_EVENTS = Set.of("CONNECT", "FRAME_RECOVERY", "FRAME_RECOVERY_TIMING",
             "TRANSPORT_LIVENESS", "DISPLAY_SCOPE", "SESSION_VISIBILITY", "INPUT_QUEUE", "HEALTH", "RESOLUTION");
+    // Reserve space for fixed label/time arrays from detail, without evicting soak summaries.
+    private static final int SCENE_BUDGET = 1024;
+    private final long[] sceneTimes = new long[64];
+    private final CaptureScene[] scenes = new CaptureScene[sceneTimes.length];
+    private int sceneCount;
     private final LongSupplier clock;
     private CaptureBuffer data, events, summaries;
     private final java.util.Map<String, Long> lastSample = new java.util.HashMap<>();
@@ -43,7 +48,9 @@ final class PerformanceCapture {
             throw new IOException("Unsupported capture duration");
         NativeProfilingControl.stop(session);
         boolean soak = seconds == SOAK_SECONDS;
-        data = new CaptureBuffer(soak ? MAX_BYTES - ANOMALY_BYTES - SOAK_SUMMARY_BYTES : MAX_BYTES);
+        sceneCount = 0;
+        int detail = MAX_BYTES - SCENE_BUDGET;
+        data = new CaptureBuffer(soak ? detail - ANOMALY_BYTES - SOAK_SUMMARY_BYTES : detail);
         events = soak ? new CaptureBuffer(ANOMALY_BYTES) : null;
         summaries = soak ? new CaptureBuffer(SOAK_SUMMARY_BYTES) : null;
         lastSample.clear();
@@ -57,6 +64,23 @@ final class PerformanceCapture {
         this.environment = environment;
         droppedBefore = dropped;
         if (!soak) NativeProfilingControl.start(session, startNs, durationNs);
+    }
+
+    synchronized boolean markScene(long sessionId, CaptureScene scene) {
+        update(false);
+        if (!active || session != sessionId || scene == null || sceneCount == scenes.length) return false;
+        sceneTimes[sceneCount] = startNs + elapsedNs;
+        scenes[sceneCount++] = scene;
+        return true;
+    }
+
+    private String sceneHistory() {
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < sceneCount; i++) {
+            result.append("Capture Scene: sampledAtNs=").append(sceneTimes[i])
+                    .append(" scene=").append(scenes[i].name()).append('\n');
+        }
+        return result.toString();
     }
 
     synchronized void record(String category, DiagnosticContext context, byte[] encoded) {
@@ -130,7 +154,7 @@ final class PerformanceCapture {
                 + "\nCapture Start: " + started + "\nCapture End (monotonic estimate): " + started.plusNanos(elapsedNs)
                 + "\nCapture Environment: " + environment + "\nCapture Status: " + state
                 + "\nCapture clock: ordered diagnostic writer observation time; immutable prefix and rolling tail; gaps possible\n"
-                + data.text() + (events == null ? "" : "\nSoak events (separate retained chronology):\n" + events.text()
+                + sceneHistory() + data.text() + (events == null ? "" : "\nSoak events (separate retained chronology):\n" + events.text()
                         + "\nSoak summaries (separate retained chronology):\n" + summaries.text());
     }
 
@@ -139,6 +163,7 @@ final class PerformanceCapture {
         data = events = summaries = null;
         lastSample.clear();
         active = false;
+        sceneCount = 0;
         environment = null;
         started = null;
     }

@@ -204,3 +204,15 @@ tr -d '\r\n' < /path/to/private/external-vnc-keystore-password.txt | \
 - 跨网连接参考 CrossDesk 和 MiniRTC 对连接建立、直连优先与中继回退的处理。Pad 端通过 Android VPN 使用独立安装的 Tailscale。 [CrossDesk](https://github.com/kunkundi/crossdesk/tree/57208a4504188303925b49df5c755a87143f752b) · [MiniRTC](https://github.com/kunkundi/minirtc/tree/3eff9f0f73) · [Tailscale](https://github.com/tailscale/tailscale)
 
 本仓库整体采用 MIT 许可证（[LICENSE](LICENSE)）；其中依据 `noVNC-ARD`（`d699293635083c9e0c30c8f9480993865653772a`）实现的 `ArdThousandsDecoder.java`、`codec/ard/mvs/` 下的 MVS 生产代码及对应测试向量文件作为 MPL 2.0 覆盖文件保留 MPL 2.0 Exhibit A 声明与源码分发义务，其余独立代码（含按 RFC 6143 独立实现的 `ZrleDecoder.java`）沿用 MIT 许可证。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)。
+
+### 0.20.2 视频性能采样
+
+连接后将「应用反馈」的日志级别调到 DEBUG，打开「性能诊断（限时采样）」。选择时长，再选远端视频的全屏、小窗或其他场景。不确定时选「混合或不确定」。场景由操作者标记。切换视频显示方式后，用「标记当前场景（继续采样）」记录分界，每次采样最多 64 个标记（含开始）。重新开始会替换上次采样，先结束并导出。
+
+30、60、120 秒采样用于分阶段分析。120 分钟持续采样用于观察长时稳定性，可提前停止。先热身，再分别保留每种场景至少三个完整 60 秒稳定区间。记录相同的片源、分辨率、网络、输出刷新率和系统显示帧率。建议另存本次运行日志，用下列命令合并重叠的 30 秒摘要。
+
+```sh
+python3 scripts/analyze-performance.py capture.txt --overlap history.txt --format windows > windows.csv
+```
+
+查看 `eligible` 为 True 的窗口，按会话、输出版本和场景分组。跨场景窗口标为 TRANSITION，旧导出没有标签时为 UNLABELLED。每秒 GPU 接受的有效提交数只描述客户端提交情况，实际显示帧率需要独立测量。

@@ -686,12 +686,79 @@ CAPTURE_FIELDS = ("elapsedMs", "requestedMs", "records", "omittedRecords", "appW
                   "summaryRecords", "summaryOccupiedBytes", "summaryOmittedRecords", "summaryFirstMs", "summaryLastMs")
 
 
+SCENES = {"MIXED", "FULLSCREEN_VIDEO", "WINDOWED_VIDEO", "STATIC", "SCROLL", "INTERACTIVE"}
+
+
+def scene_for(markers, start, end):
+    """Do not assign a whole observation to the scene visible only at the end."""
+    if not markers or start is None or end is None:
+        return "UNLABELLED"
+    scene = "UNLABELLED"
+    for point, name in markers:
+        if point <= start:
+            scene = name
+        elif point < end:
+            return "TRANSITION"
+    return scene
+
+
+def gpu_windows(paths):
+    """Merge overlapping exports by exact transport identity and monotonic timestamp."""
+    unique = {}
+    for path in paths:
+        records, _, capture = read_capture(path)
+        for row in records:
+            if row["category"] != "NATIVE_SOAK":
+                continue
+            m = row["metrics"]
+            identity = tuple(row["identity"][k] for k in IDENTITY)
+            now, dt = m.get("sampledAtNs"), m.get("elapsedNs", 0)
+            if ("UNKNOWN" in identity or now is None or not 0 < dt <= MAX_SOAK_WINDOW_NS or now < dt):
+                continue
+            key = identity, now
+            scene = scene_for(capture.get("scenes"), now - dt, now)
+            if key in unique:
+                previous, old = unique[key]
+                if previous != m:
+                    raise ValueError("Conflicting observations at the same transport timestamp")
+                if scene == "UNLABELLED":
+                    scene = old
+                elif old not in ("UNLABELLED", scene):
+                    raise ValueError("Conflicting workload markers")
+            unique[key] = m, scene
+    last_end = {}
+    for (identity, now), (m, scene) in sorted(unique.items()):
+        dt = m["elapsedNs"]
+        start = now - dt
+        overlap = start < last_end.get(identity, 0)
+        last_end[identity] = now
+        submits, size = m.get("gpuSubmitsDelta"), m.get("gpuUploadBytesDelta")
+        eligible = (not overlap and m.get("visibleAtEnd") is True and m.get("outputRevision", 0) > 0
+                    and m.get("observedIdentityOrVisibilityChanges") == 0 and m.get("gpuSoak") == "transport"
+                    and submits is not None and scene != "TRANSITION")
+        yield {**dict(zip(IDENTITY, identity)), "outputRevision": m.get("outputRevision"),
+               "scene": scene, "startNs": start, "endNs": now, "elapsedNs": dt, "eligible": eligible,
+               "gpuSubmits": submits, "gpuAcceptedPerSecond": submits * 1e9 / dt if eligible else None,
+               "gpuUploadBytes": size, "bytesPerSubmit": size / submits if submits and size is not None else None,
+               "commits": m.get("commitsDelta"), "noDamage": m.get("noDamageSkippedDelta"),
+               "failures": m.get("failuresDelta"), "rejected": m.get("gpuRejectedDelta")}
+
+
 def read_capture(path):
     records, rotated, capture = [], False, {}
+    markers = []
     with path.open(encoding="utf-8", errors="replace") as source:
         for line in source:
             if re.match(r"(?:Evicted Segments|Rotations) This Run:\s*[1-9]\d*", line):
                 rotated = True
+            if line.startswith("Capture Scene: "):
+                match = re.fullmatch(r"Capture Scene: sampledAtNs=(\d{1,19}) scene=([A-Z_]+)", line.strip())
+                if not match or match[2] not in SCENES or len(markers) >= 64:
+                    raise ValueError("Invalid capture scene")
+                point = int(match[1])
+                if markers and point < markers[-1][0]:
+                    raise ValueError("Out of order scene markers")
+                markers.append((point, match[2]))
             if line.startswith("Capture Status: "):
                 fields = dict(KV.findall(line))
                 capture = {key: n for key in CAPTURE_FIELDS
@@ -708,6 +775,8 @@ def read_capture(path):
             record = parse_line(line)
             if record:
                 records.append(record)
+    if markers:
+        capture["scenes"] = markers
     return records, rotated, capture
 
 
@@ -778,11 +847,25 @@ def markdown(summary, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--overlap", action="append", type=Path, default=[],
+                        help="additional export from the same experiment for --format windows")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--workload", help="operator label including device/geometry/encoding/quality/network/FPS")
     parser.add_argument("--baseline-workload")
-    parser.add_argument("--format", choices=("markdown", "json", "jsonl", "csv"), default="markdown")
+    parser.add_argument("--format", choices=("markdown", "json", "jsonl", "csv", "windows"), default="markdown")
     args = parser.parse_args()
+    if args.format == "windows":
+        if args.baseline:
+            parser.error("window export cannot compare builds")
+        windows = list(gpu_windows([args.log, *args.overlap]))
+        if not windows:
+            parser.error("no timestamped soak windows with complete identity")
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(windows[0]))
+        writer.writeheader()
+        writer.writerows(windows)
+        return
+    if args.overlap:
+        parser.error("--overlap requires --format windows")
     records, rotated, capture = read_capture(args.log)
     summary = report(records, rotated, capture)
     if args.baseline:

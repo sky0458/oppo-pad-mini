@@ -193,11 +193,17 @@ public final class AppLog {
     }
 
     /** Start a session-scoped, bounded diagnostic capture on the existing ordered writer. */
-    public void startPerformanceCapture(int seconds, DiagnosticContext context, String environment) throws IOException {
+    public void startPerformanceCapture(int seconds, DiagnosticContext context, String environment,
+                                        CaptureScene scene) throws IOException {
         awaitOrdered(() -> {
             capture.start(seconds, context.sessionId(), redact(environment), Instant.now(), droppedDiagnostics());
+            capture.markScene(context.sessionId(), scene);
             return null;
         });
+    }
+
+    public boolean markPerformanceScene(DiagnosticContext context, CaptureScene scene) throws IOException {
+        return awaitOrdered(() -> capture.markScene(context.sessionId(), scene));
     }
 
     public String performanceCaptureStatus(boolean stop) throws IOException {
