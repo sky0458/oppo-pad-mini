@@ -4,9 +4,15 @@ cd "$(dirname "$0")/.."
 out=${1:?shader output directory}
 mkdir -p "$out"
 src=native/vulkan/shaders/upload.comp
-glslangValidator -V --target-env vulkan1.1 -S comp -o "$out/upload.comp.spv" "$src"
+defines=()
+case "${2:-production}" in
+    production) ;;
+    tiled-test) defines+=(-DEVNC_TEST_TILED_STAGING=1) ;;
+    *) echo "unknown compute shader test variant" >&2; exit 2 ;;
+esac
+glslangValidator -V --target-env vulkan1.1 -S comp "${defines[@]}" -o "$out/upload.comp.spv" "$src"
 spirv-val --target-env vulkan1.1 "$out/upload.comp.spv"
-glslangValidator -V --target-env vulkan1.1 -S comp -o "$out/upload.comp.repeat" "$src"
+glslangValidator -V --target-env vulkan1.1 -S comp "${defines[@]}" -o "$out/upload.comp.repeat" "$src"
 cmp "$out/upload.comp.spv" "$out/upload.comp.repeat"
 python3 - "$out" <<'PY'
 import pathlib, struct, sys

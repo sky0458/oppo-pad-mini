@@ -615,22 +615,6 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:
     })
 }
 
-/// SAFETY: dst owns at least src.len() writable u32 elements; the source is
-/// immutable and disjoint from the mapped destination. Never read dst.
-#[inline]
-unsafe fn copy_bgra_span(src:&[u32],dst:*mut u32){
-    // The production store is 64 pixels wide. Expose the common complete
-    // row as a constant-size copy so LLVM can inline its vector loads/stores.
-    // Clipped edges and single-column contiguous spans retain exact lengths.
-    unsafe{
-        if src.len()==64 {
-            std::ptr::copy_nonoverlapping(src.as_ptr(),dst,64);
-        }else{
-            std::ptr::copy_nonoverlapping(src.as_ptr(),dst,src.len());
-        }
-    }
-}
-
 /// SAFETY: region is validated and dst is an exclusive tightly packed
 /// allocation for region.w * region.h u32 pixels. Format is 0 or 1.
 unsafe fn copy_gpu_pixels(c:&Capture,lease:&Lease,region:Rect,dst:*mut u32,format:u32)->Result<u64,i64>{
@@ -639,7 +623,7 @@ unsafe fn copy_gpu_pixels(c:&Capture,lease:&Lease,region:Rect,dst:*mut u32,forma
             // SAFETY: the validated immutable span is within the exclusive
             // tightly packed mapped region; source and destination cannot
             // alias. Do not form a reference to uninitialized mapped bytes.
-            unsafe{copy_bgra_span(src,dst.add(offset));}
+            unsafe{std::ptr::copy_nonoverlapping(src.as_ptr(),dst.add(offset),src.len());}
         }).map_err(|_|FAILED)?;
         return Ok(pixels as u64*4);
     }
@@ -703,27 +687,6 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
 #[cfg(test)]
 mod surface_tests {
     use super::*;
-    #[test]
-    fn bgra_span_copy_preserves_exact_bytes_and_guards_for_all_lengths(){
-        let mut seed=0x31a7_985fu32;
-        let input:[u32;265]=std::array::from_fn(|_|{
-            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);seed
-        });
-        for source_offset in 0..4 {
-            for target_offset in 1..5 {
-                for len in 0..=260 {
-                    let source=&input[source_offset..source_offset+len];
-                    let mut output=[0xdead_beefu32;265];
-                    let mut expected=output;
-                    expected[target_offset..target_offset+len].copy_from_slice(source);
-                    // SAFETY: independent source and destination, exact capacity.
-                    unsafe{copy_bgra_span(source,output.as_mut_ptr().add(target_offset));}
-                    assert_eq!(output,expected,"source={source_offset} target={target_offset} len={len}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn surface_row_conversion_matches_scalar_for_all_alignment_and_tail_lengths(){
         let mut seed=9u32;

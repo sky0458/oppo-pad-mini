@@ -43,7 +43,20 @@ COW_RECT = "78f6e0583d6f27342277b54a949bd4cc66a86d8a"
 A8C_PASSED = "164aea54170efbdb52c6a77c2e5ea70295ff954f"
 A8D_PREFIX = "15209cd2a3ecc7de16e669d5b7973027da81ec93"
 A8E_CHROMA = "252bf4971137fc5effc94f16d5ca8bc0467f0403"
+A8F_COPY = "492e026c23c68980169807770fe4f8d1c5dd0d00"
 # Fixed 20 AB/BA pairs for each reference and each scene; all observations retained.
+def text_digest(binary):
+    # Observational code-section digest, not a comparison override.
+    # Keep the original executable immutable and use a separate raw output.
+    with tempfile.TemporaryDirectory(prefix="evnc-text-digest-") as tmp:
+        raw = pathlib.Path(tmp) / "text.bin"
+        try:
+            subprocess.run(["objcopy", "-O", "binary", "--only-section=.text",
+                            str(binary), str(raw)], check=True, capture_output=True)
+            return hashlib.sha256(raw.read_bytes()).hexdigest()
+        except (OSError, subprocess.CalledProcessError):
+            return "unavailable"
+
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     driver = pathlib.Path("native/src/bin/native-cache-packet-compare.rs").read_bytes()
@@ -54,7 +67,7 @@ def main():
                  "0191": gate.BASES["0191"], "pre-dct": PRE_DCT, "pre-partial": PRE_PARTIAL, "pre-isolation": PRE_ISOLATION, "pre-color-restore": PRE_COLOR_RESTORE, "pre-hot-compare": PRE_HOT_COMPARE, "pre-band-compare": PRE_BAND_COMPARE, "pass-a4d6": PASS_A4D6, "sparse-test-only": SPARSE_TEST_ONLY, "batch-test-only": BATCH_TEST_ONLY, "pre-match-64": PRE_MATCH_64, "pre-full-prefix": PRE_FULL_PREFIX, "full-prefix-experiment": FULL_PREFIX_EXPERIMENT, "full-scalar-chroma-experiment": FULL_SCALAR_CHROMA_EXPERIMENT, "pre-0201-neon": PRE_0201_NEON, "pass-0201-formal": PASS_0201_FORMAL, "pass-0201-neon": PASS_0201_NEON,
                  "pre-counter": PRE_COUNTER, "counter-only": COUNTER_ONLY,
                  "cow-rect": COW_RECT, "a8c-passed": A8C_PASSED, "a8d-prefix": A8D_PREFIX,
-                 "a8e-chroma": A8E_CHROMA, "candidate": head}
+                 "a8e-chroma": A8E_CHROMA, "a8f-copy": A8F_COPY, "candidate": head}
     print(subprocess.check_output(["rustc", "-vV"], text=True), flush=True)
     print(subprocess.check_output(["lscpu"], text=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="evnc-a0-diagnostic-") as tmp, open(sys.argv[1], "w", newline="") as out:
@@ -63,7 +76,7 @@ def main():
                     for name, revision in revisions.items()}
         for name, path in binaries.items():
             tree = subprocess.check_output(["git", "rev-parse", f"{revisions[name]}:native"], text=True).strip()
-            print(f"binary {name} sha={revisions[name]} native_tree={tree} digest={hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
+            print(f"binary {name} sha={revisions[name]} native_tree={tree} digest={hashlib.sha256(path.read_bytes()).hexdigest()} text_digest={text_digest(path)}", flush=True)
             # Observational code-layout evidence, not a replacement for paired timing.
             if name in ("0195", "pre-dct", "pre-partial", "pre-isolation", "pre-color-restore",
                         "pass-a4d6", "sparse-test-only", "batch-test-only", "pre-full-prefix", "full-prefix-experiment", "full-scalar-chroma-experiment", "candidate"):
@@ -101,7 +114,22 @@ def main():
                 stage = f"{before}-to-{after}"
                 pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
                 pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
-                for scene in ("conflict", "mixed", "dct-short", "dct-long"):
+                for scene in ("conflict", "mixed", "match", "dct-short", "dct-long"):
+                    print(f"exact_stage before={before} after={after} scene={scene} "
+                          f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
+                    pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)
+                    gate.compare(pairs)
+                    for name in (before, after):
+                        phases = subprocess.check_output([str(binaries[name]), "--release-breakdown", scene],
+                                                         text=True).strip()
+                        print(f"exact_stage_phase version={name} scene={scene} {phases}", flush=True)
+            # #333 Native tree exactly equals #330; isolate the GPU-only A8f
+            # change and this test-only candidate against their exact parent.
+            for before, after in (("a8c-passed", "a8f-copy"), ("a8f-copy", "candidate")):
+                stage = f"{before}-to-{after}"
+                pair_binaries = {stage: binaries[before], "candidate": binaries[after]}
+                pair_revisions = {stage: revisions[before], "candidate": revisions[after]}
+                for scene in ("match", "hot", "conflict"):
                     print(f"exact_stage before={before} after={after} scene={scene} "
                           f"before_sha={revisions[before]} after_sha={revisions[after]}", flush=True)
                     pairs = gate.collect_pairs(pair_binaries, pair_revisions, stage, scene, writer, out)

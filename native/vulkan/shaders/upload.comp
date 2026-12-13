@@ -37,6 +37,19 @@ void main() {
     uint y = row * 8 + gl_LocalInvocationID.y;
     if (x >= w || y >= h) return;
     uint at = input_data.words[region + 4] + y * w + x;
+#ifdef EVNC_TEST_TILED_STAGING
+    // Test-only layout: two grid dimensions and packed crop phase in the
+    // existing three metadata padding words. Production shader is unchanged.
+    uint tw = input_data.words[meta + 5], th = input_data.words[meta + 6];
+    uint phase = input_data.words[meta + 7];
+    uint ox = ((phase & 65535u) + input_data.words[region]) & (tw - 1u);
+    uint oy = ((phase >> 16) + input_data.words[region + 1]) & (th - 1u);
+    uint tx = (x + ox) & ~(tw - 1u), ty = (y + oy) & ~(th - 1u);
+    uint left = tx > ox ? tx - ox : 0u, top = ty > oy ? ty - oy : 0u;
+    uint right = min(w, tx + tw - ox), bottom = min(h, ty + th - oy);
+    at = input_data.words[region + 4] + top * w + (bottom - top) * left
+         + (y - top) * (right - left) + x - left;
+#endif
     ivec2 dest = ivec2(input_data.words[region] + x, input_data.words[region + 1] + y);
     // Native ARGB u32 is BGRA in little-endian staging. Convert once on GPU.
     imageStore(output_image, dest, unpackUnorm4x8(input_data.words[at]).bgra);

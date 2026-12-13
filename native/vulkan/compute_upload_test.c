@@ -44,9 +44,42 @@ static void pixel(unsigned char *p,uint32_t x,uint32_t y,uint32_t v) {
     p[0]=(unsigned char)(x*17+y*3+v*51);p[1]=(unsigned char)(y*13+x+v*37);
     p[2]=(unsigned char)(x^y^v*19);p[3]=(unsigned char)(x+y+v*11);
 }
+#ifdef EVNC_TEST_TILED_STAGING
+/* Independent host reference: enumerate clipped storage blocks, then their
+ * contiguous rows. Never use the shader's inverse pixel-index formula. */
+static void pack_tiled(unsigned char *start,const struct evnc_vk_batch_region *r,
+        uint32_t tw,uint32_t th,uint32_t px,uint32_t py,uint32_t v) {
+    unsigned char *dst=start;
+    for(uint32_t y=0;y<r->height;) {
+        uint32_t rows=th-((py+r->y+y)&(th-1));
+        if(rows>r->height-y) rows=r->height-y;
+        for(uint32_t x=0;x<r->width;) {
+            uint32_t cols=tw-((px+r->x+x)&(tw-1));
+            if(cols>r->width-x) cols=r->width-x;
+            for(uint32_t dy=0;dy<rows;++dy) for(uint32_t dx=0;dx<cols;++dx) {
+                unsigned char rgba[4];pixel(rgba,r->x+x+dx,r->y+y+dy,v);
+                dst[0]=rgba[2];dst[1]=rgba[1];dst[2]=rgba[0];dst[3]=rgba[3];
+                dst+=4;
+            }
+            x+=cols;
+        }
+        y+=rows;
+    }
+    require(dst==start+(size_t)r->width*r->height*4,"tiled payload exact");
+}
+#endif
 static void upload(struct test *t,const struct evnc_vk_upload_batch *b,uint32_t v) {
     struct evnc_compute_meta meta;
     require(evnc_compute_meta_build(t->r->width,t->r->height,t->r->staging_capacity,b,&meta),"metadata");
+#ifdef EVNC_TEST_TILED_STAGING
+    const uint32_t widths[]={64,32,128,8},heights[]={32,32,16,8};
+    const uint32_t tw=widths[v%4],th=heights[v%4];
+    const uint32_t px=(v==0&&t->r->width==3840)?0:(7+v*3)&(tw-1);
+    const uint32_t py=(v==0&&t->r->width==3840)?0:(11+v*5)&(th-1);
+    meta.padding[0]=tw;meta.padding[1]=th;meta.padding[2]=px|(py<<16);
+    for(uint32_t i=0;i<b->count;++i)
+        pack_tiled(t->mapped+b->regions[i].offset,&b->regions[i],tw,th,px,py,v);
+#else
     for(uint32_t i=0;i<b->count;++i) {
         const struct evnc_vk_batch_region *r=&b->regions[i];
         for(uint32_t y=0;y<r->height;++y) for(uint32_t x=0;x<r->width;++x) {
@@ -55,6 +88,7 @@ static void upload(struct test *t,const struct evnc_vk_upload_batch *b,uint32_t 
             dst[0]=rgba[2];dst[1]=rgba[1];dst[2]=rgba[0];dst[3]=rgba[3];
         }
     }
+#endif
     memcpy(t->mapped+t->r->staging_capacity-EVNC_COMPUTE_META_BYTES,&meta,sizeof(meta));
     VkMappedMemoryRange ranges[2];
     uint32_t count=evnc_compute_flush_ranges(t->r->staging_capacity,t->r->report->staging_bytes,
@@ -198,5 +232,10 @@ int main(void) {
     q[1].x=100;require(!evnc_compute_meta_build(100,100,2048,&b,&m),"bounds");
     q[1].x=20;q[1].y=20;b.bytes=396;require(!evnc_compute_meta_build(100,100,2048,&b,&m),"byte mismatch");
     run(1,1,65536,true);run(637,371,65536,true);run(3840,2160,16ull*1024*1024,true);run(637,371,65536,false);
-    puts("PASS immutable compute upload: exact pixels, sparse reorder, seed, and budget");return 0;
+#ifdef EVNC_TEST_TILED_STAGING
+    puts("PASS test-only tile-packed compute: exact pixels, clipped phases, sparse reorder, seed, and budget");
+#else
+    puts("PASS immutable compute upload: exact pixels, sparse reorder, seed, and budget");
+#endif
+    return 0;
 }
