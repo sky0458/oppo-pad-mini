@@ -7,10 +7,26 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full source SHA for selective tasks (control branch only)
+        description: Full source SHA for selective tasks or an accepted 0202 release
         type: string
       tasks:
         description: Comma-separated task IDs (control branch only)
+        type: string
+      publish_0202:
+        description: I confirm device acceptance and authorize public release of this exact 0202 APK
+        type: boolean
+        default: false
+      candidate_run:
+        description: Successful 0202 candidate run_id.attempt
+        type: string
+      audit_run:
+        description: Same SHA deep audit run_id.attempt (may equal candidate)
+        type: string
+      signed_artifact:
+        description: Signed candidate artifact ID
+        type: string
+      accepted_sha256:
+        description: SHA256 of the APK tested on the Pad
         type: string
       deep_native_diagnostics:
         description: Run all seven independent native history diagnostic shards (0202)
@@ -31,6 +47,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plan:
+    if: ${{ !inputs.publish_0202 }}
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.plan.outputs.source }}
@@ -273,6 +290,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripts -p test_diagnose_vulkan_foundation.py
+          python3 -m unittest discover -s scripts -p test_release_0202.py
           set -o pipefail
           # Use a separate errexit shell: a brace group on the left of a pipe can
           # otherwise mask an intermediate failing command.
@@ -1172,6 +1190,59 @@ jobs:
           gh release create "$tag" build/release-0201/external-vnc-v0.20.1.apk build/release-0201/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "v0.20.1" \
             --notes-file docs/releases/v0.20.1.md
+
+  publish-release-0202:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_0202 == true &&
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      github.ref == 'refs/heads/feat/pipeline-performance-v0.20.2'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-v0.20.2
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check Android verification tools
+        run: |
+          set -euo pipefail
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+      - name: Verify original signed APK, full matrix and same-SHA deep audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEVICE_ACCEPTED: ${{ inputs.publish_0202 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          AUDIT_RUN: ${{ inputs.audit_run }}
+          SIGNED_ARTIFACT: ${{ inputs.signed_artifact }}
+          ACCEPTED_SHA256: ${{ inputs.accepted_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_0202.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Create release without rebuilding or replacing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq v0.20.2 <<< "$releases"; then
+            echo "::error::Existing release cannot be replaced"
+            exit 1
+          fi
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
+          test "$current" = "$GITHUB_SHA"
+          gh release create v0.20.2 build/release-0202/external-vnc-v0.20.2.apk build/release-0202/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.20.2" --generate-notes
 
   cleanup-obsolete:
     needs: [plan, selected]
