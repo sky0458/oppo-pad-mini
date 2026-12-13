@@ -757,6 +757,39 @@ public class PresentationSchedulerTest {
         assertEquals(2, h.target.released);
     }
 
+    @Test public void continuedWorkerUsesBoundedProgressiveBusyPollsAndResetsOnProgress() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        var continuation = new Continuation();
+        h.target.continuation = continuation;
+        h.offer(1, false);
+        h.drain();
+        long[] expectedDelays = {100_000L, 150_000L, 250_000L, 250_000L};
+        for (long expected : expectedDelays) {
+            var wake = h.timers.remove();
+            assertEquals(h.timeNs + expected, wake.at());
+            h.timeNs = wake.at();
+            wake.task().run();
+            h.worker.removeFirst().run();
+        }
+        // A PROGRESS step resets the busy streak back to the shortest bounded poll.
+        continuation.progress = 1;
+        var resetWake = h.timers.remove();
+        assertEquals(h.timeNs + 250_000L, resetWake.at());
+        h.timeNs = resetWake.at();
+        resetWake.task().run();
+        h.worker.removeFirst().run();
+        var afterProgress = h.timers.remove();
+        assertEquals(h.timeNs + 100_000L, afterProgress.at());
+        continuation.outcome = PresentationContinuation.Step.APPLIED;
+        h.timeNs = afterProgress.at();
+        afterProgress.task().run();
+        h.worker.removeFirst().run();
+        assertEquals(1, h.target.released);
+        assertTrue(h.target.lastAccepted);
+        assertEquals(0, continuation.cancelled);
+    }
+
     @Test public void continuedWorkerConsumesItsOwnFrameIntervalWithoutAnExtraWait() {
         for (long finishMs : new long[]{5, 30}) {
             Harness h = new Harness();

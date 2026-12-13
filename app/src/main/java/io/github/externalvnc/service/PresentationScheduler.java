@@ -69,6 +69,8 @@ final class PresentationScheduler<T> {
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
     private static final long MAX_WORKER_LEAD_NS = TimeUnit.MILLISECONDS.toNanos(2);
+    private static final long CONTINUATION_POLL_INITIAL_NS = TimeUnit.MICROSECONDS.toNanos(100);
+    private static final long CONTINUATION_POLL_SECOND_NS = TimeUnit.MICROSECONDS.toNanos(150);
     private static final long CONTINUATION_POLL_NS = TimeUnit.MICROSECONDS.toNanos(250);
     private static final long CONTINUATION_LIMIT_NS = TimeUnit.MILLISECONDS.toNanos(250);
     private static final int MAX_CONTINUATION_STEPS = 8;
@@ -345,6 +347,7 @@ final class PresentationScheduler<T> {
         private final T batch;
         private final PresentationContinuation continuation;
         private final AtomicLong wake = new AtomicLong();
+        private int busyStreak;
 
         ContinuedDelivery(Flight<T> flight, T batch, PresentationContinuation continuation) {
             this.flight = flight;
@@ -361,8 +364,15 @@ final class PresentationScheduler<T> {
                 if (!live()) return PresentationContinuation.Step.FAILED;
                 var outcome = continuation.advance();
                 if (outcome != PresentationContinuation.Step.PROGRESS) return outcome;
+                busyStreak = 0;
             }
             return PresentationContinuation.Step.PROGRESS;
+        }
+
+        private long nextBusyPollNs() {
+            int attempt = busyStreak++;
+            if (attempt == 0) return CONTINUATION_POLL_INITIAL_NS;
+            return attempt == 1 ? CONTINUATION_POLL_SECOND_NS : CONTINUATION_POLL_NS;
         }
 
         private void run() {
@@ -370,7 +380,7 @@ final class PresentationScheduler<T> {
             try {
                 outcome = advanceBounded();
                 if (outcome == PresentationContinuation.Step.PROGRESS || outcome == PresentationContinuation.Step.BUSY) {
-                    delay(outcome == PresentationContinuation.Step.BUSY ? CONTINUATION_POLL_NS : 0);
+                    delay(outcome == PresentationContinuation.Step.BUSY ? nextBusyPollNs() : 0);
                     return;
                 }
             } catch (RuntimeException | LinkageError error) {

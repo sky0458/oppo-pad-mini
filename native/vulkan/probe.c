@@ -47,9 +47,6 @@ static bool has_extension(const VkExtensionProperties *extensions, uint32_t coun
     return false;
 }
 
-/* Prefer coherent staging without requiring it: later mapping must flush
- * non-coherent ranges using nonCoherentAtomSize. Require device-local image
- * memory, as appropriate for the persistent optimal-tiling texture. */
 static bool choose_memory(const VkPhysicalDeviceMemoryProperties *memory,
         const VkMemoryRequirements *requirements, VkMemoryPropertyFlags required,
         VkMemoryPropertyFlags preferred, uint32_t *index, uint64_t *heap_size) {
@@ -70,6 +67,21 @@ static bool choose_memory(const VkPhysicalDeviceMemoryProperties *memory,
         }
     }
     return found;
+}
+
+/* Prefer coherent+cached staging on unified-memory SoCs so sequential tile
+ * copies hit CPU cache without adding non-coherent flush overhead; fall back
+ * to plain coherent, then any host-visible memory (flushed by atom size). */
+static bool choose_staging_memory(const VkPhysicalDeviceMemoryProperties *memory,
+        const VkMemoryRequirements *requirements, uint32_t *index, uint64_t *heap_size) {
+    const VkMemoryPropertyFlags cached_coherent =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    if (choose_memory(memory, requirements, cached_coherent, cached_coherent, index, heap_size)) {
+        return true;
+    }
+    return choose_memory(memory, requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, index, heap_size);
 }
 
 #define INSTANCE_FN(type, name) \
@@ -407,8 +419,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     if (!choose_memory(&choice.memory, &image_req.memoryRequirements,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 &report->image_memory_type, &report->image_heap_bytes)
-            || !choose_memory(&choice.memory, &staging_req.memoryRequirements,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            || !choose_staging_memory(&choice.memory, &staging_req.memoryRequirements,
                 &report->staging_memory_type, &report->staging_heap_bytes)) {
         status = EVNC_VK_MEMORY_TYPE_UNSUPPORTED; goto cleanup;
     }

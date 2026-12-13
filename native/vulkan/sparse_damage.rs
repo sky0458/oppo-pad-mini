@@ -116,7 +116,73 @@ impl DamageBands {
     }
 }
 
-/// Fixed memory. Compute may track a second set of 32 bounds under pressure.
+/// A second alternative cover for fragmented 2D Compute damage: 4x8 = 32
+/// disjoint spatial cells, isolating opposite horizontal edges (e.g. left
+/// sidebar + right scrollbar/clock) that a 1x32 horizontal band merges wide.
+struct DamageGrid {
+    cells: [Rect; MAX_REGIONS],
+    cell_w: u32,
+    cell_h: u32,
+}
+
+impl DamageGrid {
+    const COLS: u32 = 4;
+    const ROWS: u32 = 8;
+
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            cells: [Rect::default(); MAX_REGIONS],
+            cell_w: width.div_ceil(Self::COLS),
+            cell_h: height.div_ceil(Self::ROWS),
+        }
+    }
+
+    fn add(&mut self, r: Rect) {
+        let mut y = r.y;
+        let mut ry = y / self.cell_h;
+        while y < r.bottom() {
+            let bottom = r.bottom().min((ry + 1) * self.cell_h);
+            let mut x = r.x;
+            let mut cx = x / self.cell_w;
+            while x < r.right() {
+                let right = r.right().min((cx + 1) * self.cell_w);
+                let clipped = Rect { x, y, w: right - x, h: bottom - y };
+                let cell = &mut self.cells[(ry * Self::COLS + cx) as usize];
+                *cell = if cell.w == 0 { clipped } else { cell.union(clipped) };
+                x = right;
+                cx += 1;
+            }
+            y = bottom;
+            ry += 1;
+        }
+    }
+
+    fn select(self, plan: &mut Plan, cost: u64) {
+        let mut bytes = 0;
+        let mut count = 0;
+        for cell in &self.cells {
+            if cell.w != 0 {
+                bytes += cell.bytes();
+                count += 1;
+            }
+        }
+        let original = plan.bytes();
+        let split_cost = cost.max(256);
+        if bytes < original
+            && bytes + count * cost < original + plan.len as u64 * cost
+            && bytes + count * split_cost < original + plan.len as u64 * split_cost {
+            plan.len = 0;
+            for cell in self.cells {
+                if cell.w != 0 {
+                    plan.regions[plan.len] = cell;
+                    plan.len += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Fixed memory. Compute may track bounded band and 4x8 grid covers under pressure.
 /// Region cost is a caller-provided byte-equivalent heuristic, not a measured
 /// driver time. Every accepted rectangle contributes to the canonical bounds.
 /// The output is pairwise disjoint, deterministic for a given input order and
@@ -127,6 +193,7 @@ pub struct Planner {
     region_cost: u64,
     compute: bool,
     bands: Option<DamageBands>,
+    grid: Option<DamageGrid>,
     plan: Plan,
 }
 
@@ -137,7 +204,7 @@ impl Planner {
         Some(Self {
             width, height,
             region_cost: u64::from(region_cost_bytes),
-            compute: false, bands: None,
+            compute: false, bands: None, grid: None,
             plan: Plan { regions: [Rect::default(); MAX_REGIONS], len: 0, bounds: None },
         })
     }
@@ -154,15 +221,22 @@ impl Planner {
         if !rect.valid(self.width, self.height) { return false; }
         self.plan.bounds = Some(self.plan.bounds.map_or(rect, |r| r.union(rect)));
         if let Some(bands) = &mut self.bands { bands.add(rect); }
+        if let Some(grid) = &mut self.grid { grid.add(rect); }
         let mut candidate = self.coalesce(rect);
         if self.plan.len == MAX_REGIONS {
             // Start only at the first forced merge. The existing 32 regions
             // already cover the entire prefix. Never revisit the Lease.
             if self.compute && self.bands.is_none() {
                 let mut bands = DamageBands::new(self.height);
-                for &r in self.plan.regions() { bands.add(r); }
+                let mut grid = DamageGrid::new(self.width, self.height);
+                for &r in self.plan.regions() {
+                    bands.add(r);
+                    grid.add(r);
+                }
                 bands.add(candidate);
+                grid.add(candidate);
                 self.bands = Some(bands);
+                self.grid = Some(grid);
             }
             // Capacity pressure: merge with the least additional upload bytes.
             // This is an intentionally bounded streaming heuristic, not a
@@ -226,6 +300,7 @@ impl Planner {
             }
         }
         if let Some(bands) = self.bands { bands.select(&mut self.plan, self.region_cost); }
+        if let Some(grid) = self.grid { grid.select(&mut self.plan, self.region_cost); }
         self.plan.regions[..self.plan.len].sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
         self.plan
     }
@@ -414,6 +489,21 @@ mod tests {
         assert!(b.bytes() < a.bytes());
         assert_eq!(b.regions(), &[rect(0, 1, 219, 4), rect(250, 251, 6, 5)]);
         coverage(256, 256, 0, &input, &b);
+        // Dual-edge updates on the same horizontal rows after 32 top-row runs
+        // force both the streaming heuristic and 1x32 horizontal bands into
+        // full-width spans; the 4x8 grid isolates the left and right columns.
+        let mut dual_edge: Vec<_> = (0..32u32).map(|i| rect(i * 110, 0, 8, 8)).collect();
+        for i in 0..8u32 {
+            let y = 1800 + i * 32;
+            dual_edge.push(rect(0, y, 32, 16));
+            dual_edge.push(rect(3808, y, 32, 16));
+        }
+        let orig_dual = plan(3840, 2160, 0, &dual_edge);
+        let grid_dual = compute_plan(3840, 2160, 0, &dual_edge);
+        assert!(grid_dual.bytes() * 4 < orig_dual.bytes(),
+            "expected 4x8 grid ({}) to beat streaming plan ({}) by >4x",
+            grid_dual.bytes(), orig_dual.bytes());
+        coverage(3840, 2160, 0, &dual_edge, &grid_dual);
     }
 
     #[test]

@@ -28,6 +28,8 @@ impl Lease {
         let left_offset = region.x & (g.tw - 1);
         let last_width = right - last * g.tw;
         let last_tile_w = g.tw.min(g.width - last * g.tw);
+        let first_full = left_offset == 0;
+        let last_full = last_tile_w == g.tw && last_width == g.tw;
         let mut copied = 0;
         for ty in region.y >> g.th_shift..=(bottom - 1) >> g.th_shift {
             let tile_y = ty * g.th;
@@ -42,20 +44,35 @@ impl Lease {
                            region.w, source_row, rows, &mut copied, &mut visit);
                 continue;
             }
-            // The first and last column are the only possible horizontal
-            // clips. A full interior block requires exactly one source span.
-            let first_width = g.tw - left_offset;
-            visit_edge(&entries[0].block.pixels, g.tw, left_offset,
-                       first_width, source_row, rows, &mut copied, &mut visit);
             let start = source_row * g.tw;
-            let end = start + rows * g.tw;
-            for entry in &entries[1..entries.len()-1] {
-                let pixels = &entry.block.pixels[start..end];
-                visit(copied, pixels);
-                copied += pixels.len();
+            let span_len = rows * g.tw;
+            let end = start + span_len;
+            if !first_full {
+                let first_width = g.tw - left_offset;
+                visit_edge(&entries[0].block.pixels, g.tw, left_offset,
+                           first_width, source_row, rows, &mut copied, &mut visit);
             }
-            visit_edge(&entries[entries.len()-1].block.pixels, last_tile_w, 0,
-                       last_width, source_row, rows, &mut copied, &mut visit);
+            let inner_start = usize::from(!first_full);
+            let inner_end = entries.len() - usize::from(!last_full);
+            let interior = &entries[inner_start..inner_end];
+            // Resolve the next block's slice pointer before copying the current
+            // block so out-of-order cores overlap the Arc->Box pointer chase
+            // with the contiguous staging memcpy.
+            if let Some((head, tail)) = interior.split_first() {
+                let mut cur = &head.block.pixels[start..end];
+                for next_entry in tail {
+                    let next = &next_entry.block.pixels[start..end];
+                    visit(copied, cur);
+                    copied += span_len;
+                    cur = next;
+                }
+                visit(copied, cur);
+                copied += span_len;
+            }
+            if !last_full {
+                visit_edge(&entries[entries.len()-1].block.pixels, last_tile_w, 0,
+                           last_width, source_row, rows, &mut copied, &mut visit);
+            }
         }
         Ok(copied)
     }
