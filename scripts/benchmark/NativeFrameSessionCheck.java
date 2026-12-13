@@ -115,6 +115,13 @@ public final class NativeFrameSessionCheck {
             require(stats[8]==stats[9]+stats[10]&&stats[18]==0,"cache and failure stats");
             require(s.mvsProfileStats(profile)&&profile[1]==1&&profile[4]>0&&profile[5]>0
                     &&profile[7]==3&&profile[9]==2&&profile[10]==1&&profile[13]==1,"sampled packets and actual traffic");
+            long[] extended=new long[52];
+            require(s.mvsProfileStats(extended)&&java.util.Arrays.equals(profile,0,40,extended,0,40),"legacy prefix");
+            require(!s.mvsProfileStats(new long[51])&&!s.mvsProfileStats(new long[53]),"exact lengths");
+            for(int i=0;i<6;i++){
+                long a=extended[40+i],b=extended[46+i];
+                require(profile[22+i]==(i%3==2?Math.max(a,b):a+b),"stage aggregate");
+            }
             require(profile[34]>0,"sampled pixel write");
             require(s.setMvsProfiling(false),"disable profile");
             ByteBuffer first=output();

@@ -19,6 +19,15 @@ def line(posts, time, generation=1, extra="", build="abcdef", epoch=2):
 
 
 class PerformanceAnalyzerTest(unittest.TestCase):
+    def test_profile_keeps_legacy_and_per_packet_kind_samples(self):
+        extra = "coeffDecodeSamples=5 fullCoeffDecodeSamples=3 partialCoeffDecodeSamples=2 " \
+                "fullDctRenderSampleMaxNs=111 partialDctRenderSampleNs=220"
+        row = analysis.parse_line(line(1, 1, extra=extra).replace("[NATIVE_PLANE]", "[NATIVE_MVS_PROFILE]"))
+        for field in extra.split():
+            name, number = field.split("=")
+            self.assertEqual(int(number), row["metrics"][name])
+        self.assertEqual(row, analysis.parse_line(json.dumps(row)))
+
     def test_round_trip_whitelist_and_scope(self):
         row = analysis.parse_line(line(10, 2_000_000_000,
                                        extra="transportEpoch=8 frameGeneration=9 password=secret javaCanonicalBytes=0"))

@@ -39,7 +39,8 @@ COUNTERS = (
     "gpuBusyPolls", "gpuFusedUploadProofs", "gpuRecordCacheHits", "gpuRecordCacheBuilds",
     "gpuApiToTransferCalls", "gpuApiCopyCalls", "gpuApiToSampleCalls", "gpuComputeChunks", "gpuComputeFixedDraws", "gpuTransferChunks",
 ) + tuple(stage + suffix for stage in ("fullPacket", "partialPacket", "quantPacket", "invalidPacket",
-    "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy")
+    "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy",
+    "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
 GAUGES = (
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",

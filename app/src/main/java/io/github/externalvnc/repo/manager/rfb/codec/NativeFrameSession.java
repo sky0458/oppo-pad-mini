@@ -139,9 +139,9 @@ public final class NativeFrameSession implements AutoCloseable {
     /** Reader-owned opt-in sampling; telemetry failure does not abort the transport. */
     public boolean setMvsProfiling(boolean enabled) { return nativeProfileEnable(handle.get(), enabled); }
 
-    /** Fixed schema: traffic counters and sampled stage totals, not pooled percentiles. */
+    /** The 52-word snapshot appends four Full/Partial stage triples to the 40-word v1 prefix. */
     public boolean mvsProfileStats(long[] destination) {
-        return destination != null && destination.length == 40 && nativeProfileStats(handle.get(), destination);
+        return destination != null && (destination.length == 40 || destination.length == 52) && nativeProfileStats(handle.get(), destination);
     }
 
     /** Returns the number of pixel positions updated by this packet, not changed color equality. */

@@ -49,14 +49,21 @@ impl Quant{
 
     /// Only Full DCT uses chroma DC exclusively. The packet caller establishes
     /// that invariant via full_coeff; the public generic render remains reference.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn render_full_with<const COLOR:bool>(&self,coeff:&[i16;192],optimized:bool)->[u32;64]{
+        self.render_full_extent::<COLOR>(coeff,64,optimized)
+    }
+
+    pub(crate) fn render_full_extent<const COLOR:bool>(&self,coeff:&[i16;192],extent:usize,optimized:bool)->[u32;64]{
+        debug_assert!((1..=64).contains(&extent));
+        debug_assert!(coeff[extent..64].iter().all(|&v|v==0));
         debug_assert!(coeff[65..128].iter().chain(&coeff[129..]).all(|&v|v==0));
         #[cfg(target_arch="aarch64")]
         if COLOR&&optimized&&std::arch::is_aarch64_feature_detected!("neon"){
             // SAFETY: feature checked, Full DCT chroma AC is parser-proven zero.
-            return unsafe{self.render_full_neon(coeff)};
+            return unsafe{self.render_full_neon(coeff,extent)};
         }
-        let y=plane(&coeff[..64],&self.luma,optimized);
+        let y=plane(&coeff[..extent],&self.luma,optimized);
         let cb=flat(i32::from(coeff[64])*i32::from(self.chroma[0]));
         let cr=flat(i32::from(coeff[128])*i32::from(self.chroma[0]));
         finish_packed::<COLOR>(&y,&cb,&cr,optimized)
@@ -66,11 +73,11 @@ impl Quant{
     /// in NEON registers until their final packed BGRA store.
     #[cfg(target_arch="aarch64")]
     #[target_feature(enable="neon")]
-    unsafe fn render_full_neon(&self,coeff:&[i16;192])->[u32;64]{
+    unsafe fn render_full_neon(&self,coeff:&[i16;192],extent:usize)->[u32;64]{
         let cb=range_limit((i32::from(coeff[64])*i32::from(self.chroma[0])).wrapping_add(4)>>3);
         let cr=range_limit((i32::from(coeff[128])*i32::from(self.chroma[0])).wrapping_add(4)>>3);
         // Preserve the distinct scalar all-DC contract, including wrapping.
-        if coeff[1..64].iter().all(|&v|v==0){
+        if extent<=1 || (extent==64 && coeff[1..64].iter().all(|&v|v==0)){
             let dc=i32::from(coeff[0])*i32::from(self.luma[0]);
             return [argb(range_limit(dc.wrapping_add(4)>>3),cb,cr);64];
         }
@@ -78,7 +85,7 @@ impl Quant{
         // SAFETY: NEON checked at dispatch, complete luma and quantization
         // tables. Each range-limited output row fits exactly in the tile.
         unsafe{
-            let halves=full_luma_neon(coeff,&self.luma);
+            let halves=full_luma_neon(coeff,&self.luma,extent);
             let chroma=FlatChromaNeon::new(cb,cr);
             crate::neon_idct::idct_halves(halves,|i,lo,hi|chroma.store(&mut out,i,lo,hi));
         }
@@ -336,7 +343,7 @@ const FULL_LUMA_INDEX:[[u8;16];8]={
 #[cfg(target_arch="aarch64")]
 #[inline]
 #[target_feature(enable="neon")]
-unsafe fn full_luma_neon(coeff:&[i16;192],quant:&[u8;64])
+unsafe fn full_luma_neon(coeff:&[i16;192],quant:&[u8;64],extent:usize)
     ->[[std::arch::aarch64::int32x4_t;8];2]{
     use std::arch::aarch64::*;
     // SAFETY: NEON checked at dispatch. Each table spans 32 of the 64 luma
@@ -345,9 +352,20 @@ unsafe fn full_luma_neon(coeff:&[i16;192],quant:&[u8;64])
         let p=coeff.as_ptr().cast::<u8>();
         let first=uint8x16x4_t(vld1q_u8(p),vld1q_u8(p.add(16)),
                               vld1q_u8(p.add(32)),vld1q_u8(p.add(48)));
+        let mut halves=[[vdupq_n_s32(0);8];2];
+        if extent<=32 {
+            // coeff[32..64] are zero; out-of-range TBL indices yield zero.
+            for (row,indices) in FULL_LUMA_INDEX.iter().enumerate(){
+                let index=vld1q_u8(indices.as_ptr());
+                let values=vreinterpretq_s16_u8(vqtbl4q_u8(first,index));
+                let q=vreinterpretq_s16_u16(vmovl_u8(vld1_u8(quant.as_ptr().add(8*row))));
+                halves[0][row]=vmull_s16(vget_low_s16(values),vget_low_s16(q));
+                halves[1][row]=vmull_high_s16(values,q);
+            }
+            return halves;
+        }
         let last=uint8x16x4_t(vld1q_u8(p.add(64)),vld1q_u8(p.add(80)),
                              vld1q_u8(p.add(96)),vld1q_u8(p.add(112)));
-        let mut halves=[[vdupq_n_s32(0);8];2];
         for (row,indices) in FULL_LUMA_INDEX.iter().enumerate(){
             let index=vld1q_u8(indices.as_ptr());
             // TBX preserves the first lookup where index-64 wraps above 63.
@@ -499,13 +517,27 @@ mod tests{
             // SAFETY: feature checked and each store writes four lanes
             // within the corresponding eight-element row.
             unsafe{
-                for (side,rows) in full_luma_neon(&coeff,&quant).into_iter().enumerate(){
+                for (side,rows) in full_luma_neon(&coeff,&quant,64).into_iter().enumerate(){
                     for (row,v) in rows.into_iter().enumerate(){
                         vst1q_s32(actual.as_mut_ptr().add(8*row+4*side),v);
                     }
                 }
             }
             assert_eq!(actual,expected,"batch {batch}");
+            // Also verify the <=32 extent fast path when coeff[32..64] are zero.
+            coeff[32..64].fill(0);
+            expected.fill(0);
+            for (i,&n) in ZIGZAG[..32].iter().enumerate(){
+                expected[n]=i32::from(coeff[i])*i32::from(quant[n]);
+            }
+            unsafe{
+                for (side,rows) in full_luma_neon(&coeff,&quant,32).into_iter().enumerate(){
+                    for (row,v) in rows.into_iter().enumerate(){
+                        vst1q_s32(actual.as_mut_ptr().add(8*row+4*side),v);
+                    }
+                }
+            }
+            assert_eq!(actual,expected,"batch {batch} extent<=32");
         }
     }
 
@@ -520,12 +552,14 @@ mod tests{
             for dc in [i16::MIN,-1,0,1,i16::MAX]{
                 let mut coeff=[0i16;192];
                 coeff[0]=dc;coeff[64]=dc.wrapping_neg();coeff[128]=dc;
-                assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false));
+                assert_eq!(q.render_full_extent::<true>(&coeff,1,true),q.render(&coeff,false));
                 for j in 1..64{
                     for value in [i16::MIN,-1,1,i16::MAX]{
                         coeff[j]=value;
-                        assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false),
+                        assert_eq!(q.render_full_extent::<true>(&coeff,j+1,true),q.render(&coeff,false),
                             "quant {quant} dc {dc} ac {j} value {value}");
+                        assert_eq!(q.render_full_with::<true>(&coeff,true),q.render(&coeff,false),
+                            "quant {quant} dc {dc} ac {j} value {value} full");
                     }
                     coeff[j]=0;
                 }

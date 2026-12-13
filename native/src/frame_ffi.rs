@@ -237,11 +237,11 @@ pub extern "C" fn evnc_frame_profile_enable(id:u64,enabled:i32)->i64{
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_profile_stats(id:u64,out:*mut i64,len:usize)->i64{
     boundary(||{
-        if out.is_null()||len!=40{return INVALID;}
+        if out.is_null()||!matches!(len,40|52){return INVALID;}
         let Some(o)=owner(id) else{return INVALID;};
         let Ok(w)=o.writer.lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire){return INVALID;}
-        for (i,n) in w.session.profile_stats().iter().enumerate(){
+        for (i,n) in w.session.profile_stats().iter().take(len).enumerate(){
             unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
         }
         0

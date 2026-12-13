@@ -25,20 +25,48 @@ impl<'a> Bits<'a> {
     pub fn remaining(&self) -> usize { (self.data.len()-self.next)*8+self.available as usize }
 
     #[inline]
-    fn refill(&mut self) {
+    pub(crate) fn refill(&mut self) {
         let tail=&self.data[self.next..];
-        if tail.len()>=4 {
+        if tail.len()>=8 && self.available<=55 {
+            let raw=u64::from_be_bytes(tail[..8].try_into().unwrap());
+            let bytes=((63-self.available)>>3) as usize;
+            let bits=(bytes as u32)<<3;
+            self.word|=(raw>>(64-bits))<<(64-self.available-bits);
+            self.available+=bits;
+            self.next+=bytes;
+        } else if tail.len()>=4 && self.available<=31 {
             let v=u32::from_be_bytes(tail[..4].try_into().unwrap());
             self.word|=u64::from(v)<<(32-self.available);
             self.available+=32;
             self.next+=4;
         } else {
-            for &b in tail {
+            while self.available<=55 && self.next<self.data.len() {
+                let b=self.data[self.next];
                 self.word|=u64::from(b)<<(56-self.available);
                 self.available+=8;
                 self.next+=1;
             }
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn available(&self)->u32 { self.available }
+
+    #[inline(always)]
+    pub(crate) fn word(&self)->u64 { self.word }
+
+    #[inline(always)]
+    pub(crate) fn ensure_buffered(&mut self,min:u32)->bool {
+        debug_assert!(min<=31);
+        if self.available<min { self.refill(); }
+        self.available>=min
+    }
+
+    #[inline(always)]
+    pub(crate) fn drop_buffered(&mut self,n:u32) {
+        debug_assert!(n<=self.available && n<64);
+        self.word<<=n;
+        self.available-=n;
     }
 
     #[inline]
@@ -294,6 +322,36 @@ mod tests{
         }
     }
 
+    #[test]
+    fn refill_64bit_preserves_zero_tail_and_max_63_available(){
+        let data:Vec<u8>=(0..64).map(|i|(i*97+23) as u8).collect();
+        for len in 0..=24 {
+            for offset in 0..=(len*8).min(31) {
+                let mut a=Bits::new(&data[..len]);
+                let mut b=Bits::new(&data[..len]);
+                a.read(offset as u32).unwrap();
+                b.read(offset as u32).unwrap();
+                for min in [1u32,8,9,16,24,31] {
+                    let ok=b.ensure_buffered(min);
+                    assert_eq!(ok,a.remaining()>=min as usize);
+                    assert!(b.available()<=63);
+                    if b.available()<64 {
+                        let mask=if b.available()==0 { !0u64 } else { !0u64>>b.available() };
+                        assert_eq!(b.word()&mask,0,"dirty lower bits len={len} offset={offset}");
+                    }
+                    if ok {
+                        let got=(b.word()>>(64-min)) as u32;
+                        b.drop_buffered(min);
+                        assert_eq!(a.read(min).unwrap(),got);
+                    }
+                }
+                while a.remaining()>0 {
+                    assert_eq!(a.bit(),b.bit());
+                }
+                assert_eq!(b.remaining(),0);
+            }
+        }
+    }
     #[test]
     fn unary_and_skip_runs_at_boundaries(){
         let mut b=Bits::new(&[255;1030]);

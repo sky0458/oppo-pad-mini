@@ -11,9 +11,10 @@ final class NativeMvsProfileTelemetry {
             "storeWrittenBytes", "storeCowBytes", "storeChangedBlocks", "profileEligiblePackets",
             "profileSelectedTiles", "profileSelectedPackets"};
     private static final String[] STAGES = {"fullPacket", "partialPacket", "quantPacket", "invalidPacket",
-            "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy"};
+            "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy",
+            "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender"};
     private final long epoch;
-    private final long[] values = new long[40];
+    private final long[] values = new long[HEAD.length + 3 * STAGES.length];
     private final long[] store = new long[16];
     private boolean storeAvailable;
     private boolean enabled;
@@ -30,7 +31,7 @@ final class NativeMvsProfileTelemetry {
     }
 
     String format(boolean available, long generation, long now, boolean terminal) {
-        var line = new StringBuilder(900).append("transportEpoch=").append(epoch).append(" frameGeneration=").append(generation)
+        var line = new StringBuilder(1600).append("transportEpoch=").append(epoch).append(" frameGeneration=").append(generation)
                 .append(" sampledAtNs=").append(now).append(" counterScope=transport finalReport=").append(terminal)
                 .append(" statsAvailable=").append(available)
                 .append(" timingScope=sampledCalls clock=wall storeTrafficScope=allCodecsIncludingAbortedWrites");
