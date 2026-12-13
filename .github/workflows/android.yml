@@ -16,6 +16,10 @@ on:
         description: Publish the current exact-SHA 0200 candidate only after real-device acceptance
         type: boolean
         default: false
+      publish_0201:
+        description: Publish the current exact-SHA 0201 candidate only after real-device acceptance
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -1059,6 +1063,67 @@ jobs:
           gh release create "$tag" build/release-0200/external-vnc-v0.20.0.apk build/release-0200/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "v0.20.0" \
             --notes-file docs/releases/v0.20.0.md
+
+  publish-release-0201:
+    needs: [plan, selected, sign-test-apk]
+    if: >-
+      github.repository == 'sky0458/oppo-pad-mini' &&
+      github.ref == 'refs/heads/feat/gpu-performance-v0.20.1' &&
+      github.event_name == 'workflow_dispatch' && inputs.publish_0201 == true &&
+      needs.plan.outputs.mode == 'candidate' &&
+      needs.plan.outputs.version_name == '0.20.1' &&
+      needs.plan.outputs.version_code == '38' &&
+      needs.selected.result == 'success' &&
+      needs.sign-test-apk.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-v0.20.1
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: external-vnc-test-v0.20.1
+          path: build/release-0201
+      - name: Publish immutable verified v0.20.1 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.20.1
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (cd build/release-0201 && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, zipfile
+          with zipfile.ZipFile("build/release-0201/external-vnc-v0.20.1.apk") as apk:
+              identity = json.loads(apk.read("assets/external-vnc-build.json"))
+          assert identity["commitSha"] == os.environ["SOURCE_SHA"], identity
+          assert identity["applicationId"] == "io.github.externalvnc", identity
+          assert identity["versionName"] == "0.20.1" and identity["versionCode"] == 38, identity
+          assert identity["buildType"] == "release", identity
+          PY
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feat/gpu-performance-v0.20.1" --jq .object.sha)
+          [[ "$current" == "$SOURCE_SHA" ]] || { echo "::error::Branch HEAD changed; refusing stale publication"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$target" == "$SOURCE_SHA" ]] || { echo "::error::Existing tag points at a different commit"; exit 1; }
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create "$tag" build/release-0201/external-vnc-v0.20.1.apk build/release-0201/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "v0.20.1" \
+            --notes-file docs/releases/v0.20.1.md
 
   cleanup-obsolete:
     needs: [plan, selected]
