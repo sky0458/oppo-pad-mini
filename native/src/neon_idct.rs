@@ -63,10 +63,9 @@ unsafe fn range4(v:int32x4_t)->int32x4_t {
 }
 
 #[target_feature(enable = "neon")]
-unsafe fn column_pass(block:&[i32;64],col:usize)->[int32x4_t;8] {
-    // SAFETY: called with 0 or 4; every four-lane load stays in the block.
+unsafe fn column_pass(v:[int32x4_t;8])->[int32x4_t;8] {
+    // SAFETY: caller establishes NEON availability. Input is eight rows of four columns.
     unsafe {
-        let v=std::array::from_fn(|r| vld1q_s32(block.as_ptr().add(r*8+col)));
         let ac=v[1..].iter().copied().fold(vdupq_n_s32(0),|a,b|vorrq_s32(a,b));
         let dc=vshlq_n_s32::<2>(v[0]);
         // Horizontal detail may leave all vertical AC coefficients zero in
@@ -81,11 +80,11 @@ unsafe fn column_pass(block:&[i32;64],col:usize)->[int32x4_t;8] {
 /// materializing an intermediate plane. The consumer is monomorphized.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(crate) unsafe fn idct_rows(block: &[i32;64], mut emit: impl FnMut(usize,int32x4_t,int32x4_t)) {
-    // SAFETY: caller establishes NEON availability; fixed input and row bounds.
+pub(crate) unsafe fn idct_halves(halves:[[int32x4_t;8];2], mut emit:impl FnMut(usize,int32x4_t,int32x4_t)) {
+    // SAFETY: caller establishes NEON availability and provides the left
+    // and right four columns of the natural-order block.
     unsafe {
-        let left=column_pass(block,0);
-        let right=column_pass(block,4);
+        let [left,right]=halves.map(|v|column_pass(v));
         for row in [0,4] {
             let [a,b,c,d]=transpose4([left[row],left[row+1],left[row+2],left[row+3]]);
             let [e,f,g,h]=transpose4([right[row],right[row+1],right[row+2],right[row+3]]);
@@ -102,9 +101,12 @@ pub(crate) unsafe fn idct_rows(block: &[i32;64], mut emit: impl FnMut(usize,int3
 #[target_feature(enable = "neon")]
 pub unsafe fn idct(block: &[i32;64]) -> [i32;64] {
     let mut out=[0i32;64];
-    // SAFETY: fixed output, idct_rows emits complete rows at 0,8,...,56.
+    // SAFETY: four-lane loads at offsets 0,4,...,60 stay within block.
+    // idct_halves emits complete rows at 0,8,...,56.
     unsafe {
-        idct_rows(block,|offset,lo,hi|{
+        let halves=std::array::from_fn(|side|std::array::from_fn(|row|
+            vld1q_s32(block.as_ptr().add(row*8+side*4))));
+        idct_halves(halves,|offset,lo,hi|{
             vst1q_s32(out.as_mut_ptr().add(offset),lo);
             vst1q_s32(out.as_mut_ptr().add(offset+4),hi);
         });

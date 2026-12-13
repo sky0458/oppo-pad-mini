@@ -74,12 +74,15 @@ impl Quant{
             let dc=i32::from(coeff[0])*i32::from(self.luma[0]);
             return [argb(range_limit(dc.wrapping_add(4)>>3),cb,cr);64];
         }
-        let mut dq=[0i32;64];
-        for (&v,&n) in coeff[..64].iter().zip(&ZIGZAG){
-            dq[n]=i32::from(v)*i32::from(self.luma[n]);
+        let mut out=[0u32;64];
+        // SAFETY: NEON checked at dispatch, complete luma and quantization
+        // tables. Each range-limited output row fits exactly in the tile.
+        unsafe{
+            let halves=full_luma_neon(coeff,&self.luma);
+            let chroma=FlatChromaNeon::new(cb,cr);
+            crate::neon_idct::idct_halves(halves,|i,lo,hi|chroma.store(&mut out,i,lo,hi));
         }
-        // SAFETY: complete natural-order coefficient block and range-limited chroma.
-        unsafe{color_neon_idct(&dq,cb,cr)}
+        out.map(u32::from_le)
     }
 
     /// The Partial decoder retains complete i16 coefficients, including
@@ -315,17 +318,47 @@ unsafe fn color_neon_flat_chroma(y:&[i32;64],cb:i32,cr:i32)->[u32;64]{
     out.map(u32::from_le)
 }
 
+/// Invert the wire order at compile time. Keep both bytes of each signed
+/// coefficient together, with the same byte order as the input.
 #[cfg(target_arch="aarch64")]
-#[target_feature(enable="neon")]
-unsafe fn color_neon_idct(dq:&[i32;64],cb:i32,cr:i32)->[u32;64]{
-    let mut out=[0u32;64];
-    // SAFETY: fixed block and feature checked by caller; IDCT emits complete,
-    // range-limited rows and the shared store writes only those rows.
-    unsafe{
-        let chroma=FlatChromaNeon::new(cb,cr);
-        crate::neon_idct::idct_rows(dq,|i,lo,hi|chroma.store(&mut out,i,lo,hi));
+const FULL_LUMA_INDEX:[[u8;16];8]={
+    let mut index=[[0;16];8];
+    let mut i=0;
+    while i<64{
+        let n=ZIGZAG[i];
+        index[n/8][2*(n%8)]=(2*i) as u8;
+        index[n/8][2*(n%8)+1]=(2*i+1) as u8;
+        i+=1;
     }
-    out.map(u32::from_le)
+    index
+};
+
+#[cfg(target_arch="aarch64")]
+#[inline]
+#[target_feature(enable="neon")]
+unsafe fn full_luma_neon(coeff:&[i16;192],quant:&[u8;64])
+    ->[[std::arch::aarch64::int32x4_t;8];2]{
+    use std::arch::aarch64::*;
+    // SAFETY: NEON checked at dispatch. Each table spans 32 of the 64 luma
+    // coefficients. Rows read exactly 16 index bytes and eight quantizers.
+    unsafe{
+        let p=coeff.as_ptr().cast::<u8>();
+        let first=uint8x16x4_t(vld1q_u8(p),vld1q_u8(p.add(16)),
+                              vld1q_u8(p.add(32)),vld1q_u8(p.add(48)));
+        let last=uint8x16x4_t(vld1q_u8(p.add(64)),vld1q_u8(p.add(80)),
+                             vld1q_u8(p.add(96)),vld1q_u8(p.add(112)));
+        let mut halves=[[vdupq_n_s32(0);8];2];
+        for (row,indices) in FULL_LUMA_INDEX.iter().enumerate(){
+            let index=vld1q_u8(indices.as_ptr());
+            // TBX preserves the first lookup where index-64 wraps above 63.
+            let lo=vqtbl4q_u8(first,index);
+            let values=vreinterpretq_s16_u8(vqtbx4q_u8(lo,last,vsubq_u8(index,vdupq_n_u8(64))));
+            let q=vreinterpretq_s16_u16(vmovl_u8(vld1_u8(quant.as_ptr().add(8*row))));
+            halves[0][row]=vmull_s16(vget_low_s16(values),vget_low_s16(q));
+            halves[1][row]=vmull_high_s16(values,q);
+        }
+        halves
+    }
 }
 
 #[cfg(test)]
@@ -445,6 +478,37 @@ mod tests{
             assert_eq!(q.render_full_with::<false>(&coeff,true),q.render(&coeff,false));
         }
     }
+    #[cfg(target_arch="aarch64")]
+    #[test]
+    fn color_candidate_full_luma_matches_before_idct_and_clamping(){
+        use std::arch::aarch64::*;
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        // Final pixel saturation can hide a misordered byte or a narrow
+        // product. Exercise every i16 bit pattern and rotate the quantizers.
+        for batch in 0..1024{
+            let mut coeff=[i16::MIN;192];
+            for (i,v) in coeff[..64].iter_mut().enumerate(){
+                *v=((batch*64+i) as i16).wrapping_mul(1973);
+            }
+            let quant=std::array::from_fn(|i|(batch+73*i) as u8);
+            let mut expected=[0i32;64];
+            for (i,&n) in ZIGZAG.iter().enumerate(){
+                expected[n]=i32::from(coeff[i])*i32::from(quant[n]);
+            }
+            let mut actual=[0i32;64];
+            // SAFETY: feature checked and each store writes four lanes
+            // within the corresponding eight-element row.
+            unsafe{
+                for (side,rows) in full_luma_neon(&coeff,&quant).into_iter().enumerate(){
+                    for (row,v) in rows.into_iter().enumerate(){
+                        vst1q_s32(actual.as_mut_ptr().add(8*row+4*side),v);
+                    }
+                }
+            }
+            assert_eq!(actual,expected,"batch {batch}");
+        }
+    }
+
     #[cfg(target_arch="aarch64")]
     #[test]
     fn fused_full_rows_match_reference_for_every_ac_position_and_quant_extreme(){
