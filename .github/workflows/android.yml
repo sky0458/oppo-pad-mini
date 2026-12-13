@@ -258,7 +258,6 @@ jobs:
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
           "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
-          rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
       - name: Install shader compiler for packaged Vulkan backend
         if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
         shell: bash
@@ -273,7 +272,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s scripts -p test_ci_stage.py
           python3 -m unittest discover -s scripts -p test_diagnose_vulkan_foundation.py
           set -o pipefail
           # Use a separate errexit shell: a brace group on the left of a pipe can
@@ -597,10 +595,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s scripts -p test_compare_native_releases.py
-          python3 -m unittest discover -s scripts -p test_ci_stage.py
-          python3 -m unittest discover -s scripts -p test_verify_quality_reports.py
-          python3 -m unittest discover -s scripts -p test_analyze_performance.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Diagnostic / same-runner released 0195 and prior A0
         if: matrix.task == 'native-release-diagnostic' || startsWith(matrix.task, 'native-release-diagnostic-')
         shell: bash
@@ -796,8 +791,9 @@ jobs:
         if: always() && matrix.task == 'android-quality'
         run: |
           python3 -m unittest discover -s scripts -p 'test_analyze_performance.py'
-          python3 -m unittest discover -s scripts -p 'test_compare_native_releases.py'
-          python3 -m unittest discover -s scripts -p 'test_ci_stage.py'
+          if [[ "${{ needs.plan.outputs.mode }}" == selective ]]; then
+            python3 -m unittest discover -s scripts -p 'test_compare_native_releases.py'
+          fi
       - name: Verify required reports and APK provenance
         if: matrix.task == 'android-quality' && steps.quality.outcome == 'success'
         run: python3 scripts/verify-quality-reports.py verify-build app/build "$SOURCE_SHA" --run "$GITHUB_RUN_ID"
