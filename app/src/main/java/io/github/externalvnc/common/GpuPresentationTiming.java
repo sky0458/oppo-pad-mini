@@ -23,5 +23,9 @@ public final class GpuPresentationTiming {
     public static final int API_TO_TRANSFER = 29, API_COPY = 30, API_TO_SAMPLE = 31,
             API_TO_TRANSFER_CALLS = 32, API_COPY_CALLS = 33, API_TO_SAMPLE_CALLS = 34,
             API_VALID = 35;
-    public static final int COMPUTE_CHUNKS = 36, COMPUTE_FIXED_DRAWS = 37, LENGTH = 38;
+    public static final int COMPUTE_CHUNKS = 36, COMPUTE_FIXED_DRAWS = 37;
+    // ABI 15: conservative disjoint source damage, merged plan and its
+    // bounding rectangle. The first three counts are bytes, not changed pixels.
+    public static final int DAMAGE_SOURCE = 38, DAMAGE_PLANNED = 39,
+            DAMAGE_BOUNDING = 40, DAMAGE_REGIONS = 41, LENGTH = 42;
 }

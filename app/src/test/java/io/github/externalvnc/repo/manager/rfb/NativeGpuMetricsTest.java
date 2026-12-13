@@ -154,4 +154,36 @@ public class NativeGpuMetricsTest {
         assertTrue(report.contains("gpuStagingCapacityBytes=8388608"));
         assertTrue(report.contains("gpuSystemSwapchainBytes=unavailable"));
     }
+
+    @Test public void conservativeSourceDamageIsSeparateFromPlannerExpansionAndAcceptance() {
+        var metrics = new NativeGpuMetrics();
+        long[] s = new long[GpuPresentationTiming.LENGTH];
+        s[GpuPresentationTiming.KIND] = 1;
+        s[GpuPresentationTiming.DAMAGE_SOURCE] = 64;
+        s[GpuPresentationTiming.DAMAGE_PLANNED] = 96;
+        s[GpuPresentationTiming.DAMAGE_BOUNDING] = 256;
+        s[GpuPresentationTiming.DAMAGE_REGIONS] = 2;
+        metrics.proof(s);
+        metrics.finished(true, 96, 1000);
+        s[GpuPresentationTiming.DAMAGE_SOURCE] = 100; // insufficient coverage
+        metrics.proof(s);
+        s[GpuPresentationTiming.DAMAGE_SOURCE] = 65; // unaligned
+        metrics.proof(s);
+        s[GpuPresentationTiming.DAMAGE_SOURCE] = 64;
+        s[GpuPresentationTiming.DAMAGE_REGIONS] = 33;
+        metrics.proof(s);
+        s[GpuPresentationTiming.DAMAGE_REGIONS] = 2;
+        s[GpuPresentationTiming.KIND] = 2; // false seed, unequal bytes
+        metrics.proof(s);
+        s[GpuPresentationTiming.KIND] = 0; // unchanged never carries damage
+        metrics.proof(s);
+        String report = metrics.report(1);
+        assertTrue(report.contains("gpuDamageProofs=1"));
+        assertTrue(report.contains("gpuDamageSourceBytes=64"));
+        assertTrue(report.contains("gpuDamagePlannedBytes=96"));
+        assertTrue(report.contains("gpuDamageBoundingBytes=256"));
+        assertTrue(report.contains("gpuDamageRegions=2"));
+        assertTrue(report.contains("gpuAcceptedUploadBytes=96"));
+    }
+
 }

@@ -79,10 +79,10 @@ static bool resolve_sparse(void) {
     if (sparse_bridge.plan) return true;
     if (!resolve_core()) return false;
     struct evnc_sparse_bridge candidate={
-        (evnc_gpu_lease_plan_v3_fn)dlsym(core_library,"evnc_gpu_lease_plan_v3"),
-        (evnc_gpu_lease_peek_v3_fn)dlsym(core_library,"evnc_gpu_lease_peek_v3"),
-        (evnc_gpu_lease_copy_v3_fn)dlsym(core_library,"evnc_gpu_lease_copy_v3"),
-        (evnc_gpu_lease_ack_v3_fn)dlsym(core_library,"evnc_gpu_lease_ack_v3")};
+        (evnc_gpu_lease_plan_v4_fn)dlsym(core_library,"evnc_gpu_lease_plan_v4"),
+        (evnc_gpu_lease_peek_v4_fn)dlsym(core_library,"evnc_gpu_lease_peek_v4"),
+        (evnc_gpu_lease_copy_v4_fn)dlsym(core_library,"evnc_gpu_lease_copy_v4"),
+        (evnc_gpu_lease_ack_v4_fn)dlsym(core_library,"evnc_gpu_lease_ack_v4")};
     if (!candidate.plan || !candidate.peek || !candidate.copy || !candidate.ack) return false;
     sparse_bridge=candidate;
     return true;
@@ -96,7 +96,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 14;
+    return 15;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -108,7 +108,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
-    /* ABI 14 selects V3 for the entire experimental owner lifetime. Resolve
+    /* ABI 15 selects V4 for the entire experimental owner lifetime. Resolve
      * the exact Core bridge before acquiring a window or any budget ticket.
      * Missing symbols certify no GPU/window allocation, not a driver failure. */
     if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
@@ -276,13 +276,17 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlo
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jlongArray timing) {
     (void)type;
-    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 38) || !enter(id))
+    if (capture <= 0 || (timing && (*env)->GetArrayLength(env, timing) != 42) || !enter(id))
         return JNI_FALSE;
     struct evnc_vk_texture_stats stats;
     struct evnc_vk_live_stats live;
     evnc_vk_live_texture_stats(owner, &stats);
     evnc_vk_live_stats(owner, &live);
     const int32_t kind=sparse.capture ? sparse.kind : planned.kind;
+    // Snapshot only the metadata belonging to this exact Capture. ACK clears
+    // sparse on success. No new JNI call, allocation, or pixel retention.
+    const jlong damage[4] = {(jlong)sparse.source_bytes,(jlong)sparse.planned_bytes,
+        (jlong)sparse.bounding_bytes,(jlong)sparse.region_count};
     bool confirmed = sparse.capture ? evnc_sparse_ack(&sparse,&sparse_bridge,owner,(uint64_t)capture)
         : planned.capture == (uint64_t)capture
         && (planned.kind == 0 || planned.next_row == planned.bottom)
@@ -302,10 +306,11 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
                 (jlong)sample.record_end_ns, (jlong)sample.record_cpu_ns};
             (*env)->SetLongArrayRegion(env, timing, 21, 6, record);
             const struct evnc_vk_transfer_record_timing *api = &sample.transfer_api;
-            const jlong record_detail[11] = {(jlong)sample.record_cache_hits, (jlong)sample.record_cache_builds,
+            const jlong record_detail[15] = {(jlong)sample.record_cache_hits, (jlong)sample.record_cache_builds,
                 (jlong)api->to_transfer_ns, (jlong)api->copy_ns, (jlong)api->to_sample_ns,
-                (jlong)api->to_transfer_calls, (jlong)api->copy_calls, (jlong)api->to_sample_calls, (jlong)api->valid, (jlong)sample.compute_chunks, (jlong)sample.compute_fixed_draws};
-            (*env)->SetLongArrayRegion(env, timing, 27, 11, record_detail);
+                (jlong)api->to_transfer_calls, (jlong)api->copy_calls, (jlong)api->to_sample_calls, (jlong)api->valid, (jlong)sample.compute_chunks, (jlong)sample.compute_fixed_draws,
+                damage[0],damage[1],damage[2],damage[3]};
+            (*env)->SetLongArrayRegion(env, timing, 27, 15, record_detail);
         }
         planned = (struct planned_lease){0};
     }

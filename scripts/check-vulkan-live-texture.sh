@@ -23,10 +23,10 @@ cat > "$work/core.exports" <<'MAP'
         evnc_gpu_lease_copy_v1;
         evnc_gpu_lease_plan_v1;
         evnc_gpu_lease_ack_v1;
-        evnc_gpu_lease_plan_v3;
-        evnc_gpu_lease_peek_v3;
-        evnc_gpu_lease_copy_v3;
-        evnc_gpu_lease_ack_v3;
+        evnc_gpu_lease_plan_v4;
+        evnc_gpu_lease_peek_v4;
+        evnc_gpu_lease_copy_v4;
+        evnc_gpu_lease_ack_v4;
         evnc_frame_required;
         evnc_frame_create;
         evnc_frame_begin;

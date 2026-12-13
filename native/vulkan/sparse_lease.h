@@ -8,10 +8,10 @@
 /* Worker-confined, one logical Capture, no retained mapping or descriptor pointer.
  * The scheduler still owns evnc_frame_finish. A failure requires retirement. */
 struct evnc_sparse_bridge {
-    evnc_gpu_lease_plan_v3_fn plan;
-    evnc_gpu_lease_peek_v3_fn peek;
-    evnc_gpu_lease_copy_v3_fn copy;
-    evnc_gpu_lease_ack_v3_fn ack;
+    evnc_gpu_lease_plan_v4_fn plan;
+    evnc_gpu_lease_peek_v4_fn peek;
+    evnc_gpu_lease_copy_v4_fn copy;
+    evnc_gpu_lease_ack_v4_fn ack;
 };
 enum evnc_sparse_phase {
     EVNC_SPARSE_EMPTY, EVNC_SPARSE_PLANNED, EVNC_SPARSE_UPLOADING,
@@ -22,7 +22,7 @@ enum evnc_sparse_phase {
 /* One bounded preview owned by the current Capture. Retain it across BUSY;
  * no staging mapping or borrowed pointer survives a call. */
 struct evnc_sparse_batch_cache {
-    struct evnc_gpu_chunk_v3 chunks[EVNC_GPU_MAX_CHUNKS_V3];
+    struct evnc_gpu_chunk_v4 chunks[EVNC_GPU_MAX_CHUNKS_V4];
     struct evnc_vk_batch_region regions[EVNC_VK_MAX_BATCH_REGIONS];
     uint32_t count, bytes;
     bool final;
@@ -30,6 +30,7 @@ struct evnc_sparse_batch_cache {
 struct evnc_sparse_lease {
     uint64_t capture, epoch, base, target, remaining;
     uint32_t capacity;
+    uint32_t source_bytes, planned_bytes, bounding_bytes, region_count;
     struct evnc_vk_tile_grid grid; /* zero for Transfer, exact Lease grid for Compute */
     int32_t kind;
     enum evnc_sparse_phase phase;
