@@ -18,7 +18,9 @@ final class NativeOutputDelivery {
             var status = new Frame(source.epoch, source.generation, source.sequence, source.width, source.height,
                     null, null, source.queuedAt(), 0, source.decodedAtNs, source.publishedAtNs,
                     false, source.pixelUpdateObserved, 0, null);
-            return new Progress(status, revision, atNs, source.pixelUpdateObserved ? source.decodedAtNs : 0, admit);
+            boolean changed = source.pixelUpdateObserved
+                    && (source.nativeDelivery == null || !source.nativeDelivery.noVisibleChange());
+            return new Progress(status, revision, atNs, changed ? source.decodedAtNs : 0, admit);
         }
 
         Progress merge(Progress next) {

@@ -21,13 +21,15 @@ final class NativeGpuCadence {
         return output == revision && generation == geometry;
     }
 
-    void changed(long now, long bytes, long computeFillNs) {
-        if (started) interval.record(now - previousNs);
+    long changed(long now, long bytes, long computeFillNs) {
+        long gap = started ? now - previousNs : -1;
+        if (gap >= 0) interval.record(gap);
         previousNs = now;
         started = true;
-        if (computeFillNs < 0 || bytes > 32 * MIB) return;
+        if (computeFillNs < 0 || bytes > 32 * MIB) return gap;
         NativeLatencySamples bucket = bytes < 4 * MIB ? small : bytes < 16 * MIB ? medium : large;
         bucket.record(computeFillNs);
+        return gap;
     }
 
     String report() {

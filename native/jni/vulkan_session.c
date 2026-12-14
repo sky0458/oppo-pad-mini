@@ -18,7 +18,7 @@ extern void *evnc_gpu_budget_new(uint32_t uhd_compute);
 extern int32_t evnc_gpu_budget_reserve(void *, uint64_t, uint64_t);
 extern void evnc_gpu_budget_release(void *);
 extern int32_t evnc_gpu_budget_dispose(void *);
-extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, uint64_t, bool,
+extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, uint32_t, uint32_t, uint64_t, bool,
     const struct evnc_vk_memory_owner *, struct evnc_vk_live_wsi **, int32_t *);
 
 #define JNI_NAME(name) Java_io_github_externalvnc_controller_VulkanSurfaceSession_##name
@@ -96,26 +96,27 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 16;
+    return 17;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
-        jint width, jint height, jlong staging, jboolean compute) {
+        jint width, jint height, jint window_width, jint window_height, jlong staging, jboolean compute) {
     (void)type;
     if (!surface || width <= 0 || height <= 0 || staging <= 0
+            || window_width <= 0 || window_height <= 0 || window_width > width || window_height > height
             || !evnc_staging_allowed(width, height, compute != 0, (uint64_t)staging)
             || (uint64_t)width * height > 16777216ull) return -101;
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
-    /* ABI 16 selects V4 for the entire experimental owner lifetime. Resolve
+    /* ABI 17 selects V4 for the entire experimental owner lifetime. Resolve
      * the exact Core bridge before acquiring a window or any budget ticket.
      * Missing symbols certify no GPU/window allocation, not a driver failure. */
     if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
     if (!window) {answer = -201; goto done;}
-    if (ANativeWindow_getWidth(window) != width || ANativeWindow_getHeight(window) != height) {
+    if (ANativeWindow_getWidth(window) != window_width || ANativeWindow_getHeight(window) != window_height) {
         ANativeWindow_release(window);
         answer = -201;
         goto done;
@@ -124,7 +125,8 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
     const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
     int32_t vk_result = 0;
-    enum evnc_vk_status status = evnc_vk_live_android_open_texture(window, (uint64_t)staging, compute != 0,
+    enum evnc_vk_status status = evnc_vk_live_android_open_texture(window,
+        (uint32_t)width, (uint32_t)height, (uint64_t)staging, compute != 0,
         &admission, &owner, &vk_result);
     ANativeWindow_release(window);
     if (status != EVNC_VK_OK) {

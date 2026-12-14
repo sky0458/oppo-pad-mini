@@ -66,6 +66,13 @@ final class DesktopOutput extends FrameLayout {
         return true;
     }
 
+    boolean rebuildNativeOutput() {
+        if (!isShown() || !image.nativeMode) return false;
+        replaceSurfaceOutput();
+        nativeChanged.run();
+        return true;
+    }
+
     // An invalidated flight cannot prove its old texture, but this is not a
     // capability/driver failure. Keep the viewer's Compute selection and
     // create a new Surface identity, even when a delayed callback is hidden.
@@ -112,6 +119,7 @@ final class DesktopOutput extends FrameLayout {
         NativeSurfaceGeometry next = NativeSurfaceGeometry.of(image.viewport(getWidth(), getHeight()),
                 getWidth(), getHeight());
         if (next == null) return false;
+        next = next.forProfile(image.vulkan.enabled(), image.renderProfile);
         if (nativeOutput.requiresFresh(image.vulkan.enabled(), next)) replaceSurfaceOutput();
         return nativeOutput.configure(next);
     }

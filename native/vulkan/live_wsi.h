@@ -88,6 +88,11 @@ enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, u
         struct evnc_vk_live_wsi **out, int32_t *vk_result);
 /* Explicit compute experiment. Staging argument includes the 1 KiB metadata tail;
  * callers must plan against staging - EVNC_COMPUTE_META_BYTES. V2 only. */
+enum evnc_vk_status evnc_vk_live_open_sized_texture(uint32_t width, uint32_t height,
+        uint32_t window_width, uint32_t window_height, uint64_t staging, bool compute,
+        const char *extension, evnc_vk_create_surface create, void *platform,
+        evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *budget,
+        struct evnc_vk_live_wsi **out, int32_t *vk_result);
 enum evnc_vk_status evnc_vk_live_open_compute_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *,

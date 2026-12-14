@@ -1,5 +1,8 @@
 package io.github.externalvnc.repo.manager.rfb;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.SessionMetrics;
 import java.io.DataOutputStream;
@@ -13,7 +16,7 @@ final class RfbInputWire {
     private static final int POINTER_BYTES = 6;
     private static final int PULSE_BYTES = 2 * POINTER_BYTES;
     // Exclusively owned by the single outbound writer. Never exposed or retained by callers.
-    private final byte[] packet = new byte[OutboundScheduler.WHEEL_BATCH * PULSE_BYTES];
+    private final byte[] packet = new byte[16 + OutboundScheduler.WHEEL_BATCH * PULSE_BYTES];
     private final Supplier<DataOutputStream> stream;
     private final SessionMetrics metrics;
     private final InputDiagnostics interaction;
@@ -92,6 +95,63 @@ final class RfbInputWire {
         if (pressed) keys.add(keysym);
         else keys.remove(keysym);
         updateHeld();
+    }
+
+    /** A whole shortcut occupies one writer item. Never release a key held by the user. */
+    void swipe(TrackpadSwipe swipe) throws IOException {
+        if (held) return;
+        int modifier = swipe == TrackpadSwipe.NAV_BACK || swipe == TrackpadSwipe.NAV_FORWARD ? 0xffeb : 0xffe3;
+        int key = switch (swipe) {
+            case NEXT_SPACE -> 0xff53;
+            case PREVIOUS_SPACE -> 0xff51;
+            case MISSION_CONTROL -> 0xff52;
+            case APP_WINDOWS -> 0xff54;
+            case NAV_BACK -> '[';
+            case NAV_FORWARD -> ']';
+        };
+        keyPacket(0, modifier, true);
+        keyPacket(8, key, true);
+        keyPacket(16, key, false);
+        keyPacket(24, modifier, false);
+        DataOutputStream out = stream.get();
+        out.write(packet, 0, 32);
+        flush(out);
+    }
+
+    /** Single writer transaction for configured pinch zoom; leaves held keys untouched. */
+    void pinchZoom(int x, int y, boolean zoomIn, TrackpadPinchAction action) throws IOException {
+        if (held || action == null || action == TrackpadPinchAction.NONE) return;
+        DataOutputStream out = stream.get();
+        if (action == TrackpadPinchAction.COMMAND_ZOOM) {
+            int key = zoomIn ? '=' : '-';
+            keyPacket(0, 0xffeb, true);
+            keyPacket(8, key, true);
+            keyPacket(16, key, false);
+            keyPacket(24, 0xffeb, false);
+            out.write(packet, 0, 32);
+        } else {
+            keyPacket(0, 0xffe3, true);
+            pointerPacket(8, x, y, zoomIn ? 8 : 16);
+            pointerPacket(14, x, y, 0);
+            keyPacket(20, 0xffe3, false);
+            out.write(packet, 0, 28);
+        }
+        flush(out);
+    }
+
+    void horizontal(int x, int y, boolean left, int count) throws IOException {
+        if (held || count <= 0 || count > OutboundScheduler.WHEEL_BATCH) return;
+        DataOutputStream out = stream.get();
+        keyPacket(0, 0xffe1, true);
+        int offset = 8;
+        for (int i = 0; i < count; i++) {
+            pointerPacket(offset, x, y, left ? 8 : 16);
+            pointerPacket(offset + POINTER_BYTES, x, y, 0);
+            offset += PULSE_BYTES;
+        }
+        keyPacket(offset, 0xffe1, false);
+        out.write(packet, 0, offset + 8);
+        flush(out);
     }
 
     private void keyPacket(int at, int keysym, boolean pressed) {

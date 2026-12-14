@@ -30,12 +30,29 @@ public class VulkanSurfaceSessionTest {
         assertFalse(VulkanSurfaceSession.acceptsAbi(13));
         assertFalse(VulkanSurfaceSession.acceptsAbi(14));
         assertFalse(VulkanSurfaceSession.acceptsAbi(15));
-        assertTrue(VulkanSurfaceSession.acceptsAbi(16));
-        assertFalse(VulkanSurfaceSession.acceptsAbi(17));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(16));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(17));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(18));
         assertEquals(33_553_408, VulkanSurfaceSession.payloadCapacity(33_554_432, true));
         assertEquals(16777216, VulkanSurfaceSession.payloadCapacity(16777216, false));
         assertEquals(16776192, VulkanSurfaceSession.payloadCapacity(16777216, true));
         assertTrue(session(7).supportsSparseUpload());
+    }
+
+    @Test public void smoothSurfaceUsesViewportWithoutChangingDesktopOrCpuGeometry() {
+        var crop = new NativeSurfaceGeometry(44, 13, 3840, 2160, 0, 131, 2520, 1418);
+        var smooth = io.github.externalvnc.common.RenderProfile.SMOOTH;
+        var local = crop.forProfile(true, smooth);
+        assertEquals(3840, local.width());
+        assertEquals(2160, local.height());
+        assertEquals(44, local.x());
+        assertEquals(13, local.y());
+        assertEquals(2520, local.bufferWidth());
+        assertEquals(1418, local.bufferHeight());
+        assertEquals(crop, crop.forProfile(false, smooth));
+        assertEquals(crop, crop.forProfile(true, io.github.externalvnc.common.RenderProfile.ORIGINAL));
+        var larger = new NativeSurfaceGeometry(0, 0, 640, 480, 0, 0, 1280, 960);
+        assertEquals(larger, larger.forProfile(true, smooth));
     }
 
     @Test public void closedGenerationNeverEntersNative() throws Exception {

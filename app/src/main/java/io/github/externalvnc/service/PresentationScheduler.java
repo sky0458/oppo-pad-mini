@@ -125,6 +125,7 @@ final class PresentationScheduler<T> {
     private long availableAt, wakeId, preparationNs, nextCaptureDue = UNSET;
     private long lastApplied = UNSET, lastPriority = UNSET, retryNotBefore = UNSET;
     private long workerLeadNs;
+    private boolean smooth;
     private Runnable cancelWake;
     private Flight<T> active;
 
@@ -135,6 +136,11 @@ final class PresentationScheduler<T> {
         this.worker = worker;
         this.ui = ui;
         this.target = target;
+    }
+
+    synchronized void profile(io.github.externalvnc.common.RenderProfile profile) {
+        smooth = profile == io.github.externalvnc.common.RenderProfile.SMOOTH;
+        workerLeadNs = 0;
     }
 
     synchronized void request(boolean urgent) {
@@ -572,6 +578,18 @@ final class PresentationScheduler<T> {
         target.observed(batch, flight.timing(acknowledged, next));
     }
 
+    private long captureLead(Flight<T> flight) {
+        long capture = flight.capturedAt - flight.slot.captureDue();
+        if (!smooth) return Math.max(0L, Math.min(MAX_WORKER_LEAD_NS, capture - 250_000L));
+        // Absorb wake jitter only under sustained delivery pressure. arm() also
+        // caps the lead at a quarter-period. Never advance the actual submit.
+        long late = Math.max(0L, flight.appliedFrom - Math.max(flight.slot.deadline(), flight.capturedAt));
+        long service = flight.appliedAt.get() - flight.appliedFrom;
+        long pressure = Math.max(0L, service - flight.slot.interval() * 3 / 4);
+        long allowance = Math.min(1_000_000L, late + pressure);
+        return Math.min(4_000_000L, Math.max(0L, capture) + allowance);
+    }
+
     private synchronized long complete(Flight<T> flight, boolean applied, boolean paced, long retryDelay) {
         if (active != flight) return UNSET;
         if (applied && !flight.resetPacing) {
@@ -582,8 +600,7 @@ final class PresentationScheduler<T> {
             if (flight.directWorker) {
                 // Include timer dispatch and worker queue, not only capture service time.
                 // Bounded lead retains strict apply spacing and exactly one lease.
-                long observed = Math.max(0L, Math.min(MAX_WORKER_LEAD_NS,
-                        flight.capturedAt - flight.slot.captureDue() - 250_000L));
+                long observed = captureLead(flight);
                 // Fast attack, slow decay avoids oscillating after a single
                 // fast capture between two delayed dispatches.
                 workerLeadNs = Math.max(observed, (3 * workerLeadNs + observed) / 4);

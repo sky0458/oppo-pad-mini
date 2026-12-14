@@ -3,8 +3,8 @@ package io.github.externalvnc.repo.manager.rfb;
 /** Reader-owned 30s transport counter deltas; GPU counts are independently
  * sampled, not an atomic cross-counter snapshot or physical display proof. */
 final class NativeGpuSoakSummary {
-    record Counts(long submitted, long unchanged, long rejected, long bytes) { }
-    private static final Counts ZERO = new Counts(0, 0, 0, 0);
+    record Counts(long submitted, long unchanged, long rejected, long bytes, long intervals, long over50ms) { }
+    private static final Counts ZERO = new Counts(0, 0, 0, 0, 0, 0);
     private Counts previous = ZERO;
 
     void prime(NativeGpuMetrics gpu) {
@@ -20,6 +20,8 @@ final class NativeGpuSoakSummary {
                 + " gpuUnchangedDelta=" + (next.unchanged() - previous.unchanged())
                 + " gpuRejectedDelta=" + (next.rejected() - previous.rejected())
                 + " gpuUploadBytesDelta=" + (next.bytes() - previous.bytes())
+                + " gpuIntervalsDelta=" + (next.intervals() - previous.intervals())
+                + " gpuOver50msDelta=" + (next.over50ms() - previous.over50ms())
                 + gpu.soakLatencyReport();
         previous = next;
         return result;

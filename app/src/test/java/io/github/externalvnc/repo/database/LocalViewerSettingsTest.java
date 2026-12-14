@@ -71,6 +71,26 @@ public class LocalViewerSettingsTest {
         assertEquals(EncodingMode.AUTO, upgraded.encodingMode);
     }
 
+    @Test public void appleModeAndLocalRenderingSurviveNormalizationAndUnrelatedChanges() {
+        var original = settings.read();
+        assertEquals(io.github.externalvnc.common.TrackpadPinchAction.NONE, original.trackpad.pinch());
+        assertEquals(io.github.externalvnc.common.TrackpadThreeFingerAction.SPACES, original.trackpad.threeFinger());
+        var apple = io.github.externalvnc.common.TouchMode.APPLE_TRACKPAD;
+        var smooth = io.github.externalvnc.common.RenderProfile.SMOOTH;
+        var customTrackpad = new io.github.externalvnc.common.TrackpadSettings(
+                io.github.externalvnc.common.TrackpadPinchAction.COMMAND_ZOOM,
+                io.github.externalvnc.common.TrackpadThreeFingerAction.NAVIGATION);
+        settings.save(original.withModes(apple, smooth).withTrackpad(customTrackpad)
+                .withQuality(original.quality).withInput(original.input));
+        assertEquals(apple, settings.read().touchMode);
+        assertEquals(smooth, settings.read().renderProfile);
+        assertEquals(customTrackpad, settings.read().trackpad);
+        assertFalse(settings.read().directTouch);
+        assertEquals(apple, apple.forOutput(false));
+        saved.edit().putString("trackpadPinch", "CORRUPT").putString("trackpadThreeFinger", "BAD").commit();
+        assertEquals(io.github.externalvnc.common.TrackpadSettings.DEFAULT, settings.read().trackpad);
+    }
+
     @Test public void touchpadDefaultsAndSavedDirectionSurviveUnrelatedSettingChanges() {
         assertFalse(settings.read().directTouch);
         assertEquals(TouchScrollDirection.NATURAL, settings.read().touchScrollDirection);

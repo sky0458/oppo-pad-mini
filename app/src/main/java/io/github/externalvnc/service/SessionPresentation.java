@@ -104,6 +104,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         scheduler = new PresentationScheduler<>(clock, timer, worker, ui, this);
     }
 
+    void configure(io.github.externalvnc.common.RenderProfile profile, int fps) {
+        scheduler.profile(profile);
+        limit(fps);
+    }
+
     void request(boolean priority) { scheduler.request(priority); }
     void limit(int fps) {
         metrics.timings().presentationTarget(fps);
@@ -147,11 +152,13 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             session.synchronizedFrame(true);
             onSync.accept(frame, now);
         }
-        long pixelChange = frame.pixelUpdateObserved ? frame.decodedAtNs : 0;
-        recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, baseline, pixelChange, now);
+        boolean visible = frame.nativeDelivery == null || !frame.nativeDelivery.noVisibleChange();
+        long pixelChange = visible && frame.pixelUpdateObserved ? frame.decodedAtNs : 0;
+        recovery.onOutputApplied(frame.epoch, frame.generation, pipeline.outputGeneration(),
+                frame.sequence, baseline, pixelChange, now);
         session.notifyFrameAppliedForEncodingSwitch(frame.encodingObservationGeneration, frame.generation, frame.sequence);
         if (frame.nativeDelivery != null && frame.nativeDelivery.noVisibleChange())
-            onNativeUnchanged(frame, pipeline.outputGeneration());
+            onNativeUnchanged(frame);
     }
 
     void onDrawn(long generation, long outputRevision, long sequence, long drawNs, long decodedAtNs) {
@@ -168,11 +175,10 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     /** A crop-external update changed no displayed pixel. Retire logical progress
      * without incrementing physical draw FPS or recording decode-to-draw latency. */
-    private void onNativeUnchanged(Frame frame, long outputRevision) {
+    private void onNativeUnchanged(Frame frame) {
         long now = clock.getAsLong();
         if (!frameSync.onFrameDrawn(frame.sequence, now)) return;
         pipeline.recordFrameDrawn(frame.generation, frame.sequence, now);
-        recovery.onFrameDrawn(frame.epoch, frame.generation, outputRevision, frame.sequence, now);
     }
 
     @Override public boolean ready() {
@@ -433,8 +439,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (frameSync.needsBaseline(frame.generation) || frame.sequence <= frameSync.appliedSequence()) return false;
         frameSync.onFrameApplied(frame.generation, frame.sequence, false, now);
         frameSync.onFrameDrawn(frame.sequence, now);
-        recovery.onFrameApplied(frame.epoch, frame.generation, frame.sequence, false, pixelChangeNs, now);
-        recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
+        recovery.onOutputApplied(frame.epoch, frame.generation, revision, frame.sequence, false, pixelChangeNs, now);
+        if (pixelChangeNs > 0) recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
         return true;
     }
 

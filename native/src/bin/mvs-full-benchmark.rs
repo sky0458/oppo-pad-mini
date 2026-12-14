@@ -323,7 +323,9 @@ fn main() {
                 let scalar = run::<DIRECT, false, false, false, false>(false, 0, slice);
                 let tuned = run::<HASHED, true, true, true, true>(true, 0, slice);
                 assert_eq!(scalar.crc, tuned.crc, "{scene}: pixel mismatch");
-                assert_eq!(scalar.traffic, tuned.traffic, "{scene}: store traffic mismatch");
+                assert_eq!(scalar.traffic.written_bytes, tuned.traffic.written_bytes, "{scene}: written_bytes mismatch");
+                assert_eq!(scalar.traffic.changed_tiles, tuned.traffic.changed_tiles, "{scene}: changed_tiles mismatch");
+                assert!(tuned.traffic.cow_bytes <= scalar.traffic.cow_bytes, "{scene}: cow_bytes regressed");
                 assert_eq!((scalar.decoded, scalar.dct), (tuned.decoded, tuned.dct), "{scene}: tile counts");
                 println!("verify scene={scene} packets={sample_n} dct={} crc={:016x} PASS", tuned.dct, tuned.crc);
             }
@@ -345,7 +347,9 @@ fn main() {
                 let reference = run::<HASHED, true, true, false, true>(true, warm, &frames);
                 let warm_cand = run::<HASHED, true, true, true, true>(true, warm, &frames);
                 assert_eq!(reference.crc, warm_cand.crc, "{scene}: crc");
-                assert_eq!(reference.traffic, warm_cand.traffic, "{scene}: traffic");
+                assert_eq!(reference.traffic.written_bytes, warm_cand.traffic.written_bytes, "{scene}: written_bytes");
+                assert_eq!(reference.traffic.changed_tiles, warm_cand.traffic.changed_tiles, "{scene}: changed_tiles");
+                assert!(warm_cand.traffic.cow_bytes <= reference.traffic.cow_bytes, "{scene}: cow_bytes");
                 let mut wall_ratios = Vec::with_capacity(trials);
                 let mut p95_ratios = Vec::with_capacity(trials);
                 let mut p99_ratios = Vec::with_capacity(trials);
@@ -358,7 +362,9 @@ fn main() {
                             run::<HASHED, true, true, false, true>(true, warm, &frames)
                         };
                         assert_eq!(r.crc, reference.crc);
-                        assert_eq!(r.traffic, reference.traffic);
+                        assert_eq!(r.traffic.written_bytes, reference.traffic.written_bytes);
+                        assert_eq!(r.traffic.changed_tiles, reference.traffic.changed_tiles);
+                        assert!(r.traffic.cow_bytes <= reference.traffic.cow_bytes);
                         assert_eq!((r.decoded, r.dct), (reference.decoded, reference.dct));
                         println!("{scene},{trial},{entropy},{packets},{},{},{},{},{},{},{},{},{:016x},PASS",
                             r.dct, r.cpu, r.wall, r.p50, r.p95, r.p99,

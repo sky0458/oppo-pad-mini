@@ -1,5 +1,8 @@
 package io.github.externalvnc.domain;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Consumer;
@@ -73,12 +76,23 @@ public final class RemoteSession {
         if (!acceptsInput() || sym == 0) return false;
         return transport.sendKey(sym, down).accepted();
     }
-    public void move(int x, int y) { if (acceptsInput()) transport.sendAbsoluteMove(x, y); }
-    public void moveRelative(float dx, float dy) { if (acceptsInput()) transport.sendRelativeMove(dx, dy); }
-    public void buttons(int mask) { if (acceptsInput()) transport.setButtons(mask); }
-    public void click(int button) { if (acceptsInput()) transport.click(button); }
-    public void scroll(boolean up, int steps) { if (acceptsInput()) transport.scrollSteps(up, steps); }
-    public void scrollTouchpad(boolean up, int steps) { if (acceptsInput()) transport.touchpadScrollSteps(up, steps); }
+    public void move(int x, int y) { forwardInput(c -> c.sendAbsoluteMove(x, y)); }
+    public void moveRelative(float dx, float dy) { forwardInput(c -> c.sendRelativeMove(dx, dy)); }
+    private void forwardInput(Consumer<RemoteConnection> send) {
+        if (acceptsInput()) send.accept(transport);
+    }
+    public void buttons(int mask) { forwardInput(c -> c.setButtons(mask)); }
+    public void click(int button) { forwardInput(c -> c.click(button)); }
+    public void scroll(boolean up, int steps) { forwardInput(c -> c.scrollSteps(up, steps)); }
+    public void trackpadSwipe(TrackpadSwipe swipe) { forwardInput(c -> c.trackpadSwipe(swipe)); }
+    public void pinchZoom(boolean zoomIn, TrackpadPinchAction action) {
+        forwardInput(c -> c.pinchZoom(zoomIn, action));
+    }
+    public void horizontalScroll(boolean left, int count) {
+        forwardInput(c -> c.horizontalScroll(left, count));
+    }
+
+    public void scrollTouchpad(boolean up, int steps) { forwardInput(c -> c.touchpadScrollSteps(up, steps)); }
     public void discardScroll(boolean touchpad) { forReady(connection -> connection.discardScroll(touchpad)); }
 
     public int frameWidth() { return whenReady(RemoteConnection::getFramebufferWidth, 0); }

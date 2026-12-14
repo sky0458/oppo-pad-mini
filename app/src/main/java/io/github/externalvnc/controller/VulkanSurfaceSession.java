@@ -21,7 +21,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int SPARSE_FINAL = 5;
     static final int SPARSE_QUEUE_BUSY = 6;
     static final int STATS_COUNT = 21;
-    private static final int SPARSE_ABI = 16;
+    private static final int SPARSE_ABI = 17;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
@@ -58,14 +58,16 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static boolean available() { return Loader.AVAILABLE; }
 
     /** The caller must exclusively own this Surface producer and be off UI. */
-    static VulkanOpenResult open(Surface surface, int width, int height, long stagingBytes, boolean compute,
+    static VulkanOpenResult open(Surface surface, NativeSurfaceGeometry crop, long stagingBytes, boolean compute,
                                      Consumer<String> geometryLog) {
+        int width = crop.width(), height = crop.height();
         if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
                 || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return VulkanOpenResult.UNAVAILABLE;
         var ticket = ADMISSION.tryClaim();
         if (ticket == null) return VulkanOpenResult.BUSY;
         var attempt = VulkanOpenPolicy.open(width, stagingBytes,
-                capacity -> nativeOpen(surface, width, height, capacity, compute));
+                capacity -> nativeOpen(surface, width, height, crop.bufferWidth(), crop.bufferHeight(),
+                        capacity, compute));
         if (attempt.result() <= 0) {
             // Only the Native rollback code can release the exact ticket.
             // An exception or ambiguous negative keeps admission locked.
@@ -99,7 +101,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
     @Override public boolean supportsFusedUpload() { return true; }
 
-    /** Successful ABI-16 admission proves the complete V4 bridge before allocating. */
+    /** Successful ABI-17 admission proves the complete V4 bridge before allocating. */
     @Override public boolean supportsSparseUpload() { return true; }
 
     @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
@@ -118,7 +120,7 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return nativePlanLease(generation, capture, x, y, width, height, destination);
     }
 
-    /** ABI-16 sparse route. No mid-capture downgrade to V1. */
+    /** ABI-17 sparse route. No mid-capture downgrade to V1. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
                 destination, VulkanSparsePlan.LENGTH)) return -1;
@@ -172,7 +174,8 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     }
 
     private static native int nativeVersion();
-    private static native long nativeOpen(Surface surface, int width, int height, long stagingBytes, boolean compute);
+    private static native long nativeOpen(Surface surface, int width, int height, int bufferWidth,
+                                          int bufferHeight, long stagingBytes, boolean compute);
     private static native int nativeBegin(long generation, long base, long target, boolean seed);
     private static native int nativeUpload(long generation, int x, int y, int width, int height,
                                            int stride, ByteBuffer pixels, int length);

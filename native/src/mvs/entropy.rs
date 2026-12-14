@@ -323,23 +323,30 @@ pub(crate) fn full_ac_fast(bs:&mut Bits<'_>,threshold:usize,coeff:&mut [i16;64])
     let (low,high)=if threshold>14{(2i32,8i32)}else{(8i32,16i32)};
     let mut pos=1usize;
     let mut extent=1usize;
+    let (mut word,mut avail)=bs.snapshot();
     while pos<64 {
-        if bs.available()<16 { bs.refill(); }
-        let avail=bs.available();
+        if avail<16 {
+            bs.restore(word,avail);
+            bs.refill();
+            (word,avail)=bs.snapshot();
+        }
         if avail>=9 {
-            let word=bs.word();
             if (word as i64)>=0 {
                 if pos<=61 {
                     let hit=FULL_AC_TABLE[(word>>55) as usize];
                     let bits=u32::from(hit.meta&15);
                     if bits!=0 {
-                        bs.drop_buffered(bits);
+                        word<<=bits;
+                        avail-=bits;
                         if hit.v0!=0 {
                             let s=if pos<threshold{low}else{high};
                             coeff[pos]=(i32::from(hit.v0)*s) as i16;
                             extent=pos+1;
                         }
-                        if hit.meta>=0x80 { return Ok(extent); }
+                        if hit.meta>=0x80 {
+                            bs.restore(word,avail);
+                            return Ok(extent);
+                        }
                         if hit.v1!=0 {
                             let s=if pos+1<threshold{low}else{high};
                             coeff[pos+1]=(i32::from(hit.v1)*s) as i16;
@@ -376,7 +383,8 @@ pub(crate) fn full_ac_fast(bs:&mut Bits<'_>,threshold:usize,coeff:&mut [i16;64])
                          ((after>>(59-n))&1) as i32,n+6)
                     };
                     if total<=avail {
-                        bs.drop_buffered(total);
+                        word<<=total;
+                        avail-=total;
                         let signed_val=if sign!=0{-mag}else{mag};
                         let s=if pos<threshold{low}else{high};
                         coeff[pos]=(signed_val*s) as i16;
@@ -387,8 +395,9 @@ pub(crate) fn full_ac_fast(bs:&mut Bits<'_>,threshold:usize,coeff:&mut [i16;64])
                 }
             }
         }
+        bs.restore(word,avail);
         match ac_fast(bs,pos,threshold)? {
-            Ac::End=>break,
+            Ac::End=>return Ok(extent),
             Ac::Skip(n)=>pos+=n,
             Ac::Value(v)=>{
                 let written=v as i16;
@@ -397,7 +406,9 @@ pub(crate) fn full_ac_fast(bs:&mut Bits<'_>,threshold:usize,coeff:&mut [i16;64])
                 pos+=1;
             }
         }
+        (word,avail)=bs.snapshot();
     }
+    bs.restore(word,avail);
     Ok(extent)
 }
 

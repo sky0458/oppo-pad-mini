@@ -372,6 +372,18 @@ public class FrameHealthMonitorTest {
         assertFalse(monitor.evaluate(602 * SEC, baseObs(p.snapshot(602 * SEC))).suggestRemoteProbe());
     }
 
+    @Test public void appleKeepalivesCannotMaskAStaleLockScreen() {
+        var p = syncedPipeline(new AtomicLong(SEC));
+        p.setServerPush(true);
+        var monitor = new FrameHealthMonitor();
+        p.recordProtocolMessageCompleted(599 * SEC, false);
+        p.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, 600 * SEC);
+        p.recordProtocolMessageCompleted(601 * SEC, true);
+        assertTrue(monitor.evaluate(601 * SEC, baseObs(p.snapshot(601 * SEC))).suggestRemoteProbe());
+        p.recordValidPixelDecoded(602 * SEC, true, false);
+        assertFalse(monitor.evaluate(603 * SEC, baseObs(p.snapshot(603 * SEC))).suggestRemoteProbe());
+    }
+
     @Test public void appleStartupContinuousInputDoesNotPostponeProbe() {
         AtomicLong clock = new AtomicLong(SEC);
         var p = syncedPipeline(clock);

@@ -9,6 +9,48 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RfbInputWireTest {
+    @Test public void appleGesturesAreSingleWriterTransactionsAndDoNotReleasePhysicalKeys() throws IOException {
+        var trace = new Trace();
+        var wire = new RfbInputWire(() -> new DataOutputStream(trace), new SessionMetrics(() -> 1));
+        var bytes = new ByteArrayOutputStream();
+        var ref = new DataOutputStream(bytes);
+        int[] modifiers = {0xffe3, 0xffe3, 0xffe3, 0xffe3, 0xffeb, 0xffeb};
+        int[] keys = {0xff53, 0xff51, 0xff52, 0xff54, '[', ']'};
+        int index = 0;
+        for (var swipe : io.github.externalvnc.common.TrackpadSwipe.values()) {
+            wire.swipe(swipe);
+            referenceKey(ref, modifiers[index], true);
+            referenceKey(ref, keys[index], true);
+            referenceKey(ref, keys[index], false);
+            referenceKey(ref, modifiers[index++], false);
+        }
+        wire.pinchZoom(5, 6, true, io.github.externalvnc.common.TrackpadPinchAction.COMMAND_ZOOM);
+        referenceKey(ref, 0xffeb, true);
+        referenceKey(ref, '=', true);
+        referenceKey(ref, '=', false);
+        referenceKey(ref, 0xffeb, false);
+        wire.pinchZoom(5, 6, false, io.github.externalvnc.common.TrackpadPinchAction.CTRL_SCROLL);
+        referenceKey(ref, 0xffe3, true);
+        referencePointer(ref, 5, 6, 16);
+        referencePointer(ref, 5, 6, 0);
+        referenceKey(ref, 0xffe3, false);
+        wire.pinchZoom(5, 6, true, io.github.externalvnc.common.TrackpadPinchAction.NONE);
+        wire.horizontal(2, 4, true, 1);
+        referenceKey(ref, 0xffe1, true);
+        referencePointer(ref, 2, 4, 8);
+        referencePointer(ref, 2, 4, 0);
+        referenceKey(ref, 0xffe1, false);
+        assertEquals(9, trace.flushes);
+        assertFalse(wire.held());
+        wire.key(0xffe3, true);
+        referenceKey(ref, 0xffe3, true);
+        wire.swipe(io.github.externalvnc.common.TrackpadSwipe.APP_WINDOWS);
+        wire.pinchZoom(5, 6, true, io.github.externalvnc.common.TrackpadPinchAction.COMMAND_ZOOM);
+        wire.horizontal(2, 4, true, 1);
+        assertTrue(wire.held());
+        assertArrayEquals(bytes.toByteArray(), trace.bytes.toByteArray());
+    }
+
     private static final class Trace extends OutputStream {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         int writes, flushes;

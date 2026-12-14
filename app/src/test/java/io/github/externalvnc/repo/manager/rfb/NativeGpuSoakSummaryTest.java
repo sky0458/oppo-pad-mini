@@ -5,6 +5,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class NativeGpuSoakSummaryTest {
+    @Test public void gapsAreStrictlyOverFiftyMillisecondsAndNeverCrossOutputs() {
+        var soak = new NativeGpuSoakSummary();
+        var gpu = new NativeGpuMetrics();
+        gpu.acceptedChange(1, 1, 1, 8, 0);
+        gpu.acceptedChange(50_000_001L, 1, 1, 8, 0);
+        gpu.acceptedChange(100_000_002L, 1, 1, 8, 0);
+        gpu.acceptedChange(999_000_000L, 2, 1, 8, 0);
+        assertTrue(soak.report(gpu, 1_000_000_000L).contains("gpuIntervalsDelta=2 gpuOver50msDelta=1"));
+        assertTrue(soak.report(gpu, 1_000_000_000L).contains("gpuIntervalsDelta=0 gpuOver50msDelta=0"));
+    }
+
     @Test public void lateGpuAdmissionAndUnchangedAreSeparateFromPhysicalDisplay() {
         var soak = new NativeGpuSoakSummary();
         soak.prime(null);

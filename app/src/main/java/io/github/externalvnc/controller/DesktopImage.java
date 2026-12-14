@@ -8,6 +8,7 @@ import io.github.externalvnc.service.SessionService.Frame;
 
 /** Main-thread image shared by the Pad and its optional Presentation. */
 final class DesktopImage {
+    io.github.externalvnc.common.RenderProfile renderProfile = io.github.externalvnc.common.RenderProfile.ORIGINAL;
     final VulkanViewerPolicy vulkan = new VulkanViewerPolicy();
     Bitmap bitmap;
     boolean nativeMode, nativeFrame;

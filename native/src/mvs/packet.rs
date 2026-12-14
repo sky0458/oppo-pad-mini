@@ -22,9 +22,37 @@ impl From<crate::pixel_store::Error> for Error{fn from(e:crate::pixel_store::Err
 
 pub trait Surface{
     fn write(&mut self,r:Rect,pixels:&[u32],stride:usize)->Result<(),Error>;
+    fn dct_row(&mut self,x:usize,y:usize,row:&[[u32;64];8])->Result<(),Error>{
+        for (i,src) in row.iter().enumerate() {
+            self.write(Rect{x:x+8*i,y,w:8,h:8},src,8)?;
+        }
+        Ok(())
+    }
+    fn render_full_blocks(
+        &mut self,x:usize,y:usize,blocks_x:usize,blocks_y:usize,
+        render_block:&(dyn Fn(usize,usize,&mut [u32;2048])+Sync),
+    )->Result<(),Error>{
+        let mut scratch=[0u32;2048];
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                render_block(bx,by,&mut scratch);
+                self.write(Rect{x:x+bx*64,y:y+by*32,w:64,h:32},&scratch,64)?;
+            }
+        }
+        Ok(())
+    }
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>;
 }
 impl Surface for Store{
+    fn dct_row(&mut self,x:usize,y:usize,row:&[[u32;64];8])->Result<(),Error>{
+        Ok(self.write_mvs_row(x,y,row)?)
+    }
+    fn render_full_blocks(
+        &mut self,x:usize,y:usize,blocks_x:usize,blocks_y:usize,
+        render_block:&(dyn Fn(usize,usize,&mut [u32;2048])+Sync),
+    )->Result<(),Error>{
+        Ok(self.render_full_mvs_blocks(x,y,blocks_x,blocks_y,&|bx,by,dst|render_block(bx,by,dst))?)
+    }
     fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_mvs_tile(r,p,stride)?)}
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_mvs_tile(x,y,dst)?)}
 }
@@ -45,10 +73,46 @@ pub struct Stats{
     pub slab_count:usize,pub slab_bytes:usize,pub quant_generation:u32,pub peak_state_bytes:usize,
     pub attempts:u64,pub payload_bytes:u64,pub failures:u64,pub invalid_cache_refs:u64,
 }
+const MAX_STRIP_BLOCKS:usize=60;
+const MAX_STRIP_ROWS:usize=2; // 2 * 32 = 64 pixel rows per batch (120 blocks = 3840 tiles)
+
+#[derive(Clone,Copy)]
+struct FullItem {
+    coeff:[i16;64],
+    slot:u32,
+    cb:i16,
+    cr:i16,
+    threshold:u8,
+    extent:u8,
+}
+
+#[derive(Default)]
+struct FullStripScratch {
+    items:Vec<FullItem>,
+}
+
+impl FullStripScratch {
+    fn bytes(&self)->usize {
+        self.items.capacity()*std::mem::size_of::<FullItem>()
+    }
+
+    #[inline(never)]
+    fn ensure(&mut self,tiles:usize,available_budget:usize)->bool {
+        if self.items.len()>=tiles { return true; }
+        let needed=tiles*std::mem::size_of::<FullItem>();
+        if needed.saturating_sub(self.bytes())>available_budget { return false; }
+        let mut items=Vec::new();
+        if items.try_reserve_exact(tiles).is_err() { return false; }
+        items.resize(tiles,FullItem{coeff:[0;64],slot:0,cb:0,cr:0,threshold:0,extent:1});
+        self.items=items;
+        true
+    }
+}
+
 pub struct Decoder<const MODE:u8=0,const ATTR:bool=false,const BORROW:bool=false,const COMPUTE:bool=false,const ENTROPY:bool=false,const COLOR:bool=false>{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
     slab_bytes:usize,cache:Cache<MODE,ATTR,COMPUTE,COLOR>,quant:Quant,optimized:bool,budget:usize,retired:bool,
-    stats:Stats,profile:Profile,
+    stats:Stats,profile:Profile,strip:FullStripScratch,
 }
 impl Decoder<0,false>{
     pub fn new(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
@@ -62,7 +126,8 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
         if budget<FIXED_BYTES{return Err(Error::Budget);}
         Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
             slab_bytes:0,cache:Cache::default(),quant:Quant::default(),optimized,budget,retired:false,
-            stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()},profile:Profile::default()})
+            stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()},profile:Profile::default(),
+            strip:FullStripScratch::default()})
     }
     fn geometry(w:usize,h:usize)->Result<(),Error>{
         if w==0||h==0||w>16_384||h>16_384||w.checked_mul(h).is_none_or(|n|n>16_777_216){
@@ -81,7 +146,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
             slab_count:self.slabs.iter().filter(|s|s.is_some()).count(),slab_bytes:self.slab_bytes,
             quant_generation:self.quant.generation(),invalid_cache_refs:self.cache.invalid_refs,..self.stats}
     }
-    fn state_bytes(&self)->usize{FIXED_BYTES+self.slab_bytes+self.cache.bytes()}
+    fn state_bytes(&self)->usize{FIXED_BYTES+self.slab_bytes+self.cache.bytes()+self.strip.bytes()}
     pub fn layout_changed(&mut self)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
         self.layout=self.layout.wrapping_add(1);
@@ -149,12 +214,12 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
             self.frame=self.frame.wrapping_add(1);
             if self.frame==0{self.clear_slabs();self.frame=1;}
             let key=self.ensure_slab(r)?;
-            let budget=self.budget-FIXED_BYTES-self.slab_bytes;
+            let budget=self.budget-FIXED_BYTES-self.slab_bytes-self.strip.bytes();
             full::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>(data,r,self.width,self.height,self.layout,self.frame,
-                self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
+                self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile,&mut self.strip)
         }else if kind==1{
             if data.len()<6{return Err(Error::Invalid);}
-            let budget=self.budget-FIXED_BYTES-self.slab_bytes;
+            let budget=self.budget-FIXED_BYTES-self.slab_bytes-self.strip.bytes();
             partial::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
                 &self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else{Err(Error::Invalid)}
@@ -388,15 +453,312 @@ impl FullDctState{
     }
 }
 
+/// Parse one Full Type 5 tile directly into `dst`, keeping only scalar DC
+/// predictors live across tiles (no intermediate 128B coefficient copies and
+/// no single-threaded descriptor slab writes).
+#[inline]
+fn parse_full_item_direct(
+    body:&mut Bits<'_>,t1:u8,t2:u8,slot:usize,
+    has_prev:&mut bool,y_dc:&mut i16,cb_dc:&mut i16,cr_dc:&mut i16,
+    prev_item:&FullItem,dst:&mut FullItem,
+)->Result<(),Error>{
+    let repeat=if body.ensure_buffered(1) {
+        let bit=(body.word()>>63)!=0;
+        body.drop_buffered(1);
+        bit
+    } else {
+        body.bit()?!=0
+    };
+    if repeat {
+        if !*has_prev { return Err(Error::Invalid); }
+        *dst=FullItem{slot:slot as u32,..*prev_item};
+        return Ok(());
+    }
+    let (dc_mode,threshold)=if body.ensure_buffered(2) {
+        let bits=(body.word()>>62) as u32;
+        body.drop_buffered(2);
+        (bits>>1,if bits&1!=0{t2}else{t1})
+    } else {
+        let dc_mode=body.bit()?;
+        let threshold=if body.bit()?!=0{t2}else{t1};
+        (dc_mode,threshold)
+    };
+    if dc_mode==0 {
+        let d_cb=entropy::dc_fast(body)?;
+        *cb_dc=((i32::from(*cb_dc)/2-d_cb)*2) as i16;
+        let d_cr=entropy::dc_fast(body)?;
+        *cr_dc=((i32::from(*cr_dc)/2-d_cr)*2) as i16;
+    }
+    let d_y=entropy::dc_fast(body)?;
+    *y_dc=(i32::from(*y_dc)-d_y) as i16;
+    dst.coeff=[0;64];
+    dst.coeff[0]=*y_dc;
+    dst.slot=slot as u32;
+    dst.cb=*cb_dc;
+    dst.cr=*cr_dc;
+    dst.threshold=threshold;
+    if body.ensure_buffered(4) && body.word()>>60==2 {
+        body.drop_buffered(4);
+        dst.extent=1;
+    } else {
+        dst.extent=entropy::full_ac_fast(body,threshold as usize,&mut dst.coeff)? as u8;
+    }
+    *has_prev=true;
+    Ok(())
+}
+
+/// Dedicated large-rectangle (>=4096 tiles, e.g. 1080p/4K fullscreen video)
+/// Full packet path. Isolated with `#[inline(never)]` so small/medium packets
+/// retain exact code layout and zero overhead.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
-        quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
-        profile:&mut Profile)->Result<Outcome,Error>{
+fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const COLOR:bool>(
+    data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+    quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,
+    target:&mut impl Surface,profile:&mut Profile,strip:&mut FullStripScratch,
+)->Result<Outcome,Error>{
     let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
     if offset<6||offset>data.len(){return Err(Error::Invalid);}
     let mut head=Bits::new(&data[6..offset]);let mut body=Bits::new(&data[offset..]);
     head.bit()?;
     let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
+    let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
+    let mut tiles=FullTiles::new(r,slab)?;
+    let strip_blocks=r.w/64;
+    let max_batch_rows=((tiles.bottom-r.y)/32).min(MAX_STRIP_ROWS).max(1);
+    let has_strip=strip.ensure(strip_blocks*32*max_batch_rows,budget.saturating_sub(cache.bytes()));
+    let mut at=0;let mut previous:Option<(Rect,usize)>=None;
+    let mut dct_state:Option<FullDctState>=None;
+    let mut last_threshold=0u8;let mut last_extent=1u8;let mut pixels_synced=true;
+    let mut cache_scratch=[0u32;64];
+    let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
+    while at<total{
+        let (kind,mut count)=full_run(&mut head)?;
+        if count>total-at{return Err(Error::Invalid);}
+        if has_strip && kind==5 && tiles.x==r.x && tiles.y%32==0 && tiles.y+32<=tiles.bottom {
+            let state=dct_state.get_or_insert_with(FullDctState::new);
+            while count>0 && tiles.x==r.x && tiles.y%32==0 && tiles.y+32<=tiles.bottom {
+                let rows_avail=((tiles.bottom-tiles.y)/32).min(MAX_STRIP_ROWS);
+                let batch_tiles=strip_blocks*32*rows_avail;
+                let strip_x=tiles.x;
+                let strip_y=tiles.y;
+                let mut parsed=0usize;
+                let mut run=count;
+                let mut has_prev=state.previous.is_some();
+                let mut y_dc=state.coefficients[0];
+                let mut cb_dc=state.coefficients[64];
+                let mut cr_dc=state.coefficients[128];
+                let initial_prev=FullItem{
+                    coeff:state.coefficients[..64].try_into().unwrap(),
+                    slot:state.previous.unwrap_or(0) as u32,
+                    cb:cb_dc,cr:cr_dc,threshold:last_threshold,extent:last_extent,
+                };
+                while parsed<batch_tiles {
+                    let take=run.min(batch_tiles-parsed);
+                    for idx in parsed..parsed+take {
+                        let (d,slot)=tiles.next();
+                        if idx==0 {
+                            parse_full_item_direct(&mut body,data[1],data[2],slot,&mut has_prev,&mut y_dc,&mut cb_dc,&mut cr_dc,&initial_prev,&mut strip.items[0])?;
+                        } else {
+                            let (h_s,t_s)=strip.items.split_at_mut(idx);
+                            parse_full_item_direct(&mut body,data[1],data[2],slot,&mut has_prev,&mut y_dc,&mut cb_dc,&mut cr_dc,&h_s[idx-1],&mut t_s[0])?;
+                        }
+                        previous=Some((d,slot));
+                    }
+                    parsed+=take;
+                    run-=take;
+                    if parsed==batch_tiles { break; }
+                    let rem=total-(at+parsed);
+                    if rem==0 { break; }
+                    if batch_tiles-parsed>=7 && rem>=7 && head.peek(28)==Ok(0x0aaa_aaaa) {
+                        head.drop_buffered(28);
+                        run=7;
+                    } else if head.peek(4)==Ok(0b1010) {
+                        head.drop_buffered(4);
+                        run=1;
+                    } else if head.peek(4)==Ok(0b1011) {
+                        head.drop_buffered(4);
+                        let ext=extended_run_length(&mut head)?;
+                        if ext>rem { return Err(Error::Invalid); }
+                        run=ext;
+                    } else {
+                        break;
+                    }
+                }
+                count=run;
+                at+=parsed;
+                o.dct+=parsed;
+                o.full_types[5]+=parsed as u64;
+                if parsed>0 {
+                    let last=strip.items[parsed-1];
+                    state.previous=Some(last.slot as usize);
+                    state.coefficients[..64].copy_from_slice(&last.coeff);
+                    state.coefficients[64]=last.cb;
+                    state.coefficients[128]=last.cr;
+                    last_threshold=last.threshold;
+                    last_extent=last.extent;
+                    pixels_synced=false;
+                }
+                let complete_block_rows=parsed/(strip_blocks*32);
+                let complete_tiles=complete_block_rows*strip_blocks*32;
+                let desc_ptr=slab.descriptors.as_mut_ptr() as usize;
+                let desc_len=slab.descriptors.len();
+                if complete_block_rows>0 {
+                    let items=&strip.items[..complete_tiles];
+                    target.render_full_blocks(strip_x,strip_y,strip_blocks,complete_block_rows,&|bx,by,dst_block|{
+                        for band_y in 0..4 {
+                            let item_row=(by*4+band_y)*cols+bx*8;
+                            let pix_row=band_y*512;
+                            for col in 0..8 {
+                                let item=&items[item_row+col];
+                                let slot=item.slot as usize;
+                                debug_assert!(slot<desc_len);
+                                // SAFETY: each `(bx, by, band_y, col)` maps to a strictly unique slab slot.
+                                unsafe{
+                                    (*((desc_ptr as *mut Descriptor).add(slot)))
+                                        .write_full_dct(frame,layout,item.threshold,&item.coeff,item.cb,item.cr);
+                                }
+                                quant.render_full_strided::<COLOR>(
+                                    &item.coeff,item.cb,item.cr,usize::from(item.extent),
+                                    optimized,dst_block,pix_row+col*8,64,
+                                );
+                            }
+                        }
+                    })?;
+                }
+                if parsed>complete_tiles {
+                    let rem_items=&strip.items[complete_tiles..parsed];
+                    let base_y=strip_y+complete_block_rows*32;
+                    let mut idx=0usize;
+                    while idx<rem_items.len() {
+                        let row=idx/cols;
+                        let col=idx%cols;
+                        let tx=strip_x+col*8;
+                        let ty=base_y+row*8;
+                        if col%8==0 && col+8<=cols && idx+8<=rem_items.len() {
+                            let mut group=[[0u32;64];8];
+                            for (k,dst_tile) in group.iter_mut().enumerate() {
+                                let item=&rem_items[idx+k];
+                                slab.descriptors[item.slot as usize]
+                                    .write_full_dct(frame,layout,item.threshold,&item.coeff,item.cb,item.cr);
+                                quant.render_full_strided::<COLOR>(
+                                    &item.coeff,item.cb,item.cr,usize::from(item.extent),optimized,dst_tile,0,8,
+                                );
+                            }
+                            target.dct_row(tx,ty,&group)?;
+                            idx+=8;
+                        } else {
+                            let item=&rem_items[idx];
+                            slab.descriptors[item.slot as usize]
+                                .write_full_dct(frame,layout,item.threshold,&item.coeff,item.cb,item.cr);
+                            let mut tile_pix=[0u32;64];
+                            quant.render_full_strided::<COLOR>(
+                                &item.coeff,item.cb,item.cr,usize::from(item.extent),optimized,&mut tile_pix,0,8,
+                            );
+                            target.write(Rect{x:tx,y:ty,w:8,h:8},&tile_pix,8)?;
+                            idx+=1;
+                        }
+                    }
+                }
+            }
+            if count==0 { continue; }
+        }
+        if kind==5 && !pixels_synced {
+            if let Some(state)=dct_state.as_mut() {
+                state.pixels=quant.render_full_extent::<COLOR>(&state.coefficients,usize::from(last_extent),optimized);
+                pixels_synced=true;
+            }
+        }
+        if kind==5 && tiles.x%64==0 && tiles.y%8==0 && tiles.x+64<=tiles.right && tiles.y+8<=tiles.bottom {
+            if count==1 && head.peek(28)==Ok(0x0aaa_aaaa) {
+                head.drop_buffered(28);
+                count=8;
+            }
+            while count>=8 && tiles.x%64==0 && tiles.x+64<=tiles.right && tiles.y+8<=tiles.bottom {
+                let (x,y)=(tiles.x,tiles.y);
+                let state=dct_state.get_or_insert_with(FullDctState::new);
+                let mut row=[[0;64];8];
+                for dst in &mut row {
+                    let (d,slot)=tiles.next();
+                    slab.descriptors[slot].begin_full(frame,layout);
+                    state.decode::<false,true,true,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,false)?;
+                    *dst=state.pixels;
+                    previous=Some((d,slot));
+                }
+                target.dct_row(x,y,&row)?;
+                o.dct+=8;
+                o.full_types[5]+=8;
+                at+=8;
+                count-=8;
+            }
+        }
+        o.full_types[kind]+=count as u64;
+        for _ in 0..count{
+            let (d,slot)=tiles.next();
+            slab.descriptors[slot].begin_full(frame,layout);
+            match kind{
+                0=>target.write(d,&[0xffffffff;64],8)?,
+                1=>{
+                    let (src,ref_slot)=previous.ok_or(Error::Invalid)?;
+                    slab.descriptors[slot].record_match(Some(ref_slot),src.x,src.y);
+                    clipped_copy(target,src.x,src.y,d,w,h)?;
+                }
+                2=>{
+                    let sy=d.y.checked_sub(8).ok_or(Error::Invalid)?;
+                    let ref_slot=slab.slot(d.x,sy);
+                    slab.descriptors[slot].record_match(ref_slot,d.x,sy);
+                    clipped_copy(target,d.x,sy,d,w,h)?;
+                }
+                3=>{let pixels=bitmap(&mut body,0xffffffff,0xff000000)?;target.write(d,&pixels,8)?;}
+                4=>{
+                    let two=body.bit()?!=0;let reuse=body.bit()?!=0;
+                    let pixels=if !two{if !reuse{solid=color20(&mut body)?;}[solid;64]}
+                    else{if !reuse{a=color20(&mut body)?;b=color20(&mut body)?;}bitmap(&mut body,a,b)?};
+                    target.write(d,&pixels,8)?;
+                }
+                5=>{
+                    let state=dct_state.get_or_insert_with(FullDctState::new);
+                    state.decode::<false,true,true,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,false)?;
+                    last_threshold=slab.descriptors[slot].threshold;
+                    last_extent=64;
+                    pixels_synced=true;
+                    target.write(d,&state.pixels,8)?;
+                    o.dct+=1;
+                }
+                6=>{
+                    let idx=body.read(16)? as usize;
+                    if BORROW{
+                        let pixels=cache.load_borrowed(idx,quant,optimized,budget,&mut cache_scratch)?;
+                        target.write(d,pixels,8)?;
+                    }else{
+                        let pixels=cache.load(idx,quant,optimized,budget)?;
+                        target.write(d,&pixels,8)?;
+                    }
+                }
+                _=>return Err(Error::Invalid),
+            }
+            previous=Some((d,slot));
+            at+=1;
+        }
+    }
+    head.marker(b"m")?;body.marker(b"m")?;
+    Ok(o)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
+        quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
+        profile:&mut Profile,strip:&mut FullStripScratch)->Result<Outcome,Error>{
+    let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
+    if !SAMPLED && COMPUTE && ENTROPY && COLOR && optimized && total>=4096
+        && r.x%64==0 && r.w%64==0 && r.w/64<=MAX_STRIP_BLOCKS {
+        return full_dense::<MODE,ATTR,BORROW,COMPUTE,COLOR>(data,r,w,h,layout,frame,slab,quant,
+            cache,budget,optimized,target,profile,strip);
+    }
+    let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
+    if offset<6||offset>data.len(){return Err(Error::Invalid);}
+    let mut head=Bits::new(&data[6..offset]);let mut body=Bits::new(&data[offset..]);
+    head.bit()?;
     let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
     let mut tiles=FullTiles::new(r,slab)?;
     let mut at=0;let mut previous:Option<(Rect,usize)>=None;

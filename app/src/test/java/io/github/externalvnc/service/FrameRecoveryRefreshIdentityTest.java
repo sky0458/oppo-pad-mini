@@ -8,6 +8,7 @@ import static io.github.externalvnc.common.FrameRecoveryStatus.Phase.SUCCEEDED;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.FramePipelineProgress;
@@ -629,7 +630,128 @@ public class FrameRecoveryRefreshIdentityTest {
         assertEquals(0, fixture.reconnects);
     }
 
+    @Test public void remoteApplicationNeedsTheCurrentOutputsDrawAndRejectsEmptyUpdates() {
+        var f = new Fixture();
+        f.manual();
+        f.event(f.refresh, Phase.SENDING, f.now);
+        f.event(f.refresh, Phase.FLUSHED, f.now);
+        f.recovery.onOutputApplied(1, 1, 1, 2, true, 0, f.now);
+        f.recovery.onFrameDrawn(1, 1, 1, 2, f.now);
+        assertNotEquals(SUCCEEDED, f.recovery.status().phase());
+        f.recovery.onOutputApplied(1, 1, 1, 3, true, ++f.now, f.now);
+        f.recovery.onFrameDrawn(1, 1, 2, 3, f.now);
+        f.recovery.onFrameDrawn(1, 1, 1, 2, f.now);
+        assertNotEquals(SUCCEEDED, f.recovery.status().phase());
+        f.recovery.onOutputGenerationChanged(2, f.now);
+        f.recovery.onFrameDrawn(1, 1, 2, 3, f.now);
+        assertNotEquals(SUCCEEDED, f.recovery.status().phase());
+        f.recovery.onOutputApplied(1, 1, 2, 4, false, ++f.now, f.now);
+        f.recovery.onFrameDrawn(1, 1, 2, 4, f.now);
+        assertEquals(SUCCEEDED, f.recovery.status().phase());
+    }
+
+    @Test public void appleInputProbeRebuildsOnceAndRepairsMissingOutputWithoutAnotherNetworkRequest() {
+        var f = new Fixture();
+        f.progress.setServerPush(true);
+        f.now += 3 * SEC;
+        f.progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, f.now);
+        f.now += SEC;
+        f.tick(false);
+        assertNotNull(f.snapshot);
+        var owner = f.refresh;
+        assertNotNull(owner);
+        f.recovery.onOutputApplied(1, 1, 1, 2, true, 0, f.now);
+        assertTrue(f.logs.stream().anyMatch(m -> m.contains("Probe snapshot delivered epoch=1")));
+        f.event(owner, Phase.SENDING, f.now);
+        f.event(owner, Phase.FLUSHED, f.now);
+        f.progress.recordValidPixelDecoded(++f.now, true, true);
+        f.tick(false);
+        f.now += SEC;
+        f.tick(false);
+        f.now += SEC;
+        f.tick(false);
+        assertEquals(1, f.repairs);
+        assertEquals(owner, f.refresh);
+        assertEquals(2, f.rebuilds);
+    }
+
+    @Test public void outputAppliedAndDrawnEnforceEpochGenerationOutputAndLegacyMode() {
+        var f = new Fixture();
+        f.manual();
+        f.event(f.refresh, Phase.SENDING, f.now);
+        f.event(f.refresh, Phase.FLUSHED, f.now);
+        f.recovery.onOutputApplied(9, 1, 1, 2, true, ++f.now, f.now);
+        f.recovery.onOutputApplied(1, 1, 9, 2, true, ++f.now, f.now);
+        f.recovery.onOutputApplied(1, 9, 1, 2, true, ++f.now, f.now);
+        assertEquals(RECOVERING, f.recovery.status().phase());
+
+        var legacy = new Fixture();
+        legacy.recovery.onTransportStarted(1, legacy.now);
+        legacy.manual();
+        legacy.recovery.onOutputApplied(1, 1, 1, 2, true, ++legacy.now, legacy.now);
+        legacy.recovery.onFrameDrawn(1, 1, 1, 2, legacy.now);
+        assertEquals(SUCCEEDED, legacy.recovery.status().phase());
+
+        var local = new Fixture();
+        local.now += 5 * SEC;
+        local.progress.recordValidatedFramePublished(1, 2, true, local.now);
+        local.progress.recordFrameEnqueued(1, 2, 1, local.now, local.now);
+        local.progress.recordFrameApplied(1, 2, local.now);
+        local.now += 5 * SEC;
+        local.tick(false);
+        assertEquals(FrameRecoveryLevel.L1_LOCAL_REDRAW, local.recovery.status().activeLevel());
+        local.recovery.onOutputApplied(1, 1, 1, 2, true, ++local.now, local.now);
+        local.recovery.onFrameDrawn(1, 1, 1, 1, local.now);
+        assertEquals(RECOVERING, local.recovery.status().phase());
+        local.recovery.onFrameDrawn(1, 1, 1, 2, local.now);
+        assertEquals(SUCCEEDED, local.recovery.status().phase());
+        local.recovery.onFrameDrawn(1, 1, 1, 3, local.now);
+        assertEquals(SUCCEEDED, local.recovery.status().phase());
+    }
+
+    @Test public void inputProbeSkipsLocalRebuildUnlessServerPushFramebufferAndOutputAreReady() {
+        var nonPush = new Fixture();
+        nonPush.progress.setServerPush(false);
+        nonPush.now += 3 * SEC;
+        nonPush.progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, nonPush.now);
+        nonPush.now += 6 * SEC;
+        nonPush.tick(false);
+        assertNotNull(nonPush.refresh);
+        assertEquals(0, nonPush.rebuilds);
+
+        var waitingSeed = new Fixture();
+        waitingSeed.progress.setServerPush(true);
+        waitingSeed.now += 3 * SEC;
+        waitingSeed.progress.recordGenerationChanged(2, waitingSeed.now);
+        waitingSeed.tick(false);
+        waitingSeed.now += 11 * SEC;
+        waitingSeed.tick(false);
+        assertNotNull(waitingSeed.refresh);
+        assertEquals(0, waitingSeed.rebuilds);
+
+        for (boolean switching : new boolean[]{false, true}) {
+            var retry = new Fixture();
+            retry.progress.setServerPush(true);
+            retry.now += 3 * SEC;
+            retry.progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, retry.now);
+            retry.now += SEC;
+            retry.tick(false);
+            var first = retry.refresh;
+            assertNotNull(first);
+            assertEquals(1, retry.rebuilds);
+            retry.progress.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, switching, switching, ++retry.now);
+            retry.now += 16 * SEC;
+            retry.tick(false);
+            assertNotEquals(first, retry.refresh);
+            assertEquals(1, retry.rebuilds);
+        }
+    }
+
     private static final class Fixture implements FrameRecoveryActions {
+        int repairs, rebuilds;
+        @Override public void triggerLocalRedraw(OperationIdentity identity, boolean rebind) {
+            if (rebind) repairs++;
+        }
         long now = SEC;
         final FramePipelineProgress progress = new FramePipelineProgress(1, () -> now);
         final FrameRecoveryController recovery = new FrameRecoveryController(new FrameHealthMonitor(),
@@ -708,6 +830,7 @@ public class FrameRecoveryRefreshIdentityTest {
             return acceptRefresh;
         }
         @Override public boolean triggerLocalSnapshot(OperationIdentity owner, FrameSnapshotCoordinator.Callback callback) {
+            rebuilds++;
             snapshot = owner;
             snapshotCallback = callback;
             return acceptSnapshot;

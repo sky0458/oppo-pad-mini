@@ -11,6 +11,8 @@ import io.github.externalvnc.common.QualityMode;
 import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.common.TouchMode;
+import io.github.externalvnc.common.TrackpadSettings;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 
 public final class LocalViewerSettings implements ViewerSettingsStore {
@@ -53,12 +55,17 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 value(values, "trafficExperimentalEncodingSwitch", defTc.experimentalRuntimeEncodingSwitch()),
                 value(values, "trafficRecommendSmallerDisplay", defTc.recommendSmallerDisplay()));
         // Older settings saved direct touch even when it was only the factory default.
-        return new ViewerSettings(value(values, "defaultDirectTouch", defaults.directTouch),
+        TouchMode legacyMode = TouchMode.legacy(value(values, "defaultDirectTouch", defaults.directTouch));
+        TrackpadSettings trackpad = new TrackpadSettings(
+                option(values, "trackpadPinch", defaults.trackpad.pinch()),
+                option(values, "trackpadThreeFinger", defaults.trackpad.threeFinger()));
+        return new ViewerSettings(option(values, "touchMode", legacyMode), option(values, "renderProfile", defaults.renderProfile),
                 value(values, "immersiveMouse", defaults.immersiveMouse), quality, encodingMode, trafficControl,
                 value(values, "cursorScale", defaults.cursorScale), value(values, "buttonOpacity", defaults.buttonOpacity),
                 new KeyboardAppearance(value(values, "keyboardOpacity", defaults.keyboard.opacity()),
                         value(values, "keyboardScale", defaults.keyboard.scale()),
-                        value(values, "keyboardSwapAltCommand", defaults.keyboard.swapAltCommand())), readInput(values, defaults.input));
+                        value(values, "keyboardSwapAltCommand", defaults.keyboard.swapAltCommand())),
+                readInput(values, defaults.input), trackpad);
     }
 
     private InputSettings readInput(Map<String, ?> values, InputSettings defaults) {
@@ -94,6 +101,10 @@ public final class LocalViewerSettings implements ViewerSettingsStore {
                 .putBoolean("trafficExperimentalApplePush", tc.experimentalApplePushControl())
                 .putBoolean("trafficExperimentalEncodingSwitch", tc.experimentalRuntimeEncodingSwitch())
                 .putBoolean("trafficRecommendSmallerDisplay", tc.recommendSmallerDisplay())
+                .putString("touchMode", settings.touchMode.name())
+                .putString("renderProfile", settings.renderProfile.name())
+                .putString("trackpadPinch", settings.trackpad.pinch().name())
+                .putString("trackpadThreeFinger", settings.trackpad.threeFinger().name())
                 .putBoolean("defaultDirectTouch", settings.directTouch).putBoolean("immersiveMouse", settings.immersiveMouse)
                 .putFloat("cursorScale", settings.cursorScale)
                 .putFloat("pointerSpeed", settings.input.mouseSpeed()).putFloat("touchpadSpeed", settings.input.touchpadSpeed())

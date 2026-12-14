@@ -1,5 +1,8 @@
 package io.github.externalvnc.repo;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import java.util.List;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.ConnectionProfile;
@@ -76,6 +79,9 @@ public interface RemoteConnection extends AutoCloseable {
         if (touchpad) discardTouchpadScroll();
     }
     default void discardTouchpadScroll() { }
+    default InputResult trackpadSwipe(TrackpadSwipe swipe) { return InputResult.IGNORED; }
+    default InputResult pinchZoom(boolean zoomIn, TrackpadPinchAction action) { return InputResult.IGNORED; }
+    default InputResult horizontalScroll(boolean left, int steps) { return InputResult.IGNORED; }
     InputResult sendKey(int keysym, boolean pressed);
     default boolean allowsTrafficExperiment(TrafficExperiment experiment) { return false; }
     default boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,

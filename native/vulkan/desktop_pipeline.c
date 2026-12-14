@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "desktop_pipeline.h"
 #include "desktop_spirv.h"
+#include <stdbool.h>
 #include <string.h>
 enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s,
         const struct evnc_vk_surface_context *c, VkImage image, VkFormat source_format,
@@ -39,9 +40,22 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
     };
     CHECK(create_view(device, &view, NULL, &s->view));
+    const bool quarter_turn = transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
+                           || transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    const uint32_t width = quarter_turn ? extent.height : extent.width;
+    const uint32_t height = quarter_turn ? extent.width : extent.height;
+    VkFilter filter = VK_FILTER_NEAREST;
+    if (width != c->width || height != c->height) {
+        PFN_vkGetPhysicalDeviceFormatProperties query = (PFN_vkGetPhysicalDeviceFormatProperties)
+            c->get_instance(c->instance, "vkGetPhysicalDeviceFormatProperties");
+        VkFormatProperties properties = {0};
+        if (query) query(c->physical, source_format, &properties);
+        if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+            filter = VK_FILTER_LINEAR;
+    }
     const VkSamplerCreateInfo sampler = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .magFilter = filter, .minFilter = filter,
         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -93,10 +107,13 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
     CHECK(create_module(device, &module, NULL, &s->frag));
     /* Specialized once at owner creation; no per-frame uniform or CPU copy. */
     const uint32_t rotation = (uint32_t)transform;
-    const VkSpecializationMapEntry rotation_entry = {.constantID = 0, .offset = 0, .size = sizeof(rotation)};
+    const uint32_t parameters[] = {rotation, width, height};
+    const VkSpecializationMapEntry entries[] = {
+        {0, 0, sizeof(uint32_t)}, {1, 4, sizeof(uint32_t)}, {2, 8, sizeof(uint32_t)}
+    };
     const VkSpecializationInfo specialization = {
-        .mapEntryCount = 1, .pMapEntries = &rotation_entry,
-        .dataSize = sizeof(rotation), .pData = &rotation
+        .mapEntryCount = 3, .pMapEntries = entries,
+        .dataSize = sizeof(parameters), .pData = parameters
     };
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,

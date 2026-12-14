@@ -126,8 +126,12 @@ public class OperationIdentityFencingTest {
         assertEquals("RT-14: Applying old frame seq=2 must NOT falsely succeed L3 recovery",
                 FrameRecoveryStatus.Phase.RECOVERING, svc.recoveryStatus().phase());
 
-        // Only applying NEW frame seq=3 (decoded at 16s > 12s) confirms L3 recovery!
+        svc.frameDrawn(1, 1, 2);
+        assertEquals(FrameRecoveryStatus.Phase.RECOVERING, svc.recoveryStatus().phase());
+        // The new frame must be both applied and drawn by the current output.
         svc.frameApplied(newFrameSeq3, 1_000_000L);
+        assertEquals(FrameRecoveryStatus.Phase.RECOVERING, svc.recoveryStatus().phase());
+        svc.frameDrawn(1, 1, 3);
         assertEquals(FrameRecoveryStatus.Phase.SUCCEEDED, svc.recoveryStatus().phase());
     }
 

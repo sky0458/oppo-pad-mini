@@ -15,6 +15,8 @@ import java.util.function.Consumer;
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.DesktopViewport;
 import io.github.externalvnc.common.InputSource;
+import io.github.externalvnc.common.TouchMode;
+import io.github.externalvnc.common.TrackpadSettings;
 
 /** Input overlay on the Pad. An external output leaves the whole surface available for relative input. */
 final class TouchpadView extends View {
@@ -22,6 +24,8 @@ final class TouchpadView extends View {
     private final DesktopImage image;
     private final TouchGesture.Input input;
     private final TouchGesture gesture;
+    private final AppleTouchAdapter apple;
+    private boolean appleMode;
     private final Runnable longPress;
     private final PointerSamples mouseMotion = new PointerSamples();
     private Consumer<Boolean> captureListener;
@@ -33,6 +37,7 @@ final class TouchpadView extends View {
         super(context);
         this.image = image;
         this.input = input;
+        apple = new AppleTouchAdapter(this, input);
         gesture = new TouchGesture(input, ViewConfiguration.get(context).getScaledTouchSlop());
         longPress = () -> {
             if (gesture.longPress()) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -42,10 +47,15 @@ final class TouchpadView extends View {
         setClickable(true);
     }
 
-    void setMode(boolean pad, boolean direct) {
+    void setTrackpadSettings(TrackpadSettings config) {
+        apple.setConfig(config);
+    }
+
+    void setMode(boolean pad, TouchMode mode) {
         cancelInput();
         padOutput = pad;
-        directTouch = direct;
+        directTouch = mode == TouchMode.DIRECT;
+        appleMode = mode == TouchMode.APPLE_TRACKPAD;
         invalidate();
     }
 
@@ -54,6 +64,7 @@ final class TouchpadView extends View {
     void cancelInput() {
         removeCallbacks(longPress);
         gesture.cancel();
+        apple.cancel();
         if (mouseMask != 0) input.buttons(0);
         mouseMask = 0;
         ignoringMouseDown = false;
@@ -77,7 +88,7 @@ final class TouchpadView extends View {
         canvas.drawColor(0xff1f2b38);
         paint.setColor(0xffc0d8e4);
         paint.setTextSize(18 * getResources().getDisplayMetrics().scaledDensity);
-        canvas.drawText(getResources().getString(R.string.touchpad_hint), 24, getHeight() / 2f, paint);
+        canvas.drawText(getResources().getString(appleMode ? R.string.apple_hint : R.string.touchpad_hint), 24, getHeight() / 2f, paint);
     }
 
     @Override public boolean performClick() {
@@ -90,6 +101,14 @@ final class TouchpadView extends View {
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(event);
         input.captured(padOutput && directTouch ? InputSource.DIRECT_TOUCH : InputSource.TOUCHPAD,
                 event.getHistorySize(), event.getEventTime());
+        if (appleMode) {
+            apple.accept(event);
+            return true;
+        }
+        return standardTouch(event);
+    }
+
+    private boolean standardTouch(MotionEvent event) {
         float x = event.getX(), y = event.getY();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:

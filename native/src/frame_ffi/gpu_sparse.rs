@@ -154,9 +154,9 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v4(id:u64,epoch:u64,target:u64,capa
             let result=if state.tiled {
                 // SAFETY: the trusted batch bounds this exclusive disjoint
                 // mapped range. Every immutable source span is copied once.
-                held.lease.visit_gpu_tiled_spans(region,|offset,src|{
-                    unsafe{std::ptr::copy_nonoverlapping(src.as_ptr(),destination.add(offset),src.len());}
-                }).map(|pixels|pixels as u64*4).map_err(|_|FAILED)
+                let dst_slice=unsafe{std::slice::from_raw_parts_mut(destination,(expected/4) as usize)};
+                held.lease.copy_gpu_tiled_parallel(region,dst_slice)
+                    .map(|pixels|pixels as u64*4).map_err(|_|FAILED)
             }else{
                 unsafe{copy_gpu_pixels(&c,&held.lease,region,destination,format)}
             };

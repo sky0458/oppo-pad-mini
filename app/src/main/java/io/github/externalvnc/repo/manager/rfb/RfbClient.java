@@ -1,5 +1,8 @@
 package io.github.externalvnc.repo.manager.rfb;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BoundedMessageProgress;
 import io.github.externalvnc.common.BusinessException;
@@ -120,7 +123,7 @@ public final class RfbClient implements RemoteConnection {
     private volatile int width, height, cursorX, cursorY;
     private volatile FrameSize frameSize;
     private volatile PointerBounds pointerBounds = PointerBounds.FULL;
-    private float motionRemainderX, motionRemainderY;
+    private final RfbPointerInput pointerInput;
     private long lastLocalPointerNs;
     private volatile int targetFps = 30;
     private volatile boolean fastColor = true;
@@ -185,6 +188,7 @@ public final class RfbClient implements RemoteConnection {
         SessionMetrics provided = listener.metrics();
         metrics = provided == null ? new SessionMetrics(System::nanoTime) : provided;
         inputWire = new RfbInputWire(() -> output, metrics);
+        pointerInput = new RfbPointerInput(inputWire);
         FramePipelineProgress providedPipeline = listener.pipelineProgress();
         pipeline = providedPipeline == null ? new FramePipelineProgress(0L, System::nanoTime) : providedPipeline;
         var readerPixels = new ReaderFramebufferAccess(metrics, pipeline);
@@ -1230,17 +1234,12 @@ public final class RfbClient implements RemoteConnection {
         closeAfterInput();
     }
 
-    private Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful, InputKind inputKind) {
-        return new Work(kind, x, y, buttons, 0, 1, meaningful, inputKind,
-                ignored -> inputWire.pointer(x, y, buttons));
-    }
-
     synchronized InputResult sendPointer(int x, int y, int buttons) {
         if (!ready.get() || closing) return InputResult.CLOSED;
         updateCursor(x, y);
         int previous = buttonMask;
         boolean buttonChanged = buttons != previous;
-        InputResult result = submit(pointer(Kind.INPUT, cursorX, cursorY, buttons,
+        InputResult result = submit(pointerInput.pointer(Kind.INPUT, cursorX, cursorY, buttons,
                         buttonChanged, buttonChanged ? InputKind.BUTTON : InputKind.NONE),
                 (previous & ~buttons) != 0);
         if (result.accepted()) buttonMask = buttons;
@@ -1258,14 +1257,11 @@ public final class RfbClient implements RemoteConnection {
         listener.onPointerMoved(cursorX, cursorY, width, height);
     }
 
-    @Override public synchronized void resetPointerMotion() { motionRemainderX = motionRemainderY = 0; }
+    @Override public synchronized void resetPointerMotion() { pointerInput.reset(); }
 
     @Override public synchronized InputResult sendRelativeMove(float dx, float dy) {
         if (!ready.get() || closing) return InputResult.CLOSED;
-        float accumulatedX = dx + motionRemainderX, accumulatedY = dy + motionRemainderY;
-        int wholeX = Math.round(accumulatedX), wholeY = Math.round(accumulatedY);
-        motionRemainderX = accumulatedX - wholeX;
-        motionRemainderY = accumulatedY - wholeY;
+        int wholeX = pointerInput.accumulateX(dx), wholeY = pointerInput.accumulateY(dy);
         if (wholeX == 0 && wholeY == 0) return InputResult.IGNORED;
         return sendAbsoluteMove(PointerBounds.advance(cursorX, wholeX), PointerBounds.advance(cursorY, wholeY));
     }
@@ -1274,35 +1270,44 @@ public final class RfbClient implements RemoteConnection {
         if (!ready.get() || closing) return InputResult.CLOSED;
         updateCursor(x, y);
         boolean dragging = buttonMask != 0;
-        return submit(pointer(Kind.MOVE, cursorX, cursorY, buttonMask,
+        return submit(pointerInput.pointer(Kind.MOVE, cursorX, cursorY, buttonMask,
                 dragging, dragging ? InputKind.DRAG : InputKind.NONE), false);
     }
 
     @Override public synchronized InputResult click(int button) {
         lastLocalPointerNs = System.nanoTime();
-        int atX = cursorX, atY = cursorY, previous = buttonMask;
-        return submit(new Work(Kind.INPUT, atX, atY, previous, 0, 1, true, InputKind.CLICK,
-                ignored -> inputWire.pulses(atX, atY, previous, button, 1)), false);
+        return submit(pointerInput.click(cursorX, cursorY, buttonMask, button), false);
     }
 
     @Override public synchronized InputResult scrollSteps(boolean up, int count) {
-        return scrollSteps(Kind.WHEEL, up, count);
+        return count <= 0 ? InputResult.IGNORED
+                : submit(pointerInput.scroll(Kind.WHEEL, cursorX, cursorY, buttonMask, up, count), false);
     }
 
     @Override public synchronized InputResult touchpadScrollSteps(boolean up, int count) {
-        return scrollSteps(Kind.TOUCHPAD_WHEEL, up, count);
+        return count <= 0 ? InputResult.IGNORED
+                : submit(pointerInput.scroll(Kind.TOUCHPAD_WHEEL, cursorX, cursorY, buttonMask, up, count), false);
+    }
+
+    private InputResult submitGesture(Work work) {
+        return work == null || !keysDown.isEmpty() || buttonMask != 0
+                ? InputResult.IGNORED : submit(work, false);
+    }
+
+    @Override public synchronized InputResult trackpadSwipe(TrackpadSwipe swipe) {
+        return submitGesture(pointerInput.swipe(swipe, appleServer));
+    }
+
+    @Override public synchronized InputResult pinchZoom(boolean zoomIn, TrackpadPinchAction action) {
+        return submitGesture(pointerInput.pinchZoom(cursorX, cursorY, zoomIn, action, appleServer));
+    }
+
+    @Override public synchronized InputResult horizontalScroll(boolean left, int count) {
+        return submitGesture(pointerInput.horizontal(cursorX, cursorY, left, count, appleServer));
     }
 
     @Override public void discardScroll(boolean touchpad) {
         outbound.discardWheel(touchpad ? Kind.TOUCHPAD_WHEEL : Kind.WHEEL);
-    }
-
-    private InputResult scrollSteps(Kind kind, boolean up, int count) {
-        if (count <= 0) return InputResult.IGNORED;
-        int atX = cursorX, atY = cursorY, previous = buttonMask, wheel = up ? 8 : 16;
-        return submit(new Work(kind, atX, atY, previous, wheel, count, true,
-                kind == Kind.TOUCHPAD_WHEEL ? InputKind.TOUCHPAD_WHEEL : InputKind.WHEEL,
-                merged -> inputWire.pulses(atX, atY, previous, wheel, merged)), false);
     }
 
     private void offerAppleWakeRearm(long now, long inbound, boolean key) {
@@ -1361,7 +1366,7 @@ public final class RfbClient implements RemoteConnection {
     private void clearInput() {
         keysDown.clear();
         buttonMask = 0;
-        motionRemainderX = motionRemainderY = 0;
+        pointerInput.reset();
     }
 
     @Override public synchronized void closeAfterInput() {

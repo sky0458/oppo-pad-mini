@@ -88,7 +88,8 @@ PROXY_FIELDS = ("inputProxyFlushSerial", "inputProxyMatched", "inputProxyReplace
     for suffix in ("FlushSerial", "Replaced"))
 SOAK_FIELDS = ("elapsedNs", "observedIdentityOrVisibilityChanges", "surfacePostsDelta",
                "commitsDelta", "noDamageSkippedDelta", "uploadBytesDelta", "failuresDelta",
-               "gpuSubmitsDelta", "gpuSubmitFps", "gpuUnchangedDelta", "gpuRejectedDelta", "gpuUploadBytesDelta")
+               "gpuSubmitsDelta", "gpuSubmitFps", "gpuUnchangedDelta", "gpuRejectedDelta", "gpuUploadBytesDelta",
+               "gpuIntervalsDelta", "gpuOver50msDelta")
 NUMERIC_FIELDS = set(COUNTERS + GAUGES + INPUT_FIELDS + PROXY_FIELDS + SOAK_FIELDS + (
     "sampledAtNs", "rateWindowNs", "schemaVersion", "windowMaxMs", "deviceSampleNs",
     "capturedSamples", "WHEEL_QUEUED", "WHEEL_SENT", "WHEEL_CANCELLED", "WHEEL_EXPIRED",
@@ -688,7 +689,7 @@ CAPTURE_FIELDS = ("elapsedMs", "requestedMs", "records", "omittedRecords", "appW
                   "summaryRecords", "summaryOccupiedBytes", "summaryOmittedRecords", "summaryFirstMs", "summaryLastMs")
 
 
-SCENES = {"MIXED", "FULLSCREEN_VIDEO", "WINDOWED_VIDEO", "STATIC", "SCROLL", "INTERACTIVE"}
+SCENES = {"MIXED", "FULLSCREEN_VIDEO", "FULLSCREEN_CUTS", "WINDOWED_VIDEO", "STATIC", "SCROLL", "INTERACTIVE"}
 
 
 def scene_for(markers, start, end):
@@ -738,7 +739,11 @@ def gpu_windows(paths):
         eligible = (not overlap and m.get("visibleAtEnd") is True and m.get("outputRevision", 0) > 0
                     and m.get("observedIdentityOrVisibilityChanges") == 0 and m.get("gpuSoak") == "transport"
                     and submits is not None and scene != "TRANSITION")
+        gaps, long_gaps = m.get("gpuIntervalsDelta"), m.get("gpuOver50msDelta")
+        valid_gaps = eligible and gaps is not None and gaps > 0 and long_gaps is not None and 0 <= long_gaps <= gaps
         yield {**dict(zip(IDENTITY, identity)), "outputRevision": m.get("outputRevision"),
+               "gpuIntervals": gaps, "gpuOver50ms": long_gaps,
+               "gpuOver50msPercent": 100 * long_gaps / gaps if valid_gaps else None,
                "scene": scene, "startNs": start, "endNs": now, "elapsedNs": dt, "eligible": eligible,
                "gpuSubmits": submits, "gpuAcceptedPerSecond": submits * 1e9 / dt if eligible else None,
                "gpuUploadBytes": size, "bytesPerSubmit": size / submits if submits and size is not None else None,

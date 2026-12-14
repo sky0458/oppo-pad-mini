@@ -670,16 +670,16 @@ public final class SessionService {
         sessionSettings = input.changeKeyboardMapping(preferences, sessionSettings, swap);
     }
 
-    public void changeInputSettings(InputSettings input) {
-        preferences.save(preferences.read().withInput(input));
-        applyInputSettings(input);
+    public void changeTrackpadSettings(io.github.externalvnc.common.TrackpadSettings next) {
+        sessionSettings = input.changeTrackpadSettings(preferences, sessionSettings, next);
     }
 
-    public void applyInputSettings(InputSettings input) {
-        if (sessionSettings == null || sessionSettings.input.equals(input)) return;
-        InputSettings previous = sessionSettings.input;
-        sessionSettings = sessionSettings.withInput(input);
-        this.input.applySettings(previous, input);
+    public void changeInputSettings(InputSettings next) {
+        sessionSettings = input.changeInputSettings(preferences, sessionSettings, next);
+    }
+
+    public void applyInputSettings(InputSettings next) {
+        sessionSettings = input.applyInputSettings(sessionSettings, next);
     }
 
     public void changeQuality(QualitySettings next) {
@@ -1170,7 +1170,7 @@ public final class SessionService {
                                     false, message), new PresenterCpuSampler(log::presenterThreadCpuNs,
                             (message, frameGeneration) -> log.accept(LogLevel.DEBUG, "PRESENTER_CPU",
                                     new DiagnosticContext(id, epoch, frameGeneration), false, message))));
-            presentation.limit(presentationLimit());
+            presentation.configure(viewerSettings().renderProfile, presentationLimit());
         }
 
         @Override boolean isCurrent() { return current == this; }

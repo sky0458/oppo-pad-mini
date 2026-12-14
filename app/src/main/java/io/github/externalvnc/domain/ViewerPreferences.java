@@ -20,7 +20,7 @@ public final class ViewerPreferences {
     public void save(ViewerSettings settings) { store.save(normalize(settings)); }
 
     private static ViewerSettings normalize(ViewerSettings value) {
-        return new ViewerSettings(value.directTouch, value.immersiveMouse, value.quality,
+        return new ViewerSettings(value.touchMode, value.renderProfile, value.immersiveMouse, value.quality,
                 value.encodingMode == null ? EncodingMode.AUTO : value.encodingMode,
                 value.trafficControl == null
                         ? io.github.externalvnc.common.TrafficControlPreferences.defaults()
@@ -31,7 +31,7 @@ public final class ViewerPreferences {
                         bounded(value.keyboard.opacity(), KeyboardAppearance.MIN_OPACITY, 1f, DEFAULTS.keyboard.opacity()),
                         bounded(value.keyboard.scale(), KeyboardAppearance.MIN_SCALE, 1f, DEFAULTS.keyboard.scale()),
                         value.keyboard.swapAltCommand()),
-                value.input);
+                value.input, value.trackpad);
     }
 
     private static float bounded(float value, float min, float max, float fallback) {

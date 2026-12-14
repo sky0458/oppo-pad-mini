@@ -1,5 +1,8 @@
 package io.github.externalvnc.controller;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import android.content.Context;
 import android.content.Intent;
 import android.hardware.display.DisplayManager;
@@ -85,8 +88,9 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private SessionService sessions;
     private ViewerFramePresenter framePresenter;
     private DesktopOutput padOutput;
-    private Button touchModeButton, patternButton;
-    private boolean directTouch, resumed, restoring, serverPush;
+    private Button patternButton;
+    private final ViewerTouchMode touchMode = new ViewerTouchMode();
+    private boolean resumed, restoring, serverPush;
     private long lastDrawLogMs, outputGeneration;
     private boolean outputSwitching;
 
@@ -137,14 +141,15 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             return;
         }
         ViewerSettings options = sessions.viewerSettings();
-        directTouch = options.directTouch;
+        touchMode.selected = options.touchMode;
+        image.renderProfile = options.renderProfile;
         targetFps = options.targetFps;
         cursorScale = options.cursorScale;
         immersiveMouse = options.immersiveMouse;
         restoring = !diagnosticMode && savedInstanceState != null
                 && savedInstanceState.getLong("session") == sessionId;
         if (restoring) {
-            directTouch = savedInstanceState.getBoolean("directTouch", directTouch);
+            touchMode.restore(savedInstanceState.getString("touchMode"));
             immersiveMouse = savedInstanceState.getBoolean("immersiveMouse", immersiveMouse);
         }
         feedback = new FeedbackDialog(this, savedInstanceState);
@@ -199,7 +204,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (feedback != null) feedback.save(out);
         if (onscreenKeyboard != null) onscreenKeyboard.savePosition(out);
         out.putBoolean("keyboard", keyboardVisible);
-        out.putBoolean("directTouch", directTouch);
+        out.putString("touchMode", touchMode.selected.name());
         out.putBoolean("immersiveMouse", immersiveMouse);
     }
 
@@ -211,6 +216,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         padOutput.setId(R.id.pad_desktop);
         surface.addView(padOutput, new FrameLayout.LayoutParams(-1, -1));
         touchpad = new TouchpadView(this, image, this);
+        touchpad.setTrackpadSettings(options.trackpad);
         touchpad.setId(R.id.control_surface);
         touchpad.setOnFocusChangeListener((view, focused) -> {
             if (!focused) cancelInput();
@@ -264,8 +270,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             if (!sessions.refreshAndRebuild()) status(getString(R.string.session_disconnected));
         });
         retryButton = panelAction(layout, R.string.session_retry_now, sessions::retryNow);
-        touchModeButton = panelAction(layout, R.string.relative_touch, () -> {
-            directTouch = !directTouch;
+        touchMode.standard = panelAction(layout, R.string.relative_touch, () -> {
+            touchMode.toggleStandard();
             updateOutput();
         });
         captureButton = panelAction(layout, R.string.enable_capture, this::toggleCapture);
@@ -349,6 +355,14 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private void buildMorePanel(LinearLayout layout, ViewerSettings options) {
         section(layout, R.string.settings_input);
+        touchMode.apple = panelAction(layout, R.string.apple_enable, () -> {
+            touchMode.toggleApple();
+            updateOutput();
+        });
+        layout.addView(new TrackpadControls(this, options.trackpad, next -> {
+            sessions.changeTrackpadSettings(next);
+            touchpad.setTrackpadSettings(next);
+        }));
         layout.addView(new InputControls(this, options.input, sessions::changeInputSettings));
         section(layout, R.string.settings_diagnostics);
         panelAction(layout, R.string.feedback_title, feedback::show);
@@ -748,11 +762,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         cancelInput();
         boolean pad = presentation == null && inputTestPresentation == null;
         padOutput.setVisibility(pad ? View.VISIBLE : View.GONE);
-        touchpad.setMode(pad, directTouch);
-        if (touchModeButton != null) {
-            touchModeButton.setText(pad && directTouch ? R.string.direct_touch : R.string.relative_touch);
-            touchModeButton.setEnabled(pad);
-        }
+        touchMode.apply(touchpad, pad);
         if (patternButton != null)
             patternButton.setText(activeOutput().frame.showsPattern() ? R.string.close_pattern : R.string.hdmi_pattern);
         activeOutput().redraw();
@@ -877,7 +887,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     @Override public void onLocalRedrawRequested(boolean rebindOutput) {
         if (diagnosticMode || isDestroyed() || !sessions.attachedTo(this)) return;
         activeOutput().frame.retryDrawing();
-        if (rebindOutput && presentation != null) {
+        if (rebindOutput && !activeOutput().rebuildNativeOutput() && presentation != null) {
             int externalId = outputId();
             if (externalId != PAD) {
                 refreshDisplays();
@@ -1505,13 +1515,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     @Override public void relative(InputSource source, float dx, float dy, long timeMs) {
         if (dx == 0 && dy == 0) return;
-        if (inputTestPresentation != null) {
-            inputTestPresentation.move(dx, dy);
-            return;
-        }
-        float density = touchpad.getResources().getDisplayMetrics().density;
-        float areaDp = Math.max(touchpad.getWidth(), touchpad.getHeight()) / density;
-        sessions.input().relative(source, dx, dy, density, areaDp, timeMs);
+        dispatchInput(test -> test.move(dx, dy), () -> {
+            float density = touchpad.getResources().getDisplayMetrics().density;
+            float areaDp = Math.max(touchpad.getWidth(), touchpad.getHeight()) / density;
+            sessions.input().relative(source, dx, dy, density, areaDp, timeMs);
+        });
     }
 
     @Override public void resetPointerMotion() { sessions.input().resetMotion(); }
@@ -1521,26 +1529,44 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     @Override public void buttons(int mask) {
-        if (inputTestPresentation != null) {
-            inputTestPresentation.button(mask & ~pressedButtons, true);
-            inputTestPresentation.button(pressedButtons & ~mask, false);
-        } else sessions.input().buttons(mask);
+        dispatchInput(test -> {
+            test.button(mask & ~pressedButtons, true);
+            test.button(pressedButtons & ~mask, false);
+        }, () -> sessions.input().buttons(mask));
         pressedButtons = mask;
     }
 
     @Override public void click(int button) {
-        if (inputTestPresentation != null) inputTestPresentation.click(button);
-        else sessions.input().click(button);
+        dispatchInput(test -> test.click(button), () -> sessions.input().click(button));
     }
 
     @Override public void wheel(float ticks, long timeMs) {
-        if (inputTestPresentation != null) inputTestPresentation.scroll(ticks > 0);
-        else sessions.input().wheel(ticks, timeMs);
+        dispatchInput(test -> test.scroll(ticks > 0), () -> sessions.input().wheel(ticks, timeMs));
     }
 
     @Override public void touchScroll(float dy, boolean direct, long timeMs) {
-        if (inputTestPresentation != null) inputTestPresentation.scroll(dy > 0);
-        else sessions.input().touchScroll(dy / touchpad.getResources().getDisplayMetrics().density, direct, timeMs);
+        dispatchInput(test -> test.scroll(dy > 0), () -> sessions.input().touchScroll(
+                dy / touchpad.getResources().getDisplayMetrics().density, direct, timeMs));
+    }
+
+    private void dispatchInput(java.util.function.Consumer<InputTestPresentation> test, Runnable remote) {
+        if (inputTestPresentation != null) test.accept(inputTestPresentation);
+        else remote.run();
+    }
+
+    private void sendRemote(Runnable remote) {
+        if (!diagnosticMode && inputTestPresentation == null) remote.run();
+    }
+
+    @Override public void swipe(TrackpadSwipe swipe) { sendRemote(() -> sessions.input().trackpadSwipe(swipe)); }
+
+    @Override public void pinchZoom(boolean zoomIn, TrackpadPinchAction action) {
+        sendRemote(() -> sessions.input().pinchZoom(zoomIn, action));
+    }
+
+    @Override public void horizontalScroll(float dx, long timeMs) {
+        sendRemote(() -> sessions.input().horizontalScroll(
+                dx / touchpad.getResources().getDisplayMetrics().density, timeMs));
     }
 
     @Override public void resetTouchScroll(boolean discardQueued) { sessions.input().resetScroll(true, discardQueued); }

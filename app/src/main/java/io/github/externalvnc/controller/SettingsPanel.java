@@ -16,13 +16,17 @@ import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.KeyboardAppearance;
 import io.github.externalvnc.common.TrafficControlPreferences;
 import io.github.externalvnc.common.ViewerSettings;
+import io.github.externalvnc.common.RenderProfile;
+import io.github.externalvnc.common.TouchMode;
 import io.github.externalvnc.common.QualitySettings;
 
 final class SettingsPanel extends ScrollView {
     private final LinearLayout settings;
     private final Consumer<ViewerSettings> onChanged;
-    private final MaterialSwitch directTouch, immersiveMouse, swapAltCommand;
+    private final MaterialSwitch smooth, immersiveMouse, swapAltCommand;
+    private TouchMode touchMode;
     private final Slider cursorScale, buttonOpacity;
+    private final TrackpadControls trackpadControls;
     private final InputControls inputControls;
     private final Slider keyboardOpacity, keyboardScale;
     private final MaterialButton accessibilityButton;
@@ -63,8 +67,14 @@ final class SettingsPanel extends ScrollView {
                 ViewerSettings.MIN_BUTTON_OPACITY);
 
         addPixelBackendSelector(context);
+        smooth = toggle(R.string.smooth_surface, initial.renderProfile == RenderProfile.SMOOTH);
+        hint(context, R.string.render_help);
         section(R.string.settings_input);
-        directTouch = toggle(R.string.settings_direct_touch, initial.directTouch);
+        touchMode = initial.touchMode;
+        addTouchModes(context);
+        hint(context, R.string.touch_help);
+        trackpadControls = new TrackpadControls(context, initial.trackpad, ignored -> publish());
+        settings.addView(trackpadControls);
         immersiveMouse = toggle(R.string.settings_capture, initial.immersiveMouse);
         inputControls = new InputControls(context, initial.input, ignored -> publish());
         settings.addView(inputControls);
@@ -81,6 +91,31 @@ final class SettingsPanel extends ScrollView {
         action(R.string.settings_external_test).setOnClickListener(view -> externalTest.run());
         action(R.string.feedback_title).setOnClickListener(view -> feedback.run());
         action(R.string.about_app).setOnClickListener(view -> about.run());
+    }
+
+    private void hint(Context context, int label) {
+        settings.addView(Ui.text(context, context.getText(label),
+                com.google.android.material.R.style.TextAppearance_Material3_BodySmall));
+    }
+
+    private void addTouchModes(Context context) {
+        var group = new android.widget.RadioGroup(context);
+        for (TouchMode mode : TouchMode.values()) {
+            var button = new com.google.android.material.radiobutton.MaterialRadioButton(context);
+            button.setId(android.view.View.generateViewId());
+            button.setText(switch (mode) {
+                case DIRECT -> R.string.direct_touch;
+                case TOUCHPAD -> R.string.relative_touch;
+                case APPLE_TRACKPAD -> R.string.apple_touch;
+            });
+            group.addView(button);
+            if (mode == touchMode) group.check(button.getId());
+            button.setOnClickListener(v -> {
+                touchMode = mode;
+                publish();
+            });
+        }
+        settings.addView(group);
     }
 
     void setAccessibilityStatus(boolean enabled) {
@@ -177,9 +212,10 @@ final class SettingsPanel extends ScrollView {
     }
 
     private void publish() {
-        onChanged.accept(new ViewerSettings(directTouch.isChecked(), immersiveMouse.isChecked(),
+        onChanged.accept(new ViewerSettings(touchMode, smooth.isChecked() ? RenderProfile.SMOOTH : RenderProfile.ORIGINAL,
+                immersiveMouse.isChecked(),
                 quality, encodingMode, trafficControl, cursorScale.getValue(), buttonOpacity.getValue() / 100f,
                 new KeyboardAppearance(keyboardOpacity.getValue() / 100f, keyboardScale.getValue() / 100f, swapAltCommand.isChecked()),
-                inputControls.settings()));
+                inputControls.settings(), trackpadControls.settings()));
     }
 }

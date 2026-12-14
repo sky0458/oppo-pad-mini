@@ -182,10 +182,15 @@ public final class FrameHealthMonitor {
         boolean startup = p.serverPush() && seed > 0 && oldest >= seed
                 && oldest - seed < TimeUnit.SECONDS.toNanos(60);
         long inbound = Math.max(p.lastProtocolMsgNs(), p.lastNetReadNs());
-        boolean waking = p.serverPush() && inbound > 0 && oldest >= inbound
-                && oldest - inbound >= TimeUnit.SECONDS.toNanos(30);
+        // Keepalives and empty Apple updates can continue while the lock screen is static.
+        boolean waking = p.serverPush() && (quietBeforeInput(inbound, oldest)
+                || quietBeforeInput(p.lastActualPixelChangeNs(), oldest));
         return startup || waking ? Math.min(config.meaningfulInputWindowNs(), TimeUnit.SECONDS.toNanos(1))
                 : config.meaningfulInputWindowNs();
+    }
+
+    private static boolean quietBeforeInput(long at, long input) {
+        return at > 0 && input - at >= TimeUnit.SECONDS.toNanos(30);
     }
 
     private Assessment assessRemoteProbe(long nowNs, Observation obs) {

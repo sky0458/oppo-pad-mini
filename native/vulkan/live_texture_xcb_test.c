@@ -1018,12 +1018,117 @@ static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTra
         (unsigned)transform,w,h,dw,dh,(unsigned)fused,(unsigned)compute);
 }
 
+static int64_t fill_quadrants(void *context, uint64_t version, uint32_t format, void *destination, size_t length) {
+    (void)context; (void)version;
+    const uint32_t w = 320, h = 180;
+    const size_t expected = (size_t)w * h * 4;
+    if (length < expected) return -1;
+    uint8_t *out = destination;
+    /* Tile-major (64x32) layout with zero crop phase for Compute upload. */
+    const uint32_t tw = 64, th = 32;
+    size_t pos = 0;
+    for (uint32_t ty = 0; ty < h; ty += th) {
+        uint32_t bh = h - ty < th ? h - ty : th;
+        for (uint32_t tx = 0; tx < w; tx += tw) {
+            uint32_t bw = w - tx < tw ? w - tx : tw;
+            for (uint32_t dy = 0; dy < bh; ++dy) {
+                uint32_t y = ty + dy;
+                for (uint32_t dx = 0; dx < bw; ++dx) {
+                    uint32_t x = tx + dx;
+                    uint8_t r = x < w / 2 ? 0x20 : 0xd0;
+                    uint8_t g = y < h / 2 ? 0x40 : 0xb0;
+                    uint8_t b = ((x < w / 2) != (y < h / 2)) ? 0x90 : 0x30;
+                    if (format == VK_FORMAT_B8G8R8A8_UNORM || format == 2u) {
+                        out[pos] = b; out[pos + 1] = g; out[pos + 2] = r; out[pos + 3] = 0xff;
+                    } else {
+                        out[pos] = r; out[pos + 1] = g; out[pos + 2] = b; out[pos + 3] = 0xff;
+                    }
+                    pos += 4;
+                }
+            }
+        }
+    }
+    return (int64_t)pos;
+}
+
+static void run_sized_smooth(xcb_connection_t *c, xcb_screen_t *screen) {
+    const uint32_t tw = 320, th = 180, ww = 160, wh = 90;
+    struct window window = {c, xcb_generate_id(c)};
+    checked(c, xcb_create_window_checked(c, XCB_COPY_FROM_PARENT, window.id, screen->root, 0, 0,
+        (uint16_t)ww, (uint16_t)wh, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL));
+    checked(c, xcb_map_window_checked(c, window.id));
+    const uint64_t capacity = 512 * 1024;
+    void *budget = evnc_test_budget_new(1);
+    struct evnc_vk_memory_owner admission = {budget, evnc_test_budget_reserve, evnc_test_budget_release};
+    struct evnc_vk_live_wsi *owner = NULL;
+    int32_t vk = 0;
+    require(evnc_vk_live_open_sized_texture(tw, th, tw + 1, wh, capacity, true,
+        VK_KHR_XCB_SURFACE_EXTENSION_NAME, create_xcb, &window, NULL, &admission, &owner, &vk)
+        == EVNC_VK_INVALID_ARGUMENT && !owner, "reject window larger than texture");
+    require(evnc_vk_live_open_sized_texture(tw, th, ww, wh, capacity, true,
+        VK_KHR_XCB_SURFACE_EXTENSION_NAME, create_xcb, &window, NULL, &admission, &owner, &vk)
+        == EVNC_VK_OK && owner, "sized smooth compute texture open");
+    struct evnc_vk_live_geometry geometry;
+    evnc_vk_live_geometry(owner, &geometry);
+    require(geometry.texture_width == tw && geometry.texture_height == th
+        && geometry.surface_width == ww && geometry.surface_height == wh
+        && geometry.swapchain_width == ww && geometry.swapchain_height == wh,
+        "sized smooth texture and swapchain geometry");
+    require(evnc_vk_live_begin_batch(owner, 0, 1, 1, (uint64_t)tw * th * 4) == EVNC_LIVE_OK,
+        "sized smooth seed begin");
+    const struct evnc_vk_batch_region region = {0, 0, tw, th, 0};
+    const struct evnc_vk_tile_grid grid = {64, 32, 0};
+    const struct evnc_vk_upload_batch batch = {.regions = &region, .count = 1, .bytes = tw * th * 4, .grid = grid};
+    enum evnc_vk_live_result r = EVNC_LIVE_BUSY;
+    for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
+        r = evnc_vk_live_finish_batch_fill(owner, &batch, fill_quadrants, NULL);
+        if (r == EVNC_LIVE_BUSY) pause_poll();
+    }
+    require(r == EVNC_LIVE_OK, "sized smooth finish batch");
+    const uint8_t *pixels = NULL;
+    uint32_t y = 0, rows = 0, format = 0;
+    r = EVNC_LIVE_BUSY;
+    for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
+        r = evnc_vk_live_test_readback(owner, &pixels, &y, &rows, &format);
+        if (r == EVNC_LIVE_BUSY) pause_poll();
+    }
+    require(r == EVNC_LIVE_OK && pixels && y == 0 && rows == wh, "sized smooth readback extent");
+    for (uint32_t sy = 0; sy < wh; ++sy) {
+        if (sy == wh / 2 - 1 || sy == wh / 2) continue;
+        for (uint32_t sx = 0; sx < ww; ++sx) {
+            if (sx == ww / 2 - 1 || sx == ww / 2) continue;
+            uint8_t exp_r = sx < ww / 2 ? 0x20 : 0xd0;
+            uint8_t exp_g = sy < wh / 2 ? 0x40 : 0xb0;
+            uint8_t exp_b = ((sx < ww / 2) != (sy < wh / 2)) ? 0x90 : 0x30;
+            uint8_t expected[4];
+            if (format == VK_FORMAT_B8G8R8A8_UNORM) {
+                expected[0] = exp_b; expected[1] = exp_g; expected[2] = exp_r; expected[3] = 0xff;
+            } else {
+                expected[0] = exp_r; expected[1] = exp_g; expected[2] = exp_b; expected[3] = 0xff;
+            }
+            require(memcmp(pixels + ((size_t)sy * ww + sx) * 4, expected, 4) == 0,
+                "sized smooth downscaled quadrant pixel");
+        }
+    }
+    evnc_vk_live_retire(owner);
+    r = EVNC_LIVE_BUSY;
+    for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
+        r = evnc_vk_live_close(&owner);
+        if (r == EVNC_LIVE_BUSY) pause_poll();
+    }
+    require(r == EVNC_LIVE_OK && !owner, "sized smooth close");
+    require(evnc_test_budget_finish(budget, 1) == 0, "sized smooth budget released");
+    checked(c, xcb_destroy_window_checked(c, window.id));
+    printf("PASS sized smooth compute texture=%ux%u swapchain=%ux%u\n", tw, th, ww, wh);
+}
+
 int main(void) {
     int index=0; xcb_connection_t *c=xcb_connect(NULL,&index);
     require(c && !xcb_connection_has_error(c),"XCB connection");
     xcb_screen_iterator_t it=xcb_setup_roots_iterator(xcb_get_setup(c));
     for(int i=0;i<index && it.rem;++i)xcb_screen_next(&it);
     require(it.rem && it.data,"screen");
+    run_sized_smooth(c,it.data);
     for (unsigned fused=0;fused<3;++fused) {
         run_rotation(c,it.data,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,fused!=0,fused==2);
         run_rotation(c,it.data,VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,fused!=0,fused==2);

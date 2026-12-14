@@ -49,6 +49,7 @@ impl<'a> Bits<'a> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn available(&self)->u32 { self.available }
 
@@ -60,6 +61,15 @@ impl<'a> Bits<'a> {
         debug_assert!(min<=31);
         if self.available<min { self.refill(); }
         self.available>=min
+    }
+
+    #[inline(always)]
+    pub(crate) fn snapshot(&self)->(u64,u32) { (self.word,self.available) }
+
+    #[inline(always)]
+    pub(crate) fn restore(&mut self,word:u64,available:u32) {
+        self.word=word;
+        self.available=available;
     }
 
     #[inline(always)]

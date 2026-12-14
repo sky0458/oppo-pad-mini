@@ -85,11 +85,65 @@ impl Quant{
         // SAFETY: NEON checked at dispatch, complete luma and quantization
         // tables. Each range-limited output row fits exactly in the tile.
         unsafe{
-            let halves=full_luma_neon(coeff,&self.luma,extent);
+            let luma:&[i16;64]=(&coeff[..64]).try_into().unwrap();
+            let halves=full_luma_neon(luma,&self.luma,extent);
             let chroma=FlatChromaNeon::new(cb,cr);
             crate::neon_idct::idct_halves(halves,|i,lo,hi|chroma.store(&mut out,i,lo,hi));
         }
         out.map(u32::from_le)
+    }
+
+    /// Direct Full DCT rendering into a caller-owned strided 2D block buffer
+    /// (e.g. a 64x32 canonical block), avoiding intermediate `[u32; 64]` copies.
+    #[inline]
+    pub(crate) fn render_full_strided<const COLOR:bool>(
+        &self, coeff:&[i16;64], cb_dc:i16, cr_dc:i16, extent:usize,
+        optimized:bool, dst:&mut [u32], dst_offset:usize, dst_stride:usize
+    ){
+        debug_assert!((1..=64).contains(&extent));
+        debug_assert!(coeff[extent..64].iter().all(|&v|v==0));
+        debug_assert!(dst_offset+7*dst_stride+8<=dst.len());
+        #[cfg(all(target_arch="aarch64",target_endian="little"))]
+        if COLOR&&optimized&&std::arch::is_aarch64_feature_detected!("neon"){
+            // SAFETY: feature checked and destination bounds validated.
+            unsafe{self.render_full_neon_strided(coeff,cb_dc,cr_dc,extent,dst,dst_offset,dst_stride);}
+            return;
+        }
+        let y=plane(&coeff[..extent],&self.luma,optimized);
+        let cb=flat(i32::from(cb_dc)*i32::from(self.chroma[0]));
+        let cr=flat(i32::from(cr_dc)*i32::from(self.chroma[0]));
+        let tile=finish_packed::<COLOR>(&y,&cb,&cr,optimized);
+        for r in 0..8 {
+            let at=dst_offset+r*dst_stride;
+            dst[at..at+8].copy_from_slice(&tile[r*8..r*8+8]);
+        }
+    }
+
+    #[cfg(all(target_arch="aarch64",target_endian="little"))]
+    #[target_feature(enable="neon")]
+    unsafe fn render_full_neon_strided(
+        &self, coeff:&[i16;64], cb_dc:i16, cr_dc:i16, extent:usize,
+        dst:&mut [u32], dst_offset:usize, dst_stride:usize
+    ){
+        let cb=range_limit((i32::from(cb_dc)*i32::from(self.chroma[0])).wrapping_add(4)>>3);
+        let cr=range_limit((i32::from(cr_dc)*i32::from(self.chroma[0])).wrapping_add(4)>>3);
+        if extent<=1 || (extent==64 && coeff[1..64].iter().all(|&v|v==0)){
+            let dc=i32::from(coeff[0])*i32::from(self.luma[0]);
+            let pixel=argb(range_limit(dc.wrapping_add(4)>>3),cb,cr);
+            for r in 0..8 {
+                let at=dst_offset+r*dst_stride;
+                dst[at..at+8].fill(pixel);
+            }
+            return;
+        }
+        // SAFETY: NEON checked at dispatch; every emitted row stays within dst.
+        unsafe{
+            let halves=full_luma_neon(coeff,&self.luma,extent);
+            let chroma=FlatChromaNeon::new(cb,cr);
+            crate::neon_idct::idct_halves(halves,|i,lo,hi|{
+                chroma.store_row(dst,dst_offset+(i>>3)*dst_stride,lo,hi);
+            });
+        }
     }
 
     /// The Partial decoder retains complete i16 coefficients, including
@@ -306,6 +360,22 @@ impl FlatChromaNeon{
             vst4_u8(out.as_mut_ptr().add(offset).cast::<u8>(),uint8x8x4_t(b,g,r,self.alpha));
         }
     }
+
+    #[inline]
+    #[target_feature(enable="neon")]
+    unsafe fn store_row(&self,out:&mut [u32],offset:usize,
+                        lo:std::arch::aarch64::int32x4_t,hi:std::arch::aarch64::int32x4_t){
+        use std::arch::aarch64::*;
+        debug_assert!(offset+8<=out.len());
+        // SAFETY: caller establishes NEON and at least 8 writable u32s at offset.
+        unsafe{
+            let luma=vcombine_s16(vmovn_s32(lo),vmovn_s32(hi));
+            let r=vqmovun_s16(vaddq_s16(luma,self.r));
+            let g=vqmovun_s16(vaddq_s16(luma,self.g));
+            let b=vqmovun_s16(vaddq_s16(luma,self.b));
+            vst4_u8(out.as_mut_ptr().add(offset).cast::<u8>(),uint8x8x4_t(b,g,r,self.alpha));
+        }
+    }
 }
 
 /// Full DCT and some partial/cache renders have one Cb and Cr sample per tile.
@@ -343,7 +413,7 @@ const FULL_LUMA_INDEX:[[u8;16];8]={
 #[cfg(target_arch="aarch64")]
 #[inline]
 #[target_feature(enable="neon")]
-unsafe fn full_luma_neon(coeff:&[i16;192],quant:&[u8;64],extent:usize)
+unsafe fn full_luma_neon(coeff:&[i16;64],quant:&[u8;64],extent:usize)
     ->[[std::arch::aarch64::int32x4_t;8];2]{
     use std::arch::aarch64::*;
     // SAFETY: NEON checked at dispatch. Each table spans 32 of the 64 luma
@@ -516,8 +586,9 @@ mod tests{
             let mut actual=[0i32;64];
             // SAFETY: feature checked and each store writes four lanes
             // within the corresponding eight-element row.
+            let luma:&[i16;64]=(&coeff[..64]).try_into().unwrap();
             unsafe{
-                for (side,rows) in full_luma_neon(&coeff,&quant,64).into_iter().enumerate(){
+                for (side,rows) in full_luma_neon(luma,&quant,64).into_iter().enumerate(){
                     for (row,v) in rows.into_iter().enumerate(){
                         vst1q_s32(actual.as_mut_ptr().add(8*row+4*side),v);
                     }
@@ -530,8 +601,9 @@ mod tests{
             for (i,&n) in ZIGZAG[..32].iter().enumerate(){
                 expected[n]=i32::from(coeff[i])*i32::from(quant[n]);
             }
+            let luma:&[i16;64]=(&coeff[..64]).try_into().unwrap();
             unsafe{
-                for (side,rows) in full_luma_neon(&coeff,&quant,32).into_iter().enumerate(){
+                for (side,rows) in full_luma_neon(luma,&quant,32).into_iter().enumerate(){
                     for (row,v) in rows.into_iter().enumerate(){
                         vst1q_s32(actual.as_mut_ptr().add(8*row+4*side),v);
                     }
@@ -588,5 +660,29 @@ mod tests{
             assert_eq!(q.render(&coeff,false),q.render(&coeff,true));
         }
         assert!(!q.update(&[0;129]));
+    }
+
+    #[test]
+    fn strided_full_render_matches_reference_across_extents_and_positions(){
+        let q=Quant::default();
+        let mut block=[0xdead_beefu32;2048];
+        for (idx,&extent) in [1usize,2,10,11,32,33,64].iter().enumerate(){
+            let mut coeff192=[0i16;192];
+            coeff192[0]=(idx as i16)*31-70;
+            coeff192[64]=(idx as i16)*7-20;
+            coeff192[128]=15-(idx as i16)*9;
+            for k in 1..extent{
+                coeff192[k]=if k%3==0 {((k*17) as i16)-100} else {(k*5) as i16};
+            }
+            let expected=q.render(&coeff192,false);
+            let luma:[i16;64]=coeff192[..64].try_into().unwrap();
+            let bx=idx%8;let by=idx%4;
+            let offset=by*512+bx*8;
+            q.render_full_strided::<true>(&luma,coeff192[64],coeff192[128],extent,true,&mut block,offset,64);
+            for r in 0..8{
+                assert_eq!(&block[offset+r*64..offset+r*64+8],&expected[r*8..r*8+8],
+                    "extent={extent} row={r}");
+            }
+        }
     }
 }

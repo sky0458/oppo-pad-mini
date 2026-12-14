@@ -228,6 +228,7 @@ static enum evnc_vk_live_result retire_error(struct evnc_vk_live_wsi *o, VkResul
 }
 
 static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t staging,
+        uint32_t window_width, uint32_t window_height,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *budget,
         VkSurfaceTransformFlagBitsKHR test_transform, bool compute, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
@@ -249,7 +250,11 @@ static enum evnc_vk_status open_owner(uint32_t width, uint32_t height, uint64_t 
 #ifdef EVNC_LIVE_TEST
     verify_output = budget != NULL;
 #endif
-    status = evnc_wsi_resources_create(&o->r, &o->platform.surface, verify_output, budget != NULL,
+    // Only WSI uses the destination extent. Allocation, sparse damage and compute use the crop.
+    struct evnc_vk_surface_context window = o->platform.surface;
+    window.width = window_width;
+    window.height = window_height;
+    status = evnc_wsi_resources_create(&o->r, &window, verify_output, budget != NULL,
         test_transform, &report, &result);
     *vk_result = result;
     if (status != EVNC_VK_OK) goto failure;
@@ -289,7 +294,7 @@ failure:
 enum evnc_vk_status evnc_vk_live_open(uint32_t width, uint32_t height,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, struct evnc_vk_live_wsi **out, int32_t *vk_result) {
-    return open_owner(width, height, 0, extension, create, platform, release_platform, NULL, 0, false, out, vk_result);
+    return open_owner(width, height, 0, width, height, extension, create, platform, release_platform, NULL, 0, false, out, vk_result);
 }
 enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
@@ -297,7 +302,19 @@ enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, u
         struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!budget || !budget->context || !budget->reserve || !budget->release)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, 0, false, out, vk_result);
+    return open_owner(width, height, staging, width, height, extension, create, platform, release_platform, budget, 0, false, out, vk_result);
+}
+enum evnc_vk_status evnc_vk_live_open_sized_texture(uint32_t width, uint32_t height,
+        uint32_t window_width, uint32_t window_height, uint64_t staging, bool compute,
+        const char *extension, evnc_vk_create_surface create, void *platform,
+        evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *budget,
+        struct evnc_vk_live_wsi **out, int32_t *vk_result) {
+    if (!window_width || !window_height || window_width > width || window_height > height
+            || !budget || !budget->context || !budget->reserve || !budget->release
+            || staging < (uint64_t)width * 4 + (compute ? EVNC_COMPUTE_META_BYTES : 0u))
+        return EVNC_VK_INVALID_ARGUMENT;
+    return open_owner(width, height, staging, window_width, window_height, extension, create, platform,
+                      release_platform, budget, 0, compute, out, vk_result);
 }
 enum evnc_vk_status evnc_vk_live_open_compute_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
@@ -306,7 +323,7 @@ enum evnc_vk_status evnc_vk_live_open_compute_texture(uint32_t width, uint32_t h
     if (!budget || !budget->context || !budget->reserve || !budget->release
             || staging <= EVNC_COMPUTE_META_BYTES || staging - EVNC_COMPUTE_META_BYTES < (uint64_t)width * 4)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, release_platform, budget, 0, true, out, vk_result);
+    return open_owner(width, height, staging, width, height, extension, create, platform, release_platform, budget, 0, true, out, vk_result);
 }
 #ifdef EVNC_LIVE_TEST
 enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint32_t height, uint64_t staging,
@@ -315,7 +332,7 @@ enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint3
         struct evnc_vk_live_wsi **out, int32_t *vk_result) {
     if (!budget || !budget->context || !budget->reserve || !budget->release || !transform || compute > 1)
         return EVNC_VK_INVALID_ARGUMENT;
-    return open_owner(width, height, staging, extension, create, platform, NULL, budget, transform, compute != 0, out, vk_result);
+    return open_owner(width, height, staging, width, height, extension, create, platform, NULL, budget, transform, compute != 0, out, vk_result);
 }
 #endif
 enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {

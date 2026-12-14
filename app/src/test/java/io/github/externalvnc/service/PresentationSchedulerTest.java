@@ -399,6 +399,24 @@ public class PresentationSchedulerTest {
         assertTrue(second.appliedFrom() >= second.deadline());
     }
 
+    @Test public void smoothProfileUsesMeasuredLeadAndNewestCommitWithinCap() {
+        Harness h = new Harness();
+        h.target.direct = true;
+        h.scheduler.limit(60);
+        h.scheduler.profile(io.github.externalvnc.common.RenderProfile.SMOOTH);
+        h.captureMs = 5;
+        h.offer(1, false);
+        h.drain();
+        h.offer(2, false);
+        h.offer(3, false);
+        h.advanceTo(50);
+        assertEquals(List.of(1, 3), h.target.frames);
+        var second = h.target.observations.get(1);
+        assertEquals(4_000_000L, second.deadline() - second.captureDue());
+        assertTrue(second.appliedFrom() >= second.deadline());
+        assertEquals(h.target.captures, h.target.released);
+    }
+
     @Test public void nativeCaptureLeadImprovesCadenceWithoutBreakingCapOrUsingUi() {
         Harness h = new Harness();
         h.target.direct = true;

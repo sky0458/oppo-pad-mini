@@ -128,13 +128,17 @@ final class NativeGpuMetrics {
         leaseAge.record(ageNs);
     }
 
+    private final AtomicLong intervals = new AtomicLong(), over50ms = new AtomicLong();
+
     void acceptedChange(long now, long output, long generation, long uploaded, long computeFillNs) {
         NativeGpuCadence current = cadence;
         if (current == null || !current.matches(output, generation)) {
             current = new NativeGpuCadence(output, generation);
             cadence = current;
         }
-        current.changed(now, uploaded, computeFillNs);
+        long gap = current.changed(now, uploaded, computeFillNs);
+        if (gap >= 0) intervals.incrementAndGet();
+        if (gap > 50_000_000L) over50ms.incrementAndGet();
     }
 
     private String cadenceReport() {
@@ -143,7 +147,8 @@ final class NativeGpuMetrics {
     }
 
     NativeGpuSoakSummary.Counts soakCounts() {
-        return new NativeGpuSoakSummary.Counts(accepted.get(), unchanged.get(), rejected.get(), bytes.get());
+        return new NativeGpuSoakSummary.Counts(accepted.get(), unchanged.get(), rejected.get(), bytes.get(),
+                intervals.get(), over50ms.get());
     }
 
     String soakLatencyReport() {

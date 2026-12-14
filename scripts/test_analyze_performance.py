@@ -246,6 +246,22 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertEqual(18789, group["reportedWindowP99"]["gpuAcceptedInterval"]["maxReportedUs"])
         self.assertEqual(2700, group["reportedWindowQuantiles"]["gpuComputeFill16To32MiB"]["medianReportedValue"])
 
+    def test_fullscreen_cuts_keep_unknown_gaps_distinct_from_zero(self):
+        header = ("Capture Scene: sampledAtNs=1 scene=FULLSCREEN_CUTS\n"
+                  "2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
+                  "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 "
+                  "visibleAtEnd=true observedIdentityOrVisibilityChanges=0 outputRevision=7 "
+                  "gpuSoak=transport elapsedNs=1000000000 gpuSubmitsDelta=50 sampledAtNs=2000000000 ")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cuts"
+            for extra, expected in [("", None), ("gpuIntervalsDelta=50 gpuOver50msDelta=0", 0),
+                                    ("gpuIntervalsDelta=50 gpuOver50msDelta=2", 4),
+                                    ("gpuIntervalsDelta=50 gpuOver50msDelta=51", None)]:
+                path.write_text(header + extra + "\n")
+                row = next(analysis.gpu_windows([path]))
+                self.assertEqual("FULLSCREEN_CUTS", row["scene"])
+                self.assertEqual(expected, row["gpuOver50msPercent"])
+
     def test_scene_windows_merge_exact_duplicates_but_never_infer_player_state(self):
         prefix = ("2026-12-12T12:00:00Z [INFO] [NATIVE_SOAK] @v1 "
                   "buildSha=abc runId=r session=1 epoch=2 generation=1 | schemaVersion=1 "

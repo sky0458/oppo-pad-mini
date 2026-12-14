@@ -26,6 +26,7 @@ final class NativeFramePublication {
     private NativeFrameDelivery inFlight;
     private FramebufferPresentation.SnapshotRequest snapshot, inFlightSnapshot;
     private long pixelSequence, pixelAt, encodingSequence, encodingObservation;
+    private long changedSequence, changedAt;
     private long appliedSequence, appliedOutput, outputToken;
     private long sourceSequence, logicalSequence, lastDeliverySequence;
     private final PendingDamage pending = new PendingDamage();
@@ -104,11 +105,23 @@ final class NativeFramePublication {
         pipeline.recordValidPixelDecoded(evidence.decodedAtNs(), outcome.hasDamage(), evidence.mvs());
         beforePublish.accept(meta);
         latest = meta;
+        boolean deliverPixels = recordCommitDelivery(evidence, outcome, first, sequence);
+        pipeline.recordNativeFrameCommitted(meta, outcome.sequence(), deliverPixels);
+        pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
+        metrics.timings().frameCommitted();
+        boolean notify = first || deliverPixels;
+        return new PixelDataPlane.Commit(notify, first, notify ? meta.frameGeneration() : 0);
+    }
+
+    private boolean recordCommitDelivery(FrameUpdateEvidence.Snapshot evidence,
+                                         NativeWireSession.UpdateOutcome outcome,
+                                         boolean first, long sequence) {
         boolean deliverPixels = needsPixelDelivery(evidence, outcome, first);
         if (evidence.hasPixels() && !deliverPixels) nativeMetrics.noDamageSkipped();
         if (deliverPixels) {
             pixelSequence = sequence;
             pixelAt = evidence.decodedAtNs();
+            if (first || outcome.hasDamage()) markChanged(sequence, pixelAt);
             pending.add(evidence.pixels(), (long) geometry.width() * geometry.height(),
                     pixelAt, inFlight != null);
         }
@@ -116,11 +129,12 @@ final class NativeFramePublication {
             encodingSequence = sequence;
             encodingObservation = evidence.encodingObservation();
         }
-        pipeline.recordNativeFrameCommitted(meta, outcome.sequence(), deliverPixels);
-        pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
-        metrics.timings().frameCommitted();
-        boolean notify = first || deliverPixels;
-        return new PixelDataPlane.Commit(notify, first, notify ? meta.frameGeneration() : 0);
+        return deliverPixels;
+    }
+
+    private void markChanged(long sequence, long at) {
+        changedSequence = sequence;
+        changedAt = at;
     }
 
     private boolean needsPixelDelivery(FrameUpdateEvidence.Snapshot evidence,
@@ -194,13 +208,13 @@ final class NativeFramePublication {
     }
 
     private FrameMetadata deliveryMetadata() {
-        boolean pixels = pixelSequence > appliedSequence;
+        boolean pixels = changedSequence > appliedSequence;
         long observed = encodingSequence > appliedSequence ? encodingObservation : 0;
         long sequence = Math.max(latest.frameSequence(), lastDeliverySequence + 1);
         logicalSequence = Math.max(logicalSequence, sequence);
         lastDeliverySequence = sequence;
         var meta = FrameMetadata.trusted(epoch, latest.frameGeneration(), sequence,
-                pixels ? pixelAt : 0, pipeline.nowNs(), true, false, pixels, observed);
+                pixels ? changedAt : 0, pipeline.nowNs(), true, false, pixels, observed);
         return snapshot == null ? meta : meta.forSnapshot(snapshot.identity());
     }
 
@@ -266,7 +280,7 @@ final class NativeFramePublication {
     private void invalidate() {
         latest = null;
         snapshot = null;
-        pixelSequence = pixelAt = encodingSequence = encodingObservation = appliedSequence = appliedOutput = 0;
+        changedSequence = changedAt = pixelSequence = pixelAt = encodingSequence = encodingObservation = appliedSequence = appliedOutput = 0;
         pending.clear();
         sourceSequence = logicalSequence = lastDeliverySequence = 0;
     }

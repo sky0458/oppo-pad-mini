@@ -76,6 +76,47 @@ impl Lease {
         }
         Ok(copied)
     }
+
+    /// Parallel tile-row copy into an exclusive staging destination for large
+    /// tiled Compute uploads (>= 4 MiB). Byte-for-byte identical to
+    /// `visit_gpu_tiled_spans`, falling back inline for small regions or <4-core hosts.
+    pub(crate) fn copy_gpu_tiled_parallel(&self, region: Rect, dst: &mut [u32]) -> Result<usize, Error> {
+        let g = self.owner.geometry;
+        g.check(region)?;
+        let expected = region.w.checked_mul(region.h).ok_or(Error::Bounds)?;
+        if dst.len() < expected { return Err(Error::Bounds); }
+        let ty_start = region.y >> g.th_shift;
+        let ty_end = (region.y + region.h - 1) >> g.th_shift;
+        let tile_rows = ty_end - ty_start + 1;
+        if expected < 1_048_576 || tile_rows < 8 || crate::parallel::worker_count() == 0 {
+            return self.visit_gpu_tiled_spans(region, |offset, src| {
+                dst[offset..offset + src.len()].copy_from_slice(src);
+            });
+        }
+        let bottom = region.y + region.h;
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        crate::parallel::for_each_chunk(tile_rows, 4, &|r_start, r_end| {
+            let sub_top = region.y.max((ty_start + r_start) * g.th);
+            let sub_bottom = bottom.min((ty_start + r_end) * g.th);
+            let sub = Rect { x: region.x, y: sub_top, w: region.w, h: sub_bottom - sub_top };
+            let dst_offset = (sub_top - region.y) * region.w;
+            let sub_len = sub.w * sub.h;
+            // SAFETY: tile-row bands are strictly disjoint in `dst[..expected]`.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut((dst_ptr as *mut u32).add(dst_offset), sub_len)
+            };
+            if self.visit_gpu_tiled_spans(sub, |offset, src| {
+                slice[offset..offset + src.len()].copy_from_slice(src);
+            }) != Ok(sub_len) {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Bounds);
+        }
+        Ok(expected)
+    }
 }
 
 #[inline]
@@ -219,6 +260,18 @@ mod tests {
                 y+=rows;
             }
             assert_eq!(batches,expected);
+        }
+        // Verify parallel tile-row copy is byte-identical to sequential tiled spans
+        // across both full 4K and odd clipped multi-row crops.
+        for region in [full, rect(13, 19, 3811, 2117), rect(0, 0, 2048, 1024)] {
+            let len = region.w * region.h;
+            let mut seq = vec![0u32; len];
+            let mut par = vec![0u32; len];
+            assert_eq!(lease.visit_gpu_tiled_spans(region, |off, src| {
+                seq[off..off + src.len()].copy_from_slice(src);
+            }).unwrap(), len);
+            assert_eq!(lease.copy_gpu_tiled_parallel(region, &mut par).unwrap(), len);
+            assert_eq!(par, seq, "region={region:?}");
         }
     }
 

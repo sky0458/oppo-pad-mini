@@ -116,18 +116,18 @@ impl DamageBands {
     }
 }
 
-/// A second alternative cover for fragmented 2D Compute damage: 4x8 = 32
+/// Alternative covers for fragmented 2D Compute damage, 4x8 and 8x4 = 32
 /// disjoint spatial cells, isolating opposite horizontal edges (e.g. left
 /// sidebar + right scrollbar/clock) that a 1x32 horizontal band merges wide.
-struct DamageGrid {
+struct DamageGrid<const COLUMNS:u32> {
     cells: [Rect; MAX_REGIONS],
     cell_w: u32,
     cell_h: u32,
 }
 
-impl DamageGrid {
-    const COLS: u32 = 4;
-    const ROWS: u32 = 8;
+impl<const COLUMNS:u32> DamageGrid<COLUMNS> {
+    const COLS: u32 = COLUMNS;
+    const ROWS: u32 = MAX_REGIONS as u32 / COLUMNS;
 
     fn new(width: u32, height: u32) -> Self {
         Self {
@@ -193,7 +193,7 @@ pub struct Planner {
     region_cost: u64,
     compute: bool,
     bands: Option<DamageBands>,
-    grid: Option<DamageGrid>,
+    grid: Option<(DamageGrid<4>, DamageGrid<8>)>,
     plan: Plan,
 }
 
@@ -221,22 +221,28 @@ impl Planner {
         if !rect.valid(self.width, self.height) { return false; }
         self.plan.bounds = Some(self.plan.bounds.map_or(rect, |r| r.union(rect)));
         if let Some(bands) = &mut self.bands { bands.add(rect); }
-        if let Some(grid) = &mut self.grid { grid.add(rect); }
+        if let Some((tall,wide)) = &mut self.grid {
+            tall.add(rect);
+            wide.add(rect);
+        }
         let mut candidate = self.coalesce(rect);
         if self.plan.len == MAX_REGIONS {
             // Start only at the first forced merge. The existing 32 regions
             // already cover the entire prefix. Never revisit the Lease.
             if self.compute && self.bands.is_none() {
                 let mut bands = DamageBands::new(self.height);
-                let mut grid = DamageGrid::new(self.width, self.height);
+                let mut tall = DamageGrid::new(self.width, self.height);
+                let mut wide = DamageGrid::new(self.width, self.height);
                 for &r in self.plan.regions() {
                     bands.add(r);
-                    grid.add(r);
+                    tall.add(r);
+                    wide.add(r);
                 }
                 bands.add(candidate);
-                grid.add(candidate);
+                tall.add(candidate);
+                wide.add(candidate);
                 self.bands = Some(bands);
-                self.grid = Some(grid);
+                self.grid = Some((tall,wide));
             }
             // Capacity pressure: merge with the least additional upload bytes.
             // This is an intentionally bounded streaming heuristic, not a
@@ -300,7 +306,10 @@ impl Planner {
             }
         }
         if let Some(bands) = self.bands { bands.select(&mut self.plan, self.region_cost); }
-        if let Some(grid) = self.grid { grid.select(&mut self.plan, self.region_cost); }
+        if let Some((tall,wide)) = self.grid {
+            tall.select(&mut self.plan, self.region_cost);
+            wide.select(&mut self.plan, self.region_cost);
+        }
         self.plan.regions[..self.plan.len].sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
         self.plan
     }
@@ -468,6 +477,21 @@ mod tests {
         let mut p = Planner::new_compute(w, h, cost).unwrap();
         for &r in input { assert!(p.add(r)); }
         p.finish()
+    }
+
+    #[test]
+    fn wide_grid_preserves_separated_vertical_strips() {
+        let mut tall=DamageGrid::<4>::new(3840,2160);
+        let mut wide=DamageGrid::<8>::new(3840,2160);
+        let input:Vec<_>=(0..8).map(|i|rect(480*i,0,64,2160)).collect();
+        for &r in &input { tall.add(r); wide.add(r); }
+        let mut candidate=plan(3840,2160,0,&[rect(0,0,3840,2160)]);
+        tall.select(&mut candidate,0);
+        let before=candidate.bytes();
+        wide.select(&mut candidate,0);
+        assert!(candidate.bytes()<before);
+        assert_eq!(candidate.bytes(),8*64*2160*4);
+        assert_eq!(candidate.regions().len(),32);
     }
 
     #[test]

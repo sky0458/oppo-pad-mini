@@ -1,5 +1,8 @@
 package io.github.externalvnc.controller;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import io.github.externalvnc.common.DesktopViewport;
 import io.github.externalvnc.common.InputSource;
 
@@ -14,6 +17,9 @@ public final class TouchGesture {
         void click(int button);
         void wheel(float ticks, long timeMs);
         void touchScroll(float dy, boolean direct, long timeMs);
+        default void horizontalScroll(float dx, long timeMs) { }
+        default void swipe(TrackpadSwipe swipe) { }
+        default void pinchZoom(boolean zoomIn, TrackpadPinchAction action) { }
         default void resetTouchScroll(boolean discardQueued) { }
     }
 

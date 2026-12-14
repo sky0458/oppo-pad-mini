@@ -4,7 +4,20 @@ import io.github.externalvnc.common.DesktopViewport;
 
 /** Integer source crop plus bounded destination layout for Android compositor scaling. */
 record NativeSurfaceGeometry(int x, int y, int width, int height,
-                             int left, int top, int outputWidth, int outputHeight) {
+                             int left, int top, int outputWidth, int outputHeight,
+                             int bufferWidth, int bufferHeight) {
+    NativeSurfaceGeometry(int x, int y, int width, int height, int left, int top,
+                          int outputWidth, int outputHeight) {
+        this(x, y, width, height, left, top, outputWidth, outputHeight, width, height);
+    }
+
+    NativeSurfaceGeometry forProfile(boolean gpu, io.github.externalvnc.common.RenderProfile profile) {
+        if (!gpu || profile != io.github.externalvnc.common.RenderProfile.SMOOTH
+                || outputWidth >= width || outputHeight >= height) return this;
+        return new NativeSurfaceGeometry(x, y, width, height, left, top, outputWidth, outputHeight,
+                outputWidth, outputHeight);
+    }
+
     /** Validate the source extent and capacity for one packed RGBA row. */
     void requireVulkanStaging(long stagingBytes) {
         if (x < 0 || y < 0 || width <= 0 || height <= 0

@@ -61,6 +61,17 @@ impl Descriptor {
         for (dst,&v) in self.y.iter_mut().zip(&coeff[..64]){*dst=v as i8;}
         self.cb=coeff[64] as i8;self.cr=coeff[128] as i8;self.flags|=DCT;
     }
+    #[inline]
+    pub fn write_full_dct(&mut self,frame:u32,layout:u32,threshold:u8,coeff:&[i16;64],cb:i16,cr:i16){
+        self.frame=frame;
+        self.layout=layout;
+        self.reference=NO_SLOT;
+        self.threshold=threshold;
+        for (dst,&v) in self.y.iter_mut().zip(coeff){*dst=v as i8;}
+        self.cb=cb as i8;
+        self.cr=cr as i8;
+        self.flags=DCT;
+    }
     pub fn valid(&self,layout:u32)->bool{self.frame!=0&&self.layout==layout}
     pub fn dct(&self,layout:u32)->bool{self.valid(layout)&&self.flags&DCT!=0}
     pub fn matched(&self,layout:u32)->bool{self.valid(layout)&&self.flags&MATCH!=0&&self.reference!=NO_SLOT}

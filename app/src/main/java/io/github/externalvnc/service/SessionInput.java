@@ -1,5 +1,9 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.TrackpadPinchAction;
+import io.github.externalvnc.common.TrackpadSettings;
+import io.github.externalvnc.common.TrackpadSwipe;
+
 import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.InputDiagnostics.Stage;
 import io.github.externalvnc.common.InputSettings;
@@ -44,6 +48,24 @@ public final class SessionInput {
         var saved = preferences.read();
         preferences.save(saved.withKeyboard(saved.keyboard.withSwap(swap)));
         return active == null ? null : active.withKeyboard(active.keyboard.withSwap(swap));
+    }
+
+    ViewerSettings changeTrackpadSettings(ViewerPreferences preferences, ViewerSettings active, TrackpadSettings next) {
+        var saved = preferences.read();
+        preferences.save(saved.withTrackpad(next));
+        return active == null ? null : active.withTrackpad(next);
+    }
+
+    ViewerSettings changeInputSettings(ViewerPreferences preferences, ViewerSettings active, InputSettings next) {
+        preferences.save(preferences.read().withInput(next));
+        return applyInputSettings(active, next);
+    }
+
+    ViewerSettings applyInputSettings(ViewerSettings active, InputSettings next) {
+        if (active == null || active.input.equals(next)) return active;
+        InputSettings previous = active.input;
+        applySettings(previous, next);
+        return active.withInput(next);
     }
 
     void applySettings(InputSettings previous, InputSettings input) {
@@ -104,6 +126,23 @@ public final class SessionInput {
         var steps = touch.touch(dyDp, timeMs, direct, settings.get());
         recordScroll(true, dyDp, start);
         sendScroll(true, steps);
+    }
+
+    public void trackpadSwipe(TrackpadSwipe swipe) {
+        if (admit()) session.trackpadSwipe(swipe);
+    }
+
+    public void pinchZoom(boolean zoomIn, TrackpadPinchAction action) {
+        if (admitAtCursor()) session.pinchZoom(zoomIn, action);
+    }
+
+    public void horizontalScroll(float dxDp, long timeMs) {
+        if (!admitAtCursor()) return;
+        long start = clock.getAsLong();
+        var steps = touch.touch(dxDp, timeMs, false, settings.get());
+        recordScroll(true, dxDp, start);
+        if (steps.reversed()) session.discardScroll(true);
+        if (steps.count() != 0) session.horizontalScroll(steps.count() > 0, Math.abs(steps.count()));
     }
 
     private void recordScroll(boolean touchpad, float raw, long start) {

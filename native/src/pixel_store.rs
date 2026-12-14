@@ -614,6 +614,235 @@ impl Store {
         self.trust.record_write(r, result)
     }
 
+    /// Eight consecutive Full DCT tiles in one horizontal block. The prior
+    /// pixels and bands are retained for unchanged columns and unmodified rows.
+    pub(crate) fn write_mvs_row(&mut self, x:usize, y:usize, row:&[[u32;64];8])->Result<(), Error> {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        let r=Rect{x,y,w:64,h:8};
+        if let Err(err)=self.g.check(r) { return self.trust.record_write(r,Err(err)); }
+        if self.g.tw!=64 || x%64!=0 || y%8!=0 {
+            for (col,src) in row.iter().enumerate() {
+                self.write_mvs_tile(Rect{x:x+8*col,y,w:8,h:8},src,8)?;
+            }
+            return Ok(());
+        }
+        let (tile,_,start)=self.g.mvs_span(r);
+        let old=&self.draft.entries[tile].block.pixels;
+        let mut changed=0u32;
+        for (col,src) in row.iter().enumerate() {
+            if !Self::matches_mvs_64(old,start+8*col,src) { changed |= 1<<col; }
+        }
+        if changed!=0 {
+            let seq=self.draft.sequence;
+            let block=match self.writable(tile,false) {
+                Ok(b)=>b,
+                Err(err)=>return self.trust.record_write(r,Err(err)),
+            };
+            block.bands[8+(start>>9)]=seq;
+            for (col,src) in row.iter().enumerate() {
+                if changed & (1<<col) != 0 {
+                    block.bands[col]=seq;
+                    Self::copy_mvs_64(&mut block.pixels,start+8*col,src);
+                }
+            }
+            self.traffic.written_bytes+=u64::from(changed.count_ones())*256;
+        }
+        self.trust.record_write(r,Ok(()))
+    }
+
+    /// Direct-to-pool parallel 64x32 block render & diff for large Full MVS
+    /// strips. Workers write pixels straight into exclusive free pool blocks
+    /// and compare against immutable `old` blocks while L1-hot, eliminating
+    /// both intermediate block copies and 8 KiB COW copies.
+    #[inline(never)]
+    pub(crate) fn render_full_mvs_blocks<F>(
+        &mut self, x:usize, y:usize, blocks_x:usize, blocks_y:usize, render_block:&F,
+    )->Result<(), Error>
+    where
+        F: Fn(usize, usize, &mut [u32; 2048]) + Sync,
+    {
+        if self.working.is_none() { return Err(Error::NoTransaction); }
+        self.trust.usable()?;
+        if blocks_x==0 || blocks_y==0 { return Ok(()); }
+        let r=Rect{x,y,w:blocks_x*64,h:blocks_y*32};
+        if let Err(err)=self.g.check(r) { return self.trust.record_write(r,Err(err)); }
+        if self.g.tw!=64 || self.g.th!=32 || x%64!=0 || y%32!=0 {
+            let mut scratch=[0u32;2048];
+            for by in 0..blocks_y {
+                for bx in 0..blocks_x {
+                    render_block(bx,by,&mut scratch);
+                    self.write_rect(Rect{x:x+bx*64,y:y+by*32,w:64,h:32},&scratch,64)?;
+                }
+            }
+            return Ok(());
+        }
+        let total=blocks_x*blocks_y;
+        let seq=self.draft.sequence;
+        let cols=self.g.cols;
+        let base_tx=x>>6;
+        let base_ty=y>>5;
+
+        // Checkout free exclusive blocks for every non-owned tile before dispatching workers.
+        struct Job {
+            tile:usize,
+            bx:usize,
+            by:usize,
+            owned:bool,
+            free_slot:usize,
+            free_block:Option<Arc<Block>>,
+            old_ptr:usize,
+            dst_ptr:usize,
+            col_mask:u8,
+            row_mask:u8,
+            changed:u8,
+        }
+        let mut jobs:Vec<Job>=Vec::with_capacity(total);
+        let mut checkout_err:Option<Error>=None;
+        'outer: for by in 0..blocks_y {
+            let row_base=(base_ty+by)*cols+base_tx;
+            for bx in 0..blocks_x {
+                let tile=row_base+bx;
+                let entry=&mut self.draft.entries[tile];
+                if entry.version==seq {
+                    let block=Arc::get_mut(&mut entry.block).expect("exclusive working block");
+                    let ptr=block.pixels.as_mut_ptr() as usize;
+                    jobs.push(Job{
+                        tile,bx,by,owned:true,free_slot:entry.slot,free_block:None,
+                        old_ptr:ptr,dst_ptr:ptr,col_mask:0,row_mask:0,changed:0,
+                    });
+                } else {
+                    let slots=&mut self.pool[tile];
+                    let Some(slot)=slots.iter().position(|s|s.as_ref().is_some_and(|b|Arc::strong_count(b)==1)) else {
+                        checkout_err=Some(Error::Busy);
+                        break 'outer;
+                    };
+                    let mut block=slots[slot].take().expect("free slot");
+                    let old_ptr=entry.block.pixels.as_ptr() as usize;
+                    let dst_ptr=Arc::get_mut(&mut block).expect("exclusive free block").pixels.as_mut_ptr() as usize;
+                    jobs.push(Job{
+                        tile,bx,by,owned:false,free_slot:slot,free_block:Some(block),
+                        old_ptr,dst_ptr,col_mask:0,row_mask:0,changed:0,
+                    });
+                }
+            }
+        }
+        if let Some(err)=checkout_err {
+            for job in jobs {
+                if let Some(block)=job.free_block {
+                    self.pool[job.tile][job.free_slot]=Some(block);
+                }
+            }
+            return self.trust.record_write(r,Err(err));
+        }
+
+        let jobs_ptr=jobs.as_mut_ptr() as usize;
+        crate::parallel::for_each_chunk(total,4,&|start,end|{
+            // SAFETY: disjoint job slice `[start..end]`; every non-owned job writes to its
+            // exclusive checked-out free block while reading immutable `old_ptr`, and every
+            // owned job renders into a stack block before updating its exclusive block.
+            let slice=unsafe{std::slice::from_raw_parts_mut((jobs_ptr as *mut Job).add(start),end-start)};
+            for job in slice {
+                if !job.owned {
+                    let dst:&mut [u32;2048]=unsafe{&mut *(job.dst_ptr as *mut [u32;2048])};
+                    let old:&[u32;2048]=unsafe{&*(job.old_ptr as *const [u32;2048])};
+                    render_block(job.bx,job.by,dst);
+                    let (cm,rm,ch)=Self::diff_full_64(old,dst);
+                    job.col_mask=cm;
+                    job.row_mask=rm;
+                    job.changed=ch;
+                } else {
+                    let mut tmp=[0u32;2048];
+                    render_block(job.bx,job.by,&mut tmp);
+                    let cur:&mut [u32;2048]=unsafe{&mut *(job.dst_ptr as *mut [u32;2048])};
+                    let (cm,rm,ch)=Self::diff_full_64(cur,&tmp);
+                    if ch!=0 {
+                        cur.copy_from_slice(&tmp);
+                        job.col_mask=cm;
+                        job.row_mask=rm;
+                        job.changed=ch;
+                    }
+                }
+            }
+        });
+
+        for job in jobs {
+            if job.changed==0 {
+                if let Some(mut block)=job.free_block {
+                    // Pixels were written during render; clear committed_version before returning to pool.
+                    Arc::get_mut(&mut block).expect("exclusive free block").committed_version=None;
+                    self.pool[job.tile][job.free_slot]=Some(block);
+                }
+                continue;
+            }
+            if let Some(mut block)=job.free_block {
+                let entry=&mut self.draft.entries[job.tile];
+                let preserve_bands=job.changed<32;
+                let mut prev_bands=[0u64;12];
+                if preserve_bands {
+                    prev_bands.copy_from_slice(&entry.block.bands);
+                }
+                let next=Arc::get_mut(&mut block).expect("exclusive free block");
+                next.committed_version=None;
+                if preserve_bands {
+                    next.bands.copy_from_slice(&prev_bands);
+                }
+                for col in 0..8 {
+                    if job.col_mask&(1<<col)!=0 { next.bands[col]=seq; }
+                }
+                for band_y in 0..4 {
+                    if job.row_mask&(1<<band_y)!=0 { next.bands[8+band_y]=seq; }
+                }
+                let _previous=std::mem::replace(entry,Entry{slot:job.free_slot,version:seq,block});
+                self.draft.row_versions[job.tile/cols]=seq;
+                self.dirty.push(job.tile);
+                self.traffic.changed_tiles+=1;
+            } else {
+                let block=Arc::get_mut(&mut self.draft.entries[job.tile].block).expect("exclusive working block");
+                for col in 0..8 {
+                    if job.col_mask&(1<<col)!=0 { block.bands[col]=seq; }
+                }
+                for band_y in 0..4 {
+                    if job.row_mask&(1<<band_y)!=0 { block.bands[8+band_y]=seq; }
+                }
+            }
+            self.traffic.written_bytes+=u64::from(job.changed)*256;
+        }
+        self.trust.record_write(r,Ok(()))
+    }
+
+    #[inline]
+    fn diff_full_64(old:&[u32;2048],src:&[u32;2048])->(u8,u8,u8) {
+        let mut col_mask=0u8;
+        let mut row_mask=0u8;
+        let mut changed_tiles=0u8;
+        for band_y in 0..4 {
+            let row_base=band_y<<9;
+            let mut row_changed=false;
+            for col in 0..8 {
+                if !Self::tile_matches_full_64(old,src,row_base+(col<<3)) {
+                    col_mask|=1<<col;
+                    row_changed=true;
+                    changed_tiles+=1;
+                }
+            }
+            if row_changed { row_mask|=1<<band_y; }
+        }
+        (col_mask,row_mask,changed_tiles)
+    }
+
+    #[inline]
+    fn tile_matches_full_64(old:&[u32;2048],src:&[u32;2048],base:usize)->bool {
+        old[base..base+8]==src[base..base+8]
+            && ((old[base+64..base+72]==src[base+64..base+72])
+                & (old[base+128..base+136]==src[base+128..base+136])
+                & (old[base+192..base+200]==src[base+192..base+200])
+                & (old[base+256..base+264]==src[base+256..base+264])
+                & (old[base+320..base+328]==src[base+320..base+328])
+                & (old[base+384..base+392]==src[base+384..base+392])
+                & (old[base+448..base+456]==src[base+448..base+456]))
+    }
+
     #[inline]
     fn write_mvs_inner(&mut self, r: Rect, src: &[u32], stride: usize) -> Result<(), Error> {
         if r.w != 8 || r.h != 8 || stride != 8 || (r.x | r.y) & 7 != 0 {
@@ -2209,6 +2438,125 @@ mod tests {
             store.retire_for_resize().unwrap();
             assert!(reader.acquire().is_none());
         }
+    }
+
+    #[test]
+    fn mvs_fast_path_batch_preserves_holes_versions_and_coverage() {
+        for tw in [16,64,128] {
+            let mut batch=Store::new(id(),128,32,tw,32,PIXEL_BUDGET).unwrap();
+            let mut scalar=Store::new(id(),128,32,tw,32,PIXEL_BUDGET).unwrap();
+            for s in [&mut batch,&mut scalar] {
+                s.begin().unwrap();
+                s.write_rect(rect(0,0,128,32),&[0;4096],128).unwrap();
+                s.commit(true).unwrap();
+            }
+            let old=batch.reader().acquire().unwrap();
+            for mask in 0u32..=255 {
+                batch.begin().unwrap();
+                scalar.begin().unwrap();
+                let row=std::array::from_fn(|i|[(mask>>i)&1;64]);
+                let y=(mask as usize%4)*8;
+                batch.write_mvs_row(64,y,&row).unwrap();
+                for (col,tile) in row.iter().enumerate() {
+                    scalar.write_mvs_tile(rect(64+8*col,y,8,8),tile,8).unwrap();
+                }
+                for line in 0..32 {
+                    let (mut a,mut b)=([0;128],[0;128]);
+                    batch.read_row(0,line,&mut a).unwrap();
+                    scalar.read_row(0,line,&mut b).unwrap();
+                    assert_eq!(a,b);
+                }
+                if mask%7==0 {batch.abort().unwrap();scalar.abort().unwrap();}
+                else {batch.commit(true).unwrap();scalar.commit(true).unwrap();}
+            }
+            drop(old);
+            batch.begin().unwrap();
+            assert!(batch.write_mvs_row(65,0,&[[0;64];8]).is_err());
+            assert!(batch.commit(true).is_err());
+        }
+    }
+
+    #[test]
+    fn render_full_mvs_blocks_eliminates_cow_while_preserving_exact_pixels_bands_lease_owned_and_abort() {
+        let mut fast=Store::new(id(),128,64,64,32,PIXEL_BUDGET).unwrap();
+        let mut scalar=Store::new(id(),128,64,64,32,PIXEL_BUDGET).unwrap();
+        let seed:Vec<u32>=(0..128*64).map(|i|0xff00_0000|(i as u32)).collect();
+        for s in [&mut fast,&mut scalar] {
+            s.begin().unwrap();
+            s.write_rect(rect(0,0,128,64),&seed,128).unwrap();
+            s.commit(true).unwrap();
+        }
+        let held_fast=fast.reader().acquire().unwrap();
+        let held_scalar=scalar.reader().acquire().unwrap();
+        // Test unchanged block, single-tile change, checkerboard, pre-owned block in same tx, full change, and abort rollback.
+        for case in 0u32..6 {
+            let cow_before_case=fast.traffic().cow_bytes;
+            fast.begin().unwrap();
+            scalar.begin().unwrap();
+            if case==3 {
+                // Pre-modify a tile in the same transaction to test the `owned == true` branch.
+                let pre=[0xff11_2233u32;64];
+                fast.write_mvs_tile(rect(64,0,8,8),&pre,8).unwrap();
+                scalar.write_mvs_tile(rect(64,0,8,8),&pre,8).unwrap();
+            }
+            let mut block=[0u32;2048];
+            for y in 0..32 {
+                block[y*64..y*64+64].copy_from_slice(&seed[y*128+64..y*128+128]);
+            }
+            for band_y in 0..4 {
+                for col in 0..8 {
+                    let mutate=match case {
+                        0 => false,
+                        1 => band_y==2 && col==5,
+                        2 => (band_y+col)%2==0,
+                        3 => band_y==1 && col==3,
+                        _ => true,
+                    };
+                    if mutate {
+                        let base=band_y*512+col*8;
+                        for r in 0..8 {
+                            for c in 0..8 {
+                                block[base+r*64+c]=0xffaa_0000|(((case as usize)<<12)|(band_y<<8)|(col<<4)|r) as u32;
+                            }
+                        }
+                    }
+                    let mut tile=[0u32;64];
+                    let base=band_y*512+col*8;
+                    for r in 0..8 { tile[r*8..r*8+8].copy_from_slice(&block[base+r*64..base+r*64+8]); }
+                    scalar.write_mvs_tile(rect(64+col*8,band_y*8,8,8),&tile,8).unwrap();
+                }
+            }
+            fast.render_full_mvs_blocks(64,0,1,1,&|bx,by,dst|{
+                assert_eq!((bx,by),(0,0));
+                dst.copy_from_slice(&block);
+            }).unwrap();
+            for line in 0..64 {
+                let (mut a,mut b)=([0;128],[0;128]);
+                fast.read_row(0,line,&mut a).unwrap();
+                scalar.read_row(0,line,&mut b).unwrap();
+                assert_eq!(a,b,"case={case} line={line}");
+            }
+            if case==5 {
+                fast.abort().unwrap();
+                scalar.abort().unwrap();
+            } else {
+                fast.commit(true).unwrap();
+                scalar.commit(true).unwrap();
+                assert_eq!(fast.traffic().written_bytes,scalar.traffic().written_bytes,"case={case}");
+                assert_eq!(fast.traffic().changed_tiles,scalar.traffic().changed_tiles,"case={case}");
+                if case!=3 {
+                    assert_eq!(fast.traffic().cow_bytes,cow_before_case,"zero COW on full block overwrite case={case}");
+                }
+            }
+        }
+        // Held lease still sees original seed pixels untouched.
+        let mut seen=vec![0u32;128*64];
+        held_fast.apply(None,1,|r,p|{
+            for y in 0..r.h { seen[(r.y+y)*128+r.x..(r.y+y)*128+r.x+r.w].copy_from_slice(&p[y*r.w..(y+1)*r.w]); }
+            Ok::<_,()>(())
+        }).unwrap();
+        assert_eq!(seen,seed);
+        drop((held_fast,held_scalar));
     }
 
     #[test]

@@ -81,7 +81,8 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         if (next == null) return false;
         if (next.equals(geometry) && getVisibility() == VISIBLE) return ready() && target != null;
         retireTarget();
-        boolean bufferChanged = geometry == null || geometry.width() != next.width() || geometry.height() != next.height();
+        boolean bufferChanged = geometry == null || geometry.bufferWidth() != next.bufferWidth()
+                || geometry.bufferHeight() != next.bufferHeight();
         geometry = next;
         FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(next.outputWidth(), next.outputHeight());
         layout.leftMargin = next.left();
@@ -89,7 +90,7 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         setLayoutParams(layout);
         if (bufferChanged) {
             ready = false;
-            getHolder().setFixedSize(next.width(), next.height());
+            getHolder().setFixedSize(next.bufferWidth(), next.bufferHeight());
         }
         setVisibility(VISIBLE);
         publishTarget();
@@ -99,8 +100,8 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     }
 
     private boolean ready() {
-        return ready && geometry != null && bufferWidth == geometry.width()
-                && bufferHeight == geometry.height() && getHolder().getSurface().isValid();
+        return ready && geometry != null && bufferWidth == geometry.bufferWidth()
+                && bufferHeight == geometry.bufferHeight() && getHolder().getSurface().isValid();
     }
 
     NativeSurfaceTarget target() { return target; }
@@ -118,7 +119,7 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         Consumer<String> log = geometryLogger(crop, displayIdentity);
         long stagingBytes = VulkanOpenPolicy.requestedCapacity(crop.width(), crop.height());
         var producer = new LazyVulkanOutput(crop, stagingBytes,
-                () -> VulkanSurfaceSession.open(output, crop.width(), crop.height(), stagingBytes, true, log),
+                () -> VulkanSurfaceSession.open(output, crop, stagingBytes, true, log),
                 reason -> ui.post(() -> failed.accept(this, reason)),
                 () -> ui.post(() -> invalidated.accept(this)));
         return new NativeSurfaceTarget(output, crop, producer);

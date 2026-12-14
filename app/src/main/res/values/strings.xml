@@ -58,6 +58,21 @@
     <string name="endpoint_ipv6" translatable="false">IPv6</string>
     <string name="remote_displays">远端显示器</string>
     <string name="remote_display_count">远端显示器（%1$d）</string>
+    <string name="apple_touch">触摸模式 · Apple 触控板</string>
+    <string name="apple_enable">启用 Apple 触控板</string>
+    <string name="apple_disable">切回普通触控板</string>
+    <string name="apple_hint">Apple 触控板 · 轻点两下按住拖动，双指滚动，三指切换桌面</string>
+    <string name="smooth_surface">4K 流畅 · 按本地显示尺寸绘制</string>
+    <string name="render_help">默认使用 4K 原画质。流畅模式仅优化 Vulkan 本地输出，保留远端分辨率，下次进入远程页生效。</string>
+    <string name="touch_help">Apple 触控板支持惯性滚动，并可自定义双指缩放（默认关闭）与三指手势（默认切屏，Mac 需启用调度中心快捷键）。</string>
+    <string name="trackpad_pinch_title">Apple 触控板 · 双指缩放</string>
+    <string name="trackpad_pinch_none">无操作（默认，防误触滚动）</string>
+    <string name="trackpad_pinch_command_zoom">Command + / - 缩放</string>
+    <string name="trackpad_pinch_ctrl_scroll">Control + 滚轮缩放</string>
+    <string name="trackpad_three_finger_title">Apple 触控板 · 三指轻扫</string>
+    <string name="trackpad_three_finger_spaces">切换桌面与调度中心（默认）</string>
+    <string name="trackpad_three_finger_navigation">前进后退与调度中心（⌘ + [ / ]）</string>
+    <string name="trackpad_three_finger_disabled">关闭三指手势</string>
     <string name="direct_touch">触摸模式 · 直接触控</string>
     <string name="relative_touch">触摸模式 · 触控板</string>
     <string name="touchpad_hint">触控板 · 单指移动或点击，双指右键或滚动，长按拖拽</string>
@@ -425,6 +440,7 @@
         <item>静态桌面</item>
         <item>文字滚动</item>
         <item>交互操作</item>
+        <item>全屏视频 · 高频切镜</item>
     </string-array>
     <string name="feedback_scene_saved">已标记当前场景，采样继续。</string>
     <string name="feedback_scene_unavailable">当前会话未在采样，或已达到 64 个标记的上限。</string>
