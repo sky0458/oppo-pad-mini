@@ -58,20 +58,25 @@ pub(super) fn ceiling(g: Geometry) -> Option<usize> {
     bytes.div_ceil(QUANTUM).checked_mul(QUANTUM)
 }
 
-pub(super) fn requested(g: Geometry) -> Option<usize> {
+pub(super) fn debug_requested() -> bool {
     #[cfg(target_os = "android")]
-    if unsafe { evnc_uvpp_enabled() } == 1 {
-        return ceiling(g);
-    }
-    let _ = g;
+    { unsafe { evnc_uvpp_enabled() == 1 } }
+    #[cfg(not(target_os = "android"))]
+    { false }
+}
+
+pub(super) fn requested(g: Geometry, prefer_mapping: bool) -> Option<usize> {
+    #[cfg(any(target_os = "android", test))]
+    if prefer_mapping { return ceiling(g); }
+    let _ = (g, prefer_mapping);
     None
 }
 
 impl Mapping {
-    pub(super) fn open(g: Geometry) -> Result<Option<Arc<Self>>, Error> {
+    pub(super) fn open(g: Geometry, prefer_mapping: bool) -> Result<Option<Arc<Self>>, Error> {
         #[cfg(target_os = "android")]
         {
-            let Some(cap) = requested(g) else { return Ok(None); };
+            let Some(cap) = requested(g, prefer_mapping) else { return Ok(None); };
             let mut out = std::mem::MaybeUninit::<Mapping>::uninit();
             // The versioned C ABI initializes every field on success, including
             // the drop function, and rolls back fully on failed admission.
@@ -89,10 +94,12 @@ impl Mapping {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = g;
+            let _ = (g, prefer_mapping);
             Ok(None)
         }
     }
+
+    pub(super) fn bytes(&self) -> usize { self.allocation as usize }
 
     pub(super) fn alive(&self) -> bool {
         unsafe { (self.valid)(self.owner) == 1 }

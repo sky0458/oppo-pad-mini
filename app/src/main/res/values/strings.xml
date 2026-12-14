@@ -512,7 +512,9 @@
     <string name="resolution_restore_verified">已恢复并应用 %1$s 的完整画面</string>
     <string name="resolution_consent_expired">连接或布局状态已变化，当前无法提交验证</string>
     <string name="pixel_backend_title">Pixel backend (takes effect on next connection)</string>
-    <string name="vulkan_experimental_title">Vulkan Compute 呈现（下次打开远程画面生效）</string>
-    <string name="vulkan_experimental_hint">默认开启，固定 Compute 上传路径，仅用于 Native 像素后端。可手动关闭；设备不支持或资源无法安全确认时，自动创建新 Surface 并回退 CPU 呈现，不改变远程分辨率。</string>
+    <string name="vulkan_experimental_title">Vulkan 呈现（下次打开远程画面生效）</string>
+    <string name="vulkan_experimental_hint">默认开启，仅用于 Native 像素后端。使用兼容 Compute 上传；设备不支持时回退 CPU 呈现，不改变远程分辨率。</string>
+    <string name="vulkan_unified_title">Vulkan 零拷贝（UVPP，实验）</string>
+    <string name="vulkan_unified_hint">断开并重新连接后生效。设备支持时直接绘制共享像素，不复制到上传缓冲；不支持则保留兼容路径。不降分辨率，不开启实验 GPU 解码。</string>
     <string name="vulkan_fallback">Vulkan 不可用，已切换 CPU 呈现</string>
 </resources>

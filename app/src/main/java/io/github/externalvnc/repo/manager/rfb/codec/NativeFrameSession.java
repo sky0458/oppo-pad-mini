@@ -72,6 +72,41 @@ public final class NativeFrameSession implements AutoCloseable {
         return id > 0 ? new NativeFrameSession(id) : null;
     }
 
+    /** The optional ABI belongs to a newly created transport, never its current Surface. */
+    static final class ArenaSelection {
+        private static final boolean AVAILABLE = available();
+        private ArenaSelection() { }
+
+        private static boolean available() {
+            if (!NativeFrameSession.AVAILABLE) return false;
+            try { return nativeArenaVersion() == 1; }
+            catch (LinkageError | SecurityException unavailable) { return false; }
+        }
+
+        static long required(int w, int h, int tw, int th, int stride, boolean incremental) {
+            return AVAILABLE && tw == 64 && th == 32 && stride == 0
+                    ? nativeRequiredUvpp(w, h, tw, th, stride, incremental) : -1;
+        }
+        static long bytes(long handle) { return AVAILABLE ? Math.max(0, nativeSharedArenaBytes(handle)) : 0; }
+
+        static long open(long session, long transport, long geometry, int w, int h, int tw, int th,
+                         int stride, long pixel, long codec, boolean incremental, int policy) {
+            return nativeCreateUvpp(session, transport, geometry, w, h, tw, th, stride, pixel, codec,
+                    incremental, policy);
+        }
+
+        private static native int nativeArenaVersion();
+        private static native long nativeRequiredUvpp(int w, int h, int tw, int th, int stride, boolean incremental);
+        private static native long nativeCreateUvpp(long session, long transport, long geometry, int w, int h,
+                                                    int tw, int th, int stride, long pixelBudget, long codecBudget,
+                                                    boolean incremental, int policy);
+        private static native long nativeSharedArenaBytes(long id);
+    }
+
+    public long sharedArenaBytes() {
+        return ArenaSelection.bytes(handle.get());
+    }
+
     /** Production wire selection is frozen before negotiation. Legacy APIs remain reference. */
     static final class CodecSelection {
         private static final int VERSION = version();
@@ -86,7 +121,7 @@ public final class NativeFrameSession implements AutoCloseable {
         }
 
         static NativeFrameSession open(long session, long transport, long geometry, int width, int height,
-                                       int tw, int th, int stride, long pixel, long codec, boolean incremental) {
+                                       int tw, int th, int stride, long pixel, long codec, boolean incremental, boolean preferArena) {
             String requested = System.getProperty("externalvnc.nativeCodec", "TUNED_HASHED");
             int policy = switch (requested) {
                 case "REFERENCE" -> 0;
@@ -99,8 +134,11 @@ public final class NativeFrameSession implements AutoCloseable {
                     pixel, codec, incremental);
             // Older extension supports tuned direct but not hashed. Choose once,
             // before native admission; actual native policy is logged separately.
-            long id = nativeCreateCodec(session, transport, geometry, width, height, tw, th, stride,
-                    pixel, codec, incremental, VERSION == 1 ? Math.min(policy, 1) : policy);
+            int admitted = VERSION == 1 ? Math.min(policy, 1) : policy;
+            long id = preferArena ? ArenaSelection.open(session, transport, geometry, width, height, tw, th, stride,
+                    pixel, codec, incremental, admitted)
+                    : nativeCreateCodec(session, transport, geometry, width, height, tw, th, stride,
+                            pixel, codec, incremental, admitted);
             return id > 0 ? new NativeFrameSession(id) : null;
         }
 

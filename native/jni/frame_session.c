@@ -16,30 +16,36 @@
 #include <pthread.h>
 #include <sys/system_properties.h>
 #include <string.h>
-/* Cold, process-scoped opt-in. System load of Core must still succeed when
- * Vulkan is absent. Keep the DSO reference alive through the last Rust Arc. */
+/* The Android property is a diagnostic override only. Production sends
+ * the app's frozen preference with each newly admitted transport. Core still
+ * loads without Vulkan; hold the optional DSO through the last mapping. */
 struct evnc_uvpp_map;
 typedef int32_t (*map_v1_fn)(uint32_t, uint32_t, uint64_t, struct evnc_uvpp_map *);
 static pthread_once_t uvpp_once = PTHREAD_ONCE_INIT;
 static map_v1_fn uvpp_map;
 static void uvpp_resolve(void) {
-    char setting[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("debug.externalvnc.uvpp", setting) != 1 || strcmp(setting,"1") != 0) return;
     void *library = dlopen("libexternal_vnc_vulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!library) return;
     uvpp_map = (map_v1_fn)dlsym(library,"evnc_uvpp_map_v1");
     if (!uvpp_map) dlclose(library);
 }
 int32_t evnc_uvpp_enabled(void) {
-    pthread_once(&uvpp_once,uvpp_resolve);
-    return uvpp_map != NULL;
+    char setting[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.externalvnc.uvpp", setting) == 1 && setting[0] == '1';
 }
 int32_t evnc_uvpp_create(uint32_t w,uint32_t h,uint64_t limit,struct evnc_uvpp_map *out) {
-    return evnc_uvpp_enabled() ? uvpp_map(w,h,limit,out) : -1;
+    pthread_once(&uvpp_once,uvpp_resolve);
+    return uvpp_map ? uvpp_map(w,h,limit,out) : -1;
 }
 #endif
 
 extern int64_t evnc_frame_gpu_snapshot(uint64_t,uint64_t,void *,const void **);
+extern int64_t evnc_frame_gpu_plan_direct(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *);
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_plan_direct_v1(uint64_t capture,uint64_t epoch,uint64_t base,
+        uint32_t x,uint32_t y,uint32_t w,uint32_t h,int64_t *out) {
+    return evnc_frame_gpu_plan_direct(capture,epoch,base,x,y,w,h,out);
+}
 extern void evnc_frame_gpu_unpin(const void *);
 __attribute__((visibility("default")))
 int64_t evnc_gpu_lease_snapshot_v1(uint64_t capture,uint64_t epoch,void *arena,const void **pin) {
@@ -55,6 +61,9 @@ extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,ui
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
 extern int64_t evnc_frame_required_mode(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t);
 extern int64_t evnc_frame_create_mode(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t);
+extern int64_t evnc_frame_required_uvpp(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t);
+extern int64_t evnc_frame_create_uvpp(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t);
+extern int64_t evnc_frame_arena_bytes(uint64_t);
 extern int64_t evnc_frame_create_codec(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t,int32_t);
 extern int64_t evnc_frame_codec_policy(uint64_t);
 extern int64_t evnc_frame_store_stats(uint64_t,int64_t*,size_t);
@@ -194,6 +203,33 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCreateCodec)(JNIEnv *env,jclass type,jlon
             ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024||policy<0||policy>2)return BAD;
     return evnc_frame_create_codec(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,1,incremental,policy);
 }
+/* Additive opt-in; legacy Frame ABI 7 and Codec v2 remain independent. */
+#define ARENA_JNI(n) Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_00024ArenaSelection_##n
+JNIEXPORT jint JNICALL ARENA_JNI(nativeArenaVersion)(JNIEnv *env,jclass type) {
+    UNUSED;
+#ifdef __ANDROID__
+    return 1;
+#else
+    return 0;
+#endif
+}
+JNIEXPORT jlong JNICALL ARENA_JNI(nativeRequiredUvpp)(JNIEnv *env,jclass type,jint w,jint h,jint tw,jint th,
+        jint stride,jboolean incremental) {
+    UNUSED;
+    if(w<=0||h<=0||tw!=64||th!=32||stride!=0)return BAD;
+    return evnc_frame_required_uvpp(w,h,tw,th,stride,incremental);
+}
+JNIEXPORT jlong JNICALL ARENA_JNI(nativeCreateUvpp)(JNIEnv *env,jclass type,jlong session,jlong transport,jlong geometry,
+        jint w,jint h,jint tw,jint th,jint stride,jlong pixel,jlong codec,jboolean incremental,jint policy) {
+    UNUSED;
+    if(session<=0||transport<=0||geometry<=0||w<=0||h<=0||tw!=64||th!=32||stride!=0
+            ||pixel<=0||pixel>160LL*1024*1024||codec<=0||codec>64LL*1024*1024||policy<0||policy>2)return BAD;
+    return evnc_frame_create_uvpp(session,transport,geometry,w,h,tw,th,stride,(size_t)pixel,(size_t)codec,incremental,policy);
+}
+JNIEXPORT jlong JNICALL ARENA_JNI(nativeSharedArenaBytes)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return id>0 ? evnc_frame_arena_bytes((uint64_t)id) : BAD;
+}
+#undef ARENA_JNI
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCodecPolicy)(JNIEnv *env,jclass type,jlong id) {
     UNUSED;return evnc_frame_codec_policy(id);
 }

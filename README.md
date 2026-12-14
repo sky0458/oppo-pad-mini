@@ -208,7 +208,7 @@ tr -d '\r\n' < /path/to/private/external-vnc-keystore-password.txt | \
 
 ### 统一像素通路（UVPP，测试候选）
 
-[架构、ADB 复验和准入条件](docs/v0.20.2-uvpp.md) 说明如何验证共享像素池、直接绘制和 GPU 混合解码。仅在测试设备上显式申请直绘，普通安装不变。手机的离屏逐像素比对不等于 OPPO Pad Mini 或 HDMI 性能验收。
+[架构、ADB 复验和准入条件](docs/v0.20.2-uvpp.md) 说明如何验证共享像素池、直接绘制和 GPU 混合解码。在「设置 → 像素后端」开启「Vulkan 零拷贝（UVPP，实验）」并断开重连；无需 ADB，默认关闭。手机的离屏逐像素比对不等于 OPPO Pad Mini 或 HDMI 性能验收。
 
 ### 0.20.2 视频性能采样
 

@@ -58,16 +58,17 @@ final class PixelBackendSelector {
         boolean transferred = false;
         boolean surface = listener.usesNativeSurfaceDelivery();
         int stride = surface ? 0 : width * Integer.BYTES;
+        boolean requestSharedArena = surface && Boolean.getBoolean("externalvnc.unifiedVulkan");
         try {
             var store = NativeStorePolicy.select(width, height, stride, PIXELS);
             wire = NativeWireSession.open(id.logicalSessionId(), id.transportEpoch(), geometry.generation() + 1,
                     width, height, 64, store.height, stride, PIXELS, CODEC,
-                    context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress(), store.incremental);
+                    context.pixelFormat(), context.appleServer(), pipeline::nowNs, context.progress(), store.incremental, requestSharedArena);
             if (wire == null) return unavailable(policy, reference, "ABI-format-budget-or-owner-rejected");
             if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
                     reservation, id.transportEpoch(), context.appleServer() ? timers : null);
-            reportNative(policy, surface, store, wire.codecPolicy());
+            reportNative(policy, surface, store, wire, requestSharedArena);
             transferred = true;
             return selected;
         } finally {
@@ -78,10 +79,13 @@ final class PixelBackendSelector {
         }
     }
 
-    private void reportNative(Policy policy, boolean surface, NativeStorePolicy store, String codec) {
+    private void reportNative(Policy policy, boolean surface, NativeStorePolicy store, NativeWireSession wire,
+                              boolean requested) {
         listener.onDiagnostic(LogLevel.INFO, "CODEC", "pixelBackend=NATIVE policy=" + policy
                 + " canonicalOwner=NATIVE javaCanonicalBytes=0 tile=64x" + store.height
-                + " storePolicy=" + store + " codecPolicy=" + codec + " output=" + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER"));
+                + " storePolicy=" + store + " codecPolicy=" + wire.codecPolicy()
+                + " output=" + (surface ? "NATIVE_WINDOW" : "DIRECT_BUFFER")
+                + " uvppRequested=" + requested + " sharedArenaBytes=" + wire.sharedArenaBytes());
     }
 
     private PixelDataPlane unavailable(Policy policy, PixelDataPlane reference, String reason) {

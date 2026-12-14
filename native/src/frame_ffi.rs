@@ -85,12 +85,20 @@ pub extern "C" fn evnc_frame_required(w:u32,h:u32,tw:u32,th:u32,stride:u32)->i64
 }
 #[no_mangle]
 pub extern "C" fn evnc_frame_required_mode(w:u32,h:u32,tw:u32,th:u32,stride:u32,incremental:i32)->i64{
-    boundary(||required(w as usize,h as usize,tw as usize,th as usize,stride as usize,incremental!=0)
+    boundary(||required(w as usize,h as usize,tw as usize,th as usize,stride as usize,incremental!=0,Store::debug_mapping_requested())
         .map_or(INVALID,|n|n as i64))
 }
-fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize,incremental:bool)->Option<usize>{
+#[no_mangle]
+pub extern "C" fn evnc_frame_required_uvpp(w:u32,h:u32,tw:u32,th:u32,stride:u32,incremental:i32)->i64{
+    boundary(||{
+        if (tw,th,stride)!=(64,32,0){return INVALID;}
+        required(w as usize,h as usize,tw as usize,th as usize,stride as usize,incremental!=0,true)
+            .map_or(INVALID,|n| n as i64)
+    })
+}
+fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize,incremental:bool,prefer_mapping:bool)->Option<usize>{
     if stride!=0&&(stride<w.checked_mul(4)?||stride%4!=0){return None;}
-    let pixels=Store::required_bytes_with_refresh(w,h,tw,th,incremental).ok()?;
+    let pixels=Store::required_bytes_with_backing(w,h,tw,th,incremental,prefer_mapping).ok()?;
     // Zero stride is exclusively the Android system-owned NativeWindow target.
     // No application-owned full output allocation exists in this mode.
     pixels.checked_add(stride.checked_mul(h)?)?.checked_add(RAW_PIXELS*4+FIXED)
@@ -109,10 +117,22 @@ pub extern "C" fn evnc_frame_create_mode(session:u64,transport:u64,geometry:u64,
 #[no_mangle]
 pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
     tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32,incremental:i32,policy:i32)->i64{
+    create(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,optimized,incremental,policy,
+        Store::debug_mapping_requested())
+}
+#[no_mangle]
+pub extern "C" fn evnc_frame_create_uvpp(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
+    tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,incremental:i32,policy:i32)->i64{
+    if (tw,th,stride)!=(64,32,0){return INVALID;}
+    create(session,transport,geometry,w,h,tw,th,stride,pixel_budget,codec_budget,1,incremental,policy,true)
+}
+#[allow(clippy::too_many_arguments)]
+fn create(session:u64,transport:u64,geometry:u64,w:u32,h:u32,tw:u32,th:u32,stride:u32,pixel_budget:usize,
+    codec_budget:usize,optimized:i32,incremental:i32,policy:i32,prefer_mapping:bool)->i64{
     boundary(||{
         let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
         let incremental=incremental!=0;
-        let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
+        let Some(bytes)=required(w,h,tw,th,stride,incremental,prefer_mapping) else{return INVALID;};
         if session==0||transport==0||geometry==0||bytes>pixel_budget.min(PIXEL_BUDGET)
             ||codec_budget>MAX_CODEC||!matches!(policy,0|1|2){return INVALID;}
         {
@@ -121,8 +141,8 @@ pub extern "C" fn evnc_frame_create_codec(session:u64,transport:u64,geometry:u64
             r.creating=true;
         }
         let _guard=Creating;
-        let store_budget=Store::required_bytes_with_refresh(w,h,tw,th,incremental).expect("validated reservation");
-        let Ok(s)=Session::new_with_policy(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental,policy)
+        let store_budget=Store::required_bytes_with_backing(w,h,tw,th,incremental,prefer_mapping).expect("validated reservation");
+        let Ok(s)=Session::new_with_backing(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental,policy,prefer_mapping)
             else{return FAILED;};
         let mut scratch=Vec::new();
         if scratch.try_reserve_exact(RAW_PIXELS).is_err(){return FAILED;}
@@ -149,6 +169,15 @@ pub extern "C" fn evnc_frame_codec_policy(id:u64)->i64{
         i64::from(w.session.codec_policy())
     })
 }
+#[no_mangle]
+pub extern "C" fn evnc_frame_arena_bytes(id:u64)->i64{
+    boundary(||{
+        let Some(o)=owner(id) else{return INVALID;};
+        let Ok(w)=o.writer.lock() else{return FAILED;};
+        if o.closed.load(Ordering::Acquire){return INVALID;}
+        w.session.arena_bytes() as i64
+    })
+}
 /// Returns 1 for a live lease (retryable), 0 on success, negative on fatal rejection.
 #[no_mangle]
 pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:u32,stride:u32,budget:usize)->i64{
@@ -160,10 +189,13 @@ pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:
         let Ok(mut writer)=o.writer.lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire)||generation<=g.identity.geometry{return INVALID;}
         let incremental=writer.session.incremental_refresh();
-        let Some(bytes)=required(w,h,tw,th,stride,incremental) else{return INVALID;};
-        if bytes>budget.min(PIXEL_BUDGET){return INVALID;}
+        let requested=writer.session.prefer_mapping();
+        let limit=budget.min(PIXEL_BUDGET);
+        let prefer_mapping=requested&&required(w,h,tw,th,stride,incremental,true).is_some_and(|n|n<=limit);
+        let Some(bytes)=required(w,h,tw,th,stride,incremental,prefer_mapping) else{return INVALID;};
+        if bytes>limit{return INVALID;}
         let identity=Identity{geometry:generation,..g.identity};
-        let Ok(store_budget)=Store::required_bytes_with_refresh(w,h,tw,th,incremental) else{return INVALID;};
+        let Ok(store_budget)=Store::required_bytes_with_backing(w,h,tw,th,incremental,prefer_mapping) else{return INVALID;};
         match writer.session.resize(identity,w,h,tw,th,store_budget){
             Ok(())=>{
                 *g=Geometry{identity,reader:writer.session.reader(),width:w,height:h,output_stride:stride};
@@ -533,6 +565,17 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
     x:u32,y:u32,w:u32,h:u32,out:*mut i64)->i64{
+    unsafe{gpu_plan::<false>(id,epoch,base,x,y,w,h,out)}
+}
+/// Same exact identity and no-change proof; changed frames sample the whole crop.
+/// SAFETY: out provides six writable i64 values and is not retained.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_gpu_plan_direct(id:u64,epoch:u64,base:u64,
+    x:u32,y:u32,w:u32,h:u32,out:*mut i64)->i64{
+    unsafe{gpu_plan::<true>(id,epoch,base,x,y,w,h,out)}
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn gpu_plan<const DIRECT:bool>(id:u64,epoch:u64,base:u64,x:u32,y:u32,w:u32,h:u32,out:*mut i64)->i64{
     boundary(||{
         if out.is_null()||epoch==0{return INVALID;}
         let Some(c)=capture(id) else{return INVALID;};
@@ -554,8 +597,10 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
         // A mismatched baseline may require retiring the texture first, unless
         // the caller explicitly bumped output token to re-seed the same version.
         if previous.is_none()&&base!=0&&target<=base&&!forced_same_version_rebuild{return INVALID;}
-        let Ok((damage,token))=held.lease.damage_bounds(previous.map(|p|p.token),epoch,crop)
-            else{return FAILED;};
+        let prior_token=previous.map(|p|p.token);
+        let bounds=if DIRECT{held.lease.direct_damage(prior_token,epoch,crop)}
+            else{held.lease.damage_bounds(prior_token,epoch,crop)};
+        let Ok((damage,token))=bounds else{return FAILED;};
         let baseline=GpuBaseline{identity:c.identity,crop,output:c.output,epoch,sequence:target,token};
         let values=damage.map_or([base as i64,target as i64,0,0,0,0],|r|
             [if previous.is_some(){base as i64}else{0},target as i64,

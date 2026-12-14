@@ -76,13 +76,13 @@ final class DesktopOutput extends FrameLayout {
     }
 
     // An invalidated flight cannot prove its old texture, but this is not a
-    // capability/driver failure. Keep the viewer's Compute selection and
+    // capability/driver failure. Keep the viewer's Vulkan selection and
     // create a new Surface identity, even when a delayed callback is hidden.
     void gpuInvalidated(NativeSurfaceOutput source) {
         if (source != nativeOutput) return;
         if (getContext().getApplicationContext() instanceof VncApplication app)
             app.diagnostics().log(LogLevel.INFO, "VULKAN", DiagnosticContext.APP, true,
-                    "Rebuild Vulkan Compute: stale flight");
+                    "Rebuild Vulkan: stale flight");
         replaceSurfaceOutput();
         if (isShown()) {
             redraw();

@@ -51,7 +51,7 @@ impl TransportCodec{
 const _:()=assert!(std::mem::size_of::<TransportCodec>()+2560<=FIXED_BYTES);
 
 pub struct Session{
-    pixels:Option<Store>,codec:TransportCodec,open:bool,retired:bool,retired_traffic:Traffic,incremental:bool,
+    pixels:Option<Store>,codec:TransportCodec,open:bool,retired:bool,retired_traffic:Traffic,incremental:bool,prefer_mapping:bool,
 }
 impl Session{
     pub fn new(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
@@ -64,9 +64,14 @@ impl Session{
     }
     pub(crate) fn new_with_policy(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
                codec_budget:usize,optimized:bool,incremental:bool,policy:i32)->Result<Self,Error>{
+        Self::new_with_backing(identity,w,h,tw,th,pixel_budget,codec_budget,optimized,incremental,policy,
+            Store::debug_mapping_requested())
+    }
+    pub(crate) fn new_with_backing(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
+               codec_budget:usize,optimized:bool,incremental:bool,policy:i32,prefer_mapping:bool)->Result<Self,Error>{
         let codec=TransportCodec::new(policy,w,h,codec_budget,optimized)?;
-        let pixels=Store::new_with_refresh(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET),incremental)?;
-        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default(),incremental})
+        let pixels=Store::new_with_backing(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET),incremental,prefer_mapping)?;
+        Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default(),incremental,prefer_mapping})
     }
     pub fn reader(&self)->Reader{self.pixels.as_ref().expect("active geometry").reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
@@ -87,6 +92,8 @@ impl Session{
         values
     }
     pub(crate) fn incremental_refresh(&self)->bool{self.incremental}
+    pub(crate) fn prefer_mapping(&self)->bool{self.prefer_mapping}
+    pub(crate) fn arena_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::shared_bytes)}
     pub(crate) fn store_stats(&self)->Option<[u64;16]>{self.pixels.as_ref().map(Store::diagnostic_snapshot)}
     pub fn pixel_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::reservation_bytes)}
     pub fn is_retired(&self)->bool{self.retired}
@@ -134,13 +141,18 @@ impl Session{
     pub fn resize(&mut self,identity:Identity,w:usize,h:usize,tw:usize,th:usize,
                   pixel_budget:usize)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
-        if Store::required_bytes_with_refresh(w,h,tw,th,self.incremental)?>pixel_budget.min(PIXEL_BUDGET){return Err(Error::Budget);}
+        let budget=pixel_budget.min(PIXEL_BUDGET);
+        // Keep the frozen preference but allow this geometry to use the
+        // ordinary CPU store if its higher Vulkan ceiling would not fit.
+        let prefer_mapping=self.prefer_mapping
+            && Store::required_bytes_with_backing(w,h,tw,th,self.incremental,true)?<=budget;
+        if Store::required_bytes_with_backing(w,h,tw,th,self.incremental,prefer_mapping)?>budget{return Err(Error::Budget);}
         self.pixels.as_ref().ok_or(Error::Retired)?.retire_for_resize()?;
         self.retired_traffic=self.traffic();
         drop(self.pixels.take());
         let result=(||{
             self.codec.resize(w,h)?;
-            let mut next=Store::new_with_refresh(identity,w,h,tw,th,pixel_budget,self.incremental)?;
+            let mut next=Store::new_with_backing(identity,w,h,tw,th,pixel_budget,self.incremental,prefer_mapping)?;
             if self.open{next.begin()?;}
             self.pixels=Some(next);
             Ok(())
@@ -161,6 +173,21 @@ mod tests{
     use super::*;
     fn hex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|b|u8::from_str_radix(std::str::from_utf8(b).unwrap(),16).unwrap()).collect()}
     fn create()->Session{Session::new(Identity{session:1,transport:2,geometry:3},32,16,16,16,PIXEL_BUDGET,32*1024*1024,true).unwrap()}
+    #[test]
+    fn shared_preference_survives_a_geometry_that_only_fits_the_ordinary_store(){
+        let id=Identity{session:1,transport:2,geometry:3};
+        let mut session=Session::new_with_backing(id,129,65,64,32,PIXEL_BUDGET,
+            16*1024*1024,true,true,2,true).unwrap();
+        let heap=Store::required_bytes_with_backing(3841,33,64,32,true,false).unwrap();
+        let shared=Store::required_bytes_with_backing(3841,33,64,32,true,true).unwrap();
+        assert!(shared>heap);
+        session.resize(Identity{geometry:4,..id},3841,33,64,32,heap).unwrap();
+        assert_eq!(session.pixel_bytes(),heap);
+        assert!(session.prefer_mapping());
+        session.resize(Identity{geometry:5,..id},3841,33,64,32,shared).unwrap();
+        assert_eq!(session.pixel_bytes(),shared);
+        assert!(session.prefer_mapping());
+    }
     #[test]
     fn codec_policy_transport_frozen_and_budget(){
         for policy in [0,1,2]{

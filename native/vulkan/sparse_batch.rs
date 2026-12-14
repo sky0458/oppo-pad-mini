@@ -3,7 +3,7 @@
 //! accepted queue submission, texture version, and final Lease acknowledgement.
 use super::sparse_damage::{Plan, Rect};
 
-const MAX_CHUNKS: usize = 32;
+pub(super) const MAX_CHUNKS: usize = 32;
 // Largest usable pixel range. Only the UHD tiled bridge may request it.
 pub(super) const MAX_STAGING: u32 = 32 * 1024 * 1024 - 1024;
 

@@ -94,17 +94,23 @@ public final class NativeWireSession implements AutoCloseable {
                                          int tileWidth, int tileHeight, int outputStride,
                                          long pixelBudget, long codecBudget, PixelFormat format, boolean apple,
                                          LongSupplier clock, DecodeProgressObserver progress, boolean incremental) {
+        return open(logical, transport, geometry, width, height, tileWidth, tileHeight, outputStride,
+                pixelBudget, codecBudget, format, apple, clock, progress, incremental, false);
+    }
+
+    /** One frozen opt-in per connection; budget or ABI rejection keeps the existing store. */
+    public static NativeWireSession open(long logical, long transport, long geometry, int width, int height,
+                                         int tileWidth, int tileHeight, int outputStride,
+                                         long pixelBudget, long codecBudget, PixelFormat format, boolean apple,
+                                         LongSupplier clock, DecodeProgressObserver progress, boolean incremental,
+                                         boolean requestSharedArena) {
         if (!supported(format) || !Boolean.parseBoolean(System.getProperty("externalvnc.nativeZlib", "true"))) return null;
-        long required = requiredBytes(width, height, tileWidth, tileHeight, outputStride, incremental);
-        long budget = Math.min(pixelBudget, LIMIT);
-        if (required < 0 || required > budget) return null;
-        int wire = wireBytes(width, height);
-        long remaining = budget - wire - NativeLosslessReader.RESERVATION_BYTES;
+        var spec = new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride,
+                Math.min(pixelBudget, LIMIT), incremental, false).selectArena(requestSharedArena);
+        if (!spec.fits()) return null;
         var session = NativeFrameSession.CodecSelection.open(logical, transport, geometry, width, height,
-                tileWidth, tileHeight, outputStride, remaining, codecBudget, incremental);
-        if (session == null) return null;
-        return allocate(session, new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride, budget, incremental),
-                format, apple, clock, progress);
+                tileWidth, tileHeight, outputStride, spec.nativeBudget(), codecBudget, incremental, spec.preferArena());
+        return session == null ? null : allocate(session, spec, format, apple, clock, progress);
     }
 
     private static NativeWireSession allocate(NativeFrameSession session, NativeWireGeometry.Spec spec,
@@ -225,6 +231,8 @@ public final class NativeWireSession implements AutoCloseable {
     public synchronized boolean storeStats(long[] destination) {
         return !closed && session.storeStats(destination);
     }
+
+    public synchronized long sharedArenaBytes() { return session.sharedArenaBytes(); }
 
     public synchronized long reservedBytes() { return geometry.reservedBytes(); }
 

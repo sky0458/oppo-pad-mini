@@ -51,7 +51,7 @@ static uint64_t generation;
 static bool stranded;
 static void *core_library;
 static evnc_gpu_lease_copy_v1_fn copy_lease;
-static evnc_gpu_lease_plan_v1_fn plan_lease;
+static evnc_gpu_lease_plan_v1_fn plan_lease, plan_direct;
 static evnc_gpu_lease_ack_v1_fn ack_lease;
 static uint32_t output_width, output_height;
 struct planned_lease {
@@ -145,7 +145,8 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (arena) {
         snapshot = (snapshot_fn)dlsym(core_library, "evnc_gpu_lease_snapshot_v1");
         unpin = (unpin_fn)dlsym(core_library, "evnc_gpu_lease_unpin_v1");
-        status = snapshot && unpin ? evnc_vk_live_android_open_direct(window,
+        plan_direct = (evnc_gpu_lease_plan_v1_fn)dlsym(core_library, "evnc_gpu_lease_plan_direct_v1");
+        status = snapshot && unpin && plan_direct ? evnc_vk_live_android_open_direct(window,
             (uint32_t)width, (uint32_t)height, arena, &owner, &vk_result) : EVNC_VK_MISSING_ENTRY;
     } else {
         budget = evnc_gpu_budget_new(staging == EVNC_UHD_STAGING_BYTES);
@@ -250,7 +251,8 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     if (!planned.capture && !sparse.capture && resolve_core() && !stats.transaction && live.accepting && !live.blocked
             && (uint32_t)width == output_width && (uint32_t)height == output_height) {
         int64_t plan[6];
-        int64_t result = plan_lease((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
+        evnc_gpu_lease_plan_v1_fn planner = arena ? plan_direct : plan_lease;
+        int64_t result = planner((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
             (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, plan);
         if (valid_planned_bounds(result, plan, width, height)) {
             planned = (struct planned_lease){.capture = (uint64_t)capture,

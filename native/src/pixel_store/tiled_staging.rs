@@ -77,6 +77,8 @@ impl Lease {
         Ok(copied)
     }
 
+    #[cfg(test)]
+    /// Original per-region parallel threshold, retained only for paired host evidence.
     /// Parallel tile-row copy into an exclusive staging destination for large
     /// tiled Compute uploads (>= 4 MiB). Byte-for-byte identical to
     /// `visit_gpu_tiled_spans`, falling back inline for small regions or <4-core hosts.
@@ -114,6 +116,55 @@ impl Lease {
         Ok(expected)
     }
 
+    /// A sparse Compute submission can contain many ~1 MiB regions, even
+    /// when its total is an expensive 20+ MiB. Plan one bounded worker dispatch,
+    /// not a separate team per large region (or serial copies for all of them).
+    /// Keep the shader's packed layout: split only between tile rows.
+    pub(crate) fn copy_gpu_tiled_batch(&self, regions: &[Rect], dst: &mut [u32]) -> Result<usize, Error> {
+        let g = self.owner.geometry;
+        let plan = StagingWork::new(g, regions, dst.len())?;
+        let total = dst.len();
+        if total < PARALLEL_WORDS || crate::parallel::worker_count() == 0 {
+            return self.copy_staging_span(regions, &plan, 0, dst);
+        }
+        let (ends, count) = plan.shards(g, regions, total);
+        let address = dst.as_mut_ptr() as usize;
+        let failed = AtomicBool::new(false);
+        crate::parallel::for_each_chunk(count, 1, &|from, to| {
+            for job in from..to {
+                let start = ends[job];
+                let len = ends[job + 1] - start;
+                // SAFETY: strict non-overlap in the bounded plan; all workers
+                // join before this stack or the exclusive mapped stage expires.
+                let output = unsafe { std::slice::from_raw_parts_mut((address as *mut u32).add(start), len) };
+                if self.copy_staging_span(regions, &plan, start, output) != Ok(len) {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        if failed.load(Ordering::Relaxed) { Err(Error::Bounds) } else { Ok(total) }
+    }
+
+    fn copy_staging_span(&self, regions: &[Rect], plan: &StagingWork, start: usize,
+                        mut dst: &mut [u32]) -> Result<usize, Error> {
+        let total = dst.len();
+        let mut pos = start;
+        let first = plan.ends[..regions.len()].partition_point(|&end| end <= pos);
+        for i in first..regions.len() {
+            if dst.is_empty() { break; }
+            let r = regions[i];
+            let region_start = if i == 0 { 0 } else { plan.ends[i - 1] };
+            let len = (plan.ends[i] - pos).min(dst.len());
+            let (output, rest) = dst.split_at_mut(len);
+            let sub = Rect { y: r.y + (pos - region_start) / r.w, h: len / r.w, ..r };
+            // Boundaries are whole tile rows, not arbitrary packed word offsets.
+            if self.copy_staging_region(sub, output)? != len { return Err(Error::Bounds); }
+            pos += len;
+            dst = rest;
+        }
+        if dst.is_empty() { Ok(total) } else { Err(Error::Bounds) }
+    }
+
     fn copy_staging_region(&self, region: Rect, dst: &mut [u32]) -> Result<usize, Error> {
         let g = self.owner.geometry;
         if (region.x | region.w) & (g.tw - 1) != 0 {
@@ -142,6 +193,49 @@ impl Lease {
             remaining = rest;
         }
         Ok(region.w * region.h)
+    }
+}
+
+// Match the fixed native batch capacity. A large stage builds at most
+// eight byte-balanced work ranges, irrespective of its height or region count.
+pub(crate) const MAX_STAGING_REGIONS: usize = 32;
+const SHARDS: usize = 8;
+const PARALLEL_WORDS: usize = 4 * 1024 * 1024 / size_of::<u32>();
+
+struct StagingWork { ends: [usize; MAX_STAGING_REGIONS] }
+
+impl StagingWork {
+    fn new(geometry: Geometry, regions: &[Rect], words: usize) -> Result<Self, Error> {
+        if regions.is_empty() || regions.len() > MAX_STAGING_REGIONS { return Err(Error::Bounds); }
+        let mut ends = [0; MAX_STAGING_REGIONS];
+        let mut end = 0usize;
+        for (dst, &r) in ends.iter_mut().zip(regions) {
+            geometry.check(r)?;
+            end = end.checked_add(r.w * r.h).ok_or(Error::Bounds)?;
+            *dst = end;
+        }
+        if end != words { return Err(Error::Bounds); }
+        Ok(Self { ends })
+    }
+
+    fn shards(&self, g: Geometry, regions: &[Rect], total: usize) -> ([usize; SHARDS + 1], usize) {
+        let mut cut = [0; SHARDS + 1];
+        let mut n = 0;
+        for s in 1..SHARDS {
+            let ideal = total / SHARDS * s;
+            let i = self.ends[..regions.len()].partition_point(|&end| end <= ideal);
+            let base = if i == 0 { 0 } else { self.ends[i - 1] };
+            let r = regions[i];
+            let row = (ideal - base).div_ceil(r.w);
+            let y = (r.y + row).div_ceil(g.th) * g.th;
+            let end = base + (y - r.y).min(r.h) * r.w;
+            if end > cut[n] && end < total {
+                n += 1;
+                cut[n] = end;
+            }
+        }
+        cut[n + 1] = total;
+        (cut, n + 1)
     }
 }
 
@@ -298,6 +392,84 @@ mod tests {
             }).unwrap(), len);
             assert_eq!(lease.copy_gpu_tiled_parallel(region, &mut par).unwrap(), len);
             assert_eq!(par, seq, "region={region:?}");
+        }
+    }
+
+    #[test]
+    fn sparse_compute_batch_exact_for_odd_crops_edges_and_balanced_splits() {
+        let (w,h,tw,th)=(1921,1203,64,32);
+        let (_store,reader)=seed(w,h,tw,th);
+        let lease=reader.acquire().unwrap();
+        let regions=[rect(3,7,693,619),rect(701,7,1219,619),rect(0,641,640,500),rect(640,643,1281,560)];
+        let words=regions.iter().map(|r| r.w*r.h).sum::<usize>();
+        assert!(words>PARALLEL_WORDS);
+        let mut input=vec![0xfacefeed;words+4];
+        let mut expected=vec![0;words];
+        let mut offset=0;
+        for &region in &regions {
+            lease.visit_gpu_tiled_spans(region, |at,span|
+                expected[offset+at..offset+at+span.len()].copy_from_slice(span)).unwrap();
+            offset+=region.w*region.h;
+        }
+        let plan=StagingWork::new(lease.owner.geometry,&regions,words).unwrap();
+        let (ends,n)=plan.shards(lease.owner.geometry,&regions,words);
+        assert!(n>1 && ends[n]==words && ends[..=n].windows(2).all(|v|v[0]<v[1]));
+        for &at in &ends[1..n] {
+            let r=plan.ends[..regions.len()].partition_point(|&end|end<=at);
+            let start=if r==0 {0}else{plan.ends[r-1]};
+            if at!=start {
+                assert_eq!((at-start)%regions[r].w,0);
+                assert_eq!((regions[r].y+(at-start)/regions[r].w)%th,0);
+            }
+        }
+        assert_eq!(lease.copy_gpu_tiled_batch(&regions,&mut input[2..words+2]),Ok(words));
+        assert_eq!(&input[2..words+2],expected);
+        assert_eq!([input[0],input[1],input[words+2],input[words+3]],[0xfacefeed;4]);
+        let invalid=[rect(1,3,7,11),rect(w-1,h-1,2,2)];
+        let mut unchanged=[42;81];
+        assert_eq!(lease.copy_gpu_tiled_batch(&invalid,&mut unchanged),Err(Error::Bounds));
+        assert_eq!(unchanged,[42;81]);
+        assert_eq!(lease.copy_gpu_tiled_batch(&regions,&mut input),Err(Error::Bounds));
+    }
+
+    #[test]
+    #[ignore = "explicit release-mode multi-region staging diagnostic"]
+    fn staging_batch_paired_host_diagnostic() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let (w,h,tw,th)=(3840,2160,64,32);
+        let (_store,reader)=seed(w,h,tw,th);
+        let lease=reader.acquire().unwrap();
+        let many:Vec<_>=(0..27).map(|i|rect(i%5*768,i/5*320,768,240)).collect();
+        for (name,regions) in [("4k-seed",&[rect(0,0,w,h)][..]),("4k-27-regions",&many[..])] {
+            let words=regions.iter().map(|r|r.w*r.h).sum::<usize>();
+            let mut baseline=vec![0;words];
+            let mut candidate=vec![0;words];
+            let previous=|buffer:&mut[u32]|{
+                let mut output=buffer;
+                for &r in regions {
+                    let (dest,rest)=output.split_at_mut(r.w*r.h);
+                    lease.copy_gpu_tiled_parallel(r,dest).unwrap();
+                    output=rest;
+                }
+            };
+            previous(&mut baseline);
+            lease.copy_gpu_tiled_batch(regions,&mut candidate).unwrap();
+            assert_eq!(baseline,candidate);
+            for i in 0..25 {
+                let mut ns=[0;2];
+                for order in if i%2==0{[0,1]}else{[1,0]} {
+                    let start=Instant::now();
+                    if order==0 {
+                        previous(black_box(&mut baseline));
+                    }else{
+                        lease.copy_gpu_tiled_batch(regions,black_box(&mut candidate)).unwrap();
+                    }
+                    ns[order]=start.elapsed().as_nanos();
+                }
+                println!("staging_batch scene={name} trial={} bytes={} workers={} prior_ns={} batch_ns={}",
+                    i+1,words*4,crate::parallel::worker_count(),ns[0],ns[1]);
+            }
         }
     }
 

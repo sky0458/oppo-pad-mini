@@ -8,7 +8,8 @@ mod sparse_batch;
 use sparse_batch::{CaptureKey, Chunk, Transaction};
 use sparse_damage::Planner;
 
-const MAX_CHUNKS: usize = 32;
+const MAX_CHUNKS: usize = crate::pixel_store::MAX_STAGING_REGIONS;
+const _: () = assert!(MAX_CHUNKS==sparse_batch::MAX_CHUNKS);
 const PLAN_FIELDS: usize = 9;
 const BATCH_FIELDS: usize = 2;
 fn valid_capacity(crop: Rect, tiled: bool, capacity: u32) -> bool {
@@ -147,30 +148,37 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v4(id:u64,epoch:u64,target:u64,capa
         let Ok(Some(batch))=state.transaction.preview(capacity) else{return INVALID;};
         let input=unsafe{std::slice::from_raw_parts(input,count)};
         if batch.bytes() as usize!=len||batch.chunks()!=input{return INVALID;}
-        let mut copied=0u64;
-        for chunk in batch.chunks(){
-            let region=Rect{x:state.crop.x+chunk.x as usize,y:state.crop.y+chunk.y as usize,
-                w:chunk.width as usize,h:chunk.height as usize};
-            let expected=u64::from(chunk.width)*u64::from(chunk.height)*4;
-            // Exact offsets and dimensions derive from the trusted batch, not
-            // the incoming C descriptors. All offsets are 4-byte aligned.
-            let destination=unsafe{dst.add(chunk.offset as usize/4)};
-            let result=if state.tiled {
-                // SAFETY: the trusted batch bounds this exclusive disjoint
-                // mapped range. Every immutable source span is copied once.
-                let dst_slice=unsafe{std::slice::from_raw_parts_mut(destination,(expected/4) as usize)};
-                held.lease.copy_gpu_tiled_parallel(region,dst_slice)
-                    .map(|pixels|pixels as u64*4).map_err(|_|FAILED)
-            }else{
-                unsafe{copy_gpu_pixels(&c,&held.lease,region,destination,format)}
-            };
-            let Ok(bytes)=result else{return FAILED;};
-            if bytes!=expected{return FAILED;}
-            copied+=bytes;
-        }
+        let copied=if state.tiled{
+            let mut regions=[Rect{x:0,y:0,w:0,h:0};MAX_CHUNKS];
+            for (region,chunk) in regions.iter_mut().zip(batch.chunks()){
+                *region=source_region(state,chunk);
+            }
+            // SAFETY: validated preview bounds a contiguous, exclusive stage.
+            // The batch helper splits only this slice and joins before return.
+            let stage=unsafe{std::slice::from_raw_parts_mut(dst,len/4)};
+            match held.lease.copy_gpu_tiled_batch(&regions[..count],stage){
+                Ok(n)=>n as u64*4, Err(_)=>return FAILED,
+            }
+        }else{
+            let mut copied=0u64;
+            for chunk in batch.chunks(){
+                let region=source_region(state,chunk);
+                let expected=(region.w * region.h * 4) as u64;
+                let destination=unsafe{dst.add(chunk.offset as usize/4)};
+                let Ok(bytes)=(unsafe{copy_gpu_pixels(&c,&held.lease,region,destination,format)}) else{return FAILED;};
+                if bytes!=expected{return FAILED;}
+                copied+=bytes;
+            }
+            copied
+        };
         if copied!=len as u64||state.transaction.accept(&batch,copied as u32).is_err(){return FAILED;}
         copied as i64
     })
+}
+
+fn source_region(state:&State, chunk:&Chunk)->Rect{
+    Rect{x:state.crop.x+chunk.x as usize,y:state.crop.y+chunk.y as usize,
+        w:chunk.width as usize,h:chunk.height as usize}
 }
 
 /// CPU-copy completion is necessary but never sufficient: the renderer must

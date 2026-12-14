@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 pub mod flat;
 mod tiled_staging;
+pub(crate) use tiled_staging::MAX_STAGING_REGIONS;
 mod arena;
 
 const SLOTS: usize = 3;
@@ -306,7 +307,7 @@ impl Geometry {
 
     /// Exact pixel backing plus fixed-size metadata reservation. Allocator overhead
     /// is separately conservatively charged per allocation, not hidden in pixel bytes.
-    fn reservation(self) -> Result<usize, Error> {
+    fn reservation(self, prefer_mapping: bool) -> Result<usize, Error> {
         let pixels = self.width.checked_mul(self.height)
             .and_then(|n| n.checked_mul(size_of::<u32>() * SLOTS)).ok_or(Error::Budget)?;
         // Charge the band backing and one additional allocation conservatively
@@ -317,7 +318,7 @@ impl Geometry {
             + size_of::<usize>();
         // Shared allocation replaces, rather than supplements, the heap backing.
         // Preflight charges the ceiling; the native ledger also logs actual Vk bytes.
-        let backing = arena::requested(self).unwrap_or(pixels);
+        let backing = arena::requested(self, prefer_mapping).unwrap_or(pixels);
         backing.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
             // One fixed row index per version, including retired/leased tables.
             .and_then(|n| n.checked_add(SLOTS * (self.rows * size_of::<u64>() + size_of::<Vec<u64>>() + 128)))
@@ -456,8 +457,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn debug_mapping_requested() -> bool { arena::debug_requested() }
+
     pub fn required_bytes(width: usize, height: usize, tw: usize, th: usize) -> Result<usize, Error> {
-        Geometry::new(width, height, tw, th)?.reservation()
+        Geometry::new(width, height, tw, th)?.reservation(arena::debug_requested())
     }
 
     pub fn new(identity: Identity, width: usize, height: usize, tw: usize, th: usize,
@@ -467,16 +470,26 @@ impl Store {
 
     /// Candidate selection happens at construction, never per MVS tile.
     pub fn required_bytes_with_refresh(width:usize,height:usize,tw:usize,th:usize,incremental:bool)->Result<usize,Error>{
+        Self::required_bytes_with_backing(width,height,tw,th,incremental,arena::debug_requested())
+    }
+
+    pub(crate) fn required_bytes_with_backing(width:usize,height:usize,tw:usize,th:usize,
+                incremental:bool,prefer_mapping:bool)->Result<usize,Error>{
         let g=Geometry::new(width,height,tw,th)?;
-        g.reservation()?.checked_add(if incremental {SLOTS*PendingRefresh::reserved(g.count())}else{0}).ok_or(Error::Budget)
+        g.reservation(prefer_mapping)?.checked_add(if incremental {SLOTS*PendingRefresh::reserved(g.count())}else{0}).ok_or(Error::Budget)
     }
 
     pub fn new_with_refresh(identity: Identity, width: usize, height: usize, tw: usize, th: usize,
                             budget:usize,incremental:bool)->Result<Self,Error>{
+        Self::new_with_backing(identity,width,height,tw,th,budget,incremental,arena::debug_requested())
+    }
+
+    pub(crate) fn new_with_backing(identity:Identity,width:usize,height:usize,tw:usize,th:usize,
+                budget:usize,incremental:bool,prefer_mapping:bool)->Result<Self,Error>{
         let g = Geometry::new(width, height, tw, th)?;
-        let reservation = Self::required_bytes_with_refresh(width,height,tw,th,incremental)?;
+        let reservation = Self::required_bytes_with_backing(width,height,tw,th,incremental,prefer_mapping)?;
         if reservation > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
-        Self::allocate(identity, g, reservation, incremental, arena::Mapping::open(g)?)
+        Self::allocate(identity, g, reservation, incremental, arena::Mapping::open(g,prefer_mapping)?)
     }
 
     fn allocate(identity: Identity, g: Geometry, reservation: usize, incremental: bool,
@@ -512,6 +525,9 @@ impl Store {
     }
 
     pub fn reservation_bytes(&self) -> usize { self.reservation }
+    pub(crate) fn shared_bytes(&self) -> usize {
+        self.versions[self.current].entries[0].block.pixels.arena.as_ref().map_or(0, |a| a.bytes())
+    }
     pub fn traffic(&self) -> Traffic { self.traffic }
     pub fn version_stats(&self) -> VersionStats { self.version_stats }
     pub fn version_entry_bytes() -> usize { size_of::<Entry>() }
@@ -1328,6 +1344,17 @@ impl Lease {
     /// crop cannot grow further. Neither path scans irrelevant tile metadata.
     pub(crate) fn damage_bounds(&self, previous: Option<Applied>, output: u64, crop: Rect)
         -> Result<(Option<Rect>, Applied), Error> {
+        self.damage_for_renderer::<false>(previous,output,crop)
+    }
+
+    /// A full-crop draw needs proof of change, not a merged upload bounding box.
+    pub(crate) fn direct_damage(&self, previous: Option<Applied>, output: u64, crop: Rect)
+        -> Result<(Option<Rect>, Applied), Error> {
+        self.damage_for_renderer::<true>(previous,output,crop)
+    }
+
+    fn damage_for_renderer<const DIRECT:bool>(&self, previous: Option<Applied>, output: u64, crop: Rect)
+        -> Result<(Option<Rect>, Applied), Error> {
         let g = self.owner.geometry;
         g.check(crop)?;
         let v = self.version.as_ref().unwrap();
@@ -1355,6 +1382,7 @@ impl Lease {
                 let right = (r.x+r.w).min(crop.x+crop.w);
                 let bottom = (r.y+r.h).min(crop.y+crop.h);
                 if right <= x || bottom <= y { continue; }
+                if DIRECT { return Ok((Some(crop), token)); }
                 let n = Rect { x, y, w: right-x, h: bottom-y };
                 damage = Some(match damage {
                     None => n,
@@ -1573,7 +1601,7 @@ mod tests {
         assert_eq!(arena::ceiling(uhd), Some(112*1024*1024));
         let g = Geometry::new(131,49,64,32).unwrap();
         let map = arena::Mapping::mock(g);
-        let mut s = Store::allocate(id(),g,g.reservation().unwrap(),true,Some(map.clone())).unwrap();
+        let mut s = Store::allocate(id(),g,g.reservation(true).unwrap(),true,Some(map.clone())).unwrap();
         let r = s.reader();
         let all = rect(0,0,g.width,g.height);
         let first: Vec<_> = (0..g.width*g.height).map(|i| 0xff002233 ^ (i as u32)).collect();
@@ -1909,6 +1937,7 @@ mod tests {
                     });
                 });
                 assert_eq!(latest.damage_bounds(prior,output,crop),Ok((reference,expected_token)));
+                assert_eq!(latest.direct_damage(prior,output,crop),Ok((reference.map(|_|crop),expected_token)));
                 assert_eq!(latest.damage_bounds(Some(expected_token),output,crop),Ok((None,expected_token)));
             }
         }

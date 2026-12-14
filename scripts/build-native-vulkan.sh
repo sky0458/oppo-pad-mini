@@ -38,12 +38,16 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     done
     if grep -E 'evnc_vk_live_test_|evnc_vk_wsi_diagnostic|evnc_vk_verify_texture' "$work/symbols-$abi.txt"; then exit 1; fi
     "$toolchain/llvm-readelf" --dyn-syms -W "$output/$abi/libexternal_vnc_core.so" > "$work/core-$abi.txt"
-    for symbol in copy plan ack snapshot unpin; do
+    for symbol in copy plan ack snapshot unpin plan_direct; do
         awk -v name="evnc_gpu_lease_${symbol}_v1" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
+    done
+    for symbol in ArenaVersion RequiredUvpp CreateUvpp SharedArenaBytes; do
+        name="Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_00024ArenaSelection_native$symbol"
+        awk -v name="$name" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
     done
     for symbol in plan peek copy ack; do
         awk -v name="evnc_gpu_lease_${symbol}_v4" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
     done
     if grep -E 'evnc_gpu_lease_(plan|peek|copy|ack)_v[23]([[:space:]]|$)' "$work/core-$abi.txt"; then exit 1; fi
-    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, V1/V4 CPU lease bridges, no diagnostic entry points"
+    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, V1/V4 and direct UVPP lease bridges, no diagnostic entry points"
 done

@@ -30,6 +30,7 @@ public final class VncApplication extends Application {
     private static final String LOG_LEVEL = "log_level";
     private static final String PIXEL_BACKEND = "pixel_backend";
     private static final String EXPERIMENTAL_VULKAN = "experimental_vulkan_presentation";
+    private static final String UNIFIED_VULKAN = "unified_vulkan_presentation";
     private SharedPreferences settings;
     private AppBuildInfo buildInfo;
     private AppLog diagnostics;
@@ -40,6 +41,7 @@ public final class VncApplication extends Application {
         super.onCreate();
         settings = getSharedPreferences("diagnostics", MODE_PRIVATE);
         System.setProperty("externalvnc.pixelBackend", pixelBackend());
+        publishUnifiedVulkan();
         buildInfo = AppBuildInfo.read(this);
         diagnostics = new AppLog(new File(getFilesDir(), "diagnostics"),
                 LogLevel.fromPreference(settings.contains(LOG_LEVEL) ? settings.getAll().get(LOG_LEVEL) : LogLevel.DEBUG.name()),
@@ -133,6 +135,18 @@ public final class VncApplication extends Application {
 
     public void setExperimentalVulkan(boolean enabled) {
         settings.edit().putBoolean(EXPERIMENTAL_VULKAN, enabled).apply();
+        publishUnifiedVulkan();
+    }
+
+    public boolean unifiedVulkan() { return settings.getBoolean(UNIFIED_VULKAN, false); }
+
+    public void setUnifiedVulkan(boolean enabled) {
+        settings.edit().putBoolean(UNIFIED_VULKAN, enabled).apply();
+        publishUnifiedVulkan();
+    }
+
+    private void publishUnifiedVulkan() {
+        System.setProperty("externalvnc.unifiedVulkan", Boolean.toString(experimentalVulkan() && unifiedVulkan()));
     }
 
     public void setLogLevel(LogLevel level) {

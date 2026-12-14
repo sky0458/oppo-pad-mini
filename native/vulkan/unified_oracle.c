@@ -254,7 +254,8 @@ static void graphics(void) {
 #ifdef EVNC_UVPP_RUST
 /* For the detached Android test executable ONLY. Link the unmodified shipping
  * Rust archive. Replace the DSO discovery shim, not the store or lease ABI. */
-int32_t evnc_uvpp_enabled(void) { return 1; }
+static int32_t diagnostic_override;
+int32_t evnc_uvpp_enabled(void) { return diagnostic_override; }
 static uint32_t attempt_hybrid;
 int32_t evnc_uvpp_create(uint32_t w,uint32_t h,uint64_t ceiling,struct evnc_uvpp_map *out) {
     int32_t status=(int32_t)evnc_uvpp_open(w,h,ceiling,NULL,out);
@@ -269,14 +270,22 @@ extern int64_t evnc_frame_commit_auto(uint64_t);
 extern int64_t evnc_frame_acquire(uint64_t,uint64_t);
 extern int64_t evnc_frame_finish(uint64_t,int32_t);
 extern int64_t evnc_frame_close(uint64_t);
-extern int64_t evnc_frame_gpu_plan(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *);
+extern int64_t evnc_frame_gpu_plan_direct(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *);
 extern int64_t evnc_frame_gpu_snapshot(uint64_t,uint64_t,void *,const void **);
 extern int64_t evnc_frame_gpu_ack(uint64_t,uint64_t,uint64_t,uint64_t);
 extern void evnc_frame_gpu_unpin(const void *);
 
+extern int64_t evnc_frame_create_uvpp(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
+    uint32_t,size_t,size_t,int32_t,int32_t);
+extern int64_t evnc_frame_arena_bytes(uint64_t);
+
 static void transaction(void) {
-    int64_t id=evnc_frame_create_mode(1,2,3,133,51,64,32,0,160u<<20,16u<<20,1,1);
-    REQUIRE(id>0);
+    REQUIRE(evnc_frame_create_uvpp(1,2,3,133,51,64,32,532,160u<<20,16u<<20,1,2)<0);
+    const int64_t legacy=evnc_frame_create_mode(1,2,3,133,51,64,32,0,160u<<20,16u<<20,1,1);
+    REQUIRE(legacy>0 && evnc_frame_arena_bytes(legacy)==0 && !evnc_uvpp_acquire());
+    OK(evnc_frame_close(legacy));
+    int64_t id=evnc_frame_create_uvpp(1,2,3,133,51,64,32,0,160u<<20,16u<<20,1,2);
+    REQUIRE(id>0 && evnc_frame_arena_bytes(id)>0);
     struct evnc_uvpp_arena *a=evnc_uvpp_acquire();
     REQUIRE(a && a->tiles==6);
     uint32_t raw[133*51];
@@ -289,7 +298,7 @@ static void transaction(void) {
     REQUIRE(evnc_frame_commit_auto(id)==1);
     int64_t capture=evnc_frame_acquire(id,7);
     int64_t plan[6]={0};
-    REQUIRE(capture>0 && evnc_frame_gpu_plan(capture,9,0,3,3,130,48,plan)==2);
+    REQUIRE(capture>0 && evnc_frame_gpu_plan_direct(capture,9,0,3,3,130,48,plan)==2);
     const void *pin=NULL;
     REQUIRE(evnc_frame_gpu_snapshot(capture,8,a,&pin)<0 && !pin);
     int64_t table=evnc_frame_gpu_snapshot(capture,9,a,&pin);
@@ -307,7 +316,7 @@ static void transaction(void) {
     render(a,(uint32_t)table,2,1);
     evnc_frame_gpu_unpin(pin);
     capture=evnc_frame_acquire(id,7);
-    REQUIRE(capture>0 && evnc_frame_gpu_plan(capture,10,0,3,3,130,48,plan)==2 && plan[1]==42);
+    REQUIRE(capture>0 && evnc_frame_gpu_plan_direct(capture,10,0,3,3,130,48,plan)==2 && plan[1]==42);
     pin=NULL;
     table=evnc_frame_gpu_snapshot(capture,10,a,&pin);
     REQUIRE(table>=0 && pin);
@@ -319,21 +328,50 @@ static void transaction(void) {
     evnc_frame_gpu_unpin(pin);
     OK(evnc_frame_finish(capture,1));
     capture=evnc_frame_acquire(id,7);
-    REQUIRE(capture>0 && evnc_frame_gpu_plan(capture,10,42,3,3,130,48,plan)==0);
+    REQUIRE(capture>0 && evnc_frame_gpu_plan_direct(capture,10,42,3,3,130,48,plan)==0);
+    OK(evnc_frame_gpu_ack(capture,10,42,42)); // unchanged within similar crop
+    OK(evnc_frame_finish(capture,1));
+    // Prove a crop whose omitted rim covers a whole conservative band.
+    capture=evnc_frame_acquire(id,7);
+    REQUIRE(capture>0 && evnc_frame_gpu_plan_direct(capture,11,0,11,11,120,36,plan)==2);
+    pin=NULL;
+    table=evnc_frame_gpu_snapshot(capture,11,a,&pin);
+    REQUIRE(table>=0 && pin);
+    evnc_frame_gpu_unpin(pin);
+    OK(evnc_frame_gpu_ack(capture,11,42,42));
+    OK(evnc_frame_finish(capture,1));
+    OK(evnc_frame_begin(id));
+    raw[0]=0xff235611u;
+    OK(evnc_frame_raw(id,1,0,1,1,4,(const uint8_t *)raw,4)); // outside crop, inside the same tile
+    REQUIRE(evnc_frame_commit_auto(id)==43);
+    capture=evnc_frame_acquire(id,7);
+    REQUIRE(capture>0 && evnc_frame_gpu_plan_direct(capture,11,42,11,11,120,36,plan)==0);
+    OK(evnc_frame_gpu_ack(capture,11,42,42));
+    OK(evnc_frame_finish(capture,1));
+    OK(evnc_frame_begin(id));
+    OK(evnc_frame_raw(id,13,12,1,1,4,(const uint8_t *)raw,4));
+    REQUIRE(evnc_frame_commit_auto(id)==44);
+    capture=evnc_frame_acquire(id,7);
+    REQUIRE(capture>0 && evnc_frame_gpu_plan_direct(capture,11,42,11,11,120,36,plan)==1);
+    REQUIRE(plan[2]==0 && plan[3]==0 && plan[4]==120 && plan[5]==36);
+    pin=NULL;
+    table=evnc_frame_gpu_snapshot(capture,11,a,&pin);
+    REQUIRE(table>=0 && pin);
+    evnc_frame_gpu_unpin(pin);
     evnc_uvpp_lost(a);
-    REQUIRE(evnc_frame_gpu_ack(capture,10,42,42)<0);
+    REQUIRE(evnc_frame_gpu_ack(capture,11,44,44)<0);
     REQUIRE(evnc_frame_finish(capture,1)<0);
     REQUIRE(evnc_frame_begin(id)<0);
     OK(evnc_frame_close(id));
     evnc_uvpp_release(a);
     REQUIRE(!evnc_uvpp_acquire());
-    puts("PASS Rust Store -> mapped slots -> Direct SSBO: cancelled lease pinned through 41 commits, stale epoch/ACK and loss guards");
+    puts("PASS Rust Store -> mapped slots -> Direct SSBO: cancelled lease pinned through 41 commits, stale epoch/ACK, cropped no-op and loss guards");
 }
 
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
 static void resize_trial(void) {
     // Simulate a still-attached old WSI owner with its own device ref.
-    int64_t id=evnc_frame_create_mode(1,2,3,133,51,64,32,0,160u<<20,16u<<20,1,1);
+    int64_t id=evnc_frame_create_uvpp(1,2,3,133,51,64,32,0,160u<<20,16u<<20,1,2);
     REQUIRE(id>0);
     struct evnc_uvpp_arena *old=evnc_uvpp_acquire();
     REQUIRE(old && old->mapped);
@@ -342,6 +380,7 @@ static void resize_trial(void) {
     REQUIRE(evnc_uvpp_publish(old,0,0,0,133,51)!=VK_SUCCESS);
     struct evnc_uvpp_arena *next=evnc_uvpp_acquire();
     REQUIRE(next && next!=old && next->mapped && next->tiles==12);
+    REQUIRE(evnc_frame_arena_bytes(id)==(int64_t)next->allocation);
     evnc_uvpp_release(old);
     REQUIRE(evnc_uvpp_acquire()==next);
     evnc_uvpp_release(next);
@@ -384,6 +423,9 @@ static void packet_trial(void) {
     }
     put(&bit,'m',8);
     static uint32_t image[2][1024*256];
+    // This independent packet readback intentionally uses the legacy ADB
+    // override shim; shipping opt-in requires a NativeWindow output.
+    diagnostic_override=1;
     for (unsigned run=0;run<2;run++) {
         attempt_hybrid=run;
         int64_t id=evnc_frame_create_codec(1,2,3,1024,256,64,32,4096,160u<<20,64u<<20,1,1,2);
@@ -413,6 +455,7 @@ static void packet_trial(void) {
         changed+=image[0][i]!=image[0][0];
     }
     REQUIRE(changed>2048);
+    diagnostic_override=0;
     puts("PASS ordered Full packet: hybrid and CPU have identical 262144 BGRA pixels");
 }
 #endif
