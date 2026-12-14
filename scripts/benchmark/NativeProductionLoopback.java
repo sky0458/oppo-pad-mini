@@ -24,8 +24,10 @@ import java.util.Random;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.zip.Deflater;
 
 /** Production RFB transport, not a direct call to NativeWireSession. All captures are real JNI leases. */
@@ -99,8 +101,12 @@ public final class NativeProductionLoopback {
     private static final class Events implements DesktopEvents {
         final boolean nativeCapable;
         Events() { this(true); }
-        Events(boolean nativeCapable) { this.nativeCapable = nativeCapable; }
-        final FramePipelineProgress pipeline = new FramePipelineProgress(ID.transportEpoch(), System::nanoTime);
+        Events(boolean nativeCapable) { this(nativeCapable, System::nanoTime); }
+        Events(boolean nativeCapable, LongSupplier clock) {
+            this.nativeCapable = nativeCapable;
+            pipeline = new FramePipelineProgress(ID.transportEpoch(), clock);
+        }
+        final FramePipelineProgress pipeline;
         final SessionMetrics metrics = new SessionMetrics(System::nanoTime);
         final AtomicReference<BusinessException> error = new AtomicReference<>();
         final java.util.concurrent.atomic.AtomicInteger frameWakes = new java.util.concurrent.atomic.AtomicInteger();
@@ -381,7 +387,11 @@ public final class NativeProductionLoopback {
 
     private static void stripedPictures() throws Exception {
         final int w = 320, h = 256, half = h / 2;
-        Events events = new Events();
+        final int red = 0xffff0000, green = 0xff00ff00, blue = 0xff0000ff, magenta = 0xffff00ff;
+        // Advance the publication clock under the real transport, not by
+        // sleeping for an arbitrary amount on the test/runner scheduler.
+        var clock = new AtomicLong(System.nanoTime());
+        Events events = new Events(true, clock::get);
         ExecutorService reader = Executors.newSingleThreadExecutor();
         try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
              var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events)) {
@@ -397,33 +407,48 @@ public final class NativeProductionLoopback {
                 send(output, null, solidBand(w, 0, h, 0xf800));
                 events.committed(1, 1);
                 var pixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
-                try (var first = acquire(client, 1, 1, true)) {
-                    require(first.applyNative(pixels, w * 4) > 0, "stripe test baseline");
-                    first.finish(true);
-                }
-                // Send two independently valid FramebufferUpdates back-to-back.
-                var burst = new ByteArrayOutputStream();
-                var fragments = new DataOutputStream(burst);
-                send(fragments, null, solidBand(w, 0, half, 0x07e0));
-                send(fragments, null, solidBand(w, half, half, 0x07e0));
-                output.write(burst.toByteArray());
-                output.flush();
+                applyStripes(client, pixels, true, red, red);
+                // Unproven full-width top damage is valid on its own. An
+                // eventual bottom in the same window proves a split picture.
+                send(output, null, solidBand(w, 0, half, 0x07e0));
+                events.committed(1, 2);
+                applyStripes(client, pixels, false, green, red);
+                send(output, null, solidBand(w, half, half, 0x07e0));
                 events.committed(1, 3);
-                // The next picture stalls between its two bands.
+                applyStripes(client, pixels, false, green, green);
+
+                // Same cadence: hold the top, then deliver exactly the
+                // complete version after the in-window bottom arrives.
+                clock.addAndGet(1_000_000);
                 send(output, null, solidBand(w, 0, half, 0x001f));
                 events.committed(1, 4);
-                TimeUnit.MILLISECONDS.sleep(40);
-                require(client.captureDelivery(ID, 1, 1, false) == null,
-                        "incomplete recognized picture escaped the native lease gate");
+                require(client.captureDelivery(ID, 1, 1, false) == null, "in-window learned top escaped gate");
+                clock.addAndGet(1_000_000);
                 send(output, null, solidBand(w, half, half, 0x001f));
                 events.committed(1, 5);
-                try (var complete = acquire(client, 1, 1, false)) {
-                    require(complete.applyNative(pixels, w * 4) > 0, "complete stripe apply");
-                    int pixel = pixels.getInt(0);
-                    require(pixel != 0, "empty stripe");
-                    for (int i = 0; i < w*h; i++) require(pixels.getInt(i*4) == pixel, "mixed stripe versions");
-                    complete.finish(true);
-                }
+                applyStripes(client, pixels, false, blue, blue);
+
+                // No bottom for the next picture. A replacement top cannot
+                // reset its first top's wait budget. A real timer wake at
+                // expiry releases the latest protocol-valid snapshot.
+                clock.addAndGet(1_000_000);
+                send(output, null, solidBand(w, 0, half, 0xf800));
+                events.committed(1, 6);
+                require(client.captureDelivery(ID, 1, 1, false) == null, "qualified top did not hold");
+                clock.addAndGet(10_000_000);
+                send(output, null, solidBand(w, 0, half, 0xf81f));
+                events.committed(1, 7);
+                require(client.captureDelivery(ID, 1, 1, false) == null, "replacement top did not hold");
+                int wakes = events.frameWakes.get();
+                clock.addAndGet(7_000_000);
+                await(() -> events.frameWakes.get() > wakes, "first-top deadline did not wake presenter");
+                applyStripes(client, pixels, false, magenta, blue);
+
+                // After a failed cadence, holding is not re-armed by a
+                // standalone top. Pixel/lease correctness still applies.
+                send(output, null, solidBand(w, 0, half, 0xf800));
+                events.committed(1, 8);
+                applyStripes(client, pixels, false, red, blue);
                 client.close();
                 running.get(5, TimeUnit.SECONDS);
                 require(events.error.get() == null, "striped transport failed");
@@ -432,7 +457,14 @@ public final class NativeProductionLoopback {
             reader.shutdownNow();
             require(reader.awaitTermination(5, TimeUnit.SECONDS), "stripe reader leak");
         }
-        System.out.println("PASS consecutive native FramebufferUpdates keep incomplete bands private");
+        System.out.println("PASS native frame stripes: observe, complete, fixed deadline, resume and exact pixels");
+    }
+
+    private static void applyStripes(RfbClient client, ByteBuffer pixels, boolean seed, int top, int bottom) {
+        int[] expected = new int[pixels.capacity() / 4];
+        Arrays.fill(expected, 0, expected.length / 2, top);
+        Arrays.fill(expected, expected.length / 2, expected.length, bottom);
+        apply(acquire(client, 1, 1, seed), pixels, expected);
     }
 
     public static void main(String[] args) throws Exception {
