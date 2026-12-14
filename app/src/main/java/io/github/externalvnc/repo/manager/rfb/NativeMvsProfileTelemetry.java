@@ -14,7 +14,7 @@ final class NativeMvsProfileTelemetry {
             "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy",
             "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender"};
     private final long epoch;
-    private final long[] values = new long[HEAD.length + 3 * STAGES.length];
+    private final long[] values = new long[HEAD.length + 3 * STAGES.length + 4];
     private final long[] store = new long[16];
     private boolean storeAvailable;
     private boolean enabled;
@@ -54,6 +54,8 @@ final class NativeMvsProfileTelemetry {
     }
 
     private void appendSnapshot(StringBuilder line) {
+        line.append(" largeFullTiles=").append(values[52]).append(" blockTiles=").append(values[53])
+                .append(" mixedBlockTiles=").append(values[54]).append(" blockBatches=").append(values[55]);
         for (int i = 0; i < HEAD.length; i++) line.append(' ').append(HEAD[i]).append('=').append(values[i]);
         for (int i = 0; i < STAGES.length; i++) {
             int at = HEAD.length + i * 3;

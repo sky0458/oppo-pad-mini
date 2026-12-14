@@ -253,7 +253,9 @@ abstract class SessionTransportEvents implements DesktopEvents {
     @Override public void onDisconnected() { } // The reader wrapper publishes termination after runBlocking returns.
     @Override public void onDiagnostic(LogLevel level, String message) { onDiagnostic(level, "RFB", message); }
     @Override public void onDiagnostic(LogLevel level, String category, String message) {
-        log.accept(level, category, diagnosticContext(), false, message);
+        String settings = "NATIVE_PLANE".equals(category) || "NATIVE_SOAK".equals(category)
+                ? metrics.timings().renderSettings() : "";
+        log.accept(level, category, diagnosticContext(), false, message + settings);
     }
 
     void recordClosed(BusinessException failure) {

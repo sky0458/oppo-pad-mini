@@ -168,6 +168,7 @@ public final class SessionMetrics {
     private final Bucket[] buckets = new Bucket[WINDOWS];
     private int renderDepth, inputDepth;
     private int presentationTarget = 30;
+    private RenderProfile renderProfile = RenderProfile.ORIGINAL;
     private long oldestRender, oldestInput;
     private long newestDrawGeneration = -1, newestDrawSequence = -1;
     private long totalRfbRxBytes, totalRfbTxBytes;
@@ -344,6 +345,16 @@ public final class SessionMetrics {
 
         public void captureRetryExhausted() {
             synchronized (SessionMetrics.this) { current().captureRetryExhaustions++; }
+        }
+
+        public void renderProfile(RenderProfile profile) {
+            synchronized (SessionMetrics.this) { renderProfile = profile; }
+        }
+
+        public String renderSettings() {
+            synchronized (SessionMetrics.this) {
+                return " renderProfile=" + renderProfile + " presentationLimitFps=" + presentationTarget;
+            }
         }
 
         public void presentationTarget(int target) {

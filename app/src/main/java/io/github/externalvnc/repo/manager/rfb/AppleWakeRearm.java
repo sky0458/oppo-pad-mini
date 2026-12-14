@@ -11,12 +11,15 @@ final class AppleWakeRearm {
     private long lastLoginSubmitGeneration = -1;
     private long lastRearmNs;
 
-    boolean shouldRearm(long now, long inbound, long seed, long generation, boolean key) {
+    boolean shouldRearm(long now, long inbound, long seed, long generation, boolean key, long pixelAt) {
         if (inbound <= 0 || now < inbound || seed <= 0 || now < seed) return false;
         if (lastRearmNs != 0 && now - lastRearmNs < LONG_IDLE) return false;
         boolean startup = key && generation != lastStartupGeneration
                 && now - seed < STARTUP_WINDOW && now - inbound >= STARTUP_QUIET;
-        if (!startup && now - inbound < LONG_IDLE) return false;
+        // Keepalives and state-only packets do not prove a live desktop.
+        // A new geometry always starts a fresh quiet interval.
+        long lastChange = Math.max(seed, pixelAt);
+        if (!startup && now - inbound < LONG_IDLE && now - lastChange < LONG_IDLE) return false;
         if (startup) lastStartupGeneration = generation;
         lastRearmNs = now;
         return true;

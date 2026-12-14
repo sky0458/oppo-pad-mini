@@ -28,6 +28,34 @@ class PerformanceAnalyzerTest(unittest.TestCase):
             self.assertEqual(int(number), row["metrics"][name])
         self.assertEqual(row, analysis.parse_line(json.dumps(row)))
 
+    def test_large_full_uses_adjacent_valid_counts_and_keeps_legacy_coverage_unknown(self):
+        def row(t, fields):
+            extra = " ".join(f"{k}={v}" for k, v in zip(analysis.BLOCK_COUNTERS, fields))
+            return analysis.parse_line(line(1, t * 1_000_000_000, extra=extra)
+                                       .replace("[NATIVE_PLANE]", "[NATIVE_MVS_PROFILE]"))
+        rows = [row(1, ()), row(2, (20, 10, 2, 1)), row(3, (120, 90, 62, 3)),
+                row(4, (3, 2, 0, 1)), row(5, (4, 20, 0, 2)), row(15, (99, 30, 0, 5))]
+        self.assertNotIn("blockEvidence", analysis.report(rows[:2])["groups"][0])
+        data = analysis.report(rows)["groups"][0]["blockEvidence"]
+        self.assertEqual(1, data["windows"])
+        self.assertEqual(80, data["blockCoveragePercent"])
+        self.assertEqual(60, data["mixedBlockTiles"])
+        self.assertEqual(2, data["blockBatches"])
+
+    def test_render_profile_and_cap_are_scoped_to_stable_gpu_windows(self):
+        def row(t, profile, fps=60):
+            return analysis.parse_line(line(0, t * 1_000_000_000, extra=(
+                f"renderProfile={profile} presentationLimitFps={fps} outputRevision=2 "
+                f"gpuUploadChunks={t} gpuComputeChunks={t} gpuComputeFixedDraws={t} gpuTransferChunks=0 "
+                f"gpuRecordCacheHits=0 gpuRecordCacheBuilds=0 gpuAcceptedSubmissions={t} gpuRejectedLeases=0")))
+        rows = [row(1, "ORIGINAL"), row(2, "SMOOTH"), row(3, "SMOOTH"), row(4, "SMOOTH", 30)]
+        self.assertEqual(rows[2], analysis.parse_line(json.dumps(rows[2])))
+        self.assertNotIn("renderProfile", row(5, "untrusted")["metrics"])
+        evidence = analysis.report(rows)["groups"][0]["gpuRouteEvidence"]
+        self.assertEqual(2, evidence["excluded"]["renderSettingsChange"])
+        route, = evidence["routes"]
+        self.assertEqual(("SMOOTH", 60, 1), (route["renderProfile"], route["presentationLimitFps"], route["windows"]))
+
     def test_round_trip_whitelist_and_scope(self):
         row = analysis.parse_line(line(10, 2_000_000_000,
                                        extra="transportEpoch=8 frameGeneration=9 password=secret javaCanonicalBytes=0"))

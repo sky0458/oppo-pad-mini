@@ -9,6 +9,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.FramePipelineProgress;
@@ -648,6 +649,37 @@ public class FrameRecoveryRefreshIdentityTest {
         f.recovery.onOutputApplied(1, 1, 2, 4, false, ++f.now, f.now);
         f.recovery.onFrameDrawn(1, 1, 2, 4, f.now);
         assertEquals(SUCCEEDED, f.recovery.status().phase());
+    }
+
+    @Test public void drawCanTrailAppliedLoginFramesButNeedsTheBoundOutput() {
+        var f = new Fixture();
+        f.manual();
+        f.event(f.refresh, Phase.SENDING, f.now);
+        f.event(f.refresh, Phase.FLUSHED, f.now);
+        f.recovery.onOutputApplied(1, 1, 1, 2, false, ++f.now, f.now);
+        f.recovery.onOutputApplied(1, 1, 1, 3, false, ++f.now, f.now);
+        f.recovery.onFrameDrawn(1, 1, 3, f.now);
+        f.recovery.onFrameDrawn(1, 1, 1, 1, f.now);
+        assertNotEquals(SUCCEEDED, f.recovery.status().phase());
+        f.recovery.onFrameDrawn(1, 1, 1, 2, f.now);
+        assertEquals(SUCCEEDED, f.recovery.status().phase());
+        assertEquals(2, f.recovery.lastRecoveredSequence());
+    }
+
+    @Test public void earlyDrawnDeltaCanConfirmOnlyAfterMatchingFlushOnTrustedOutput() {
+        var f = new Fixture();
+        f.manual();
+        f.event(f.refresh, Phase.SENDING, f.now);
+        f.recovery.onOutputApplied(1, 1, 1, 2, false, ++f.now, f.now);
+        f.recovery.onFrameDrawn(1, 1, 1, 2, f.now);
+        assertNotEquals(SUCCEEDED, f.recovery.status().phase());
+        f.event(f.refresh, Phase.FLUSHED, ++f.now);
+        assertEquals(SUCCEEDED, f.recovery.status().phase());
+        var needsSeed = new RemoteRefreshEvidence();
+        needsSeed.reset(1, true);
+        needsSeed.sentAt = 2;
+        needsSeed.recordEarly(3, false, 3, 4);
+        assertNull(needsSeed.takeEarly());
     }
 
     @Test public void appleInputProbeRebuildsOnceAndRepairsMissingOutputWithoutAnotherNetworkRequest() {

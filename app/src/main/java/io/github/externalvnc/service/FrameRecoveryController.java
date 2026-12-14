@@ -621,7 +621,8 @@ final class FrameRecoveryController {
     /** FIX-04: Output-generation-fenced draw confirmation so stale Pad/HDMI draw callbacks are ignored. */
     synchronized void onFrameDrawn(long epoch, long generation, long outputGeneration, long sequence, long nowNs) {
         if (epoch != activeEpoch || generation != activeGeneration) return;
-        if (outputGeneration > 0L && !matchesOutput(outputGeneration)) return;
+        if (!matchesOutput(outputGeneration)
+                && (outputGeneration > 0L || activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH)) return;
         if (activeLevel == FrameRecoveryLevel.L3_REMOTE_REFRESH) {
             var delivered = evidence.drawn(sequence);
             if (delivered != null) {

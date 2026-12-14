@@ -19,6 +19,7 @@ final class OutboundScheduler {
     private static final int RESERVED = 16;
     static final int WHEEL_BATCH = 8, MAX_PENDING_WHEEL = 512;
     static final long WHEEL_MAX_AGE_NS = TimeUnit.MILLISECONDS.toNanos(160);
+    static final long TOUCHPAD_MAX_AGE_NS = TimeUnit.MILLISECONDS.toNanos(80);
     static final long CRITICAL_WAIT_NS = TimeUnit.MILLISECONDS.toNanos(8);
     private static final long WHEEL_MERGE_NS = TimeUnit.MILLISECONDS.toNanos(16);
     enum Kind {
@@ -189,7 +190,10 @@ final class OutboundScheduler {
         if (event != null) interaction.count(event, steps);
     }
 
-    private static boolean expired(Work work, long now) { return now - work.queuedAt >= WHEEL_MAX_AGE_NS; }
+    private static boolean expired(Work work, long now) {
+        long limit = work.kind == Kind.TOUCHPAD_WHEEL ? TOUCHPAD_MAX_AGE_NS : WHEEL_MAX_AGE_NS;
+        return now - work.queuedAt >= limit;
+    }
 
     private void drain() {
         while (true) {

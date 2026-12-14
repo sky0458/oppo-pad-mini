@@ -105,6 +105,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     }
 
     void configure(io.github.externalvnc.common.RenderProfile profile, int fps) {
+        metrics.timings().renderProfile(profile);
         scheduler.profile(profile);
         limit(fps);
     }

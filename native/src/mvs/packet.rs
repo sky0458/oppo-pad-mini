@@ -21,38 +21,14 @@ impl From<BitError> for Error{fn from(e:BitError)->Self{Self::Bits(e)}}
 impl From<crate::pixel_store::Error> for Error{fn from(e:crate::pixel_store::Error)->Self{Self::Pixels(e)}}
 
 pub trait Surface{
+    // Only the concrete Store guarantees disjoint worker destinations and a
+    // synchronous join. Reference surfaces always use the scalar tile path.
+    fn block_store(&mut self)->Option<&mut Store>{None}
     fn write(&mut self,r:Rect,pixels:&[u32],stride:usize)->Result<(),Error>;
-    fn dct_row(&mut self,x:usize,y:usize,row:&[[u32;64];8])->Result<(),Error>{
-        for (i,src) in row.iter().enumerate() {
-            self.write(Rect{x:x+8*i,y,w:8,h:8},src,8)?;
-        }
-        Ok(())
-    }
-    fn render_full_blocks(
-        &mut self,x:usize,y:usize,blocks_x:usize,blocks_y:usize,
-        render_block:&(dyn Fn(usize,usize,&mut [u32;2048])+Sync),
-    )->Result<(),Error>{
-        let mut scratch=[0u32;2048];
-        for by in 0..blocks_y {
-            for bx in 0..blocks_x {
-                render_block(bx,by,&mut scratch);
-                self.write(Rect{x:x+bx*64,y:y+by*32,w:64,h:32},&scratch,64)?;
-            }
-        }
-        Ok(())
-    }
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>;
 }
 impl Surface for Store{
-    fn dct_row(&mut self,x:usize,y:usize,row:&[[u32;64];8])->Result<(),Error>{
-        Ok(self.write_mvs_row(x,y,row)?)
-    }
-    fn render_full_blocks(
-        &mut self,x:usize,y:usize,blocks_x:usize,blocks_y:usize,
-        render_block:&(dyn Fn(usize,usize,&mut [u32;2048])+Sync),
-    )->Result<(),Error>{
-        Ok(self.render_full_mvs_blocks(x,y,blocks_x,blocks_y,&|bx,by,dst|render_block(bx,by,dst))?)
-    }
+    fn block_store(&mut self)->Option<&mut Store>{Some(self)}
     fn write(&mut self,r:Rect,p:&[u32],stride:usize)->Result<(),Error>{Ok(self.write_mvs_tile(r,p,stride)?)}
     fn copy(&mut self,x:usize,y:usize,dst:Rect)->Result<(),Error>{Ok(self.copy_mvs_tile(x,y,dst)?)}
 }
@@ -84,27 +60,37 @@ struct FullItem {
     cr:i16,
     threshold:u8,
     extent:u8,
+    source:u16,
+}
+
+impl FullItem {
+    const EMPTY: Self = Self { coeff:[0;64], slot:0, cb:0, cr:0, threshold:0, extent:0, source:0 };
 }
 
 #[derive(Default)]
 struct FullStripScratch {
     items:Vec<FullItem>,
+    pixels:Vec<[u32;64]>,
 }
 
 impl FullStripScratch {
     fn bytes(&self)->usize {
-        self.items.capacity()*std::mem::size_of::<FullItem>()
+        self.items.capacity()*std::mem::size_of::<FullItem>() + self.pixels.capacity()*256
     }
 
     #[inline(never)]
-    fn ensure(&mut self,tiles:usize,available_budget:usize)->bool {
-        if self.items.len()>=tiles { return true; }
-        let needed=tiles*std::mem::size_of::<FullItem>();
-        if needed.saturating_sub(self.bytes())>available_budget { return false; }
-        let mut items=Vec::new();
-        if items.try_reserve_exact(tiles).is_err() { return false; }
-        items.resize(tiles,FullItem{coeff:[0;64],slot:0,cb:0,cr:0,threshold:0,extent:1});
-        self.items=items;
+    fn ensure(&mut self,tiles:usize,limit:usize)->bool {
+        if self.items.len()>=tiles { return self.bytes()<=limit; }
+        // Free a smaller strip before allocating its replacement, never charge
+        // transient double storage or crowd out the mandatory coefficient cache.
+        *self=Self::default();
+        if tiles*(std::mem::size_of::<FullItem>()+256)>limit { return false; }
+        let mut next=Self::default();
+        if next.items.try_reserve_exact(tiles).is_err()
+            || next.pixels.try_reserve_exact(tiles).is_err() || next.bytes()>limit { return false; }
+        next.items.resize(tiles,FullItem::EMPTY);
+        next.pixels.resize(tiles,[0;64]);
+        *self=next;
         true
     }
 }
@@ -147,6 +133,16 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
             quant_generation:self.quant.generation(),invalid_cache_refs:self.cache.invalid_refs,..self.stats}
     }
     fn state_bytes(&self)->usize{FIXED_BYTES+self.slab_bytes+self.cache.bytes()+self.strip.bytes()}
+    fn cache_budget(&mut self)->usize{
+        let available=self.budget-FIXED_BYTES-self.slab_bytes;
+        let reserve=self.cache.bytes().max(Cache::<MODE,ATTR,COMPUTE,COLOR>::coefficient_budget());
+        // A new alignment slab can consume space previously available to the
+        // optional strip. Keep enough room for the next coefficient insertion.
+        if self.strip.bytes()>available.saturating_sub(reserve){
+            self.strip=FullStripScratch::default();
+        }
+        available-self.strip.bytes()
+    }
     pub fn layout_changed(&mut self)->Result<(),Error>{
         if self.retired{return Err(Error::Retired);}
         self.layout=self.layout.wrapping_add(1);
@@ -165,6 +161,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
         if self.slabs[key].is_none(){
             if self.slabs.iter().filter(|s|s.is_some()).count()>=16{return Err(Error::Invalid);}
             let required=Slab::required(r.x&7,r.y&7,self.width,self.height);
+            if required>self.budget.saturating_sub(self.state_bytes()){self.strip=FullStripScratch::default();}
             if required>self.budget.saturating_sub(self.state_bytes()){return Err(Error::Budget);}
             let slab=Slab::new(r.x&7,r.y&7,self.width,self.height)?;
             if slab.bytes()>self.budget.saturating_sub(self.state_bytes()){return Err(Error::Budget);}
@@ -214,12 +211,12 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
             self.frame=self.frame.wrapping_add(1);
             if self.frame==0{self.clear_slabs();self.frame=1;}
             let key=self.ensure_slab(r)?;
-            let budget=self.budget-FIXED_BYTES-self.slab_bytes-self.strip.bytes();
+            let budget=self.cache_budget();
             full::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>(data,r,self.width,self.height,self.layout,self.frame,
                 self.slabs[key].as_mut().unwrap(),&self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile,&mut self.strip)
         }else if kind==1{
             if data.len()<6{return Err(Error::Invalid);}
-            let budget=self.budget-FIXED_BYTES-self.slab_bytes-self.strip.bytes();
+            let budget=self.cache_budget();
             partial::<SAMPLED,MODE,ATTR,BORROW,COMPUTE,ENTROPY,COLOR>(data,r,self.width,self.height,self.layout,self.slabs[Self::slab_key(r)].as_ref(),
                 &self.quant,&mut self.cache,budget,self.optimized,target,&mut self.profile)
         }else{Err(Error::Invalid)}
@@ -471,7 +468,7 @@ fn parse_full_item_direct(
     };
     if repeat {
         if !*has_prev { return Err(Error::Invalid); }
-        *dst=FullItem{slot:slot as u32,..*prev_item};
+        *dst=FullItem{slot:slot as u32,source:RENDER_DCT,..*prev_item};
         return Ok(());
     }
     let (dc_mode,threshold)=if body.ensure_buffered(2) {
@@ -494,6 +491,7 @@ fn parse_full_item_direct(
     dst.coeff=[0;64];
     dst.coeff[0]=*y_dc;
     dst.slot=slot as u32;
+    dst.source=RENDER_DCT;
     dst.cb=*cb_dc;
     dst.cr=*cr_dc;
     dst.threshold=threshold;
@@ -507,247 +505,219 @@ fn parse_full_item_direct(
     Ok(())
 }
 
-/// Dedicated large-rectangle (>=4096 tiles, e.g. 1080p/4K fullscreen video)
-/// Full packet path. Isolated with `#[inline(never)]` so small/medium packets
-/// retain exact code layout and zero overhead.
+// Full packets use a bounded strip of commands. Only the reader advances the
+// bitstreams, spatial references, predictors and coefficient cache. Workers see
+// immutable commands, even if a cache line was replaced later in the strip.
+const RENDER_DCT: u16 = u16::MAX;
+
+impl FullStripScratch {
+    // A match can refer to a not-yet-rendered tile. Resolve its source once.
+    // The tile keeps its coefficients for subsequent Type 5 repeat commands.
+    fn resolve(&mut self, index: usize, quant: &Quant) -> u16 {
+        let item = &mut self.items[index];
+        if item.source == RENDER_DCT {
+            quant.render_full_strided::<true>(&item.coeff, item.cb, item.cr,
+                item.extent as usize, true, &mut self.pixels[index], 0, 8);
+            item.source = index as u16;
+        }
+        item.source
+    }
+
+    #[inline]
+    fn render(&self, index: usize, quant: &Quant, dst: &mut [u32], offset: usize, stride: usize) {
+        let item = &self.items[index];
+        if item.source == RENDER_DCT {
+            quant.render_full_strided::<true>(&item.coeff, item.cb, item.cr,
+                item.extent as usize, true, dst, offset, stride);
+        } else {
+            let src = &self.pixels[item.source as usize];
+            for row in 0..8 {
+                let at = offset + row * stride;
+                dst[at..at+8].copy_from_slice(&src[row*8..row*8+8]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish(&self, target: &mut Store, quant: &Quant, slab: &mut Slab,
+               frame: u32, layout: u32, area: Rect, cols: usize) -> Result<(), Error> {
+        let descriptors = slab.descriptors.as_mut_ptr() as usize;
+        let len = slab.descriptors.len();
+        let render = |index: usize, dst: &mut [u32], offset: usize, stride: usize| {
+            let item = &self.items[index];
+            if item.extent != 0 {
+                let slot = item.slot as usize;
+                assert!(slot < len);
+                // SAFETY: FullTiles visits each validated slot exactly once.
+                // Each worker owns disjoint (block, row, column) slots. The
+                // synchronous join precedes every subsequent slab access.
+                unsafe {
+                    (*((descriptors as *mut Descriptor).add(slot)))
+                        .write_full_dct(frame, layout, item.threshold, &item.coeff, item.cb, item.cr);
+                }
+            }
+            self.render(index, quant, dst, offset, stride);
+        };
+        if area.y % 32 == 0 && area.h % 32 == 0 {
+            return Ok(target.render_full_mvs_blocks(area.x, area.y, cols/8, area.h/32, &|bx, by, dst| {
+                for band in 0..4 {
+                    let first = (by*4 + band)*cols + bx*8;
+                    for col in 0..8 {
+                        render(first+col, dst, band*512+col*8, 64);
+                    }
+                }
+            })?);
+        }
+        // Partial first/last block rows preserve untouched pixels and bands.
+        for row in 0..area.h.div_ceil(8) {
+            let height = 8.min(area.h - row*8);
+            let y = area.y + row*8;
+            for col in (0..cols).step_by(8) {
+                let x = area.x + col*8;
+                let mut group = [[0; 64]; 8];
+                for (i, dst) in group.iter_mut().enumerate() {
+                    render(row*cols+col+i, dst, 0, 8);
+                }
+                if height == 8 {
+                    target.write_mvs_row(x, y, &group)?;
+                } else {
+                    for (i, tile) in group.iter().enumerate() {
+                        target.write(Rect { x:x+i*8, y, w:8, h:height }, tile, 8)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const COLOR:bool>(
-    data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
-    quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,
-    target:&mut impl Surface,profile:&mut Profile,strip:&mut FullStripScratch,
-)->Result<Outcome,Error>{
-    let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
-    if offset<6||offset>data.len(){return Err(Error::Invalid);}
-    let mut head=Bits::new(&data[6..offset]);let mut body=Bits::new(&data[offset..]);
+    data:&[u8], r:Rect, layout:u32, frame:u32, slab:&mut Slab, quant:&Quant,
+    cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>, budget:usize,
+    target:&mut Store, profile:&mut Profile, strip:&mut FullStripScratch,
+) -> Result<Outcome,Error> {
+    let offset = (usize::from(data[3])<<16) | (usize::from(data[4])<<8) | usize::from(data[5]);
+    if !(6..=data.len()).contains(&offset) { return Err(Error::Invalid); }
+    let mut head = Bits::new(&data[6..offset]);
+    let mut body = Bits::new(&data[offset..]);
     head.bit()?;
-    let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
-    let mut o=Outcome{decoded:total,changed:total,changed_pixels:(r.w*r.h) as u64,..Outcome::default()};
-    let mut tiles=FullTiles::new(r,slab)?;
-    let strip_blocks=r.w/64;
-    let max_batch_rows=((tiles.bottom-r.y)/32).min(MAX_STRIP_ROWS).max(1);
-    let has_strip=strip.ensure(strip_blocks*32*max_batch_rows,budget.saturating_sub(cache.bytes()));
-    let mut at=0;let mut previous:Option<(Rect,usize)>=None;
-    let mut dct_state:Option<FullDctState>=None;
-    let mut last_threshold=0u8;let mut last_extent=1u8;let mut pixels_synced=true;
-    let mut cache_scratch=[0u32;64];
-    let mut solid=0xff000000;let mut a=0xffffffff;let mut b=0xffb5d5fe;
-    while at<total{
-        let (kind,mut count)=full_run(&mut head)?;
-        if count>total-at{return Err(Error::Invalid);}
-        if has_strip && kind==5 && tiles.x==r.x && tiles.y%32==0 && tiles.y+32<=tiles.bottom {
-            let state=dct_state.get_or_insert_with(FullDctState::new);
-            while count>0 && tiles.x==r.x && tiles.y%32==0 && tiles.y+32<=tiles.bottom {
-                let rows_avail=((tiles.bottom-tiles.y)/32).min(MAX_STRIP_ROWS);
-                let batch_tiles=strip_blocks*32*rows_avail;
-                let strip_x=tiles.x;
-                let strip_y=tiles.y;
-                let mut parsed=0usize;
-                let mut run=count;
-                let mut has_prev=state.previous.is_some();
-                let mut y_dc=state.coefficients[0];
-                let mut cb_dc=state.coefficients[64];
-                let mut cr_dc=state.coefficients[128];
-                let initial_prev=FullItem{
-                    coeff:state.coefficients[..64].try_into().unwrap(),
-                    slot:state.previous.unwrap_or(0) as u32,
-                    cb:cb_dc,cr:cr_dc,threshold:last_threshold,extent:last_extent,
-                };
-                while parsed<batch_tiles {
-                    let take=run.min(batch_tiles-parsed);
-                    for idx in parsed..parsed+take {
-                        let (d,slot)=tiles.next();
-                        if idx==0 {
-                            parse_full_item_direct(&mut body,data[1],data[2],slot,&mut has_prev,&mut y_dc,&mut cb_dc,&mut cr_dc,&initial_prev,&mut strip.items[0])?;
-                        } else {
-                            let (h_s,t_s)=strip.items.split_at_mut(idx);
-                            parse_full_item_direct(&mut body,data[1],data[2],slot,&mut has_prev,&mut y_dc,&mut cb_dc,&mut cr_dc,&h_s[idx-1],&mut t_s[0])?;
-                        }
-                        previous=Some((d,slot));
-                    }
-                    parsed+=take;
-                    run-=take;
-                    if parsed==batch_tiles { break; }
-                    let rem=total-(at+parsed);
-                    if rem==0 { break; }
-                    if batch_tiles-parsed>=7 && rem>=7 && head.peek(28)==Ok(0x0aaa_aaaa) {
-                        head.drop_buffered(28);
-                        run=7;
-                    } else if head.peek(4)==Ok(0b1010) {
-                        head.drop_buffered(4);
-                        run=1;
-                    } else if head.peek(4)==Ok(0b1011) {
-                        head.drop_buffered(4);
-                        let ext=extended_run_length(&mut head)?;
-                        if ext>rem { return Err(Error::Invalid); }
-                        run=ext;
-                    } else {
-                        break;
-                    }
+    let cols = r.w/8;
+    let total = cols*r.h.div_ceil(8);
+    let mut outcome = Outcome { decoded:total, changed:total, changed_pixels:(r.w*r.h) as u64,
+        ..Outcome::default() };
+    let mut tiles = FullTiles::new(r, slab)?;
+    let mut previous = None;
+    let mut last_dct = FullItem::EMPTY;
+    let (mut has_dct, mut y_dc, mut cb_dc, mut cr_dc) = (false, 0, 0, 0);
+    let (mut solid, mut a, mut b) = (0xff000000, 0xffffffff, 0xffb5d5fe);
+    let mut scratch = [0u32;64];
+    let (mut kind, mut run, mut at) = (0, 0, 0);
+    while at < total {
+        let y = tiles.y;
+        let remaining = tiles.bottom-y;
+        let height = if y%32 != 0 {
+            remaining.min(32-y%32)
+        } else if remaining < 32 {
+            remaining
+        } else {
+            (remaining/32).min(MAX_STRIP_ROWS)*32
+        };
+        let size = cols*height.div_ceil(8);
+        let mut pos = 0;
+        let mut prev_dct = None;
+        let mut dct_count = 0;
+        while pos < size {
+            if run == 0 {
+                (kind,run) = full_run(&mut head)?;
+                if run > total-at-pos { return Err(Error::Invalid); }
+                if kind == 5 && run == 1 && total-at-pos >= 8 && head.peek(28)==Ok(0x0aaa_aaaa) {
+                    head.drop_buffered(28);
+                    run = 8;
                 }
-                count=run;
-                at+=parsed;
-                o.dct+=parsed;
-                o.full_types[5]+=parsed as u64;
-                if parsed>0 {
-                    let last=strip.items[parsed-1];
-                    state.previous=Some(last.slot as usize);
-                    state.coefficients[..64].copy_from_slice(&last.coeff);
-                    state.coefficients[64]=last.cb;
-                    state.coefficients[128]=last.cr;
-                    last_threshold=last.threshold;
-                    last_extent=last.extent;
-                    pixels_synced=false;
+            }
+            let take = run.min(size-pos);
+            run -= take;
+            outcome.full_types[kind] += take as u64;
+            if kind == 5 {
+                dct_count += take;
+                for i in pos..pos+take {
+                    let (d,slot) = tiles.next();
+                    let (before, rest) = strip.items.split_at_mut(i);
+                    let prev = match prev_dct { Some(index) => &before[index], None => &last_dct };
+                    parse_full_item_direct(&mut body, data[1], data[2], slot, &mut has_dct,
+                        &mut y_dc, &mut cb_dc, &mut cr_dc, prev, &mut rest[0])?;
+                    prev_dct = Some(i);
+                    previous = Some((d,slot));
                 }
-                let complete_block_rows=parsed/(strip_blocks*32);
-                let complete_tiles=complete_block_rows*strip_blocks*32;
-                let desc_ptr=slab.descriptors.as_mut_ptr() as usize;
-                let desc_len=slab.descriptors.len();
-                if complete_block_rows>0 {
-                    let items=&strip.items[..complete_tiles];
-                    target.render_full_blocks(strip_x,strip_y,strip_blocks,complete_block_rows,&|bx,by,dst_block|{
-                        for band_y in 0..4 {
-                            let item_row=(by*4+band_y)*cols+bx*8;
-                            let pix_row=band_y*512;
-                            for col in 0..8 {
-                                let item=&items[item_row+col];
-                                let slot=item.slot as usize;
-                                debug_assert!(slot<desc_len);
-                                // SAFETY: each `(bx, by, band_y, col)` maps to a strictly unique slab slot.
-                                unsafe{
-                                    (*((desc_ptr as *mut Descriptor).add(slot)))
-                                        .write_full_dct(frame,layout,item.threshold,&item.coeff,item.cb,item.cr);
+            } else {
+                for i in pos..pos+take {
+                    let (d,slot) = tiles.next();
+                    let desc = &mut slab.descriptors[slot];
+                    desc.begin_full(frame,layout);
+                    let mut source = i as u16;
+                    match kind {
+                        0 => strip.pixels[i].fill(0xffffffff),
+                        1 | 2 => {
+                            let (x,y,reference,span) = if kind == 1 {
+                                let (src,ref_slot) = previous.ok_or(Error::Invalid)?;
+                                (src.x,src.y,Some(ref_slot),1)
+                            } else {
+                                let sy = d.y.checked_sub(8).ok_or(Error::Invalid)?;
+                                (d.x,sy,slab.slot(d.x,sy),cols)
+                            };
+                            slab.descriptors[slot].record_match(reference,x,y);
+                            if i >= span {
+                                source = strip.resolve(i-span,quant);
+                            } else {
+                                // A source outside this strip belongs to the current
+                                // transaction, possibly a preceding rectangle.
+                                for (row,dst) in strip.pixels[i].chunks_exact_mut(8).enumerate() {
+                                    target.read_row(x,y+row,dst)?;
                                 }
-                                quant.render_full_strided::<COLOR>(
-                                    &item.coeff,item.cb,item.cr,usize::from(item.extent),
-                                    optimized,dst_block,pix_row+col*8,64,
-                                );
                             }
                         }
-                    })?;
-                }
-                if parsed>complete_tiles {
-                    let rem_items=&strip.items[complete_tiles..parsed];
-                    let base_y=strip_y+complete_block_rows*32;
-                    let mut idx=0usize;
-                    while idx<rem_items.len() {
-                        let row=idx/cols;
-                        let col=idx%cols;
-                        let tx=strip_x+col*8;
-                        let ty=base_y+row*8;
-                        if col%8==0 && col+8<=cols && idx+8<=rem_items.len() {
-                            let mut group=[[0u32;64];8];
-                            for (k,dst_tile) in group.iter_mut().enumerate() {
-                                let item=&rem_items[idx+k];
-                                slab.descriptors[item.slot as usize]
-                                    .write_full_dct(frame,layout,item.threshold,&item.coeff,item.cb,item.cr);
-                                quant.render_full_strided::<COLOR>(
-                                    &item.coeff,item.cb,item.cr,usize::from(item.extent),optimized,dst_tile,0,8,
-                                );
+                        3 => strip.pixels[i] = bitmap(&mut body,0xffffffff,0xff000000)?,
+                        4 => {
+                            let two = body.bit()? != 0;
+                            let reuse = body.bit()? != 0;
+                            if two {
+                                if !reuse { a=color20(&mut body)?; b=color20(&mut body)?; }
+                                strip.pixels[i] = bitmap(&mut body,a,b)?;
+                            } else {
+                                if !reuse { solid=color20(&mut body)?; }
+                                strip.pixels[i].fill(solid);
                             }
-                            target.dct_row(tx,ty,&group)?;
-                            idx+=8;
-                        } else {
-                            let item=&rem_items[idx];
-                            slab.descriptors[item.slot as usize]
-                                .write_full_dct(frame,layout,item.threshold,&item.coeff,item.cb,item.cr);
-                            let mut tile_pix=[0u32;64];
-                            quant.render_full_strided::<COLOR>(
-                                &item.coeff,item.cb,item.cr,usize::from(item.extent),optimized,&mut tile_pix,0,8,
-                            );
-                            target.write(Rect{x:tx,y:ty,w:8,h:8},&tile_pix,8)?;
-                            idx+=1;
                         }
+                        6 | 7 => {
+                            let idx = if kind == 7 { cache.next() } else { body.read(16)? as usize };
+                            strip.pixels[i] = if BORROW {
+                                *cache.load_borrowed(idx,quant,true,budget,&mut scratch)?
+                            } else {
+                                cache.load(idx,quant,true,budget)?
+                            };
+                        }
+                        _ => return Err(Error::Invalid),
                     }
+                    strip.items[i].source = source;
+                    strip.items[i].extent = 0;
+                    previous = Some((d,slot));
                 }
             }
-            if count==0 { continue; }
+            pos += take;
         }
-        if kind==5 && !pixels_synced {
-            if let Some(state)=dct_state.as_mut() {
-                state.pixels=quant.render_full_extent::<COLOR>(&state.coefficients,usize::from(last_extent),optimized);
-                pixels_synced=true;
-            }
+        if let Some(index) = prev_dct { last_dct = strip.items[index]; }
+        strip.publish(target,quant,slab,frame,layout,Rect{x:r.x, y, w:r.w, h:height},cols)?;
+        if y%32 == 0 && height%32 == 0 {
+            profile.blocks(size,dct_count);
         }
-        if kind==5 && tiles.x%64==0 && tiles.y%8==0 && tiles.x+64<=tiles.right && tiles.y+8<=tiles.bottom {
-            if count==1 && head.peek(28)==Ok(0x0aaa_aaaa) {
-                head.drop_buffered(28);
-                count=8;
-            }
-            while count>=8 && tiles.x%64==0 && tiles.x+64<=tiles.right && tiles.y+8<=tiles.bottom {
-                let (x,y)=(tiles.x,tiles.y);
-                let state=dct_state.get_or_insert_with(FullDctState::new);
-                let mut row=[[0;64];8];
-                let mut last_slot=0usize;
-                for dst in &mut row {
-                    let (d,slot)=tiles.next();
-                    slab.descriptors[slot].begin_full(frame,layout);
-                    state.decode::<false,true,true,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,false)?;
-                    *dst=state.pixels;
-                    previous=Some((d,slot));
-                    last_slot=slot;
-                }
-                last_threshold=slab.descriptors[last_slot].threshold;
-                last_extent=64;
-                pixels_synced=true;
-                target.dct_row(x,y,&row)?;
-                o.dct+=8;
-                o.full_types[5]+=8;
-                at+=8;
-                count-=8;
-            }
-        }
-        o.full_types[kind]+=count as u64;
-        for _ in 0..count{
-            let (d,slot)=tiles.next();
-            slab.descriptors[slot].begin_full(frame,layout);
-            match kind{
-                0=>target.write(d,&[0xffffffff;64],8)?,
-                1=>{
-                    let (src,ref_slot)=previous.ok_or(Error::Invalid)?;
-                    slab.descriptors[slot].record_match(Some(ref_slot),src.x,src.y);
-                    clipped_copy(target,src.x,src.y,d,w,h)?;
-                }
-                2=>{
-                    let sy=d.y.checked_sub(8).ok_or(Error::Invalid)?;
-                    let ref_slot=slab.slot(d.x,sy);
-                    slab.descriptors[slot].record_match(ref_slot,d.x,sy);
-                    clipped_copy(target,d.x,sy,d,w,h)?;
-                }
-                3=>{let pixels=bitmap(&mut body,0xffffffff,0xff000000)?;target.write(d,&pixels,8)?;}
-                4=>{
-                    let two=body.bit()?!=0;let reuse=body.bit()?!=0;
-                    let pixels=if !two{if !reuse{solid=color20(&mut body)?;}[solid;64]}
-                    else{if !reuse{a=color20(&mut body)?;b=color20(&mut body)?;}bitmap(&mut body,a,b)?};
-                    target.write(d,&pixels,8)?;
-                }
-                5=>{
-                    let state=dct_state.get_or_insert_with(FullDctState::new);
-                    state.decode::<false,true,true,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,false)?;
-                    last_threshold=slab.descriptors[slot].threshold;
-                    last_extent=64;
-                    pixels_synced=true;
-                    target.write(d,&state.pixels,8)?;
-                    o.dct+=1;
-                }
-                6|7=>{
-                    let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
-                    if BORROW{
-                        let pixels=cache.load_borrowed(idx,quant,optimized,budget,&mut cache_scratch)?;
-                        target.write(d,pixels,8)?;
-                    }else{
-                        let pixels=cache.load(idx,quant,optimized,budget)?;
-                        target.write(d,&pixels,8)?;
-                    }
-                }
-                _=>return Err(Error::Invalid),
-            }
-            previous=Some((d,slot));
-            at+=1;
-        }
+        outcome.dct += dct_count;
+        at += size;
     }
-    head.marker(b"m")?;body.marker(b"m")?;
-    Ok(o)
+    head.marker(b"m")?;
+    body.marker(b"m")?;
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,10 +725,23 @@ fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const
         quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
         profile:&mut Profile,strip:&mut FullStripScratch)->Result<Outcome,Error>{
     let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
-    if !SAMPLED && COMPUTE && ENTROPY && COLOR && optimized && total>=4096
-        && r.x%64==0 && r.w%64==0 && r.w/64<=MAX_STRIP_BLOCKS {
-        return full_dense::<MODE,ATTR,BORROW,COMPUTE,COLOR>(data,r,w,h,layout,frame,slab,quant,
-            cache,budget,optimized,target,profile,strip);
+    let mut budget=budget;
+    if COMPUTE && ENTROPY && COLOR && optimized && total>=4096 {
+        profile.large_full_tiles+=total as u64;
+        // Packet sampling must not force a multi-megapixel frame back to
+        // scalar decoding. Parallel strips are timed at the packet level.
+        if r.x%64==0 && r.y%8==0 && r.w%64==0 && r.w/64<=MAX_STRIP_BLOCKS {
+            if let Some(store)=target.block_store() {
+                let available=budget+strip.bytes();
+                let reserve=cache.bytes().max(Cache::<MODE,ATTR,COMPUTE,COLOR>::coefficient_budget());
+                let tiles=cols*r.h.div_ceil(8).min(MAX_STRIP_ROWS*4);
+                if strip.ensure(tiles,available.saturating_sub(reserve)) {
+                    return full_dense::<MODE,ATTR,BORROW,COMPUTE,COLOR>(data,r,layout,frame,slab,quant,
+                        cache,available-strip.bytes(),store,profile,strip);
+                }
+                budget=available-strip.bytes();
+            }
+        }
     }
     let offset=(usize::from(data[3])<<16)|(usize::from(data[4])<<8)|usize::from(data[5]);
     if offset<6||offset>data.len(){return Err(Error::Invalid);}
@@ -1268,36 +1251,124 @@ mod cache_policy_tests{
         compare::<TWO_WAY,true,true,false,false>();compare::<FOUR_WAY,true,true,false,false>();compare::<UNCACHED,true,true,false,false>();
     }
 
+    struct Writer{bytes:Vec<u8>,cur:u8,used:u8}
+    impl Writer{
+        fn new()->Self{Self{bytes:Vec::new(),cur:0,used:0}}
+        fn bits(&mut self,val:u32,n:u32){
+            for i in (0..n).rev(){
+                self.cur=(self.cur<<1)|(((val>>i)&1) as u8);
+                self.used+=1;
+                if self.used==8{self.bytes.push(self.cur);self.cur=0;self.used=0;}
+            }
+        }
+        fn marker(mut self)->Vec<u8>{
+            self.bits(u32::from(b'm'),8);
+            if self.used>0{self.cur<<=8-self.used;self.bytes.push(self.cur);}
+            self.bytes
+        }
+    }
+    fn push_run(w:&mut Writer,kind:u32,count:usize){
+        assert!(count>=1);
+        if count==1{w.bits(kind,3);w.bits(0,1);}
+        else if count<=16{w.bits(kind,3);w.bits(1,1);w.bits((count-2) as u32,4);}
+        else if count<=144{w.bits(kind,3);w.bits(1,1);w.bits(15,4);w.bits((count-17) as u32,8);}
+        else{
+            let v=count-17;
+            w.bits(kind,3);w.bits(1,1);w.bits(15,4);
+            w.bits(((v&127)|128) as u32,8);
+            w.bits(((v>>7)&127) as u32,8);
+        }
+    }
+
+    #[test]
+    fn mixed_strips_keep_external_and_cross_strip_matches_clipped_tail_and_abort() {
+        let (w,h)=(1152,288);
+        let r=Rect{x:64,y:8,w:1024,h:267};
+        let id=crate::pixel_store::Identity{session:1,transport:1,geometry:1};
+        let store=|| Store::new(id,w,h,64,32,crate::pixel_store::PIXEL_BUDGET).unwrap();
+        let (mut scalar,mut fast)=(store(),store());
+        let mut reference=Decoder::<DIRECT,false,false,false,false,false>::new_candidate(w,h,32*1024*1024,false).unwrap();
+        let mut decoder=Decoder::<HASHED,false,true,true,true,true>::new_candidate(w,h,32*1024*1024,true).unwrap();
+        decoder.enable_profile(true);
+        let source: Vec<_>=(0..w*h).map(|i|0xff000000|i as u32).collect();
+        for dest in [&mut scalar,&mut fast] {
+            dest.begin().unwrap();
+            dest.write_rect(Rect{x:0,y:0,w,h},&source,w).unwrap();
+        }
+        let mut head=Writer::new();
+        head.bits(0,1);
+        for i in 0..128*34 {
+            let kind=match i%128 { 0 if i>0=>1, 3|11=>0, 6|7=>1, _=>2 };
+            push_run(&mut head,kind,1);
+        }
+        let header=head.marker();
+        let offset=6+header.len();
+        let mut packet=vec![0,12,24,0,(offset>>8) as u8,offset as u8];
+        packet.extend(header);
+        packet.push(b'm');
+        assert_eq!(reference.decode(&packet,r,&mut scalar).unwrap(),
+                   decoder.decode(&packet,r,&mut fast).unwrap());
+        let profile=decoder.profile_stats();
+        assert_eq!(profile[10],1);
+        assert_eq!(&profile[52..],&[4352,3584,3584,4]);
+        let (mut a,mut b)=(vec![0;w],vec![0;w]);
+        for y in 0..h {
+            scalar.read_row(0,y,&mut a).unwrap();
+            fast.read_row(0,y,&mut b).unwrap();
+            assert_eq!(a,b,"row {y}");
+        }
+        scalar.commit(true).unwrap();
+        fast.commit(true).unwrap();
+        let reader=fast.reader();
+        let held=reader.acquire().unwrap();
+        fast.begin().unwrap();
+        fast.write_rect(Rect{x:64,y:0,w:8,h:8},&[0;64],8).unwrap();
+        *packet.last_mut().unwrap()^=0x80;
+        assert!(decoder.decode(&packet,r,&mut fast).is_err());
+        assert!(decoder.retired());
+        fast.abort().unwrap();
+        assert!(reader.acquire().is_none());
+        held.apply(None,1,|rect,pixels| {
+            if rect.x==64 && rect.y==0 {assert_eq!(pixels[0],source[64]);}
+            Ok::<_,()>(())
+        }).unwrap();
+        let sequence=held.sequence();
+        drop(held);
+        assert_eq!(reader.acquire().unwrap().sequence(),sequence);
+    }
+
+    #[test]
+    fn new_alignment_slab_reclaims_strip_space_before_coefficient_cache_is_needed(){
+        let (w,h)=(1024,384);
+        let coefficient=Cache::<HASHED,false,true,true>::coefficient_budget();
+        let budget=FIXED_BYTES+Slab::required(0,0,w,h)+Slab::required(1,0,w,h)+coefficient;
+        let id=crate::pixel_store::Identity{session:1,transport:1,geometry:1};
+        let mut store=Store::new(id,w,h,64,32,crate::pixel_store::PIXEL_BUDGET).unwrap();
+        let mut decoder=Decoder::<HASHED,false,true,true,true,true>::new_candidate(w,h,budget,true).unwrap();
+        let white=|count|{
+            let mut head=Writer::new();
+            head.bits(0,1);
+            push_run(&mut head,0,count);
+            let header=head.marker();
+            let mut packet=vec![0,12,24,0,0,(6+header.len()) as u8];
+            packet.extend(header);
+            packet.push(b'm');
+            packet
+        };
+        store.begin().unwrap();
+        decoder.decode(&white((w/8)*(h/8)),Rect{x:0,y:0,w,h},&mut store).unwrap();
+        store.commit(true).unwrap();
+        assert_ne!(decoder.strip.bytes(),0);
+        store.begin().unwrap();
+        decoder.decode(&white(1),Rect{x:1,y:0,w:8,h:8},&mut store).unwrap();
+        assert_eq!(decoder.strip.bytes(),0);
+        assert_eq!(decoder.cache_budget(),coefficient);
+        assert_eq!(decoder.stats().slab_count,2);
+        store.commit(true).unwrap();
+    }
+
     #[test]
     fn full_dense_matches_reference_across_all_eight_tile_types_including_next_slot_cache(){
-        struct Writer{bytes:Vec<u8>,cur:u8,used:u8}
-        impl Writer{
-            fn new()->Self{Self{bytes:Vec::new(),cur:0,used:0}}
-            fn bits(&mut self,val:u32,n:u32){
-                for i in (0..n).rev(){
-                    self.cur=(self.cur<<1)|(((val>>i)&1) as u8);
-                    self.used+=1;
-                    if self.used==8{self.bytes.push(self.cur);self.cur=0;self.used=0;}
-                }
-            }
-            fn marker(mut self)->Vec<u8>{
-                self.bits(u32::from(b'm'),8);
-                if self.used>0{self.cur<<=8-self.used;self.bytes.push(self.cur);}
-                self.bytes
-            }
-        }
-        fn push_run(w:&mut Writer,kind:u32,count:usize){
-            assert!(count>=1);
-            if count==1{w.bits(kind,3);w.bits(0,1);}
-            else if count<=16{w.bits(kind,3);w.bits(1,1);w.bits((count-2) as u32,4);}
-            else if count<=144{w.bits(kind,3);w.bits(1,1);w.bits(15,4);w.bits((count-17) as u32,8);}
-            else{
-                let v=count-17;
-                w.bits(kind,3);w.bits(1,1);w.bits(15,4);
-                w.bits(((v&127)|128) as u32,8);
-                w.bits(((v>>7)&127) as u32,8);
-            }
-        }
         // First seed 8 cache entries using the proven valid Full+Partial fixture pair.
         let (w,h)=(1024usize,512usize); // 128 x 64 = 8192 tiles (>= 4096 -> enters full_dense)
         let id=crate::pixel_store::Identity{session:1,transport:1,geometry:1};
@@ -1383,6 +1454,7 @@ mod cache_policy_tests{
         assert_eq!(o_fast.dct,o_ref.dct);
         assert_eq!(o_fast.full_types,o_ref.full_types);
         assert_eq!(o_fast.full_types[7],4);
+        assert_eq!(&d_fast.profile_stats()[52..],&[8192,8192,2048,8]);
         assert_eq!(d_fast.stats().cache_refs,d_ref.stats().cache_refs);
         assert_eq!(s_fast.traffic().written_bytes,s_ref.traffic().written_bytes);
         // Verify descriptor threshold at (0, 64) matches reference (must be 24 from aligned row, not 12).

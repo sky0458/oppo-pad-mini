@@ -62,6 +62,23 @@ public class OutboundSchedulerTest {
         assertEquals(List.of(WHEEL, INPUT, TOUCHPAD_WHEEL), wire);
     }
 
+    @Test public void stalledTouchpadExpiresBeforePhysicalWheelAndPreservesRelease() {
+        AtomicLong clock = new AtomicLong(1);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<OutboundScheduler.Kind> sent = new ArrayList<>();
+        SessionMetrics metrics = new SessionMetrics(clock::get);
+        var queue = new OutboundScheduler(writer::add, work -> sent.add(work.kind), metrics, clock::get);
+        queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 8, 4), false);
+        queue.offer(work(WHEEL, 3, 0, 8, 1), false);
+        clock.addAndGet(OutboundScheduler.TOUCHPAD_MAX_AGE_NS);
+        // Keep the release fresh so the independent 8 ms priority rule is not triggered.
+        queue.offer(work(INPUT, 0, 0, 0, 1), true);
+        queue.offer(work(TOUCHPAD_WHEEL, 3, 0, 16, 1), false);
+        writer.remove().run();
+        assertEquals(List.of(WHEEL, INPUT, TOUCHPAD_WHEEL), sent);
+        assertTrue(metrics.interaction().summary().contains("WHEEL_EXPIRED=4"));
+    }
+
     @Test public void largeWheelIsDeliveredInBoundedBatchesBeforeOrderedKey() {
         ArrayDeque<Runnable> writer = new ArrayDeque<>();
         List<Integer> sent = new ArrayList<>();

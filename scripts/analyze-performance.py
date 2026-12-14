@@ -17,7 +17,8 @@ ENVELOPE = re.compile(r"^(?:\[LEGACY\] )?(\S+) \[(?:DEBUG|INFO|WARN|ERROR)\] \[(
 KV = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 SAFE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-COUNTERS = (
+BLOCK_COUNTERS = ("largeFullTiles", "blockTiles", "mixedBlockTiles", "blockBatches")
+COUNTERS = BLOCK_COUNTERS + (
     "surfacePosts", "surfaceUploadBytes", "surfaceFailures", "surfaceUnchanged",
     "nativeLeaseAcquired", "nativeLeaseApplied", "nativeLeaseFailed", "nativeLeaseRejected",
     "nativeWorkerRoutes", "uiNativePreparationCalls", "ordinaryUiNativePreparationCalls",
@@ -43,7 +44,7 @@ COUNTERS = (
     "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
 GAUGES = (
-    "gpuCadenceRevision", "gpuCadenceGeneration",
+    "gpuCadenceRevision", "gpuCadenceGeneration", "presentationLimitFps",
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",
     "outstandingLeaseCount", "peakOutstandingLeaseCount", "codecStateBytes", "peakCodecStateBytes",
     "baselineSlabs", "baselineSlabBytes", "cacheSlots", "quantGeneration", "lastPostOutputRevision",
@@ -144,6 +145,8 @@ def normalize(category, identity, metrics):
         return None
     normalized = {k: n for k, v in metrics.items() if k in NUMERIC_FIELDS
                   if (n := numeric(v.rstrip(",]") if isinstance(v, str) and category == "FRAME_PERFORMANCE" else v)) is not None}
+    if category in ("NATIVE_PLANE", "NATIVE_SOAK") and metrics.get("renderProfile") in ("ORIGINAL", "SMOOTH"):
+        normalized["renderProfile"] = metrics["renderProfile"]
     normalized.update({k: q for k, v in metrics.items() if k in TIMINGS
                        if (q := quantile_tuple(v)) is not None})
     # A terminal report may race final lease retirement. Keep the evidence,
@@ -451,7 +454,12 @@ def gpu_route_evidence(records):
                 and (not isinstance(capacity, int) or capacity <= 0)):
             rejected["stagingChange"] += 1
             continue
-        entry = routes[(revision, route, capacity or 0)]
+        settings = ("renderProfile", "presentationLimitFps")
+        if any(v.get(k) != old.get(k) for k in settings):
+            rejected["renderSettingsChange"] += 1
+            continue
+        entry = routes[(revision, route, capacity or 0, v.get("renderProfile", "UNKNOWN"),
+                        v.get("presentationLimitFps", 0))]
         accumulate_gpu_details(entry, old, v)
         entry["windows"] += 1
         for name, value in (("chunks", chunks), ("computeChunks", compute), ("fixedDraws", fixed), ("transferChunks", transfer),
@@ -460,7 +468,7 @@ def gpu_route_evidence(records):
             entry[name] += value
         entry["fps"].append(submits * 1e9 / elapsed)
     result = []
-    for (revision, route, capacity), entry in sorted(routes.items()):
+    for (revision, route, capacity, profile, limit), entry in sorted(routes.items()):
         rates = entry.pop("fps")
         damage = entry["damage"]
         if damage["windows"]:
@@ -472,6 +480,7 @@ def gpu_route_evidence(records):
                           regionsPerProof=damage["gpuDamageRegions"] / proofs,
                           extraFractionOfPlan=(planned - source) / planned)
         result.append({"outputRevision": revision, "route": route, **entry,
+                       "renderProfile": profile, "presentationLimitFps": limit or None,
                        "stagingCapacityBytes": capacity or None,
                        "chunksPerAcceptedSubmit": entry["chunks"] / entry["submits"],
                        "medianAcceptedSubmitFps": statistics.median(rates),
@@ -480,6 +489,39 @@ def gpu_route_evidence(records):
     return {"scope": "adjacent same-revision independently observed transport counters; "
                      "accepted submissions, not physical display or causal latency",
             "routes": result, "excluded": dict(rejected)}
+
+
+def block_evidence(records):
+    """Tile counts in adjacent reports of one transport and geometry."""
+    if "UNKNOWN" in records[0]["identity"].values():
+        return None
+    totals = dict.fromkeys(BLOCK_COUNTERS, 0)
+    windows = 0
+    previous, high = None, -1
+    for record in records:
+        current = record["metrics"]
+        now = current.get("sampledAtNs")
+        if not isinstance(now, int) or now <= high:
+            previous = None
+            continue
+        high = now
+        old, previous = previous, current
+        if not old or now - old["sampledAtNs"] > MAX_GAP_NS:
+            continue
+        if any(not isinstance(row.get(k), int) for row in (old, current) for k in BLOCK_COUNTERS):
+            continue
+        delta = [current[k] - old[k] for k in BLOCK_COUNTERS]
+        large, blocks, mixed, batches = delta
+        if not 0 <= mixed <= blocks <= large or not 0 <= batches <= blocks:
+            continue
+        for k, value in zip(BLOCK_COUNTERS, delta):
+            totals[k] += value
+        windows += 1
+    if not windows:
+        return None
+    large = totals["largeFullTiles"]
+    return {**totals, "windows": windows,
+            "blockCoveragePercent": 100 * totals["blockTiles"] / large if large else None}
 
 
 def summarize_group(records, sparse=False):
@@ -595,6 +637,10 @@ def summarize_group(records, sparse=False):
             for name, items in sorted(per_window.items())},
         "peakObservedGauges": peaks, "lastReport": latest, "flags": sorted(flags),
     }
+    if result["category"] == "NATIVE_MVS_PROFILE":
+        evidence = block_evidence(records)
+        if evidence:
+            result["blockEvidence"] = evidence
     if sparse and result["category"] == "NATIVE_PLANE":
         if flags & {"COUNTER_RESET", "UNKNOWN_IDENTITY"}:
             result["sampledSoakPhases"] = {"status": "INELIGIBLE_IDENTITY_OR_RESET", "phases": {}}
@@ -742,6 +788,8 @@ def gpu_windows(paths):
         gaps, long_gaps = m.get("gpuIntervalsDelta"), m.get("gpuOver50msDelta")
         valid_gaps = eligible and gaps is not None and gaps > 0 and long_gaps is not None and 0 <= long_gaps <= gaps
         yield {**dict(zip(IDENTITY, identity)), "outputRevision": m.get("outputRevision"),
+               "renderProfileAtEnd": m.get("renderProfile", "UNKNOWN"),
+               "presentationLimitFpsAtEnd": m.get("presentationLimitFps"),
                "gpuIntervals": gaps, "gpuOver50ms": long_gaps,
                "gpuOver50msPercent": 100 * long_gaps / gaps if valid_gaps else None,
                "scene": scene, "startNs": start, "endNs": now, "elapsedNs": dt, "eligible": eligible,
@@ -824,6 +872,8 @@ def markdown(summary, out):
                   f"({group['sampledGpuSubmitRateReports']} reports; not active-renderer or physical display FPS)", file=out)
         if "gpuReplayEvidence" in group:
             print("- GPU transfer replay evidence: " + json.dumps(group["gpuReplayEvidence"], sort_keys=True), file=out)
+        if "blockEvidence" in group:
+            print("- Large MVS Full tile coverage " + json.dumps(group["blockEvidence"], sort_keys=True), file=out)
         if "gpuRouteEvidence" in group:
             print("- GPU route evidence: " + json.dumps(group["gpuRouteEvidence"], sort_keys=True), file=out)
         if "soakWindows" in group:

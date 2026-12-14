@@ -65,7 +65,7 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 | --- | --- |
 | 直接触控 | 轻点当前位置单击左键，单指拖动按住左键，长按点击右键，双指上下滑动滚动。黑边上的起点会被忽略。 |
 | 触控板（默认） | 单指相对移动或轻点左键，长按后拖动，双指轻点右键或上下滚动。「设置」可指定默认模式，会话控制可切换当次模式。使用外屏时 Pad 自动使用触控板。 |
-| Apple 触控板 | 相对指针加速、单指轻点/双击/双击按住拖动、双指轻点右键、双指自然滚动与惯性取消、双指横向滚动。双指缩放（默认关闭，防误触滚动，可选 Command 缩放或 Ctrl 滚轮）与三指滑动（默认切换 Mac 桌面/调度中心/应用窗口，可选前进后退或关闭）均可在设置与会话中配置并实时生效。失焦、切屏或断线时自动停止惯性并释放修饰键与按钮。 |
+| Apple 触控板 | 相对指针加速、单指轻点/双击/双击按住拖动、双指轻点右键、双指自然滚动与惯性取消、双指横向滚动。双指缩放（默认关闭，防误触滚动，可选 Command 缩放或 Ctrl 滚轮）与三指滑动（默认切换 Mac 桌面/调度中心/应用窗口，可选前进后退或关闭）均可在设置与会话中配置并实时生效。新接触会清除积压的触控滚动。失焦、切屏或断线时自动停止惯性并释放修饰键与按钮。 |
 | 实体鼠标 | 默认尝试 Android Pointer Capture。捕获时使用相对位移。释放或系统拒绝捕获时，在 Pad 桌面按指针位置操作，使用外屏时在 Pad 控制区内相对移动。用手指点齿轮可以释放捕获。 |
 | 实体键盘 | 控制区获得焦点后转发字母、功能键、方向键和 Ctrl、Alt、Shift、Meta 等修饰键。可从菜单进入系统无障碍设置，启用本应用的按键过滤。Android、ColorOS 和其他无障碍服务决定哪些组合键会交给应用。 |
 | 浮动键盘 | 从悬浮工具的「键盘」打开 ANSI 87 键布局。按住顶部中央的把手可移动键盘，键盘外继续使用当前触摸模式。修饰键点按锁存，输入下一键后释放。 |
@@ -216,4 +216,6 @@ tr -d '\r\n' < /path/to/private/external-vnc-keystore-password.txt | \
 python3 scripts/analyze-performance.py capture.txt --overlap history.txt --format windows > windows.csv
 ```
 
-查看 `eligible` 为 True 的窗口，按会话、输出版本和场景分组。跨场景窗口标为 TRANSITION，旧导出没有标签时为 UNLABELLED。每秒 GPU 接受的有效提交数只描述客户端提交情况，实际显示帧率需要独立测量。
+查看 `eligible` 为 True 的窗口，按会话、输出版本和场景分组。跨场景窗口标为 TRANSITION，旧导出没有标签时为 UNLABELLED。分别采集「4K 原画质」和「4K 流畅」时，核对日志中的 `renderProfile`、`presentationLimitFps` 和 Vulkan 的 `surfaceExtent`。每秒 GPU 接受的有效提交数描述客户端提交情况，实际显示帧率需要独立测量。
+
+诊断中的 `largeRead` 和 `largeDecode` 分别记录大矩形的收包与解码耗时。`QUALITY` 的 `decodeScope=rectangleSum` 以每次更新内的矩形解码耗时之和计量。`NATIVE_MVS_PROFILE` 中的 `blockTiles` 和 `mixedBlockTiles` 可用于确认大帧走并行块解码。移动网络下的实机日志结论、主机对照和验收命令见 [v0.20.2 验收记录](docs/v0.20.2-validation.md#第二轮移动网络日志与实现验收)。

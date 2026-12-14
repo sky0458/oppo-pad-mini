@@ -117,6 +117,9 @@ public final class NativeFrameSessionCheck {
                     &&profile[7]==3&&profile[9]==2&&profile[10]==1&&profile[13]==1,"sampled packets and actual traffic");
             long[] extended=new long[52];
             require(s.mvsProfileStats(extended)&&java.util.Arrays.equals(profile,0,40,extended,0,40),"legacy prefix");
+            long[] blocks=new long[56];
+            require(s.mvsProfileStats(blocks)&&java.util.Arrays.equals(extended,0,52,blocks,0,52)
+                    &&blocks[52]==0&&blocks[53]==0&&blocks[54]==0&&blocks[55]==0,"block counter prefix");
             require(!s.mvsProfileStats(new long[51])&&!s.mvsProfileStats(new long[53]),"exact lengths");
             for(int i=0;i<6;i++){
                 long a=extended[40+i],b=extended[46+i];

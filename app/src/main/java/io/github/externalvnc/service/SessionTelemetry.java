@@ -173,7 +173,7 @@ final class SessionTelemetry {
                 + " inputDepth=" + sample.inputDepth() + " inputAgeMs=" + sample.inputAgeMs()
                 + " inputPeak=" + sample.inputPeak() + " inputP90Ms=" + sample.inputWaitP90Ms()
                 + " inputP95Ms=" + sample.inputWaitP95Ms() + " sendP90Ms=" + sample.sendP90Ms()
-                + " decodeP50Ms=" + sample.decodeP50Ms() + " decodeP95Ms=" + sample.decodeP95Ms()
+                + " decodeScope=rectangleSum decodeP50Ms=" + sample.decodeP50Ms() + " decodeP95Ms=" + sample.decodeP95Ms()
                 + " applyP50Ms=" + sample.applyP50Ms() + " applyP95Ms=" + sample.applyP95Ms()
                 + " inputP50Ms=" + sample.inputWaitP50Ms()
                 + " encEffective=" + runtimeEncodingMode

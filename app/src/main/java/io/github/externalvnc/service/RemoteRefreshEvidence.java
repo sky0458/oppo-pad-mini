@@ -36,7 +36,9 @@ final class RemoteRefreshEvidence {
     void awaitDraw(long sequence, boolean baseline, long pixelAt, long now, boolean requireSend) {
         if (requiresSeed && !baseline) return;
         if (requireSend && (sentAt == 0 || pixelAt < sentAt)) return;
-        if (pending == null || sequence > pending.sequence()) {
+        // A draw may trail application by several frames during login. Keep
+        // the first qualifying sequence until the current output catches up.
+        if (pending == null || sequence < pending.sequence()) {
             pending = new Applied(sequence, baseline, pixelAt, now);
         }
     }
@@ -49,7 +51,8 @@ final class RemoteRefreshEvidence {
     }
 
     void recordEarly(long sequence, boolean baseline, long pixelAt, long now) {
-        if (sentAt > 0 && pixelAt >= sentAt && baseline) early = new Applied(sequence, true, pixelAt, now);
+        if (sentAt <= 0 || pixelAt < sentAt || pixelAt <= priorPixelNs || requiresSeed && !baseline) return;
+        if (early == null || sequence > early.sequence()) early = new Applied(sequence, baseline, pixelAt, now);
     }
 
     Applied takeEarly() {

@@ -281,6 +281,9 @@ public final class FramePipelineProgress {
         }
     }
 
+    /** Read just the pixel watermark on the writer without allocating a full snapshot. */
+    public synchronized long lastActualPixelChangeNs() { return lastActualPixelChangeNs; }
+
     public synchronized void recordMvsStateUpdate(long nowNs) {
         this.lastMvsStateUpdateNs = Math.max(this.lastMvsStateUpdateNs, nowNs);
     }

@@ -127,10 +127,10 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeProfileEnable)(JNIEnv *env,jclass type
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeProfileStats)(JNIEnv *env,jclass type,jlong id,jlongArray target) {
     (void)type;
     jsize len=target?(*env)->GetArrayLength(env,target):0;
-    if(len!=40&&len!=52)return JNI_FALSE;
-    int64_t values[52];
+    if(len!=40&&len!=52&&len!=56)return JNI_FALSE;
+    int64_t values[56];
     if(evnc_frame_profile_stats(id,values,(size_t)len)!=0)return JNI_FALSE;
-    jlong copy[52];
+    jlong copy[56];
     for(jsize i=0;i<len;i++)copy[i]=(jlong)values[i];
     (*env)->SetLongArrayRegion(env,target,0,len,copy);
     return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;

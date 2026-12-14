@@ -66,6 +66,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeReceive)(JNIEnv *env, jclass type, jint fd
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeTcpInfo)(JNIEnv *env, jclass type, jint fd, jlongArray out) {
     (void)type;
     if (fd < 0 || !out || (*env)->GetArrayLength(env, out) != 5) return JNI_FALSE;
+#if defined(__linux__)
     struct tcp_info info = {0};
     socklen_t size = sizeof(info);
     if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) != 0 ||
@@ -73,4 +74,8 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeTcpInfo)(JNIEnv *env, jclass type, jin
     jlong values[5] = {info.tcpi_rtt, info.tcpi_rttvar, info.tcpi_snd_cwnd, info.tcpi_total_retrans, info.tcpi_unacked};
     (*env)->SetLongArrayRegion(env, out, 0, 5, values);
     return (*env)->ExceptionCheck(env) ? JNI_FALSE : JNI_TRUE;
+#else
+    // Host loopbacks without Linux TCP_INFO have no equivalent counter ABI.
+    return JNI_FALSE;
+#endif
 }

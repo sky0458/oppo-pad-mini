@@ -621,7 +621,7 @@ impl Store {
         self.trust.usable()?;
         let r=Rect{x,y,w:64,h:8};
         if let Err(err)=self.g.check(r) { return self.trust.record_write(r,Err(err)); }
-        if self.g.tw!=64 || x%64!=0 || y%8!=0 {
+        if self.g.tw!=64 || self.g.th!=32 || x%64!=0 || y%8!=0 {
             for (col,src) in row.iter().enumerate() {
                 self.write_mvs_tile(Rect{x:x+8*col,y,w:8,h:8},src,8)?;
             }

@@ -1,7 +1,7 @@
 //! Opt-in stratified wall-clock samples; no timers on unsampled tiles.
 use std::time::Instant;
 
-pub(crate) const WORDS:usize=52;
+pub(crate) const WORDS:usize=56;
 const PACKET_STRIDE:u64=32;
 const TILE_STRIDE:usize=128;
 
@@ -21,9 +21,16 @@ impl Sample{
 fn nanos(t:Instant)->u64{t.elapsed().as_nanos().min(u64::MAX as u128) as u64}
 #[derive(Default)]
 pub(crate) struct Profile{
+    pub(crate) large_full_tiles:u64,
+    block_tiles:u64, mixed_tiles:u64, block_batches:u64,
     enabled:bool,seen:[u64;4],phase:usize,selected_tiles:u64,stages:[Sample;14],
 }
 impl Profile{
+    pub(crate) fn blocks(&mut self,tiles:usize,dct:usize){
+        self.block_tiles+=tiles as u64;
+        if dct!=tiles{self.mixed_tiles+=tiles as u64;}
+        self.block_batches+=1;
+    }
     pub(crate) fn enable(&mut self,enabled:bool){self.enabled=enabled;}
     pub(crate) fn start_packet(&mut self,kind:Option<u8>)->Option<(Stage,Instant)>{
         if !self.enabled{return None;}
@@ -61,6 +68,7 @@ impl Profile{
         values[0]=1;values[1]=u64::from(self.enabled);
         values[2]=PACKET_STRIDE;values[3]=TILE_STRIDE as u64;
         // [4..7] are transport-wide Store traffic, filled by Session.
+        values[52..56].copy_from_slice(&[self.large_full_tiles,self.block_tiles,self.mixed_tiles,self.block_batches]);
         values[7]=self.seen.iter().sum();values[8]=self.selected_tiles;
         values[9]=self.stages[..4].iter().map(|s|s.count).sum();
         for (i,s) in self.stages.iter().enumerate(){

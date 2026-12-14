@@ -1057,6 +1057,7 @@ public final class RfbClient implements RemoteConnection {
         DecodeResult result = RectangleDecodeDispatcher.decodePixelRectangle(
                 in, x, y, w, h, encoding, appleServer, before.effectiveMode(), before,
                 encodings, framebuffer, decodeContext, pipeline, metrics, listener);
+        evidence.timed(framebuffer.generation(), result.decodeNs());
         long verified = encodingSwitch.observeRectangle(encoding, result.updatesPixels());
         updateStats.pixelRectangle(encoding);
         if (encodingSwitch.capabilities() != before) {
@@ -1079,13 +1080,12 @@ public final class RfbClient implements RemoteConnection {
 
     private void recordUpdateTiming(FrameUpdateEvidence.Snapshot evidence, long firstByteNs, long decodeStart, int count) {
         long now = System.nanoTime();
-        long elapsed = now - decodeStart;
         if (evidence.hasPixels()) {
             lastPixel = now;
-            metrics.received(elapsed, firstByteNs, (int) Math.min(100, evidence.pixels() * 100 / ((long) width * height)));
+            metrics.received(evidence.decodeNs(), firstByteNs, (int) Math.min(100, evidence.pixels() * 100 / ((long) width * height)));
         }
         listener.onFrameTiming(firstByteNs < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(firstByteNs),
-                TimeUnit.NANOSECONDS.toMillis(elapsed), count);
+                TimeUnit.NANOSECONDS.toMillis(now - decodeStart), count);
         metrics.timings().updateParsed();
     }
 
@@ -1311,11 +1311,11 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private void offerAppleWakeRearm(long now, long inbound, boolean key) {
-        if (!appleServer || waitingForSeedSince != 0) return;
+        if (!appleServer || waitingForSeedSince != 0 || messageSince != 0) return;
         TrustedSeed seed = lastTrustedSeed;
         long generation = framebuffer.generation();
         if (seed != null && seed.generation() == generation
-                && wakeRearm.shouldRearm(now, inbound, seed.atNs(), generation, key))
+                && wakeRearm.shouldRearm(now, inbound, seed.atNs(), generation, key, pipeline.lastActualPixelChangeNs()))
             requests.offer(RefreshReason.APPLE_REARM, generation);
     }
 

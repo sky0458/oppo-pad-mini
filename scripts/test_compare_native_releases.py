@@ -48,6 +48,8 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertIn("INCONCLUSIVE", output.getvalue())
 
 class BenchmarkIsolationTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"),
+                         "requires Linux CPU affinity")
     def test_affinity_inherited_and_restored_after_failure(self):
         allowed = os.sched_getaffinity(0)
         with self.assertRaisesRegex(RuntimeError, "test"):

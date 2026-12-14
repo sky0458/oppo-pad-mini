@@ -137,6 +137,12 @@ fn full_short_or_long(long: bool, n: usize, tiles: usize) -> Vec<u8> {
 /// Realistic dense Full Type 5 video packet: mix of DC deltas (chroma + luma),
 /// near/far Rice AC, short AC runs, short/long skips, alternating thresholds and EOB.
 fn full_rice_packet(n: usize, tiles: usize) -> Vec<u8> {
+    mixed_packet(n, tiles, "pure")
+}
+
+// Keep the DCT stream and number of interruptions constant for grouped vs
+// scattered packets. A 3840-wide block row contains 480 * 4 logical tiles.
+fn mixed_packet(n: usize, tiles: usize, scene: &str) -> Vec<u8> {
     let mut head = Bits::new();
     let mut body = Bits::new();
     head.put(0, 1);
@@ -145,10 +151,30 @@ fn full_rice_packet(n: usize, tiles: usize) -> Vec<u8> {
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         rng >> 16
     };
+    let mut has_dct = false;
+    let row = W / 8 * 4;
     for i in 0..tiles {
+        let middle = i % row == 959 && i / row < H / 32;
+        let other = match scene {
+            "mixed-group" if i < H / 32 => Some(0),
+            "mixed-spread" if i % row == 0 && i / row < H / 32 => Some(0),
+            "mixed-middle" if middle => Some(0),
+            "mixed-previous" if middle => Some(1),
+            "mixed-above" if middle => Some(2),
+            "mixed-solid" if middle => Some(4),
+            "mixed-frequent" if i % 64 == 63 => Some(1),
+            _ => None,
+        };
+        if let Some(kind) = other {
+            head.put(kind << 1, 4);
+            if kind == 4 { body.put(1, 2); }
+            continue;
+        }
         head.put(5, 3);
         head.put(0, 1);
-        if i > 0 && (next() & 31) == 0 {
+        let repeat = has_dct && (next() & 31) == 0;
+        has_dct = true;
+        if repeat {
             body.put(1, 1); // repeat previous Full DCT tile
             continue;
         }
@@ -221,11 +247,12 @@ fn scene_frames(scene: &str) -> (usize, Vec<Frame>) {
             let frames = (0..warm + count).map(|n| Frame { r, p: full_rice_packet(n, r.w * r.h / 64) }).collect();
             (warm, frames)
         }
-        "full-large-4k" => {
+        "full-large-4k" | "mixed-group" | "mixed-spread" | "mixed-middle"
+        | "mixed-previous" | "mixed-above" | "mixed-solid" | "mixed-frequent" => {
             let warm = 2;
             let count = 12;
             let r = Rect { x: 0, y: 0, w: W, h: H };
-            let frames = (0..warm + count).map(|n| Frame { r, p: full_rice_packet(n, r.w * r.h / 64) }).collect();
+            let frames = (0..warm + count).map(|n| Frame { r, p: mixed_packet(n, r.w * r.h / 64, scene) }).collect();
             (warm, frames)
         }
         _ => panic!("unknown scene {scene}"),
@@ -315,8 +342,11 @@ const ALL_SCENES: [&str; 5] = ["full-short", "full-long", "full-rice", "full-lar
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--verify") => {
-            for scene in ALL_SCENES {
+        Some("--verify" | "--verify-mixed") => {
+            let mixed = ["mixed-group", "mixed-spread", "mixed-middle", "mixed-previous",
+                "mixed-above", "mixed-solid", "mixed-frequent"];
+            let base = if args[1] == "--verify" { &ALL_SCENES[..] } else { &[] };
+            for &scene in base.iter().chain(&mixed) {
                 let (warm, frames) = scene_frames(scene);
                 let sample_n = (warm + 4).min(frames.len());
                 let slice = &frames[..sample_n];
@@ -326,6 +356,10 @@ fn main() {
                 assert_eq!(scalar.traffic.written_bytes, tuned.traffic.written_bytes, "{scene}: written_bytes mismatch");
                 assert_eq!(scalar.traffic.changed_tiles, tuned.traffic.changed_tiles, "{scene}: changed_tiles mismatch");
                 assert!(tuned.traffic.cow_bytes <= scalar.traffic.cow_bytes, "{scene}: cow_bytes regressed");
+                if scene.starts_with("mixed-") {
+                    assert!(tuned.traffic.cow_bytes <= 2 * 1024 * 1024 * sample_n as u64,
+                        "{scene}: mixed Full exceeded 2 MiB COW per frame");
+                }
                 assert_eq!((scalar.decoded, scalar.dct), (tuned.decoded, tuned.dct), "{scene}: tile counts");
                 println!("verify scene={scene} packets={sample_n} dct={} crc={:016x} PASS", tuned.dct, tuned.crc);
             }

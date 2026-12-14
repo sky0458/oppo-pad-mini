@@ -138,11 +138,25 @@ public final class NativeProductionLoopback {
         }
         @Override public void close() { codecs.close(); }
     }
+    @FunctionalInterface
+    private interface BeforePayload { void await() throws Exception; }
+
     private static void send(DataOutputStream out, Reference reference, Rect... rects) throws Exception {
+        send(out, reference, null, rects);
+    }
+
+    private static void send(DataOutputStream out, Reference reference, BeforePayload firstPayload,
+                             Rect... rects) throws Exception {
         out.writeByte(0); out.writeByte(0); out.writeShort(rects.length);
         for (Rect r : rects) {
             out.writeShort(r.x); out.writeShort(r.y); out.writeShort(r.w); out.writeShort(r.h);
-            out.writeInt(r.encoding); out.write(r.bytes);
+            out.writeInt(r.encoding);
+            if (firstPayload != null) {
+                out.flush();
+                firstPayload.await();
+                firstPayload = null;
+            }
+            out.write(r.bytes);
             if (reference != null) reference.decode(r);
         }
         out.flush();
@@ -190,7 +204,14 @@ public final class NativeProductionLoopback {
                 events.committed(1, 2);
                 var surface = ByteBuffer.allocateDirect(W*H*4).order(ByteOrder.nativeOrder());
                 apply(acquire(client, 1, 1, true), surface, reference.frame.pixels());
-                send(output, reference,
+                send(output, reference, () -> {
+                    await(() -> {
+                        var rectangle = events.pipeline.snapshot().rectangle();
+                        return rectangle.active() && rectangle.encodingId() == EncodingId.RAW
+                                && rectangle.payloadCompletedNs() == 0;
+                    }, "reader did not reach fragmented payload");
+                    TimeUnit.MILLISECONDS.sleep(150); // Simulate a gap after the rectangle header.
+                },
                         rect(EncodingId.RAW, 0, 0, 4, 4, random(16*bpp, 3)),
                         rect(EncodingId.ZLIB, 0, 8, W, 8, compress(zlib, random(W*8*bpp, 4))),
                         rect(EncodingId.ZRLE, 0, 0, 8, 8, compress(zrle, zrle(format, 5))),
@@ -199,6 +220,10 @@ public final class NativeProductionLoopback {
                         rect(EncodingId.ARD_MVS, 0, 0, W, H,
                                 packet("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4")));
                 events.committed(1, 3);
+                long receive = events.metrics.timings().snapshot(false).payloadP95Ms();
+                long decode = events.metrics.snapshot(false).decodeP95Ms();
+                require(receive >= 125 && decode >= 0 && receive - decode >= 100,
+                        "payload wait must not appear in frame decode timing: read=" + receive + " decode=" + decode);
                 byte[] quant = new byte[129]; Arrays.fill(quant, (byte)1); quant[0] = 2;
                 send(output, reference, rect(EncodingId.ARD_MVS, 0, 0, 0, 0, framed(quant)));
                 events.committed(1, 4);

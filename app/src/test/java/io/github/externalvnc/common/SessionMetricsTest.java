@@ -5,6 +5,13 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class SessionMetricsTest {
+    @Test public void renderSettingsIncludeTheEffectivePresentationCap() {
+        var timings = new SessionMetrics(() -> 1).timings();
+        timings.renderProfile(RenderProfile.SMOOTH);
+        timings.presentationTarget(60);
+        assertEquals(" renderProfile=SMOOTH presentationLimitFps=60", timings.renderSettings());
+    }
+
     @Test public void controlWindowKeepsTimingsAndCountersOnTheSameBoundary() {
         AtomicLong clock = new AtomicLong(100);
         SessionMetrics metrics = new SessionMetrics(clock::get);

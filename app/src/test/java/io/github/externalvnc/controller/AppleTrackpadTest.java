@@ -32,6 +32,11 @@ public class AppleTrackpadTest implements TouchGesture.Input {
     }
     @Override public void horizontalScroll(float dx, long timeMs) { actions.add(dx > 0 ? "left" : "right"); }
 
+    private int discarded;
+    @Override public void resetTouchScroll(boolean discardQueued) {
+        if (discardQueued) discarded++;
+    }
+
     private void pair() {
         pad.down(10, 10, 100);
         pad.add(2, 30, 10, 40, 110);
@@ -82,6 +87,24 @@ public class AppleTrackpadTest implements TouchGesture.Input {
         pad.down(0, 0, 148);
         assertFalse(pad.tick(161));
         pad.cancel();
+    }
+
+    @Test public void delayedLastLiftAndPausedAnimationDoNotReplayMomentum() {
+        pair();
+        pad.move(30, 25, 40, 120);
+        pad.lift(false, 125);
+        pad.lift(true, 190);
+        assertFalse(pad.coasting());
+        int before = discarded;
+        pair();
+        assertTrue(discarded > before);
+        pad.move(30, 25, 40, 120);
+        pad.lift(false, 125);
+        pad.lift(true, 127);
+        before = discarded;
+        assertFalse(pad.tick(200));
+        assertTrue(discarded > before);
+        assertEquals(List.of("up", "up"), actions);
     }
 
     @Test public void horizontalAxisLocksAndInertiaIsBounded() {

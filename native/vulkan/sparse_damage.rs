@@ -116,7 +116,7 @@ impl DamageBands {
     }
 }
 
-/// Alternative covers for fragmented 2D Compute damage, 4x8 and 8x4 = 32
+/// Alternative covers for fragmented Compute damage, 4x8, 8x4 and 32x1 = 32
 /// disjoint spatial cells, isolating opposite horizontal edges (e.g. left
 /// sidebar + right scrollbar/clock) that a 1x32 horizontal band merges wide.
 struct DamageGrid<const COLUMNS:u32> {
@@ -182,7 +182,7 @@ impl<const COLUMNS:u32> DamageGrid<COLUMNS> {
     }
 }
 
-/// Fixed memory. Compute may track bounded band and 4x8 grid covers under pressure.
+/// Fixed memory. Compute tracks alternative band and grid covers only under pressure.
 /// Region cost is a caller-provided byte-equivalent heuristic, not a measured
 /// driver time. Every accepted rectangle contributes to the canonical bounds.
 /// The output is pairwise disjoint, deterministic for a given input order and
@@ -193,7 +193,7 @@ pub struct Planner {
     region_cost: u64,
     compute: bool,
     bands: Option<DamageBands>,
-    grid: Option<(DamageGrid<4>, DamageGrid<8>)>,
+    grid: Option<(DamageGrid<4>, DamageGrid<8>, DamageGrid<32>)>,
     plan: Plan,
 }
 
@@ -221,9 +221,10 @@ impl Planner {
         if !rect.valid(self.width, self.height) { return false; }
         self.plan.bounds = Some(self.plan.bounds.map_or(rect, |r| r.union(rect)));
         if let Some(bands) = &mut self.bands { bands.add(rect); }
-        if let Some((tall,wide)) = &mut self.grid {
+        if let Some((tall,wide,columns)) = &mut self.grid {
             tall.add(rect);
             wide.add(rect);
+            columns.add(rect);
         }
         let mut candidate = self.coalesce(rect);
         if self.plan.len == MAX_REGIONS {
@@ -233,16 +234,19 @@ impl Planner {
                 let mut bands = DamageBands::new(self.height);
                 let mut tall = DamageGrid::new(self.width, self.height);
                 let mut wide = DamageGrid::new(self.width, self.height);
+                let mut columns = DamageGrid::new(self.width, self.height);
                 for &r in self.plan.regions() {
                     bands.add(r);
                     tall.add(r);
                     wide.add(r);
+                    columns.add(r);
                 }
                 bands.add(candidate);
                 tall.add(candidate);
                 wide.add(candidate);
+                columns.add(candidate);
                 self.bands = Some(bands);
-                self.grid = Some((tall,wide));
+                self.grid = Some((tall,wide,columns));
             }
             // Capacity pressure: merge with the least additional upload bytes.
             // This is an intentionally bounded streaming heuristic, not a
@@ -306,9 +310,10 @@ impl Planner {
             }
         }
         if let Some(bands) = self.bands { bands.select(&mut self.plan, self.region_cost); }
-        if let Some((tall,wide)) = self.grid {
+        if let Some((tall,wide,columns)) = self.grid {
             tall.select(&mut self.plan, self.region_cost);
             wide.select(&mut self.plan, self.region_cost);
+            columns.select(&mut self.plan, self.region_cost);
         }
         self.plan.regions[..self.plan.len].sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
         self.plan
@@ -492,6 +497,24 @@ mod tests {
         assert!(candidate.bytes()<before);
         assert_eq!(candidate.bytes(),8*64*2160*4);
         assert_eq!(candidate.regions().len(),32);
+    }
+
+    #[test]
+    fn column_cover_reduces_fragmented_vertical_uploads_without_changing_bounds() {
+        let input:Vec<_>=(0..32).flat_map(|x|
+            (0..32).map(move |y|rect(120*x,64*y,8,8))).collect();
+        let mut planner=Planner::new_compute(3840,2160,0).unwrap();
+        for &r in &input { assert!(planner.add(r)); }
+        // Reproduce the previous set of candidates over the same prefix.
+        let (_,_,columns)=planner.grid.as_mut().unwrap();
+        *columns=DamageGrid::new(3840,2160);
+        columns.add(rect(0,0,3840,2160));
+        let prior=planner.finish();
+        let actual=compute_plan(3840,2160,0,&input);
+        assert_eq!(actual.bounding_rect(),prior.bounding_rect());
+        assert_eq!(actual.bytes(),32*8*1992*4);
+        assert!(actual.bytes()*3<prior.bytes()*2, "prior={} planned={}",prior.bytes(),actual.bytes());
+        coverage(3840,2160,0,&input,&actual);
     }
 
     #[test]

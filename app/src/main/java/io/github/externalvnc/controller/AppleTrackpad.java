@@ -10,6 +10,7 @@ import io.github.externalvnc.common.TrackpadThreeFingerAction;
 final class AppleTrackpad {
     private enum Phase { IDLE, TAP, MOVE, DRAG, PAIR, SCROLL, PINCH, SWIPE, IGNORE }
     private static final int TAP_MS = 280;
+    private static final int COAST_GAP_MS = 64;
     private static final int MAX_PINCH_STEPS = 4;
     private final TouchGesture.Input input;
     private final float slop, density;
@@ -170,7 +171,7 @@ final class AppleTrackpad {
 
     void lift(boolean last, long time) {
         if (!last) {
-            if (phase == Phase.SCROLL && time - previousAt <= 64) {
+            if (phase == Phase.SCROLL && time - previousAt <= COAST_GAP_MS) {
                 velocity = Math.max(-2 * density, Math.min(2 * density, velocity));
                 coastStart = coastAt = time;
             } else velocity = 0;
@@ -186,6 +187,7 @@ final class AppleTrackpad {
                 lastTapY = lastY;
             } else if (secondary) input.click(4);
         }
+        if (time - previousAt > COAST_GAP_MS) velocity = 0;
         phase = Phase.IDLE;
         secondary = false;
         if (!coasting()) input.resetTouchScroll(false);
@@ -199,7 +201,11 @@ final class AppleTrackpad {
         if (!coasting()) return false;
         long dt = time - coastAt;
         if (dt <= 0) return true;
-        if (dt > 80 || time - coastStart > 700) velocity = 0;
+        if (dt > COAST_GAP_MS) {
+            cancel();
+            return false;
+        }
+        if (time - coastStart > 700) velocity = 0;
         if (velocity != 0) {
             double decay = Math.exp(-dt / 145.0);
             scroll((float) (velocity * 145 * (1 - decay)), time);
@@ -214,7 +220,8 @@ final class AppleTrackpad {
 
     void cancel() {
         if (phase == Phase.DRAG) input.buttons(0);
-        if (phase != Phase.IDLE || velocity != 0) input.resetTouchScroll(true);
+        // The writer may still hold wheel steps after local inertia ended.
+        input.resetTouchScroll(true);
         velocity = 0;
         lastTapAt = -1;
         secondary = false;
