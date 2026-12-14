@@ -678,13 +678,18 @@ fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool
                 let (x,y)=(tiles.x,tiles.y);
                 let state=dct_state.get_or_insert_with(FullDctState::new);
                 let mut row=[[0;64];8];
+                let mut last_slot=0usize;
                 for dst in &mut row {
                     let (d,slot)=tiles.next();
                     slab.descriptors[slot].begin_full(frame,layout);
                     state.decode::<false,true,true,COLOR>(&mut body,data[1],data[2],slab,slot,quant,optimized,profile,false)?;
                     *dst=state.pixels;
                     previous=Some((d,slot));
+                    last_slot=slot;
                 }
+                last_threshold=slab.descriptors[last_slot].threshold;
+                last_extent=64;
+                pixels_synced=true;
                 target.dct_row(x,y,&row)?;
                 o.dct+=8;
                 o.full_types[5]+=8;
@@ -725,8 +730,8 @@ fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool
                     target.write(d,&state.pixels,8)?;
                     o.dct+=1;
                 }
-                6=>{
-                    let idx=body.read(16)? as usize;
+                6|7=>{
+                    let idx=if kind==7{cache.next()}else{body.read(16)? as usize};
                     if BORROW{
                         let pixels=cache.load_borrowed(idx,quant,optimized,budget,&mut cache_scratch)?;
                         target.write(d,pixels,8)?;
@@ -1261,5 +1266,138 @@ mod cache_policy_tests{
     fn compute_candidate_packet_reference_pixels_and_retirement(){
         compare::<DIRECT,false,true,false,false>();compare::<DIRECT,true,true,false,false>();compare::<HASHED,true,true,false,false>();
         compare::<TWO_WAY,true,true,false,false>();compare::<FOUR_WAY,true,true,false,false>();compare::<UNCACHED,true,true,false,false>();
+    }
+
+    #[test]
+    fn full_dense_matches_reference_across_all_eight_tile_types_including_next_slot_cache(){
+        struct Writer{bytes:Vec<u8>,cur:u8,used:u8}
+        impl Writer{
+            fn new()->Self{Self{bytes:Vec::new(),cur:0,used:0}}
+            fn bits(&mut self,val:u32,n:u32){
+                for i in (0..n).rev(){
+                    self.cur=(self.cur<<1)|(((val>>i)&1) as u8);
+                    self.used+=1;
+                    if self.used==8{self.bytes.push(self.cur);self.cur=0;self.used=0;}
+                }
+            }
+            fn marker(mut self)->Vec<u8>{
+                self.bits(u32::from(b'm'),8);
+                if self.used>0{self.cur<<=8-self.used;self.bytes.push(self.cur);}
+                self.bytes
+            }
+        }
+        fn push_run(w:&mut Writer,kind:u32,count:usize){
+            assert!(count>=1);
+            if count==1{w.bits(kind,3);w.bits(0,1);}
+            else if count<=16{w.bits(kind,3);w.bits(1,1);w.bits((count-2) as u32,4);}
+            else if count<=144{w.bits(kind,3);w.bits(1,1);w.bits(15,4);w.bits((count-17) as u32,8);}
+            else{
+                let v=count-17;
+                w.bits(kind,3);w.bits(1,1);w.bits(15,4);
+                w.bits(((v&127)|128) as u32,8);
+                w.bits(((v>>7)&127) as u32,8);
+            }
+        }
+        // First seed 8 cache entries using the proven valid Full+Partial fixture pair.
+        let (w,h)=(1024usize,512usize); // 128 x 64 = 8192 tiles (>= 4096 -> enters full_dense)
+        let id=crate::pixel_store::Identity{session:1,transport:1,geometry:1};
+        let mut s_ref=Store::new(id,w,h,64,32,crate::pixel_store::PIXEL_BUDGET).unwrap();
+        let mut s_fast=Store::new(id,w,h,64,32,crate::pixel_store::PIXEL_BUDGET).unwrap();
+        let mut d_ref=Decoder::<DIRECT,false,false,false,false,false>::new_candidate(w,h,32*1024*1024,false).unwrap();
+        let mut d_fast=Decoder::<HASHED,false,true,true,true,true>::new_candidate(w,h,32*1024*1024,true).unwrap();
+        let seed_full=hex("000f0600000c0413425536803214b6ab30cfc15664810dc630f09966e71812b964ccb3da27499a89b4");
+        let seed_partial=hex("01141400050d6008b38aff97a474c4f092d4d36bb398");
+        let seed_r=Rect{x:0,y:0,w:32,h:16};
+        for _ in 0..8{
+            s_ref.begin().unwrap();d_ref.decode(&seed_full,seed_r,&mut s_ref).unwrap();d_ref.decode(&seed_partial,seed_r,&mut s_ref).unwrap();s_ref.commit(false).unwrap();
+            s_fast.begin().unwrap();d_fast.decode(&seed_full,seed_r,&mut s_fast).unwrap();d_fast.decode(&seed_partial,seed_r,&mut s_fast).unwrap();s_fast.commit(false).unwrap();
+        }
+        assert!(d_fast.stats().cache_slots>=8);
+
+        // Build a 1024x512 (8192 tiles) Full packet containing ALL 8 tile kinds (0..=7):
+        // - Strip 0 (512 tiles = 1 full 64x32 block row) + 136 tiles: Type 5 DCT (last tile thresh=0)
+        // - Kind 0 (white x3), Kind 1 (match left x2), Kind 2 (match up x2),
+        //   Kind 3 (mono bitmap x1), Kind 4 (solid + 2-color bitmap x2),
+        //   Kind 6 (explicit cache ref slot 1), Kind 7 (next-slot cache ref -> slots 2, 3, 4!),
+        // - Aligned 8-tile Type 5 row (count=8, thresh=1 -> exercises while count>=8),
+        // - Next 64x32 strip starting with repeat=1 on tile 0 (checks last_threshold sync),
+        // - Remaining tiles filled with Type 5 + trailing Kind 6 and Kind 7.
+        let mut head=Writer::new();
+        let mut body=Writer::new();
+        head.bits(0,1); // header leading bit
+        let write_dct=|body:&mut Writer,repeat:bool,thresh:u32,dc_diff:u32|{
+            if repeat{body.bits(1,1);return;}
+            body.bits(0,1); // non-repeat
+            body.bits(0,1); // dc_mode=0 (update cb,cr)
+            body.bits(thresh,1);
+            body.bits(0,2); // d_cb = 0 (2-bit code 00)
+            body.bits(0,2); // d_cr = 0 (2-bit code 00)
+            if dc_diff==0{body.bits(0,2);}else{body.bits(0b010,3);} // d_y = 0 (00) or +1 (010)
+            body.bits(0b0010,4); // EOB
+        };
+        let mut tiles_written=0usize;
+        // 1) Full 64x32 block row (128 * 4 = 512 tiles) + 136 extra tiles of Type 5 (last has thresh=0)
+        push_run(&mut head,5,648);
+        for i in 0..648{write_dct(&mut body,i%17==16,if i==647{0}else{(i&1) as u32},(i%3) as u32);}
+        tiles_written+=648;
+        // 2) Kinds 0,1,2,3,4,6,7,7,7,0,0 (16 tiles -> col 24, x=192, aligned to 64px)
+        push_run(&mut head,0,3); tiles_written+=3;
+        push_run(&mut head,1,2); tiles_written+=2;
+        push_run(&mut head,2,2); tiles_written+=2;
+        push_run(&mut head,3,1); body.bits(0xfe,8); body.bits(0xaa,8); tiles_written+=1;
+        push_run(&mut head,4,2);
+        body.bits(0,1); body.bits(0,1); body.bits(0x40,8); body.bits(0x20,6); body.bits(0x20,6); // solid
+        body.bits(1,1); body.bits(0,1); body.bits(0x50,8); body.bits(0x10,6); body.bits(0x30,6);
+        body.bits(0x20,8); body.bits(0x20,6); body.bits(0x20,6); body.bits(0xff,8); // 2-color bitmap
+        tiles_written+=2;
+        push_run(&mut head,6,1); body.bits(1,16); tiles_written+=1; // explicit slot 1
+        push_run(&mut head,7,3); tiles_written+=3; // next-slot cache refs: 2, 3, 4!
+        push_run(&mut head,0,2); tiles_written+=2; // total now 664 (row 5, col 24 -> 24%8==0)
+        // 3) Aligned 8-tile Type 5 row (count=8) with thresh=1, then pad to row 8 (y=64 -> tile 1024)
+        push_run(&mut head,5,8);
+        for _ in 0..8{write_dct(&mut body,false,1,1);}
+        tiles_written+=8;
+        let to_strip=1024-tiles_written;
+        push_run(&mut head,0,to_strip); tiles_written+=to_strip;
+        // 4) Strip at y=64 starting with repeat=1 on tile 0 (tests last_threshold/last_extent sync!),
+        //    followed by remaining Type 5 tiles and a trailing Kind 6 + Kind 7!
+        let remaining=8192-tiles_written;
+        push_run(&mut head,5,remaining-2);
+        write_dct(&mut body,true,0,0); // repeat of previous aligned 8-tile row!
+        for i in 1..(remaining-2){write_dct(&mut body,i%13==0,(i&1) as u32,(i%2) as u32);}
+        push_run(&mut head,6,1); body.bits(2,16);
+        push_run(&mut head,7,1);
+        let h_bytes=head.marker();
+        let b_bytes=body.marker();
+        let offset=6+h_bytes.len();
+        let mut pkt=vec![0u8,12,24,((offset>>16)&0xff) as u8,((offset>>8)&0xff) as u8,(offset&0xff) as u8];
+        pkt.extend_from_slice(&h_bytes);
+        pkt.extend_from_slice(&b_bytes);
+
+        let full_r=Rect{x:0,y:0,w,h};
+        s_ref.begin().unwrap();
+        let o_ref=d_ref.decode(&pkt,full_r,&mut s_ref).unwrap();
+        s_fast.begin().unwrap();
+        let o_fast=d_fast.decode(&pkt,full_r,&mut s_fast).unwrap();
+        assert_eq!(o_fast.decoded,o_ref.decoded);
+        assert_eq!(o_fast.dct,o_ref.dct);
+        assert_eq!(o_fast.full_types,o_ref.full_types);
+        assert_eq!(o_fast.full_types[7],4);
+        assert_eq!(d_fast.stats().cache_refs,d_ref.stats().cache_refs);
+        assert_eq!(s_fast.traffic().written_bytes,s_ref.traffic().written_bytes);
+        // Verify descriptor threshold at (0, 64) matches reference (must be 24 from aligned row, not 12).
+        let slot_ref=d_ref.slabs[0].as_ref().unwrap().slot(0,64).unwrap();
+        let slot_fast=d_fast.slabs[0].as_ref().unwrap().slot(0,64).unwrap();
+        assert_eq!(d_fast.slabs[0].as_ref().unwrap().descriptors[slot_fast].threshold,
+                   d_ref.slabs[0].as_ref().unwrap().descriptors[slot_ref].threshold);
+        assert_eq!(d_fast.slabs[0].as_ref().unwrap().descriptors[slot_fast].threshold,24);
+        let (mut ra,mut rb)=(vec![0u32;w],vec![0u32;w]);
+        for y in 0..h{
+            s_ref.read_row(0,y,&mut ra).unwrap();
+            s_fast.read_row(0,y,&mut rb).unwrap();
+            assert_eq!(rb,ra,"row {y} mismatch");
+        }
+        s_ref.commit(true).unwrap();
+        s_fast.commit(true).unwrap();
     }
 }

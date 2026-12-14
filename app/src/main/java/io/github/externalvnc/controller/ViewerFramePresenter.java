@@ -46,6 +46,14 @@ final class ViewerFramePresenter {
         if (target != null && target.retireGpuForPause()) binding = null;
     }
 
+    /** Called on UI when frame recovery requests rebinding the active native output. */
+    boolean rebuildNativeOutput() {
+        DesktopOutput target = output.get();
+        if (target == null || !target.rebuildNativeOutput()) return false;
+        binding = null;
+        return true;
+    }
+
     /** UI callback for the output identity established by this presenter. */
     void nativeSurfaceChanged(SessionService.Observer observer, boolean destroyed) {
         if (sessions != null && !destroyed) sessions.nativeOutputChanged(observer);

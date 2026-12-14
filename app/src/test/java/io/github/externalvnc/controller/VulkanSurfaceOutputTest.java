@@ -115,6 +115,41 @@ public class VulkanSurfaceOutputTest {
         }
     }
 
+    @Test public void rebuildNativeOutputConfiguresFreshSurfaceBeforeNotifyAndClearsBinding() {
+        var app = (VncApplication) RuntimeEnvironment.getApplication();
+        boolean previous = app.experimentalVulkan();
+        try {
+            app.setExperimentalVulkan(true);
+            var image = new DesktopImage();
+            image.nativeMode = true;
+            image.nativeWidth = 320;
+            image.nativeHeight = 160;
+            var notified = new boolean[1];
+            var configuredBeforeNotify = new boolean[1];
+            var outputHolder = new DesktopOutput[1];
+            var output = new DesktopOutput(app, image, error -> { throw new AssertionError(error); },
+                    (view, sequence) -> { }, () -> {
+                        notified[0] = true;
+                        configuredBeforeNotify[0] = outputHolder[0].getChildAt(0).getVisibility()
+                                == android.view.View.VISIBLE;
+                    });
+            outputHolder[0] = output;
+            var activity = org.robolectric.Robolectric.buildActivity(android.app.Activity.class).setup().get();
+            activity.setContentView(output);
+            output.layout(0, 0, 320, 160);
+            var first = (NativeSurfaceOutput) output.getChildAt(0);
+            var presenter = new ViewerFramePresenter(null, image, () -> output, () -> { }, () -> { },
+                    error -> { throw new AssertionError(error); });
+            assertTrue(presenter.rebuildNativeOutput());
+            assertTrue(notified[0]);
+            assertTrue(configuredBeforeNotify[0]);
+            assertNotSame(first, output.getChildAt(0));
+            assertTrue(image.vulkan.enabled());
+        } finally {
+            app.setExperimentalVulkan(previous);
+        }
+    }
+
     @Test public void freshGpuViewRejectsModeChangeBeforeAnyNativeCall() {
         Context context = RuntimeEnvironment.getApplication();
         var view = new NativeSurfaceOutput(context, true, source -> { }, (source, reason) -> { }, source -> { });

@@ -5,6 +5,7 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 import io.github.externalvnc.R;
 import io.github.externalvnc.app.VncApplication;
+import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.LogLevel;
 import java.util.function.Consumer;
 import io.github.externalvnc.common.BusinessException;
@@ -69,6 +70,7 @@ final class DesktopOutput extends FrameLayout {
     boolean rebuildNativeOutput() {
         if (!isShown() || !image.nativeMode) return false;
         replaceSurfaceOutput();
+        redraw();
         nativeChanged.run();
         return true;
     }
@@ -79,7 +81,8 @@ final class DesktopOutput extends FrameLayout {
     void gpuInvalidated(NativeSurfaceOutput source) {
         if (source != nativeOutput) return;
         if (getContext().getApplicationContext() instanceof VncApplication app)
-            app.diagnostics().log(LogLevel.INFO, "VULKAN", "Rebuild Vulkan Compute: stale flight");
+            app.diagnostics().log(LogLevel.INFO, "VULKAN", DiagnosticContext.APP, true,
+                    "Rebuild Vulkan Compute: stale flight");
         replaceSurfaceOutput();
         if (isShown()) {
             redraw();
@@ -91,7 +94,8 @@ final class DesktopOutput extends FrameLayout {
         if (source != nativeOutput || !isShown()) return;
         image.vulkan.disable();
         if (getContext().getApplicationContext() instanceof VncApplication app)
-            app.diagnostics().log(LogLevel.WARN, "VULKAN", "Fallback CPU_NATIVE: " + reason);
+            app.diagnostics().log(LogLevel.WARN, "VULKAN", DiagnosticContext.APP, true,
+                    "Fallback CPU_NATIVE: " + reason);
         replaceSurfaceOutput();
         redraw();
         nativeChanged.run();

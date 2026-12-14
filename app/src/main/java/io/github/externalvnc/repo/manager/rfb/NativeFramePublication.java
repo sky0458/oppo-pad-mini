@@ -223,22 +223,29 @@ final class NativeFramePublication {
         synchronized (this) {
             if (inFlight != delivery) return;
             inFlight = null;
+            boolean clearedSnapshot = clearDeliveredSnapshot();
             if (current(delivery)) {
                 if (applied) acknowledge(delivery);
                 else appliedOutput = 0; // failed/abandoned system post invalidates output history
             }
-            boolean newerSnapshot = snapshot != null && snapshot != inFlightSnapshot;
+            boolean newerSnapshot = snapshot != null;
             inFlightSnapshot = null;
             releaseIfRetired();
-            if (needsWake(delivery, applied, newerSnapshot)) wake = latest.frameGeneration();
+            if (needsWake(delivery, applied, newerSnapshot || clearedSnapshot)) wake = latest.frameGeneration();
         }
         if (wake > 0) listener.onFrameAvailable(wake, false);
     }
 
-    private boolean needsWake(NativeFrameDelivery delivery, boolean applied, boolean newerSnapshot) {
+    private boolean clearDeliveredSnapshot() {
+        if (snapshot == null || snapshot != inFlightSnapshot) return false;
+        snapshot = null;
+        return true;
+    }
+
+    private boolean needsWake(NativeFrameDelivery delivery, boolean applied, boolean retrySnapshot) {
         if (closed || latest == null) return false;
         if (!current(delivery) || applied) return pixelSequence > appliedSequence || snapshot != null;
-        return pixelSequence > delivery.commitSequence() || newerSnapshot;
+        return pixelSequence > delivery.commitSequence() || retrySnapshot;
     }
 
     private boolean current(NativeFrameDelivery delivery) {
@@ -250,7 +257,6 @@ final class NativeFramePublication {
         appliedSequence = delivery.commitSequence();
         appliedOutput = delivery.output();
         pending.acknowledge(pixelSequence <= appliedSequence);
-        if (snapshot == inFlightSnapshot) snapshot = null;
         pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
     }
 

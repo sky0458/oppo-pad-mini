@@ -108,8 +108,9 @@ void evnc_live_texture_destroy(struct evnc_live_texture *t) {
     memset(t, 0, sizeof(*t));
 }
 bool evnc_live_texture_begin(struct evnc_live_texture *t, uint64_t base, uint64_t target, bool seed) {
-    if (!t->admitted || t->transaction || !target || target <= t->committed
-            || (seed ? base != 0 : (!t->valid || base != t->committed))) return false;
+    if (!t->admitted || t->transaction || !target
+            || (seed ? (base != 0 || target < t->committed)
+                     : (!t->valid || target <= t->committed || base != t->committed))) return false;
     t->transaction = true; t->seed = seed; t->target = target;
     t->transfer_api = (struct evnc_vk_transfer_record_timing){.valid = !t->compute};
     t->next_row = 0; t->changed = false;

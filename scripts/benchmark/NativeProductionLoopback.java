@@ -96,6 +96,7 @@ public final class NativeProductionLoopback {
         final FramePipelineProgress pipeline = new FramePipelineProgress(ID.transportEpoch(), System::nanoTime);
         final SessionMetrics metrics = new SessionMetrics(System::nanoTime);
         final AtomicReference<BusinessException> error = new AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicInteger frameWakes = new java.util.concurrent.atomic.AtomicInteger();
         final CopyOnWriteArrayList<String> logs = new CopyOnWriteArrayList<>();
         @Override public boolean usesNativeFrameDelivery() { return nativeCapable; }
         @Override public boolean usesFrameCapture() { return true; }
@@ -103,6 +104,7 @@ public final class NativeProductionLoopback {
         @Override public FramePipelineProgress pipelineProgress() { return pipeline; }
         @Override public SessionMetrics metrics() { return metrics; }
         @Override public void onConnected(String name, int w, int h) { }
+        @Override public void onFrameAvailable(long generation, boolean priority) { frameWakes.incrementAndGet(); }
         @Override public void onFrame(int w, int h, int[] pixels) { throw new AssertionError("legacy pixel delivery"); }
         @Override public void onError(BusinessException problem) { error.set(problem); }
         @Override public void onDisconnected() { }
@@ -220,6 +222,24 @@ public final class NativeProductionLoopback {
                     apply(retry, surface, reference.frame.pixels());
                 }
                 require(client.captureDelivery(ID, 1, 1, false) == null, "already applied version replayed");
+                // Rejected snapshot delivery must clear the stale snapshot and wake cleanly so
+                // subsequent output frames are never livelocked by a stale snapshotIdentity.
+                var staleSnapshot = OperationIdentity.of(ID.logicalSessionId(), ID.transportEpoch(),
+                        1, 0, 1, 77, OperationIdentity.OperationType.LOCAL_SNAPSHOT);
+                require(client.requestLocalFrameSnapshot(staleSnapshot), "request stale snapshot");
+                int wakesBefore = events.frameWakes.get();
+                try (var rejectedSnap = acquire(client, 1, 2, false)) {
+                    require(staleSnapshot.equals(rejectedSnap.metadata().snapshotIdentity()),
+                            "first delivery carries requested snapshot identity");
+                    rejectedSnap.finish(false);
+                }
+                require(events.frameWakes.get() > wakesBefore, "cleared snapshot wakes clean baseline");
+                try (var cleanBaseline = acquire(client, 1, 2, false)) {
+                    require(cleanBaseline.metadata().snapshotIdentity() == null,
+                            "rejected snapshot must not poison subsequent delivery");
+                    apply(cleanBaseline, surface, reference.frame.pixels());
+                }
+                require(client.captureDelivery(ID, 1, 2, false) == null, "clean baseline already applied");
                 // Mid-update resize discards old private writes, preserves all three persistent streams.
                 send(output, reference, rect(EncodingId.RAW, 0, 0, 1, 1, random(bpp, 7)),
                         rect(EncodingId.DESKTOP_SIZE, 0, 0, 16, 16, new byte[0]),

@@ -887,7 +887,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     @Override public void onLocalRedrawRequested(boolean rebindOutput) {
         if (diagnosticMode || isDestroyed() || !sessions.attachedTo(this)) return;
         activeOutput().frame.retryDrawing();
-        if (rebindOutput && !activeOutput().rebuildNativeOutput() && presentation != null) {
+        if (rebindOutput && !framePresenter.rebuildNativeOutput() && presentation != null) {
             int externalId = outputId();
             if (externalId != PAD) {
                 refreshDisplays();

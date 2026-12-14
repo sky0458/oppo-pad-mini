@@ -45,12 +45,16 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v4(id:u64,epoch:u64,base:u64,
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let target=held.lease.sequence();
         if target==0||target>i64::MAX as u64||base>target{return INVALID;}
-        let previous=match c.owner.gpu_applied.lock(){
-            Ok(v)=>v.filter(|p|base!=0&&p.sequence==base&&p.crop==crop&&p.output==c.output
-                &&p.epoch==epoch&&p.identity==c.identity),
+        let prior=match c.owner.gpu_applied.lock(){
+            Ok(v)=>*v,
             Err(_)=>return FAILED,
         };
-        if previous.is_none()&&base!=0&&target<=base{return INVALID;}
+        let previous=prior.filter(|p|base!=0&&p.sequence==base&&p.crop==crop&&p.output==c.output
+            &&p.epoch==epoch&&p.identity==c.identity);
+        let forced_same_version_rebuild=previous.is_none()&&base!=0&&target==base
+            &&prior.is_some_and(|p|p.sequence==base&&p.crop==crop&&p.epoch==epoch
+                &&p.identity==c.identity&&p.output!=c.output);
+        if previous.is_none()&&base!=0&&target<=base&&!forced_same_version_rebuild{return INVALID;}
         let Ok(mut state)=c.owner.gpu_sparse.lock() else{return FAILED;};
         if state.is_some(){return INVALID;}
         let planner=if layout==1 { Planner::new_compute(w,h,region_cost) }
@@ -279,13 +283,24 @@ pub(super) fn fixture(){
     assert_eq!(plan,[3,3,0,0,0,32,32,65537,0]);
     assert_eq!(evnc_frame_gpu_ack_v4(cap,9,3,3),0);
     assert_eq!(evnc_frame_finish(cap,1),0);
+
+    // Forced local snapshot rebuild on a static frame bumps output token (7 -> 8)
+    // while sequence stays at 3; must re-seed cleanly instead of failing Vulkan.
+    let cap=evnc_frame_acquire(id,8) as u64;
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v4(cap,10,3,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},INVALID);
+    assert_eq!(unsafe{evnc_frame_gpu_plan_v4(cap,9,3,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},2);
+    assert_eq!(plan[0],0);
+    assert_eq!(plan[1],3);
+    copy_all(cap,3,&mut output,&mut staging);
+    assert_eq!(evnc_frame_gpu_ack_v4(cap,9,3,3),0);
+    assert_eq!(evnc_frame_finish(cap,1),0);
     assert_eq!(evnc_frame_begin(id),0);
     assert_eq!(unsafe{evnc_frame_raw(id,3,3,1,1,4,[0x55u8;4].as_ptr(),4)},0);
     assert_eq!(evnc_frame_commit_auto(id),4);
-    let cap=evnc_frame_acquire(id,7) as u64;
+    let cap=evnc_frame_acquire(id,8) as u64;
     assert_eq!(unsafe{evnc_frame_gpu_plan_v4(cap,9,3,1,1,CW,CH,0,0,plan.as_mut_ptr(),PLAN_FIELDS)},1);
     assert_eq!(evnc_frame_finish(cap,1),INVALID);
-    let cap=evnc_frame_acquire(id,7) as u64;
+    let cap=evnc_frame_acquire(id,8) as u64;
     assert_eq!(unsafe{evnc_frame_gpu_plan_v4(cap,9,0,1,1,CW,CH,0,1,plan.as_mut_ptr(),PLAN_FIELDS)},2);
     let n=unsafe{evnc_frame_gpu_peek_v4(cap,9,4,4096,chunks.as_mut_ptr(),MAX_CHUNKS,meta.as_mut_ptr(),BATCH_FIELDS)};
     assert_eq!(n,1);

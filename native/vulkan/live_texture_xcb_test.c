@@ -1111,6 +1111,24 @@ static void run_sized_smooth(xcb_connection_t *c, xcb_screen_t *screen) {
                 "sized smooth downscaled quadrant pixel");
         }
     }
+    /* Same-version forced seed rebuild (manual refresh / probe snapshot on static frame)
+     * must succeed without retiring the Vulkan owner, while same-version delta stays rejected. */
+    require(evnc_vk_live_begin_batch(owner, 1, 1, 0, (uint64_t)tw * th * 4) == EVNC_LIVE_INVALID,
+        "reject same-version delta");
+    require(evnc_vk_live_begin_batch(owner, 0, 1, 1, (uint64_t)tw * th * 4) == EVNC_LIVE_OK,
+        "allow same-version forced seed rebuild");
+    r = EVNC_LIVE_BUSY;
+    for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
+        r = evnc_vk_live_finish_batch_fill(owner, &batch, fill_quadrants, dims);
+        if (r == EVNC_LIVE_BUSY) pause_poll();
+    }
+    require(r == EVNC_LIVE_OK, "same-version forced seed finish");
+    r = EVNC_LIVE_BUSY;
+    for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
+        r = evnc_vk_live_test_readback(owner, &pixels, &y, &rows, &format);
+        if (r == EVNC_LIVE_BUSY) pause_poll();
+    }
+    require(r == EVNC_LIVE_OK && pixels && y == 0 && rows == wh, "same-version seed readback");
     evnc_vk_live_retire(owner);
     r = EVNC_LIVE_BUSY;
     for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {

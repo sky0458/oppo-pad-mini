@@ -542,13 +542,18 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let target=held.lease.sequence();
         if target==0||target>i64::MAX as u64||base>target{return INVALID;}
-        let previous=match c.owner.gpu_applied.lock(){
-            Ok(v)=>v.filter(|p|base!=0&&p.sequence==base&&p.crop==crop&&p.output==c.output
-                &&p.epoch==epoch&&p.identity==c.identity),
+        let prior=match c.owner.gpu_applied.lock(){
+            Ok(v)=>*v,
             Err(_)=>return FAILED,
         };
-        // A mismatched baseline may require retiring the texture first.
-        if previous.is_none()&&base!=0&&target<=base{return INVALID;}
+        let previous=prior.filter(|p|base!=0&&p.sequence==base&&p.crop==crop&&p.output==c.output
+            &&p.epoch==epoch&&p.identity==c.identity);
+        let forced_same_version_rebuild=previous.is_none()&&base!=0&&target==base
+            &&prior.is_some_and(|p|p.sequence==base&&p.crop==crop&&p.epoch==epoch
+                &&p.identity==c.identity&&p.output!=c.output);
+        // A mismatched baseline may require retiring the texture first, unless
+        // the caller explicitly bumped output token to re-seed the same version.
+        if previous.is_none()&&base!=0&&target<=base&&!forced_same_version_rebuild{return INVALID;}
         let Ok((damage,token))=held.lease.damage_bounds(previous.map(|p|p.token),epoch,crop)
             else{return FAILED;};
         let baseline=GpuBaseline{identity:c.identity,crop,output:c.output,epoch,sequence:target,token};
