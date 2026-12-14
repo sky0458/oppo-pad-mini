@@ -1019,10 +1019,10 @@ static void run_rotation(xcb_connection_t *c, xcb_screen_t *screen, VkSurfaceTra
 }
 
 static int64_t fill_quadrants(void *context, uint64_t version, uint32_t format, void *destination, size_t length) {
-    (void)context; (void)version;
-    const uint32_t w = 320, h = 180;
+    const uint32_t *dims = context;
+    const uint32_t w = dims[0], h = dims[1];
     const size_t expected = (size_t)w * h * 4;
-    if (length < expected) return -1;
+    if (version != 1 || length != expected) return -1;
     uint8_t *out = destination;
     /* Tile-major (64x32) layout with zero crop phase for Compute upload. */
     const uint32_t tw = 64, th = 32;
@@ -1079,9 +1079,10 @@ static void run_sized_smooth(xcb_connection_t *c, xcb_screen_t *screen) {
     const struct evnc_vk_batch_region region = {0, 0, tw, th, 0};
     const struct evnc_vk_tile_grid grid = {64, 32, 0};
     const struct evnc_vk_upload_batch batch = {.regions = &region, .count = 1, .bytes = tw * th * 4, .grid = grid};
+    uint32_t dims[2] = {tw, th};
     enum evnc_vk_live_result r = EVNC_LIVE_BUSY;
     for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {
-        r = evnc_vk_live_finish_batch_fill(owner, &batch, fill_quadrants, NULL);
+        r = evnc_vk_live_finish_batch_fill(owner, &batch, fill_quadrants, dims);
         if (r == EVNC_LIVE_BUSY) pause_poll();
     }
     require(r == EVNC_LIVE_OK, "sized smooth finish batch");
