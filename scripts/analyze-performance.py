@@ -31,7 +31,7 @@ COUNTERS = BLOCK_COUNTERS + (
     "quantUpdates", "cacheRefs", "renderCacheHits", "renderCacheMisses",
     "storeWrittenBytes", "storeCowBytes", "storeChangedBlocks", "profileEligiblePackets",
     "profileSelectedTiles", "profileSelectedPackets",
-    "changedNativeCommits", "heldStripeUpdates", "completedStripeGroups", "stripeTimeouts",
+    "changedNativeCommits", "observedStripeUpdates", "heldStripeUpdates", "completedStripeGroups", "stripeTimeouts",
     "overlappingStripPairs", "inlineStripPairs",
     "uvppDirectProofs", "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",

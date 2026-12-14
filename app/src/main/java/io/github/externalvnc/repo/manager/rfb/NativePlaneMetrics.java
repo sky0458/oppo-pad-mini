@@ -59,7 +59,7 @@ final class NativePlaneMetrics {
         return selected == null ? "" : selected.report(now);
     }
 
-    private long pixelCommits, lastSourceSequence, heldBands, closedStripeGroups;
+    private long pixelCommits, lastSourceSequence, observedBands, heldBands, closedStripeGroups;
     private final AtomicLong releasedStripeTimeouts = new AtomicLong();
     private final AtomicLong acknowledgedSource = new AtomicLong();
 
@@ -71,6 +71,7 @@ final class NativePlaneMetrics {
     void acknowledgedSource(long sequence) { acknowledgedSource.set(sequence); }
 
     void stripe(FrameStripeGroup.Change change) {
+        if (change == FrameStripeGroup.Change.OBSERVED) observedBands++;
         if (change.held()) heldBands++;
         if (change == FrameStripeGroup.Change.COMPLETED) closedStripeGroups++;
     }
@@ -79,7 +80,8 @@ final class NativePlaneMetrics {
 
     private String versionReport() {
         return " changedNativeCommits=" + pixelCommits + " lastSourceSequence=" + lastSourceSequence
-                + " lastAcknowledgedSource=" + acknowledgedSource.get() + " heldStripeUpdates=" + heldBands
+                + " lastAcknowledgedSource=" + acknowledgedSource.get() + " observedStripeUpdates=" + observedBands
+                + " heldStripeUpdates=" + heldBands
                 + " completedStripeGroups=" + closedStripeGroups + " stripeTimeouts=" + releasedStripeTimeouts.get();
     }
 

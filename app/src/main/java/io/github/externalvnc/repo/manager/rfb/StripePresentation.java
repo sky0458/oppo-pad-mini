@@ -6,7 +6,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
-/** One wake for a provisional band. Recognized incomplete frames wait for coverage. */
+/** One bounded wake per held frame; observations never arm the timer. */
 final class StripePresentation {
     private final FrameStripeGroup group = new FrameStripeGroup();
     private final ScheduledExecutorService timer;

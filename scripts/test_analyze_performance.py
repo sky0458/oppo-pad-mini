@@ -19,6 +19,15 @@ def line(posts, time, generation=1, extra="", build="abcdef", epoch=2):
 
 
 class PerformanceAnalyzerTest(unittest.TestCase):
+    def test_provisional_stripe_observations_are_distinct_from_holds(self):
+        legacy = analysis.parse_line(line(1, 1, extra="heldStripeUpdates=3 stripeTimeouts=2"))
+        row = analysis.parse_line(line(1, 2, extra=("observedStripeUpdates=9 heldStripeUpdates=3 "
+                                                  "completedStripeGroups=1 stripeTimeouts=2")))
+        self.assertNotIn("observedStripeUpdates", legacy["metrics"])
+        self.assertEqual(9, row["metrics"]["observedStripeUpdates"])
+        self.assertEqual(3, row["metrics"]["heldStripeUpdates"])
+        self.assertEqual(row, analysis.parse_line(json.dumps(row)))
+
     def test_profile_keeps_legacy_and_per_packet_kind_samples(self):
         extra = "coeffDecodeSamples=5 fullCoeffDecodeSamples=3 partialCoeffDecodeSamples=2 " \
                 "fullDctRenderSampleMaxNs=111 partialDctRenderSampleNs=220"
