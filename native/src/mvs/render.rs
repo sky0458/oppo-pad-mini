@@ -10,7 +10,7 @@
  * Modifications Copyright (c) 2026 Contributors to oppo-pad-mini
  */
 //! Dequantization, integer IDCT and fixed-point YCbCr conversion.
-use crate::{idct,idct_optimized,range_limit};
+use crate::{idct,idct_non_dc,range_limit};
 
 const ZIGZAG:[usize;64]=[0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
 pub const LUMA:[u8;64]=[16, 11, 11, 14, 24, 22, 24, 33, 11, 12, 11, 11, 26, 18, 19, 23, 13, 13, 14, 24, 20, 21, 22, 28, 13, 17, 14, 21, 23, 25, 34, 34, 17, 22, 18, 25, 31, 32, 34, 44, 24, 20, 17, 27, 35, 40, 44, 54, 30, 35, 28, 30, 34, 44, 54, 64, 35, 30, 33, 38, 45, 55, 65, 75];
@@ -198,7 +198,7 @@ fn plane(coeff:&[i16],quant:&[u8;64],optimized:bool)->Plane{
         let n=ZIGZAG[i];
         dq[n]=i32::from(v)*i32::from(quant[n]);
     }
-    Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
+    Plane{flat:None,values:if optimized{idct_non_dc(&dq)}else{idct(&dq)}}
 }
 #[inline]
 fn flat(dc:i32)->Plane{
@@ -212,7 +212,7 @@ fn plane_packed(coeff:&[i8],quant:&[u8;64],optimized:bool)->Plane{
     for (&v,&n) in coeff.iter().zip(&ZIGZAG){
         dq[n]=i32::from(v)*i32::from(quant[n]);
     }
-    Plane{flat:None,values:if optimized{idct_optimized(&dq)}else{idct(&dq)}}
+    Plane{flat:None,values:if optimized{idct_non_dc(&dq)}else{idct(&dq)}}
 }
 
 fn finish_packed<const COLOR:bool>(y:&Plane,cb:&Plane,cr:&Plane,optimized:bool)->[u32;64]{

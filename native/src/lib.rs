@@ -18,16 +18,35 @@ mod frame_ffi;
 mod parallel;
 #[cfg(target_arch = "aarch64")]
 mod neon_idct;
+#[cfg(target_arch = "x86_64")]
+mod sse_idct;
 
-/// Dense blocks use the vectorized integer transform on ARM64; sparse DC stays scalar.
-pub fn idct_optimized(block: &[i32; 64]) -> [i32; 64] {
+/// Direct vectorized IDCT for callers that already excluded flat DC-only blocks.
+#[inline]
+pub(crate) fn idct_non_dc(block: &[i32; 64]) -> [i32; 64] {
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on Android AArch64; Linux AArch64 checks the feature.
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { neon_idct::idct(block) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: runtime-checked SSE4.1 with scalar fallback.
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return unsafe { sse_idct::idct(block) };
+        }
+    }
+    idct(block)
+}
+
+/// Dense blocks use the vectorized integer transform; sparse DC stays scalar.
+pub fn idct_optimized(block: &[i32; 64]) -> [i32; 64] {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
         if block[1..].iter().any(|&v| v != 0) {
-            // SAFETY: NEON is mandatory on Android AArch64; Linux AArch64 checks the feature.
-            if std::arch::is_aarch64_feature_detected!("neon") {
-                return unsafe { neon_idct::idct(block) };
-            }
+            return idct_non_dc(block);
         }
     }
     idct(block)
@@ -36,13 +55,9 @@ pub fn idct_optimized(block: &[i32; 64]) -> [i32; 64] {
 
 use std::num::Wrapping as W;
 
+#[inline(always)]
 fn range_limit(value: i32) -> i32 {
-    match value & 1023 {
-        v @ 0..=127 => v + 128,
-        128..=511 => 255,
-        512..=895 => 0,
-        v => v - 896,
-    }
+    (((value << 22) >> 22) + 128).clamp(0, 255)
 }
 
 // Java int arithmetic wraps even in debug builds. Preserve that contract.
@@ -114,6 +129,19 @@ mod tests {
         assert_eq!(idct(&block), [138; 64]);
         block[0] = -80;
         assert_eq!(idct(&block), [118; 64]);
+        for dc in [0, 1, -1, 80, -80, 4096, -4096, i32::MAX, i32::MIN] {
+            block[0] = dc;
+            assert_eq!(idct_non_dc(&block), idct(&block), "dc={dc}");
+        }
+        for v in -2048..=2048 {
+            let expected = match v & 1023 {
+                x @ 0..=127 => x + 128,
+                128..=511 => 255,
+                512..=895 => 0,
+                x => x - 896,
+            };
+            assert_eq!(range_limit(v), expected, "v={v}");
+        }
     }
 
     #[test]
