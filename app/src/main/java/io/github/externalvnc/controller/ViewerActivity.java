@@ -110,6 +110,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private LinearLayout remoteDisplayList;
     private TextView remoteDisplaySummary, switchNotice;
     private ResolutionPanel resolutionPanel;
+    private ResolutionQualificationControls resolutionQualification;
     private final Runnable hideSwitchNotice = () -> switchNotice.setVisibility(View.GONE);
     private List<RemoteDisplay> renderedDisplays = null;
     private DisplaySelection lastDisplaySelection;
@@ -333,6 +334,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             section(layout, R.string.remote_resolution_title);
             resolutionPanel = new ResolutionPanel(this, sessions::requestResolutionProbe, sessions::restoreResolutionProbe);
             layout.addView(resolutionPanel);
+            resolutionQualification = new ResolutionQualificationControls(this, sessions.adaptiveResolution());
+            layout.addView(resolutionQualification);
         }
     }
 
@@ -985,7 +988,10 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         if (info.targetFps() > 0) targetFps = info.targetFps();
         updateOverlay(info);
         if (controlOverlay.shows(Category.OPERATE)) renderOperationStatus();
-        if (controlOverlay.shows(Category.DISPLAY)) resolutionPanel.render(sessions.resolutionEvidence());
+        if (controlOverlay.shows(Category.DISPLAY)) {
+            resolutionPanel.render(sessions.resolutionEvidence());
+            resolutionQualification.render();
+        }
         if (!controlOverlay.shows(Category.QUALITY)) return;
         ViewerSettings currentSettings = sessions.viewerSettings();
         QualitySettings configured = currentSettings.quality;

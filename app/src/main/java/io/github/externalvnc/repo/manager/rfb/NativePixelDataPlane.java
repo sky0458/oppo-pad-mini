@@ -15,6 +15,7 @@ import io.github.externalvnc.repo.manager.rfb.codec.RectangleDecoder;
 import io.github.externalvnc.repo.manager.rfb.codec.RectangleHeader;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Consumer;
 
 /** Real Native owner, using the same production RFB decoder registry/validation as Java. */
@@ -31,14 +32,15 @@ final class NativePixelDataPlane implements PixelDataPlane {
 
     NativePixelDataPlane(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
                          FramePipelineProgress pipeline, SessionMetrics metrics,
-                         PixelResourceHandoff handoff, Object reservation, long epoch) {
+                         PixelResourceHandoff handoff, Object reservation, long epoch, ScheduledExecutorService stripeTimer) {
         this.wire = wire;
         this.epoch = epoch;
         mvsMetrics = new NativeMvsTelemetry(epoch);
         this.geometry = geometry;
         this.listener = listener;
         this.pipeline = pipeline;
-        publication = new NativeFramePublication(wire, geometry, listener, pipeline, metrics, handoff, reservation, epoch, nativeMetrics);
+        publication = new NativeFramePublication(wire, geometry, listener, pipeline, metrics, handoff,
+                reservation, epoch, nativeMetrics, stripeTimer);
     }
 
     @Override public void register(EncodingRegistry registry, DecodeContext context) {

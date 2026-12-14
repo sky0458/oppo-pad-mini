@@ -237,7 +237,7 @@ pub extern "C" fn evnc_frame_profile_enable(id:u64,enabled:i32)->i64{
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_profile_stats(id:u64,out:*mut i64,len:usize)->i64{
     boundary(||{
-        if out.is_null()||!matches!(len,40|52|56){return INVALID;}
+        if out.is_null()||!matches!(len,40|52|56|58){return INVALID;}
         let Some(o)=owner(id) else{return INVALID;};
         let Ok(w)=o.writer.lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire){return INVALID;}

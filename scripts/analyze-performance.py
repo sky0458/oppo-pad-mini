@@ -31,6 +31,8 @@ COUNTERS = BLOCK_COUNTERS + (
     "quantUpdates", "cacheRefs", "renderCacheHits", "renderCacheMisses",
     "storeWrittenBytes", "storeCowBytes", "storeChangedBlocks", "profileEligiblePackets",
     "profileSelectedTiles", "profileSelectedPackets",
+    "changedNativeCommits", "heldStripeUpdates", "completedStripeGroups", "stripeTimeouts",
+    "overlappingStripPairs", "inlineStripPairs",
     "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
     "gpuDamageProofs", "gpuDamageSourceBytes", "gpuDamagePlannedBytes", "gpuDamageBoundingBytes",
@@ -45,6 +47,7 @@ COUNTERS = BLOCK_COUNTERS + (
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
 GAUGES = (
     "gpuCadenceRevision", "gpuCadenceGeneration", "presentationLimitFps",
+    "lastSourceSequence", "lastAcknowledgedSource",
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",
     "outstandingLeaseCount", "peakOutstandingLeaseCount", "codecStateBytes", "peakCodecStateBytes",
     "baselineSlabs", "baselineSlabBytes", "cacheSlots", "quantGeneration", "lastPostOutputRevision",

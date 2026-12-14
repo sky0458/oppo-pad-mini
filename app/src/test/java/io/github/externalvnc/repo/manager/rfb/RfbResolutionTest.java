@@ -29,6 +29,43 @@ public class RfbResolutionTest {
     private final AtomicBoolean verified = new AtomicBoolean(true);
     private final RfbResolution adapter = new RfbResolution(new SessionIdentity(3, 5), events, verified::get);
 
+    @Test public void qualifiedScreenChecksCoverageGenerationFlagsAndCurrentMode() {
+        var original = new Size(3840, 2160);
+        var target = new Size(2560, 1440);
+        var proof = new io.github.externalvnc.common.ResolutionQualification("scope", true, SCREEN, FLAGS,
+                original, 1);
+        assertNull(adapter.layoutKey(1, 3840, 2160));
+        announce(1, 3840, 2160);
+        assertNull(adapter.layoutKey(2, 3840, 2160));
+        assertNull(adapter.layoutKey(1, 3840, 1440));
+        assertNull(adapter.layoutKey(1, 2560, 2160));
+        adapter.response(0, 0, layout(1, SCREEN, FLAGS, 8, 3840, 2160), 3840, 2160, 1, 1);
+        assertNull(adapter.layoutKey(1, 3840, 2160));
+        adapter.response(0, 0, layout(1, SCREEN, FLAGS + 1, 0, 3840, 2160), 3840, 2160, 1, 2);
+        assertNull(adapter.queueQualified(proof, 1, original, target, 3));
+        announce(2, 1920, 1080);
+        assertNull(adapter.queueQualified(proof, 2, new Size(1920, 1080), target, 4));
+        adapter.response(0, 0, layout(2, SCREEN, FLAGS, 0, 3840, 2160), 3840, 2160, 3, 5);
+        assertNull(adapter.layoutKey(3, 3840, 2160));
+        adapter.response(0, 0, new ExtendedDesktopSizePayload(1, SCREEN, FLAGS, List.of()),
+                3840, 2160, 4, 6);
+        assertNull(adapter.layoutKey(4, 3840, 2160));
+    }
+
+    @Test public void qualifiedModeRequiresVerifiedSizeAndTheCurrentScreen() {
+        verified.set(false);
+        var proof = new io.github.externalvnc.common.ResolutionQualification("scope", true, SCREEN, FLAGS,
+                new Size(3840, 2160), 1);
+        announce(1, 3840, 2160);
+        assertFalse(adapter.supported());
+        assertNull(adapter.queueQualified(proof, 1, proof.original(), new Size(1920, 1080), 1));
+        var resize = adapter.queueQualified(proof, 1, proof.original(), new Size(2560, 1440), 2);
+        assertNotNull(resize);
+        adapter.response(0, 0, layout(1, SCREEN + 1, FLAGS, 0, 3840, 2160), 3840, 2160, 1, 3);
+        assertFalse(adapter.claim(resize, 1, 4));
+        assertNull(adapter.queueQualified(proof, 1, proof.original(), new Size(2560, 1440), 5));
+    }
+
     @Test public void advertisedGeometryAloneDoesNotAuthorizeChangingTheServer() {
         verified.set(false);
         assertEquals(Phase.UNAVAILABLE, adapter.status().phase());

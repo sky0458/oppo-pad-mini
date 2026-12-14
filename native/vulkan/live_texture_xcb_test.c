@@ -1079,6 +1079,8 @@ static void run_sized_smooth(xcb_connection_t *c, xcb_screen_t *screen) {
     const struct evnc_vk_batch_region region = {0, 0, tw, th, 0};
     const struct evnc_vk_tile_grid grid = {64, 32, 0};
     const struct evnc_vk_upload_batch batch = {.regions = &region, .count = 1, .bytes = tw * th * 4, .grid = grid};
+    require(evnc_vk_live_frame(owner, 0) == EVNC_LIVE_INVALID,
+            "sized smooth cannot present an in-progress seed");
     uint32_t dims[2] = {tw, th};
     enum evnc_vk_live_result r = EVNC_LIVE_BUSY;
     for (int i = 0; r == EVNC_LIVE_BUSY && i < 10000; ++i) {

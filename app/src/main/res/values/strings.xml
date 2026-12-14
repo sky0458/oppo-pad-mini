@@ -62,6 +62,14 @@
     <string name="apple_enable">启用 Apple 触控板</string>
     <string name="apple_disable">切回普通触控板</string>
     <string name="apple_hint">Apple 触控板 · 轻点两下按住拖动，双指滚动，三指切换桌面</string>
+    <string name="resolution_copy_verification">复制分辨率验证记录</string>
+    <string name="resolution_verification_copied">已复制。可在同一连接的流畅档粘贴验证记录。</string>
+    <string name="resolution_enable_auto">启用远端自动降档</string>
+    <string name="resolution_disable_auto">停止自动降档并恢复原分辨率</string>
+    <string name="resolution_verification_hint">粘贴诊断包的验证记录</string>
+    <string name="resolution_auto_consent">允许此会话在持续卡顿时调整 Mac 显示分辨率。请使用同一 Mac 和同一显示器完成降档并恢复的验证记录。</string>
+    <string name="resolution_auto_enabled">已开启。仅在活跃画面持续承压时调整。</string>
+    <string name="resolution_verification_needed">当前连接缺少适用的验证记录或尚未同步。可在 Mac 显示设置中手动调整。</string>
     <string name="smooth_surface">4K 流畅 · 按本地显示尺寸绘制</string>
     <string name="render_help">默认使用 4K 原画质。流畅模式仅优化 Vulkan 本地输出，保留远端分辨率，下次进入远程页生效。</string>
     <string name="touch_help">Apple 触控板支持惯性滚动，并可自定义双指缩放（默认关闭）与三指手势（默认切屏，Mac 需启用调度中心快捷键）。</string>

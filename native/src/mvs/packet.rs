@@ -61,10 +61,35 @@ struct FullItem {
     threshold:u8,
     extent:u8,
     source:u16,
+    match_slot:u32,
+    match_x:u16,
+    match_y:u16,
 }
 
 impl FullItem {
-    const EMPTY: Self = Self { coeff:[0;64], slot:0, cb:0, cr:0, threshold:0, extent:0, source:0 };
+    const NO_MATCH: u16 = u16::MAX;
+    const EMPTY: Self = Self {
+        coeff:[0;64], slot:0, cb:0, cr:0, threshold:0, extent:0, source:0,
+        match_slot:u32::MAX, match_x:0, match_y:Self::NO_MATCH,
+    };
+
+    fn match_at(&mut self, reference: Option<usize>, x: usize, y: usize) {
+        self.match_slot = reference.map_or(u32::MAX, |slot| slot as u32);
+        self.match_x = x as u16;
+        self.match_y = y as u16;
+    }
+
+    fn write_descriptor(&self, descriptor: &mut Descriptor, frame: u32, layout: u32) {
+        if self.extent != 0 {
+            descriptor.write_full_dct(frame, layout, self.threshold, &self.coeff, self.cb, self.cr);
+        } else {
+            descriptor.begin_full(frame, layout);
+            if self.match_y != Self::NO_MATCH {
+                let reference = (self.match_slot != u32::MAX).then_some(self.match_slot as usize);
+                descriptor.record_match(reference, self.match_x as usize, self.match_y as usize);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,10 +120,35 @@ impl FullStripScratch {
     }
 }
 
+#[derive(Default)]
+struct FullStripBuffers {
+    render: FullStripScratch,
+    parse: FullStripScratch,
+}
+
+impl FullStripBuffers {
+    fn bytes(&self) -> usize { self.render.bytes() + self.parse.bytes() }
+
+    fn ensure(&mut self, tiles: usize, limit: usize, may_overlap: bool) -> bool {
+        if self.render.items.len() < tiles {
+            self.parse = FullStripScratch::default();
+        }
+        if !self.render.ensure(tiles, limit) {
+            *self = Self::default();
+            return false;
+        }
+        let remaining = limit - self.render.bytes();
+        if !may_overlap || !self.parse.ensure(tiles, remaining) {
+            self.parse = FullStripScratch::default();
+        }
+        true
+    }
+}
+
 pub struct Decoder<const MODE:u8=0,const ATTR:bool=false,const BORROW:bool=false,const COMPUTE:bool=false,const ENTROPY:bool=false,const COLOR:bool=false>{
     width:usize,height:usize,layout:u32,frame:u32,slabs:[Option<Slab>;64],
     slab_bytes:usize,cache:Cache<MODE,ATTR,COMPUTE,COLOR>,quant:Quant,optimized:bool,budget:usize,retired:bool,
-    stats:Stats,profile:Profile,strip:FullStripScratch,
+    stats:Stats,profile:Profile,strip:FullStripBuffers,
 }
 impl Decoder<0,false>{
     pub fn new(width:usize,height:usize,budget:usize,optimized:bool)->Result<Self,Error>{
@@ -113,7 +163,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
         Ok(Self{width,height,layout:1,frame:0,slabs:std::array::from_fn(|_|None),
             slab_bytes:0,cache:Cache::default(),quant:Quant::default(),optimized,budget,retired:false,
             stats:Stats{peak_state_bytes:FIXED_BYTES,..Stats::default()},profile:Profile::default(),
-            strip:FullStripScratch::default()})
+            strip:FullStripBuffers::default()})
     }
     fn geometry(w:usize,h:usize)->Result<(),Error>{
         if w==0||h==0||w>16_384||h>16_384||w.checked_mul(h).is_none_or(|n|n>16_777_216){
@@ -139,7 +189,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
         // A new alignment slab can consume space previously available to the
         // optional strip. Keep enough room for the next coefficient insertion.
         if self.strip.bytes()>available.saturating_sub(reserve){
-            self.strip=FullStripScratch::default();
+            self.strip=FullStripBuffers::default();
         }
         available-self.strip.bytes()
     }
@@ -161,7 +211,7 @@ impl<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const EN
         if self.slabs[key].is_none(){
             if self.slabs.iter().filter(|s|s.is_some()).count()>=16{return Err(Error::Invalid);}
             let required=Slab::required(r.x&7,r.y&7,self.width,self.height);
-            if required>self.budget.saturating_sub(self.state_bytes()){self.strip=FullStripScratch::default();}
+            if required>self.budget.saturating_sub(self.state_bytes()){self.strip=FullStripBuffers::default();}
             if required>self.budget.saturating_sub(self.state_bytes()){return Err(Error::Budget);}
             let slab=Slab::new(r.x&7,r.y&7,self.width,self.height)?;
             if slab.bytes()>self.budget.saturating_sub(self.state_bytes()){return Err(Error::Budget);}
@@ -540,35 +590,30 @@ impl FullStripScratch {
 
     #[allow(clippy::too_many_arguments)]
     fn publish(&self, target: &mut Store, quant: &Quant, slab: &mut Slab,
-               frame: u32, layout: u32, area: Rect, cols: usize) -> Result<(), Error> {
+               frame: u32, layout: u32, area: Rect, cols: usize, during: impl FnOnce()) -> Result<bool, Error> {
         let descriptors = slab.descriptors.as_mut_ptr() as usize;
         let len = slab.descriptors.len();
         let render = |index: usize, dst: &mut [u32], offset: usize, stride: usize| {
             let item = &self.items[index];
-            if item.extent != 0 {
-                let slot = item.slot as usize;
-                assert!(slot < len);
-                // SAFETY: FullTiles visits each validated slot exactly once.
-                // Each worker owns disjoint (block, row, column) slots. The
-                // synchronous join precedes every subsequent slab access.
-                unsafe {
-                    (*((descriptors as *mut Descriptor).add(slot)))
-                        .write_full_dct(frame, layout, item.threshold, &item.coeff, item.cb, item.cr);
-                }
-            }
+            let slot = item.slot as usize;
+            assert!(slot < len);
+            // SAFETY: FullTiles assigns one validated descriptor per tile.
+            // The next strip only parses commands. It never accesses the
+            // slab or Store while this strip owns its disjoint worker slots.
+            unsafe { item.write_descriptor(&mut *((descriptors as *mut Descriptor).add(slot)), frame, layout); }
             self.render(index, quant, dst, offset, stride);
         };
         if area.y % 32 == 0 && area.h % 32 == 0 {
-            return Ok(target.render_full_mvs_blocks(area.x, area.y, cols/8, area.h/32, &|bx, by, dst| {
+            return Ok(target.render_full_mvs_blocks_with(area.x, area.y, cols/8, area.h/32, &|bx, by, dst| {
                 for band in 0..4 {
                     let first = (by*4 + band)*cols + bx*8;
                     for col in 0..8 {
                         render(first+col, dst, band*512+col*8, 64);
                     }
                 }
-            })?);
+            }, during)?);
         }
-        // Partial first/last block rows preserve untouched pixels and bands.
+        // Partial block rows preserve untouched pixels and bands.
         for row in 0..area.h.div_ceil(8) {
             let height = 8.min(area.h - row*8);
             let y = area.y + row*8;
@@ -587,36 +632,90 @@ impl FullStripScratch {
                 }
             }
         }
+        during();
+        Ok(false)
+    }
+}
+
+struct ParsedStrip {
+    area: Rect,
+    tiles: usize,
+    dct: usize,
+}
+
+impl ParsedStrip {
+    fn aligned(&self) -> bool { self.area.y % 32 == 0 && self.area.h % 32 == 0 }
+}
+
+enum ExternalMatch<'a> {
+    Committed(&'a Store),
+    Preceding(&'a FullStripScratch, usize),
+}
+
+impl ExternalMatch<'_> {
+    fn load(&self, x: usize, y: usize, back: usize, quant: &Quant, dst: &mut [u32;64]) -> Result<(), Error> {
+        match self {
+            Self::Committed(store) => {
+                for (row, pixels) in dst.chunks_exact_mut(8).enumerate() {
+                    store.read_row(x, y + row, pixels)?;
+                }
+            }
+            Self::Preceding(strip, count) => {
+                let index = count.checked_sub(back).ok_or(Error::Invalid)?;
+                strip.render(index, quant, dst, 0, 8);
+            }
+        }
         Ok(())
     }
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const COLOR:bool>(
-    data:&[u8], r:Rect, layout:u32, frame:u32, slab:&mut Slab, quant:&Quant,
-    cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>, budget:usize,
-    target:&mut Store, profile:&mut Profile, strip:&mut FullStripScratch,
-) -> Result<Outcome,Error> {
-    let offset = (usize::from(data[3])<<16) | (usize::from(data[4])<<8) | usize::from(data[5]);
-    if !(6..=data.len()).contains(&offset) { return Err(Error::Invalid); }
-    let mut head = Bits::new(&data[6..offset]);
-    let mut body = Bits::new(&data[offset..]);
-    head.bit()?;
-    let cols = r.w/8;
-    let total = cols*r.h.div_ceil(8);
-    let mut outcome = Outcome { decoded:total, changed:total, changed_pixels:(r.w*r.h) as u64,
-        ..Outcome::default() };
-    let mut tiles = FullTiles::new(r, slab)?;
-    let mut previous = None;
-    let mut last_dct = FullItem::EMPTY;
-    let (mut has_dct, mut y_dc, mut cb_dc, mut cr_dc) = (false, 0, 0, 0);
-    let (mut solid, mut a, mut b) = (0xff000000, 0xffffffff, 0xffb5d5fe);
-    let mut scratch = [0u32;64];
-    let (mut kind, mut run, mut at) = (0, 0, 0);
-    while at < total {
-        let y = tiles.y;
-        let remaining = tiles.bottom-y;
+/// Only the reader advances these streams, predictors, and cache references.
+struct FullStripReader<'a> {
+    head: Bits<'a>,
+    body: Bits<'a>,
+    thresholds: [u8;2],
+    tiles: FullTiles,
+    cols: usize,
+    at: usize,
+    kind: usize,
+    run: usize,
+    previous: Option<(Rect, usize)>,
+    last_dct: FullItem,
+    has_dct: bool,
+    y_dc: i16,
+    cb_dc: i16,
+    cr_dc: i16,
+    solid: u32,
+    foreground: u32,
+    background: u32,
+    outcome: Outcome,
+}
+
+impl<'a> FullStripReader<'a> {
+    fn new(data: &'a [u8], r: Rect, slab: &Slab) -> Result<Self, Error> {
+        let offset = (usize::from(data[3])<<16) | (usize::from(data[4])<<8) | usize::from(data[5]);
+        if !(6..=data.len()).contains(&offset) { return Err(Error::Invalid); }
+        let mut head = Bits::new(&data[6..offset]);
+        head.bit()?;
+        let cols = r.w/8;
+        let decoded = cols*r.h.div_ceil(8);
+        Ok(Self {
+            head, body:Bits::new(&data[offset..]), thresholds:[data[1],data[2]],
+            tiles:FullTiles::new(r, slab)?, cols, at:0, kind:0, run:0,
+            previous:None, last_dct:FullItem::EMPTY, has_dct:false, y_dc:0, cb_dc:0, cr_dc:0,
+            solid:0xff000000, foreground:0xffffffff, background:0xffb5d5fe,
+            outcome:Outcome { decoded, changed:decoded, changed_pixels:(r.w*r.h) as u64,
+                ..Outcome::default() },
+        })
+    }
+
+    fn next<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const COLOR:bool>(
+        &mut self, strip: &mut FullStripScratch, external: ExternalMatch<'_>, quant: &Quant,
+        cache: &mut Cache<MODE,ATTR,COMPUTE,COLOR>, budget: usize,
+    ) -> Result<Option<ParsedStrip>, Error> {
+        if self.at == self.outcome.decoded { return Ok(None); }
+        let y = self.tiles.y;
+        let remaining = self.tiles.bottom-y;
         let height = if y%32 != 0 {
             remaining.min(32-y%32)
         } else if remaining < 32 {
@@ -624,74 +723,75 @@ fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool
         } else {
             (remaining/32).min(MAX_STRIP_ROWS)*32
         };
-        let size = cols*height.div_ceil(8);
+        let size = self.cols*height.div_ceil(8);
+        let area = Rect{x:self.tiles.left, y, w:self.cols*8, h:height};
         let mut pos = 0;
         let mut prev_dct = None;
         let mut dct_count = 0;
+        let mut scratch = [0u32;64];
         while pos < size {
-            if run == 0 {
-                (kind,run) = full_run(&mut head)?;
-                if run > total-at-pos { return Err(Error::Invalid); }
-                if kind == 5 && run == 1 && total-at-pos >= 8 && head.peek(28)==Ok(0x0aaa_aaaa) {
-                    head.drop_buffered(28);
-                    run = 8;
+            if self.run == 0 {
+                (self.kind,self.run) = full_run(&mut self.head)?;
+                let remaining = self.outcome.decoded-self.at-pos;
+                if self.run > remaining { return Err(Error::Invalid); }
+                if self.kind == 5 && self.run == 1 && remaining >= 8 && self.head.peek(28)==Ok(0x0aaa_aaaa) {
+                    self.head.drop_buffered(28);
+                    self.run = 8;
                 }
             }
-            let take = run.min(size-pos);
-            run -= take;
-            outcome.full_types[kind] += take as u64;
-            if kind == 5 {
+            let take = self.run.min(size-pos);
+            self.run -= take;
+            self.outcome.full_types[self.kind] += take as u64;
+            if self.kind == 5 {
                 dct_count += take;
                 for i in pos..pos+take {
-                    let (d,slot) = tiles.next();
+                    let (d,slot) = self.tiles.next();
                     let (before, rest) = strip.items.split_at_mut(i);
-                    let prev = match prev_dct { Some(index) => &before[index], None => &last_dct };
-                    parse_full_item_direct(&mut body, data[1], data[2], slot, &mut has_dct,
-                        &mut y_dc, &mut cb_dc, &mut cr_dc, prev, &mut rest[0])?;
+                    let prev = match prev_dct { Some(index) => &before[index], None => &self.last_dct };
+                    parse_full_item_direct(&mut self.body, self.thresholds[0], self.thresholds[1], slot,
+                        &mut self.has_dct, &mut self.y_dc, &mut self.cb_dc, &mut self.cr_dc, prev, &mut rest[0])?;
                     prev_dct = Some(i);
-                    previous = Some((d,slot));
+                    self.previous = Some((d,slot));
                 }
             } else {
                 for i in pos..pos+take {
-                    let (d,slot) = tiles.next();
-                    let desc = &mut slab.descriptors[slot];
-                    desc.begin_full(frame,layout);
+                    let (d,slot) = self.tiles.next();
                     let mut source = i as u16;
-                    match kind {
+                    strip.items[i].match_y = FullItem::NO_MATCH;
+                    match self.kind {
                         0 => strip.pixels[i].fill(0xffffffff),
                         1 | 2 => {
-                            let (x,y,reference,span) = if kind == 1 {
-                                let (src,ref_slot) = previous.ok_or(Error::Invalid)?;
+                            let (x,y,reference,span) = if self.kind == 1 {
+                                let (src,ref_slot) = self.previous.ok_or(Error::Invalid)?;
                                 (src.x,src.y,Some(ref_slot),1)
                             } else {
                                 let sy = d.y.checked_sub(8).ok_or(Error::Invalid)?;
-                                (d.x,sy,slab.slot(d.x,sy),cols)
+                                (d.x,sy,slot.checked_sub(self.tiles.stride),self.cols)
                             };
-                            slab.descriptors[slot].record_match(reference,x,y);
+                            strip.items[i].match_at(reference, x, y);
                             if i >= span {
                                 source = strip.resolve(i-span,quant);
                             } else {
-                                // A source outside this strip belongs to the current
-                                // transaction, possibly a preceding rectangle.
-                                for (row,dst) in strip.pixels[i].chunks_exact_mut(8).enumerate() {
-                                    target.read_row(x,y+row,dst)?;
-                                }
+                                external.load(x,y,span-i,quant,&mut strip.pixels[i])?;
                             }
                         }
-                        3 => strip.pixels[i] = bitmap(&mut body,0xffffffff,0xff000000)?,
+                        3 => strip.pixels[i] = bitmap(&mut self.body,0xffffffff,0xff000000)?,
                         4 => {
-                            let two = body.bit()? != 0;
-                            let reuse = body.bit()? != 0;
+                            let two = self.body.bit()? != 0;
+                            let reuse = self.body.bit()? != 0;
                             if two {
-                                if !reuse { a=color20(&mut body)?; b=color20(&mut body)?; }
-                                strip.pixels[i] = bitmap(&mut body,a,b)?;
+                                if !reuse {
+                                    self.foreground=color20(&mut self.body)?;
+                                    self.background=color20(&mut self.body)?;
+                                }
+                                strip.pixels[i] = bitmap(&mut self.body,self.foreground,self.background)?;
                             } else {
-                                if !reuse { solid=color20(&mut body)?; }
-                                strip.pixels[i].fill(solid);
+                                if !reuse { self.solid=color20(&mut self.body)?; }
+                                strip.pixels[i].fill(self.solid);
                             }
                         }
                         6 | 7 => {
-                            let idx = if kind == 7 { cache.next() } else { body.read(16)? as usize };
+                            let idx = if self.kind == 7 { cache.next() } else { self.body.read(16)? as usize };
                             strip.pixels[i] = if BORROW {
                                 *cache.load_borrowed(idx,quant,true,budget,&mut scratch)?
                             } else {
@@ -700,42 +800,77 @@ fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool
                         }
                         _ => return Err(Error::Invalid),
                     }
-                    strip.items[i].source = source;
-                    strip.items[i].extent = 0;
-                    previous = Some((d,slot));
+                    let item = &mut strip.items[i];
+                    item.slot = slot as u32;
+                    item.source = source;
+                    item.extent = 0;
+                    self.previous = Some((d,slot));
                 }
             }
             pos += take;
         }
-        if let Some(index) = prev_dct { last_dct = strip.items[index]; }
-        strip.publish(target,quant,slab,frame,layout,Rect{x:r.x, y, w:r.w, h:height},cols)?;
-        if y%32 == 0 && height%32 == 0 {
-            profile.blocks(size,dct_count);
-        }
-        outcome.dct += dct_count;
-        at += size;
+        if let Some(index) = prev_dct { self.last_dct = strip.items[index]; }
+        self.outcome.dct += dct_count;
+        self.at += size;
+        Ok(Some(ParsedStrip{area, tiles:size, dct:dct_count}))
     }
-    head.marker(b"m")?;
-    body.marker(b"m")?;
-    Ok(outcome)
+
+    fn finish(mut self) -> Result<Outcome, Error> {
+        self.head.marker(b"m")?;
+        self.body.marker(b"m")?;
+        Ok(self.outcome)
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn full_dense<const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const COLOR:bool>(
+    data:&[u8], r:Rect, layout:u32, frame:u32, slab:&mut Slab, quant:&Quant,
+    cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>, budget:usize,
+    target:&mut Store, profile:&mut Profile, buffers:&mut FullStripBuffers,
+) -> Result<Outcome,Error> {
+    let mut input = FullStripReader::new(data, r, slab)?;
+    let (mut current, mut next) = (&mut buffers.render, &mut buffers.parse);
+    let mut parsed = input.next::<MODE,ATTR,BORROW,COMPUTE,COLOR>(
+        current, ExternalMatch::Committed(target), quant, cache, budget)?;
+    while let Some(strip) = parsed {
+        let overlap = strip.aligned() && !next.items.is_empty() && input.at < input.outcome.decoded;
+        let mut following = Ok(None);
+        let parallel = current.publish(target, quant, slab, frame, layout, strip.area, input.cols, || {
+            if overlap {
+                following = input.next::<MODE,ATTR,BORROW,COMPUTE,COLOR>(
+                    next, ExternalMatch::Preceding(current, strip.tiles), quant, cache, budget);
+            }
+        })?;
+        if strip.aligned() { profile.blocks(strip.tiles,strip.dct); }
+        if overlap {
+            profile.strip_pair(parallel);
+            parsed = following?;
+            std::mem::swap(&mut current, &mut next);
+        } else {
+            parsed = input.next::<MODE,ATTR,BORROW,COMPUTE,COLOR>(
+                current, ExternalMatch::Committed(target), quant, cache, budget)?;
+        }
+    }
+    input.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn full<const SAMPLED:bool,const MODE:u8,const ATTR:bool,const BORROW:bool,const COMPUTE:bool,const ENTROPY:bool,const COLOR:bool>(data:&[u8],r:Rect,w:usize,h:usize,layout:u32,frame:u32,slab:&mut Slab,
         quant:&Quant,cache:&mut Cache<MODE,ATTR,COMPUTE,COLOR>,budget:usize,optimized:bool,target:&mut impl Surface,
-        profile:&mut Profile,strip:&mut FullStripScratch)->Result<Outcome,Error>{
+        profile:&mut Profile,strip:&mut FullStripBuffers)->Result<Outcome,Error>{
     let cols=r.w.div_ceil(8);let total=cols*r.h.div_ceil(8);
     let mut budget=budget;
     if COMPUTE && ENTROPY && COLOR && optimized && total>=4096 {
         profile.large_full_tiles+=total as u64;
-        // Packet sampling must not force a multi-megapixel frame back to
-        // scalar decoding. Parallel strips are timed at the packet level.
+        // Packet profiling cannot route a large frame back to scalar decoding.
         if r.x%64==0 && r.y%8==0 && r.w%64==0 && r.w/64<=MAX_STRIP_BLOCKS {
             if let Some(store)=target.block_store() {
                 let available=budget+strip.bytes();
                 let reserve=cache.bytes().max(Cache::<MODE,ATTR,COMPUTE,COLOR>::coefficient_budget());
                 let tiles=cols*r.h.div_ceil(8).min(MAX_STRIP_ROWS*4);
-                if strip.ensure(tiles,available.saturating_sub(reserve)) {
+                let overlap = r.h > MAX_STRIP_ROWS * 32 && crate::parallel::worker_count() > 0;
+                if strip.ensure(tiles,available.saturating_sub(reserve),overlap) {
                     return full_dense::<MODE,ATTR,BORROW,COMPUTE,COLOR>(data,r,layout,frame,slab,quant,
                         cache,available-strip.bytes(),store,profile,strip);
                 }
@@ -1310,7 +1445,7 @@ mod cache_policy_tests{
                    decoder.decode(&packet,r,&mut fast).unwrap());
         let profile=decoder.profile_stats();
         assert_eq!(profile[10],1);
-        assert_eq!(&profile[52..],&[4352,3584,3584,4]);
+        assert_eq!(&profile[52..56],&[4352,3584,3584,4]);
         let (mut a,mut b)=(vec![0;w],vec![0;w]);
         for y in 0..h {
             scalar.read_row(0,y,&mut a).unwrap();
@@ -1454,7 +1589,7 @@ mod cache_policy_tests{
         assert_eq!(o_fast.dct,o_ref.dct);
         assert_eq!(o_fast.full_types,o_ref.full_types);
         assert_eq!(o_fast.full_types[7],4);
-        assert_eq!(&d_fast.profile_stats()[52..],&[8192,8192,2048,8]);
+        assert_eq!(&d_fast.profile_stats()[52..56],&[8192,8192,2048,8]);
         assert_eq!(d_fast.stats().cache_refs,d_ref.stats().cache_refs);
         assert_eq!(s_fast.traffic().written_bytes,s_ref.traffic().written_bytes);
         // Verify descriptor threshold at (0, 64) matches reference (must be 24 from aligned row, not 12).

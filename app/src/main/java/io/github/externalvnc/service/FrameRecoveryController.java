@@ -748,15 +748,9 @@ final class FrameRecoveryController {
                 || originState == FrameHealthState.APPLY_STALLED || originState == FrameHealthState.WAITING_SEED;
         RefreshReason reason = originState == FrameHealthState.SUSPECTED
                 ? RefreshReason.HEALTH_PROBE : RefreshReason.RENDER_RECOVERY;
-        Runnable refresh = prepareRemoteRefresh(progress.lastActualPixelChangeNs(), needsSeed, reason);
-        if (reason != RefreshReason.HEALTH_PROBE || !progress.serverPush() || !progress.framebufferComplete()
-                || !progress.outputVisible() || progress.outputSwitching()) return refresh;
-        OperationIdentity local = operation(OperationType.LOCAL_SNAPSHOT, activeGeneration, activeOutputGeneration);
-        localRebuildPending = true;
-        return () -> {
-            requestRebuild(local, local.operationToken());
-            refresh.run();
-        };
+        // Preserve the current output while checking whether the server is
+        // sending pixels. Verification can repair a stalled output once.
+        return prepareRemoteRefresh(progress.lastActualPixelChangeNs(), needsSeed, reason);
     }
 
     private Runnable prepareRemoteRefresh(long pixelAt, boolean needsSeed, RefreshReason reason) {

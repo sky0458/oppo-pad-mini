@@ -40,6 +40,9 @@ public interface RemoteConnection extends AutoCloseable {
     default boolean submitDisplaySwitch(io.github.externalvnc.common.DisplaySwitchCommand command) { return false; }
     boolean requestDesktopResize(int width, int height);
     default RemoteResolution resolution() { return RemoteResolution.unavailable(); }
+    default io.github.externalvnc.common.QualifiedResolution qualifiedResolution() {
+        return io.github.externalvnc.common.QualifiedResolution.UNAVAILABLE;
+    }
     default ResolutionEvidence resolutionEvidence() { return ResolutionEvidence.disconnected(); }
     default boolean requestResolutionProbe(ResolutionEvidence consent, RemoteResolution.Size size) { return false; }
     default boolean restoreResolutionProbe(ResolutionEvidence consent) { return false; }

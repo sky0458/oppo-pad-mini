@@ -682,18 +682,18 @@ public class FrameRecoveryRefreshIdentityTest {
         assertNull(needsSeed.takeEarly());
     }
 
-    @Test public void appleInputProbeRebuildsOnceAndRepairsMissingOutputWithoutAnotherNetworkRequest() {
+    @Test public void appleInputProbeKeepsOutputAndRepairsMissingDeliveryWithoutAnotherNetworkRequest() {
         var f = new Fixture();
         f.progress.setServerPush(true);
         f.now += 3 * SEC;
         f.progress.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, f.now);
         f.now += SEC;
         f.tick(false);
-        assertNotNull(f.snapshot);
+        assertNull(f.snapshot);
         var owner = f.refresh;
         assertNotNull(owner);
         f.recovery.onOutputApplied(1, 1, 1, 2, true, 0, f.now);
-        assertTrue(f.logs.stream().anyMatch(m -> m.contains("Probe snapshot delivered epoch=1")));
+        assertEquals(0, f.rebuilds);
         f.event(owner, Phase.SENDING, f.now);
         f.event(owner, Phase.FLUSHED, f.now);
         f.progress.recordValidPixelDecoded(++f.now, true, true);
@@ -704,7 +704,7 @@ public class FrameRecoveryRefreshIdentityTest {
         f.tick(false);
         assertEquals(1, f.repairs);
         assertEquals(owner, f.refresh);
-        assertEquals(2, f.rebuilds);
+        assertEquals(1, f.rebuilds);
     }
 
     @Test public void outputAppliedAndDrawnEnforceEpochGenerationOutputAndLegacyMode() {
@@ -741,7 +741,7 @@ public class FrameRecoveryRefreshIdentityTest {
         assertEquals(SUCCEEDED, local.recovery.status().phase());
     }
 
-    @Test public void inputProbeSkipsLocalRebuildUnlessServerPushFramebufferAndOutputAreReady() {
+    @Test public void inputProbeLeavesExistingOutputInPlaceAcrossServerAndVisibilityChanges() {
         var nonPush = new Fixture();
         nonPush.progress.setServerPush(false);
         nonPush.now += 3 * SEC;
@@ -770,12 +770,12 @@ public class FrameRecoveryRefreshIdentityTest {
             retry.tick(false);
             var first = retry.refresh;
             assertNotNull(first);
-            assertEquals(1, retry.rebuilds);
+            assertEquals(0, retry.rebuilds);
             retry.progress.recordOutputState(FramePipelineProgress.OutputType.PAD, 1, switching, switching, ++retry.now);
             retry.now += 16 * SEC;
             retry.tick(false);
             assertNotEquals(first, retry.refresh);
-            assertEquals(1, retry.rebuilds);
+            assertEquals(0, retry.rebuilds);
         }
     }
 

@@ -89,9 +89,7 @@ impl Lease {
         let ty_end = (region.y + region.h - 1) >> g.th_shift;
         let tile_rows = ty_end - ty_start + 1;
         if expected < 1_048_576 || tile_rows < 8 || crate::parallel::worker_count() == 0 {
-            return self.visit_gpu_tiled_spans(region, |offset, src| {
-                dst[offset..offset + src.len()].copy_from_slice(src);
-            });
+            return self.copy_staging_region(region, &mut dst[..expected]);
         }
         let bottom = region.y + region.h;
         let dst_ptr = dst.as_mut_ptr() as usize;
@@ -106,9 +104,7 @@ impl Lease {
             let slice = unsafe {
                 std::slice::from_raw_parts_mut((dst_ptr as *mut u32).add(dst_offset), sub_len)
             };
-            if self.visit_gpu_tiled_spans(sub, |offset, src| {
-                slice[offset..offset + src.len()].copy_from_slice(src);
-            }) != Ok(sub_len) {
+            if self.copy_staging_region(sub, slice) != Ok(sub_len) {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
@@ -116,6 +112,36 @@ impl Lease {
             return Err(Error::Bounds);
         }
         Ok(expected)
+    }
+
+    fn copy_staging_region(&self, region: Rect, dst: &mut [u32]) -> Result<usize, Error> {
+        let g = self.owner.geometry;
+        if (region.x | region.w) & (g.tw - 1) != 0 {
+            return self.visit_gpu_tiled_spans(region, |offset, src| {
+                dst[offset..offset + src.len()].copy_from_slice(src);
+            });
+        }
+        // Dense aligned damage packs complete tile columns in one walk.
+        // The final physical tile row can be shorter than the grid height.
+        let entries = &self.version.as_ref().unwrap().entries;
+        let first = region.x >> g.tw_shift;
+        let cols = region.w >> g.tw_shift;
+        let bottom = region.y + region.h;
+        let mut remaining = dst;
+        for ty in (region.y >> g.th_shift)..=((bottom - 1) >> g.th_shift) {
+            let tile_y = ty * g.th;
+            let top = region.y.max(tile_y);
+            let rows = bottom.min(tile_y + g.th) - top;
+            let start = (top - tile_y) * g.tw;
+            let count = rows * g.tw;
+            let base = ty * g.cols + first;
+            let (packed, rest) = remaining.split_at_mut(count * cols);
+            for (output, entry) in packed.chunks_exact_mut(count).zip(&entries[base..base+cols]) {
+                output.copy_from_slice(&entry.block.pixels[start..start+count]);
+            }
+            remaining = rest;
+        }
+        Ok(region.w * region.h)
     }
 }
 

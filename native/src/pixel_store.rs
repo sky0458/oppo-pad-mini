@@ -655,18 +655,27 @@ impl Store {
     /// strips. Workers write pixels straight into exclusive free pool blocks
     /// and compare against immutable `old` blocks while L1-hot, eliminating
     /// both intermediate block copies and 8 KiB COW copies.
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn render_full_mvs_blocks<F>(
         &mut self, x:usize, y:usize, blocks_x:usize, blocks_y:usize, render_block:&F,
     )->Result<(), Error>
-    where
-        F: Fn(usize, usize, &mut [u32; 2048]) + Sync,
+    where F: Fn(usize, usize, &mut [u32; 2048]) + Sync,
+    {
+        self.render_full_mvs_blocks_with(x,y,blocks_x,blocks_y,render_block,||()).map(|_|())
+    }
+
+    #[inline(never)]
+    pub(crate) fn render_full_mvs_blocks_with<F>(
+        &mut self, x:usize, y:usize, blocks_x:usize, blocks_y:usize, render_block:&F,
+        during:impl FnOnce(),
+    )->Result<bool, Error>
+    where F: Fn(usize, usize, &mut [u32; 2048]) + Sync,
     {
         if self.working.is_none() { return Err(Error::NoTransaction); }
         self.trust.usable()?;
-        if blocks_x==0 || blocks_y==0 { return Ok(()); }
+        if blocks_x==0 || blocks_y==0 { during(); return Ok(false); }
         let r=Rect{x,y,w:blocks_x*64,h:blocks_y*32};
-        if let Err(err)=self.g.check(r) { return self.trust.record_write(r,Err(err)); }
+        if let Err(err)=self.g.check(r) { self.trust.record_write(r,Err(err))?; return Err(err); }
         if self.g.tw!=64 || self.g.th!=32 || x%64!=0 || y%32!=0 {
             let mut scratch=[0u32;2048];
             for by in 0..blocks_y {
@@ -675,7 +684,7 @@ impl Store {
                     self.write_rect(Rect{x:x+bx*64,y:y+by*32,w:64,h:32},&scratch,64)?;
                 }
             }
-            return Ok(());
+            during(); return Ok(false);
         }
         let total=blocks_x*blocks_y;
         let seq=self.draft.sequence;
@@ -733,11 +742,11 @@ impl Store {
                     self.pool[job.tile][job.free_slot]=Some(block);
                 }
             }
-            return self.trust.record_write(r,Err(err));
+            self.trust.record_write(r,Err(err))?; return Err(err);
         }
 
         let jobs_ptr=jobs.as_mut_ptr() as usize;
-        crate::parallel::for_each_chunk(total,4,&|start,end|{
+        let parallel=crate::parallel::for_each_chunk_with(total,4,&|start,end|{
             // SAFETY: disjoint job slice `[start..end]`; every non-owned job writes to its
             // exclusive checked-out free block while reading immutable `old_ptr`, and every
             // owned job renders into a stack block before updating its exclusive block.
@@ -764,7 +773,7 @@ impl Store {
                     }
                 }
             }
-        });
+        },during);
 
         for job in jobs {
             if job.changed==0 {
@@ -808,7 +817,8 @@ impl Store {
             }
             self.traffic.written_bytes+=u64::from(job.changed)*256;
         }
-        self.trust.record_write(r,Ok(()))
+        self.trust.record_write(r,Ok(()))?;
+        Ok(parallel)
     }
 
     #[inline]

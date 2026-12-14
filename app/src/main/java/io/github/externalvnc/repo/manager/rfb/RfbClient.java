@@ -197,7 +197,8 @@ public final class RfbClient implements RemoteConnection {
         resolutions = new RfbResolution(sessionIdentity, listener,
                 () -> !appleServer && allowsTrafficExperiment(TrafficExperiment.REMOTE_RESOLUTION));
         resizeRequests = new RfbResizeRequests(resolutions, sessionIdentity, resolutionDiagnostic, this::resizeState,
-                task -> enqueueOutbound(task, false), writeLock, () -> output, framebuffer::generation, this::finish);
+                task -> enqueueOutbound(task, false), writeLock, () -> output, framebuffer::generation, this::finish,
+                io.github.externalvnc.common.ResolutionQualification.endpointKey(host, port));
         requests = new FramebufferRequestCoordinator(timers,
                 request -> enqueueOutbound(() -> sendNextRequest(request), false,
                         request.reason() == RefreshReason.INCREMENTAL ? Kind.INCREMENTAL_REFRESH : Kind.CONTROL), System::nanoTime,
@@ -209,7 +210,7 @@ public final class RfbClient implements RemoteConnection {
         var presentation = new FramebufferPresentation(framebuffer, listener, pipeline, metrics,
                 () -> ready.get() && !closing, task -> timers.schedule(task, 48, TimeUnit.MILLISECONDS), pixelHandoff);
         pixelPlane = new JavaPixelDataPlane(readerPixels, presentation, listener, pipeline, metrics);
-        backendSelector = new PixelBackendSelector(framebuffer, listener, pipeline, metrics, pixelHandoff, closed::get);
+        backendSelector = new PixelBackendSelector(framebuffer, listener, pipeline, metrics, pixelHandoff, closed::get, timers);
         progress = new SocketProgress(metrics, System::nanoTime);
         receive = new RfbReceiveSession(progress, dialer, listener, active::get);
         outbound = new OutboundScheduler(writer, this::sendWork, metrics, pipeline, System::nanoTime);
@@ -815,6 +816,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public RemoteResolution resolution() { return resizeRequests.resolution(); }
+    @Override public io.github.externalvnc.common.QualifiedResolution qualifiedResolution() { return resizeRequests; }
 
     @Override public ResolutionEvidence resolutionEvidence() { return resizeRequests.resolutionEvidence(); }
 
@@ -1073,7 +1075,7 @@ public final class RfbClient implements RemoteConnection {
             if (applePush.isOutsideRestrictedRegion(x, y, w, h)) rectOutsideRegionSincePushSwitch.set(true);
             long decodedAt = pipeline.nowNs();
             pipeline.recordValidPixelDecoded(decodedAt, !pixelPlane.commitDamageKnown(), encoding == EncodingId.ARD_MVS);
-            evidence.observe(framebuffer.generation(), result.pixelCount(), decodedAt, verified, encoding == EncodingId.ARD_MVS);
+            evidence.observe(framebuffer.generation(), result, width, decodedAt, verified, encoding == EncodingId.ARD_MVS);
             pixelPlane.mark(result, evidence.snapshot(framebuffer.generation()));
         }
     }

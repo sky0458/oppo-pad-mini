@@ -142,6 +142,7 @@ public final class SessionService {
 
     private static final long SECOND = 1_000_000_000L;
     private final RemoteSession session;
+    private final AdaptiveResolution adaptiveResolution;
     private final SavedProfiles profiles;
     private final SavedPasswords passwords;
     private final ViewerPreferences preferences;
@@ -226,6 +227,8 @@ public final class SessionService {
                            LongSupplier clock, DoubleSupplier jitter,
                            DelayScheduler delays, DelayScheduler backgroundDelays, Executor snapshotWorker) {
         this.session = session;
+        adaptiveResolution = new AdaptiveResolution(session.resolutionControl()::qualified, this::canAdaptResolution,
+                () -> viewerSettings().renderProfile == io.github.externalvnc.common.RenderProfile.SMOOTH);
         this.profiles = profiles;
         this.passwords = passwords;
         this.preferences = preferences;
@@ -608,6 +611,7 @@ public final class SessionService {
         }
         if (state == State.CONNECTED && current != null) {
             updateQuality(now);
+            adaptiveResolution.update(now, current.metrics);
             current.performance.update(now, current.metrics, current.pipeline.snapshot(now),
                     trafficOrchestrator.pressure().summary());
         }
@@ -1040,10 +1044,13 @@ public final class SessionService {
         long now = clock.getAsLong();
         return recoveryController.startManualRefresh(now, current.pipeline.snapshot(now));
     }
-    public boolean requestDesktopResize(int w, int h) { return !displays.pending() && session.resize(w, h); }
-    public boolean supportsRemoteResize() { return session.canResize(); }
+    public AdaptiveResolution.Controls adaptiveResolution() { return adaptiveResolution.controls(); }
     public io.github.externalvnc.common.RemoteResolution remoteResolution() { return session.resolution(); }
-    public boolean restoreDesktopResolution() { return !displays.pending() && session.restoreResolution(); }
+
+    private boolean canAdaptResolution() {
+        return canVerifyResolution() && outputState.visible() && !outputState.switching()
+                && !recoveryStatus.recovering();
+    }
 
     public ResolutionEvidence resolutionEvidence() { return session.resolutionControl().evidence(); }
 

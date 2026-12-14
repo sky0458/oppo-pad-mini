@@ -128,23 +128,24 @@ fn worker_loop(shared: &'static Shared) {
 /// If workers are unavailable or busy on another thread (e.g. concurrent reader + presenter),
 /// falls back immediately to inline execution without blocking.
 pub(crate) fn for_each_chunk<F: Fn(usize, usize) + Sync>(total: usize, chunk_size: usize, f: &F) {
-    if total == 0 {
-        return;
-    }
+    for_each_chunk_with(total, chunk_size, f, || ());
+}
+
+/// Run reader work on the calling thread while the fixed workers render.
+/// The join also runs on unwind so the workers never outlive borrowed inputs.
+pub(crate) fn for_each_chunk_with<F: Fn(usize, usize) + Sync, D: FnOnce()>(
+    total: usize, chunk_size: usize, f: &F, during: D,
+) -> bool {
     let chunk = chunk_size.max(1);
-    if total <= chunk || worker_count() == 0 {
-        f(0, total);
-        return;
-    }
-    let pool = POOL.get_or_init(Pool::new);
-    if pool.workers == 0 {
-        f(0, total);
-        return;
-    }
-    let Ok(_dispatch) = pool.dispatch_lock.try_lock() else {
-        f(0, total);
-        return;
+    let inline = |during: D| {
+        if total != 0 { f(0, total); }
+        during();
+        false
     };
+    if total <= chunk || worker_count() == 0 { return inline(during); }
+    let pool = POOL.get_or_init(Pool::new);
+    if pool.workers == 0 { return inline(during); }
+    let Ok(_dispatch) = pool.dispatch_lock.try_lock() else { return inline(during); };
 
     fn trampoline<F: Fn(usize, usize) + Sync>(data: *const (), start: usize, end: usize) {
         // SAFETY: `data` points to `f: &F` on the caller's stack for the duration of `for_each_chunk`.
@@ -171,7 +172,8 @@ pub(crate) fn for_each_chunk<F: Fn(usize, usize) + Sync>(total: usize, chunk_siz
         task
     };
 
-    run_work(shared, task);
+    let caller = catch_unwind(AssertUnwindSafe(during));
+    if caller.is_ok() { run_work(shared, task); }
 
     {
         let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,7 +186,9 @@ pub(crate) fn for_each_chunk<F: Fn(usize, usize) + Sync>(total: usize, chunk_siz
             t.total = 0;
         }
     }
+    if let Err(error) = caller { std::panic::resume_unwind(error); }
     assert_eq!(shared.panicked.load(Ordering::Relaxed), 0, "worker task panicked");
+    true
 }
 
 #[cfg(test)]

@@ -59,6 +59,30 @@ final class NativePlaneMetrics {
         return selected == null ? "" : selected.report(now);
     }
 
+    private long pixelCommits, lastSourceSequence, heldBands, closedStripeGroups;
+    private final AtomicLong releasedStripeTimeouts = new AtomicLong();
+    private final AtomicLong acknowledgedSource = new AtomicLong();
+
+    void sourceCommit(long sequence, boolean damage) {
+        lastSourceSequence = sequence;
+        if (damage) pixelCommits++;
+    }
+
+    void acknowledgedSource(long sequence) { acknowledgedSource.set(sequence); }
+
+    void stripe(FrameStripeGroup.Change change) {
+        if (change.held()) heldBands++;
+        if (change == FrameStripeGroup.Change.COMPLETED) closedStripeGroups++;
+    }
+
+    void stripeTimeout() { releasedStripeTimeouts.incrementAndGet(); }
+
+    private String versionReport() {
+        return " changedNativeCommits=" + pixelCommits + " lastSourceSequence=" + lastSourceSequence
+                + " lastAcknowledgedSource=" + acknowledgedSource.get() + " heldStripeUpdates=" + heldBands
+                + " completedStripeGroups=" + closedStripeGroups + " stripeTimeouts=" + releasedStripeTimeouts.get();
+    }
+
     void begin() { transactions++; }
     void committed(long sequence) { if (sequence > 0) commits++; }
     void aborted() { aborted++; }
@@ -217,6 +241,7 @@ final class NativePlaneMetrics {
                 + " sampledAtNs=" + now + " counterScope=transport finalReport=" + finalReport
                 + " javaCanonicalBytes=" + javaBytes + " nativeTransactions=" + transactions
                 + " nativeCommittedVersions=" + commits + " nativeAbortedUpdates=" + aborted
+                + versionReport()
                 + " nativeNoDamageSkipped=" + noDamageSkipped
                 + " nativeMvsPackets=" + mvsPackets + " nativeAffectedPixels=" + affectedPixels
                 + " nativeLeaseAcquired=" + acquired.get() + " nativeLeaseRejected=" + rejected.get()

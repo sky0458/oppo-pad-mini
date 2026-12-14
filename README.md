@@ -55,7 +55,7 @@ Ping 显示对端 IP 和端口时已建立直连。输出 `DERP(...)` 或 Peer R
 | 横竖屏旋转 | 保留会话、本地输出和所选远端屏幕。窗口重建会复用可信画面，必要时请求重新同步。应用进程退出后需重新连接。 |
 | 选择 Mac 的屏幕 | Apple 屏幕共享在收到多屏布局后通过 `SetDisplay` 选择「显示器 1」，随后同步该屏幕的完整画面。普通 VNC 在收到可用画面后根据 `ExtendedDesktopSize` 布局裁切。单屏或缺少多屏布局时显示服务端画面，菜单也可选完整桌面、手动区域或左右半幅。 |
 
-「画面」可选适应、裁切铺满和拉伸。适应模式可能留有黑边。「设置 → 画面 → 本地渲染档位」提供「4K 原画质（默认）」与「4K 流畅（按实际显示视口渲染，保留完整 4K 桌面纹理）」。画面、光标和直接触控使用同一套视口坐标，选中远端组合桌面的子区域时也会带上区域偏移。「远端分辨率」需要服务端支持 `SetDesktopSize`，macOS 内置屏幕共享可在 Mac 系统设置中调整分辨率。
+「画面」可选适应、裁切铺满和拉伸。适应模式可能留有黑边。「设置 → 画面 → 本地渲染档位」提供「4K 原画质（默认）」与「4K 流畅（按实际显示视口渲染，保留完整 4K 桌面纹理）」。画面、光标和直接触控使用同一套视口坐标，选中远端组合桌面的子区域时也会带上区域偏移。「远端分辨率」需要服务端支持 `SetDesktopSize`，macOS 内置屏幕共享可在 Mac 系统设置中调整分辨率。流畅档可在会话的「显示」中启用远端自动降档。先用分辨率诊断包在同一 Mac、连接端点和显示器上验证降档及恢复，再复制记录并粘贴到正式包。启用仅限当前连接，使用记录中的 1440p 或 1080p 尺寸。停止时会尝试通过当前连接恢复原尺寸。服务端拒绝或连接中断时查看 Mac 的显示设置。
 
 远程页右上角的齿轮默认使用 50% 不透明度。「设置 → 画面 → 右上角按钮不透明度」可设为 20%–100%，下次连接生效。齿轮打开右侧浮动工具，面板覆盖在桌面上方，空闲 5 秒后收起。右侧工具栏上滑选下一块独立显示器，下滑选上一块，首尾循环。Mac 端切屏后，以同步完成的屏幕为起点继续切换。「显示 → 全部显示器」可手动打开合并桌面。
 
@@ -218,4 +218,4 @@ python3 scripts/analyze-performance.py capture.txt --overlap history.txt --forma
 
 查看 `eligible` 为 True 的窗口，按会话、输出版本和场景分组。跨场景窗口标为 TRANSITION，旧导出没有标签时为 UNLABELLED。分别采集「4K 原画质」和「4K 流畅」时，核对日志中的 `renderProfile`、`presentationLimitFps` 和 Vulkan 的 `surfaceExtent`。每秒 GPU 接受的有效提交数描述客户端提交情况，实际显示帧率需要独立测量。
 
-诊断中的 `largeRead` 和 `largeDecode` 分别记录大矩形的收包与解码耗时。`QUALITY` 的 `decodeScope=rectangleSum` 以每次更新内的矩形解码耗时之和计量。`NATIVE_MVS_PROFILE` 中的 `blockTiles` 和 `mixedBlockTiles` 可用于确认大帧走并行块解码。移动网络下的实机日志结论、主机对照和验收命令见 [v0.20.2 验收记录](docs/v0.20.2-validation.md#第二轮移动网络日志与实现验收)。
+诊断中的 `largeRead` 和 `largeDecode` 分别记录大矩形的收包与解码耗时。`QUALITY` 的 `decodeScope=rectangleSum` 以每次更新内的矩形解码耗时之和计量。`NATIVE_MVS_PROFILE` 中的 `blockTiles` 和 `mixedBlockTiles` 可用于确认大帧走并行块解码。报告中的 `changedNativeCommits`、`lastSourceSequence`、`lastAcknowledgedSource` 和分带计数用于区分解码提交、分带合并与输出确认。移动网络下的半屏错时、主机对照和验收命令见 [v0.20.2 验收记录](docs/v0.20.2-validation.md#第三轮半屏错时与移动网络)。

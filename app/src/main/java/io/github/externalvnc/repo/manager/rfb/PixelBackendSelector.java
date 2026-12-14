@@ -9,6 +9,7 @@ import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeContext;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
 import java.io.IOException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.BooleanSupplier;
 
 /** Backend chosen once before SetPixelFormat/SetEncodings or any pixel protocol state. */
@@ -24,15 +25,18 @@ final class PixelBackendSelector {
     private final SessionMetrics metrics;
     private final PixelResourceHandoff handoff;
     private final BooleanSupplier cancelled;
+    private final ScheduledExecutorService timers;
 
     PixelBackendSelector(FramebufferState geometry, DesktopEvents listener, FramePipelineProgress pipeline,
-                         SessionMetrics metrics, PixelResourceHandoff handoff, BooleanSupplier cancelled) {
+                         SessionMetrics metrics, PixelResourceHandoff handoff, BooleanSupplier cancelled,
+                         ScheduledExecutorService timers) {
         this.geometry = geometry;
         this.listener = listener;
         this.pipeline = pipeline;
         this.metrics = metrics;
         this.handoff = handoff;
         this.cancelled = cancelled;
+        this.timers = timers;
     }
 
     PixelDataPlane select(PixelDataPlane reference, DecodeContext context, int width, int height) throws IOException {
@@ -62,7 +66,7 @@ final class PixelBackendSelector {
             if (wire == null) return unavailable(policy, reference, "ABI-format-budget-or-owner-rejected");
             if (cancelled.getAsBoolean()) throw PixelResourceHandoff.retired();
             var selected = new NativePixelDataPlane(wire, geometry, listener, pipeline, metrics, handoff,
-                    reservation, id.transportEpoch());
+                    reservation, id.transportEpoch(), context.appleServer() ? timers : null);
             reportNative(policy, surface, store, wire.codecPolicy());
             transferred = true;
             return selected;

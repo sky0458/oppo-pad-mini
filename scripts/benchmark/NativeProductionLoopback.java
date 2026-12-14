@@ -70,7 +70,11 @@ public final class NativeProductionLoopback {
     }
     private static byte[] packet(String hex) throws IOException { return framed(HexFormat.of().parseHex(hex)); }
     private static void handshake(DataInputStream in, DataOutputStream out, PixelFormat format) throws Exception {
-        serverInit(in, out);
+        handshake(in, out, format, W, H);
+    }
+    private static void handshake(DataInputStream in, DataOutputStream out, PixelFormat format,
+                                  int width, int height) throws Exception {
+        serverInit(in, out, width, height);
         require(in.readUnsignedByte() == 0, "SetPixelFormat"); in.skipNBytes(3);
         require(in.readUnsignedByte() == format.bitsPerPixel(), "negotiated format"); in.skipNBytes(15);
         require(in.readUnsignedByte() == 2, "SetEncodings"); in.readUnsignedByte();
@@ -82,11 +86,14 @@ public final class NativeProductionLoopback {
         require(in.readUnsignedByte() == 9, "Apple AutoFB"); in.skipNBytes(15);
     }
     private static void serverInit(DataInputStream in, DataOutputStream out) throws Exception {
+        serverInit(in, out, W, H);
+    }
+    private static void serverInit(DataInputStream in, DataOutputStream out, int width, int height) throws Exception {
         out.writeBytes("RFB 003.889\n"); out.flush(); in.skipNBytes(12);
         out.writeByte(1); out.writeByte(1); out.flush();
         require(in.readUnsignedByte() == 1, "None authentication");
         out.writeInt(0); out.flush(); require(in.readUnsignedByte() == 1, "shared session");
-        out.writeShort(W); out.writeShort(H); out.write(new byte[16]);
+        out.writeShort(width); out.writeShort(height); out.write(new byte[16]);
         out.writeInt(6); out.writeBytes("native"); out.flush();
     }
     private static final class Events implements DesktopEvents {
@@ -363,6 +370,71 @@ public final class NativeProductionLoopback {
         System.out.println("PASS explicit JAVA_REFERENCE real socket and Java capture");
     }
 
+    private static Rect solidBand(int width, int top, int rows, int color) {
+        byte[] data = new byte[width * rows * 2];
+        for (int i = 0; i < data.length; i += 2) {
+            data[i] = (byte) color;
+            data[i + 1] = (byte) (color >>> 8);
+        }
+        return rect(EncodingId.RAW, 0, top, width, rows, data);
+    }
+
+    private static void stripedPictures() throws Exception {
+        final int w = 320, h = 256, half = h / 2;
+        Events events = new Events();
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             var client = new RfbClient("127.0.0.1", server.getLocalPort(), "", "", AuthMode.AUTO, events)) {
+            client.setFastColor(true);
+            client.setEncodingMode(EncodingMode.ARD_MVS_PREFERRED);
+            server.setSoTimeout(8000);
+            var running = reader.submit(client::runBlocking);
+            try (var peer = server.accept()) {
+                peer.setSoTimeout(8000);
+                peer.setTcpNoDelay(true);
+                var output = new DataOutputStream(peer.getOutputStream());
+                handshake(new DataInputStream(peer.getInputStream()), output, PixelFormat.RGB565_LE, w, h);
+                send(output, null, solidBand(w, 0, h, 0xf800));
+                events.committed(1, 1);
+                var pixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder());
+                try (var first = acquire(client, 1, 1, true)) {
+                    require(first.applyNative(pixels, w * 4) > 0, "stripe test baseline");
+                    first.finish(true);
+                }
+                // Send two independently valid FramebufferUpdates back-to-back.
+                var burst = new ByteArrayOutputStream();
+                var fragments = new DataOutputStream(burst);
+                send(fragments, null, solidBand(w, 0, half, 0x07e0));
+                send(fragments, null, solidBand(w, half, half, 0x07e0));
+                output.write(burst.toByteArray());
+                output.flush();
+                events.committed(1, 3);
+                // The next picture stalls between its two bands.
+                send(output, null, solidBand(w, 0, half, 0x001f));
+                events.committed(1, 4);
+                TimeUnit.MILLISECONDS.sleep(40);
+                require(client.captureDelivery(ID, 1, 1, false) == null,
+                        "incomplete recognized picture escaped the native lease gate");
+                send(output, null, solidBand(w, half, half, 0x001f));
+                events.committed(1, 5);
+                try (var complete = acquire(client, 1, 1, false)) {
+                    require(complete.applyNative(pixels, w * 4) > 0, "complete stripe apply");
+                    int pixel = pixels.getInt(0);
+                    require(pixel != 0, "empty stripe");
+                    for (int i = 0; i < w*h; i++) require(pixels.getInt(i*4) == pixel, "mixed stripe versions");
+                    complete.finish(true);
+                }
+                client.close();
+                running.get(5, TimeUnit.SECONDS);
+                require(events.error.get() == null, "striped transport failed");
+            }
+        } finally {
+            reader.shutdownNow();
+            require(reader.awaitTermination(5, TimeUnit.SECONDS), "stripe reader leak");
+        }
+        System.out.println("PASS consecutive native FramebufferUpdates keep incomplete bands private");
+    }
+
     public static void main(String[] args) throws Exception {
         long budget = 160L * 1024 * 1024;
         long system = NativeWireSession.requiredBytes(4740, 2160, 64, 64, 0);
@@ -383,6 +455,8 @@ public final class NativeProductionLoopback {
             System.setProperty("externalvnc.nativeStore", "FULL_64X64");
             test(PixelFormat.RGB565_LE); test(PixelFormat.RGB888_LE);
         }
+        System.setProperty("externalvnc.nativeStore", "INCREMENTAL_64X32");
+        stripedPictures();
         referenceBackend();
     }
 }

@@ -65,6 +65,8 @@ final class RemoteRefreshEvidence {
         if (repairSent || !observed || now - verifyingSinceNs < TimeUnit.SECONDS.toNanos(1)) return false;
         if (!p.serverPush() || !p.framebufferComplete() || !p.outputVisible()
                 || p.outputSwitching() || p.outputGeneration() != output) return false;
+        long expected = Math.max(p.nativePixelCommitFrameSequence(), p.latestValidFrameSequence());
+        if (p.lastDrawnNs() >= verifyingSinceNs && p.drawnSequence() >= expected) return false;
         repairSent = true;
         return true;
     }

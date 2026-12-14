@@ -9,6 +9,7 @@ import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
 import java.io.IOException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Consumer;
 
 /** Short production metadata/lease fence; never held during socket I/O or resize waits. */
@@ -22,6 +23,7 @@ final class NativeFramePublication {
     private final Object reservation;
     private final long epoch;
     private final NativePlaneMetrics nativeMetrics;
+    private final StripePresentation stripes;
     private FrameMetadata latest;
     private NativeFrameDelivery inFlight;
     private FramebufferPresentation.SnapshotRequest snapshot, inFlightSnapshot;
@@ -64,7 +66,8 @@ final class NativeFramePublication {
 
     NativeFramePublication(NativeWireSession wire, FramebufferState geometry, DesktopEvents listener,
                            FramePipelineProgress pipeline, SessionMetrics metrics, PixelResourceHandoff handoff,
-                           Object reservation, long epoch, NativePlaneMetrics nativeMetrics) {
+                           Object reservation, long epoch, NativePlaneMetrics nativeMetrics,
+                           ScheduledExecutorService stripeTimer) {
         this.wire = wire;
         this.geometry = geometry;
         this.listener = listener;
@@ -74,6 +77,8 @@ final class NativeFramePublication {
         this.reservation = reservation;
         this.epoch = epoch;
         this.nativeMetrics = nativeMetrics;
+        stripes = new StripePresentation(stripeTimer, pipeline::nowNs, nativeMetrics,
+                generation -> listener.onFrameAvailable(generation, false));
     }
 
     PixelDataPlane.Commit commit(FrameUpdateEvidence.Snapshot evidence,
@@ -109,7 +114,9 @@ final class NativeFramePublication {
         pipeline.recordNativeFrameCommitted(meta, outcome.sequence(), deliverPixels);
         pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
         metrics.timings().frameCommitted();
-        boolean notify = first || deliverPixels;
+        boolean notify = first || deliverPixels
+                && stripes.ready(evidence, outcome.hasDamage(), geometry.height(), now);
+        nativeMetrics.sourceCommit(outcome.sequence(), outcome.hasDamage());
         return new PixelDataPlane.Commit(notify, first, notify ? meta.frameGeneration() : 0);
     }
 
@@ -161,7 +168,7 @@ final class NativeFramePublication {
     }
 
     private FrameDelivery acquireLocked(long generation, long output, boolean baseline) {
-        if (!canAcquire(generation, output)) return null;
+        if (!canAcquire(generation, output) || stripes.blocked()) return null;
         boolean rebuild = baseline || output != appliedOutput || snapshot != null;
         if (!prepareOutput(rebuild)) return null;
         var held = acquireVerifiedLease();
@@ -255,6 +262,7 @@ final class NativeFramePublication {
     private void acknowledge(NativeFrameDelivery delivery) {
         var meta = delivery.metadata();
         appliedSequence = delivery.commitSequence();
+        nativeMetrics.acknowledgedSource(delivery.nativeSequence());
         appliedOutput = delivery.output();
         pending.acknowledge(pixelSequence <= appliedSequence);
         pipeline.recordPendingPixels(meta.frameGeneration(), pending.pixels, pending.oldest);
@@ -289,6 +297,7 @@ final class NativeFramePublication {
         changedSequence = changedAt = pixelSequence = pixelAt = encodingSequence = encodingObservation = appliedSequence = appliedOutput = 0;
         pending.clear();
         sourceSequence = logicalSequence = lastDeliverySequence = 0;
+        stripes.reset();
     }
 
     synchronized void close() {

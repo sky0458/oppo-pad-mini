@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.manager.rfb;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.OperationIdentity.SessionIdentity;
 import io.github.externalvnc.common.RemoteResolution;
+import io.github.externalvnc.common.ResolutionQualification;
 import io.github.externalvnc.common.RemoteResolution.Phase;
 import io.github.externalvnc.common.RemoteResolution.Size;
 import io.github.externalvnc.common.ResolutionEvidence.Admission;
@@ -15,6 +16,7 @@ final class RfbResolution {
     private record AuthorizedProbe(ResolutionController.Command command, long layoutRevision) { }
 
     record Evidence(long revision, int screens, boolean observed, Admission layout, int serverStatus) { }
+    record LayoutKey(int screen, int flags) { }
 
     private final ResolutionController transactions = new ResolutionController();
     private final SessionIdentity session;
@@ -60,6 +62,22 @@ final class RfbResolution {
         if (binding.layout().screenCount() != 1 || binding.layout().displays().size() != 1) return false;
         var screen = binding.layout().displays().get(0);
         return screen.x == 0 && screen.y == 0 && screen.width == width && screen.height == height;
+    }
+
+    synchronized LayoutKey layoutKey(long generation, int w, int h) {
+        var current = binding;
+        if (current == null || generation != current.generation() || !fullScreen(current, w, h)) return null;
+        return new LayoutKey(current.layout().primaryScreenId(), current.layout().primaryScreenFlags());
+    }
+
+    synchronized ResolutionController.Command queueQualified(ResolutionQualification proof, long generation,
+                                                              Size current, Size requested, long now) {
+        var key = layoutKey(generation, current.width(), current.height());
+        if (key == null || key.screen() != proof.screen() || key.flags() != proof.flags()
+                || !proof.allows(current) || !proof.allows(requested) || !validSize(requested.width(), requested.height())) return null;
+        var command = transactions.queue(session, generation, current, requested, key.screen(), key.flags(), now);
+        if (command != null) authorizedProbe = new AuthorizedProbe(command, binding.revision());
+        return command;
     }
 
     synchronized ResolutionController.Command queueProbe(long revision, long generation, int width, int height,
