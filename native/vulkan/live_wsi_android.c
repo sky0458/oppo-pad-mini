@@ -44,3 +44,15 @@ enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *window,
     if (status != EVNC_VK_OK) ANativeWindow_release(window);
     return status;
 }
+
+enum evnc_vk_status evnc_vk_live_android_open_direct(ANativeWindow *window, uint32_t width, uint32_t height,
+        struct evnc_uvpp_arena *arena, struct evnc_vk_live_wsi **owner, int32_t *result) {
+    if (!window || !arena || !owner || *owner) return EVNC_VK_INVALID_ARGUMENT;
+    ANativeWindow_acquire(window);
+    int32_t w = ANativeWindow_getWidth(window), h = ANativeWindow_getHeight(window);
+    enum evnc_vk_status status = EVNC_VK_INVALID_ARGUMENT;
+    if (w > 0 && h > 0) status = evnc_vk_live_open_direct(width, height, (uint32_t)w, (uint32_t)h,
+            create_android, window, release_window, arena, owner, result);
+    if (status != EVNC_VK_OK) ANativeWindow_release(window);
+    return status;
+}

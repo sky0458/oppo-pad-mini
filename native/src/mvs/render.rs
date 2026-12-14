@@ -27,6 +27,13 @@ impl Default for Quant{
 }
 impl Quant{
     pub fn generation(&self)->u32{self.generation}
+    pub(crate) fn packed_tables(&self, out:&mut [u32]) {
+        for (i, table) in [&self.luma, &self.chroma].into_iter().enumerate() {
+            for (j, bytes) in table.chunks_exact(4).enumerate() {
+                out[i*16+j] = u32::from_le_bytes(bytes.try_into().unwrap());
+            }
+        }
+    }
     pub fn update(&mut self,packet:&[u8])->bool{
         if packet.len()!=129||packet[0]!=2{return false;}
         self.luma.copy_from_slice(&packet[1..65]);

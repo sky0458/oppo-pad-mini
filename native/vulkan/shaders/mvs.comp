@@ -1,0 +1,71 @@
+#version 450
+// SPDX-License-Identifier: MPL-2.0
+// Same fixed-point operations as native/src/lib.rs and mvs/render.rs
+// (adapted from noVNC-ARD d699293635083c9e0c30c8f9480993865653772a).
+// One group owns one independent Full-DCT tile. Chroma is parser-proven DC.
+// No floating-point conversion, intermediate image or cross-workgroup state.
+layout(local_size_x=8) in;
+layout(std430, set=0, binding=0) writeonly buffer Arena { uint pixels[]; };
+layout(std430, set=0, binding=1) readonly buffer Jobs { uint data[]; };
+shared int block[64];
+shared int work[64];
+const uint zig[64] = uint[64](0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,
+    12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,
+    43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63);
+int limitSample(int v) { return clamp(bitfieldExtract(v,0,10) + 128,0,255); }
+int dc(int v) { return limitSample((v+4)>>3); }
+void transform(inout int x[8], int shift) {
+    int a=x[0], b=x[1], c=x[2], d=x[3], e=x[4], f=x[5], g=x[6], h=x[7];
+    if ((b|c|d|e|f|g|h)==0) {
+        int value = (shift==11) ? (a<<2) : (((a<<13)+131072)>>18);
+        for (int i=0;i<8;++i) x[i]=value;
+        return;
+    }
+    int z1=(c+g)*4433;
+    int t2=z1-g*15137, t3=z1+c*6270;
+    int t0=(a+e)<<13, t1=(a-e)<<13;
+    int t10=t0+t3, t13=t0-t3, t11=t1+t2, t12=t1-t2;
+    z1=(h+b)*-7373;
+    int z2=(f+d)*-20995, z5=(h+d+f+b)*9633;
+    int z3=(h+d)*-16069+z5, z4=(f+b)*-3196+z5;
+    t0=h*2446+z1+z3; t1=f*16819+z2+z4;
+    t2=d*25172+z2+z3; t3=b*12299+z1+z4;
+    int add=1<<(shift-1);
+    x[0]=(t10+t3+add)>>shift; x[1]=(t11+t2+add)>>shift;
+    x[2]=(t12+t1+add)>>shift; x[3]=(t13+t0+add)>>shift;
+    x[4]=(t13-t0+add)>>shift; x[5]=(t12-t1+add)>>shift;
+    x[6]=(t11-t2+add)>>shift; x[7]=(t10-t3+add)>>shift;
+}
+uint bgra(int y, int cb, int cr) {
+    int r = clamp(y+((91881*cr+32768)>>16),0,255);
+    int g = clamp(y+((-22554*cb+32768-46802*cr)>>16),0,255);
+    int b = clamp(y+((116130*cb+32768)>>16),0,255);
+    return 0xff000000u | (uint(r)<<16) | (uint(g)<<8) | uint(b);
+}
+void main() {
+    uint base=32u+gl_WorkGroupID.x*36u;
+    uint lane=gl_LocalInvocationID.x;
+    for (uint k=0;k<8u;++k) {
+        uint i=lane*8u+k;
+        uint n=zig[i];
+        int q=int(bitfieldExtract(data[n/4u],int(n%4u)*8,8));
+        int v=bitfieldExtract(int(data[base+4u+i/2u]),int(i%2u)*16,16);
+        block[n]=v*q;
+    }
+    barrier();
+    int x[8];
+    for (int i=0;i<8;++i) x[i]=block[i*8+int(lane)];
+    transform(x,11);
+    for (int i=0;i<8;++i) work[i*8+int(lane)]=x[i];
+    barrier();
+    for (int i=0;i<8;++i) x[i]=work[lane*8u+uint(i)];
+    transform(x,18);
+    int q=int(data[16]&255u);
+    int cb=dc(bitfieldExtract(int(data[base+2u]),0,16)*q)-128;
+    int cr=dc(bitfieldExtract(int(data[base+2u]),16,16)*q)-128;
+    uint dst=data[base]+lane*data[base+1u];
+    for (int i=0;i<8;++i) {
+        int y=data[base+3u]==1u ? dc(block[0]) : limitSample(x[i]);
+        pixels[dst+uint(i)]=bgra(y,cb,cr);
+    }
+}

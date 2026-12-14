@@ -13,6 +13,7 @@
 pub mod bits;
 pub mod entropy;
 pub mod render;
+pub mod decode_task;
 pub mod packet;
 pub mod session;
 mod state;

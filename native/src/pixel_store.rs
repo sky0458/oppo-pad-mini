@@ -1,12 +1,14 @@
-//! Bounded single-writer, immutable committed tile versions. No unsafe code.
+//! Bounded single-writer, immutable committed tile versions. Slot storage is encapsulated in arena.rs.
 //! Protocol history validation and transport reservation are caller responsibilities.
 //! The store enforces initial coverage and poisons failed pixel transactions.
 //! At most one renderer lease can coexist with the latest commit and the working version.
 use std::mem::size_of;
+use crate::mvs::decode_task::{BLOCKS as GPU_BLOCKS, EncodeBatch};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 pub mod flat;
 mod tiled_staging;
+mod arena;
 
 const SLOTS: usize = 3;
 pub const PIXEL_BUDGET: usize = 160 * 1024 * 1024;
@@ -83,7 +85,7 @@ impl VersionStats {
 const DAMAGE_BAND: usize = 8;
 
 struct Block {
-    pixels: Box<[u32]>,
+    pixels: arena::Pixels,
     bands: Box<[u64]>,
     // Exact committed provenance only; never infer equality from historical
     // damage. None fences aborted and in-progress physical contents.
@@ -91,11 +93,11 @@ struct Block {
 }
 
 impl Block {
-    fn new(r: Rect) -> Result<Self, Error> {
+    fn new(r: Rect, index: usize, map: Option<&Arc<arena::Mapping>>) -> Result<Self, Error> {
         let n = r.w.div_ceil(DAMAGE_BAND) + r.h.div_ceil(DAMAGE_BAND);
         let mut bands = capacity(n)?;
         bands.resize(n, 0);
-        Ok(Self { pixels: zero_pixels(r.w*r.h)?, bands: bands.into_boxed_slice(),
+        Ok(Self { pixels: arena::Pixels::new(r.w*r.h, index, map)?, bands: bands.into_boxed_slice(),
             committed_version: Some(0) })
     }
 
@@ -169,6 +171,7 @@ impl PendingRefresh {
 
 #[derive(Default)]
 struct Version {
+    table: usize,
     sequence: u64,
     entries: Vec<Entry>,
     // Max tile version in each geometry row. Immutable while published or leased.
@@ -179,7 +182,7 @@ impl Version {
     fn new(entries: Vec<Entry>, rows: usize) -> Result<Self, Error> {
         let mut row_versions = capacity(rows)?;
         row_versions.resize(rows, 0);
-        Ok(Self { sequence: 0, entries, row_versions })
+        Ok(Self { table: 0, sequence: 0, entries, row_versions })
     }
 
     fn refresh_rows(&mut self, source: &Self) {
@@ -312,7 +315,10 @@ impl Geometry {
         let per_tile = size_of::<[Option<Arc<Block>>; SLOTS]>()
             + SLOTS * (size_of::<Entry>() + size_of::<Block>() + 2 * size_of::<usize>() + 128 + band_bytes + 128)
             + size_of::<usize>();
-        pixels.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
+        // Shared allocation replaces, rather than supplements, the heap backing.
+        // Preflight charges the ceiling; the native ledger also logs actual Vk bytes.
+        let backing = arena::requested(self).unwrap_or(pixels);
+        backing.checked_add(self.count().checked_mul(per_tile).ok_or(Error::Budget)?)
             // One fixed row index per version, including retired/leased tables.
             .and_then(|n| n.checked_add(SLOTS * (self.rows * size_of::<u64>() + size_of::<Vec<u64>>() + 128)))
             .and_then(|n| n.checked_add(self.width * size_of::<u32>()))
@@ -470,6 +476,12 @@ impl Store {
         let g = Geometry::new(width, height, tw, th)?;
         let reservation = Self::required_bytes_with_refresh(width,height,tw,th,incremental)?;
         if reservation > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
+        Self::allocate(identity, g, reservation, incremental, arena::Mapping::open(g)?)
+    }
+
+    fn allocate(identity: Identity, g: Geometry, reservation: usize, incremental: bool,
+                map: Option<Arc<arena::Mapping>>) -> Result<Self,Error> {
+        let width = g.width;
         let n = g.count();
         let pending_refresh=if incremental {
             Some([PendingRefresh::new(n)?,PendingRefresh::new(n)?,PendingRefresh::new(n)?])
@@ -478,10 +490,10 @@ impl Store {
         let mut initial = capacity(n)?;
         for tile in 0..n {
             let r = g.rect(tile);
-            let make = || -> Result<Option<Arc<Block>>, Error> {
-                Ok(Some(Arc::new(Block::new(r)?)))
+            let make = |slot: usize| -> Result<Option<Arc<Block>>, Error> {
+                Ok(Some(Arc::new(Block::new(r, slot*n+tile, map.as_ref())?)))
             };
-            let slots = [make()?, make()?, make()?];
+            let slots = [make(0)?, make(1)?, make(2)?];
             initial.push(Entry { slot: 0, version: 0, block: slots[0].as_ref().unwrap().clone() });
             pool.push(slots);
         }
@@ -522,7 +534,15 @@ impl Store {
         Ok(())
     }
 
+    fn ensure_live(&self) -> Result<(), Error> {
+        if self.versions[self.current].entries[0].block.pixels.arena.as_ref().is_some_and(|a| !a.alive()) {
+            return Err(Error::Untrusted);
+        }
+        Ok(())
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> {
+        self.ensure_live()?;
         if self.working.is_some() { return Err(Error::Busy); }
         if self.versions[self.current].sequence == u64::MAX { return Err(Error::Sequence); }
         // Only the current published table can be acquired by a new reader.
@@ -554,6 +574,7 @@ impl Store {
         // here and once on return instead of atomically on every tile write.
         let table = Arc::get_mut(&mut self.versions[i]).expect("exclusive retired table");
         self.draft = std::mem::take(table);
+        self.draft.table = i;
         self.draft.sequence += 1;
         self.working = Some(i);
         self.trust.begin();
@@ -661,13 +682,13 @@ impl Store {
     )->Result<(), Error>
     where F: Fn(usize, usize, &mut [u32; 2048]) + Sync,
     {
-        self.render_full_mvs_blocks_with(x,y,blocks_x,blocks_y,render_block,||()).map(|_|())
+        self.render_full_mvs_blocks_with(x,y,blocks_x,blocks_y,render_block,||(),None).map(|_|())
     }
 
     #[inline(never)]
     pub(crate) fn render_full_mvs_blocks_with<F>(
         &mut self, x:usize, y:usize, blocks_x:usize, blocks_y:usize, render_block:&F,
-        during:impl FnOnce(),
+        during:impl FnOnce(), encode:Option<&EncodeBatch<'_>>,
     )->Result<bool, Error>
     where F: Fn(usize, usize, &mut [u32; 2048]) + Sync,
     {
@@ -745,8 +766,19 @@ impl Store {
             self.trust.record_write(r,Err(err))?; return Err(err);
         }
 
-        let jobs_ptr=jobs.as_mut_ptr() as usize;
-        let parallel=crate::parallel::for_each_chunk_with(total,4,&|start,end|{
+        // Never pass an already-mutated working block or a partial block to
+        // the device. The first group is exclusively owned until its fence.
+        let mut flight=encode.and_then(|encode| {
+            let batch=jobs.get(..GPU_BLOCKS)?;
+            let map=batch.first()?.free_block.as_ref()?.pixels.arena.as_ref()?;
+            if batch.iter().any(|job|job.owned) { return None; }
+            let slots=std::array::from_fn(|i| (batch[i].free_slot*self.g.count()+batch[i].tile) as u32);
+            // SAFETY: pool.take + exclusive Arc proof above, disjoint full slots.
+            unsafe {map.start(&slots,encode)}
+        });
+        let gpu_count=if flight.is_some(){GPU_BLOCKS}else{0};
+        let jobs_ptr=jobs[gpu_count..].as_mut_ptr() as usize;
+        let parallel=crate::parallel::for_each_chunk_with(total-gpu_count,4,&|start,end|{
             // SAFETY: disjoint job slice `[start..end]`; every non-owned job writes to its
             // exclusive checked-out free block while reading immutable `old_ptr`, and every
             // owned job renders into a stack block before updating its exclusive block.
@@ -774,6 +806,25 @@ impl Store {
                 }
             }
         },during);
+
+        if let Some(ref mut pending)=flight {
+            if let Err(err)=pending.finish() {
+                for job in jobs {
+                    if let Some(block)=job.free_block {
+                        self.pool[job.tile][job.free_slot]=Some(block);
+                    }
+                }
+                self.trust.record_write(r,Err(err))?;
+                return Err(err);
+            }
+            for job in &mut jobs[..gpu_count] {
+                // SAFETY: completion includes host visibility/invalidate. Both
+                // slots are now immutable for the existing exact damage oracle.
+                let dst=unsafe{&*(job.dst_ptr as *const [u32;2048])};
+                let old=unsafe{&*(job.old_ptr as *const [u32;2048])};
+                (job.col_mask,job.row_mask,job.changed)=Self::diff_full_64(old,dst);
+            }
+        }
 
         for job in jobs {
             if job.changed==0 {
@@ -1163,6 +1214,7 @@ impl Store {
 
     pub fn commit(&mut self, complete_baseline: bool) -> Result<u64, Error> {
         let i = self.working.ok_or(Error::NoTransaction)?;
+        self.ensure_live()?;
         self.trust.validate_commit(complete_baseline)?;
         // The selected table was refreshed before writing. All other tables
         // now lag precisely these committed dirty indices. A held table itself
@@ -1212,8 +1264,9 @@ impl Reader {
         }
         let version = self.0.latest.lock().unwrap().clone();
         match version {
-            Some(v) => Some(Lease { version: Some(v), owner: self.0.clone() }),
-            None => {
+            Some(v) if v.entries[0].block.pixels.arena.as_ref().is_none_or(|a| a.alive()) =>
+                Some(Lease { version: Some(v), owner: self.0.clone() }),
+            _ => {
                 self.0.leased.store(false, Ordering::Release);
                 None
             }
@@ -1235,6 +1288,23 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// Losing a shared device invalidates even an already-acquired capture.
+    /// The pin guarantees memory lifetime, not validity of its contents.
+    pub(crate) fn trusted(&self) -> bool {
+        self.version.as_ref().is_some_and(|v| v.entries[0].block.pixels.arena
+            .as_ref().is_none_or(|a| a.alive()))
+    }
+
+    /// SAFETY: called once by the owner-confined worker with no pending submission.
+    /// The C caller must keep this exact capture pinned through the device fence.
+    pub(crate) unsafe fn prepare_direct(&self, owner: *mut std::ffi::c_void) -> Option<usize> {
+        let version = self.version.as_ref()?;
+        let map = version.entries.first()?.block.pixels.arena.as_ref()?;
+        if map.owner != owner || !map.alive() { return None; }
+        unsafe { map.write_table(version.table, &version.entries) };
+        Some(version.table)
+    }
+
     pub fn sequence(&self) -> u64 { self.version.as_ref().unwrap().sequence }
 
     /// The visitor runs entirely outside the publication lock. Failed applications
@@ -1495,6 +1565,40 @@ mod tests {
             }
             Ok::<_, ()>(())
         }).unwrap()
+    }
+
+    #[test]
+    fn unified_mapped_slots_match_reference_and_survive_retirement() {
+        let uhd = Geometry::new(3840,2160,64,32).unwrap();
+        assert_eq!(arena::ceiling(uhd), Some(112*1024*1024));
+        let g = Geometry::new(131,49,64,32).unwrap();
+        let map = arena::Mapping::mock(g);
+        let mut s = Store::allocate(id(),g,g.reservation().unwrap(),true,Some(map.clone())).unwrap();
+        let r = s.reader();
+        let all = rect(0,0,g.width,g.height);
+        let first: Vec<_> = (0..g.width*g.height).map(|i| 0xff002233 ^ (i as u32)).collect();
+        s.begin().unwrap(); s.write_rect(all,&first,g.width).unwrap(); s.commit(true).unwrap();
+        let flight = r.acquire().unwrap();
+        assert!(unsafe { flight.prepare_direct(std::ptr::null_mut()) }.is_none());
+        let table = unsafe { flight.prepare_direct(map.owner) }.unwrap();
+        for k in 1..=40 {
+            s.begin().unwrap();
+            s.write_rect(rect(63,31,68,18),&vec![k;68*18],68).unwrap();
+            if k % 7 == 0 { s.abort().unwrap(); } else { s.commit(true).unwrap(); }
+            assert!(r.acquire().is_none());
+            for (i,p) in first.iter().enumerate() {
+                assert_eq!(map.oracle_pixel(g,table,i%g.width,i/g.width), *p);
+            }
+        }
+        drop(flight);
+        let latest = r.acquire().unwrap();
+        let index = unsafe { latest.prepare_direct(map.owner) }.unwrap();
+        drop(s);
+        assert!(r.acquire().is_none());
+        assert_eq!(map.oracle_pixel(g,index,130,48), 40);
+        assert_eq!(map.oracle_pixel(g,index,62,31), first[31*g.width+62]);
+        drop(latest);
+        assert_eq!(Arc::strong_count(&map),1);
     }
 
     #[test]

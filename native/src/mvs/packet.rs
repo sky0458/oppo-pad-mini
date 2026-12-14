@@ -604,6 +604,39 @@ impl FullStripScratch {
             self.render(index, quant, dst, offset, stride);
         };
         if area.y % 32 == 0 && area.h % 32 == 0 {
+            let encode = |words:&mut [u32], slots:&[u32; super::decode_task::BLOCKS]| {
+                use super::decode_task::{DecodeTask, QUANT_WORDS, TASK_WORDS};
+                let blocks=cols/8;
+                quant.packed_tables(&mut words[..QUANT_WORDS]);
+                for (index,out) in words[QUANT_WORDS..].chunks_exact_mut(TASK_WORDS).enumerate() {
+                    let block=index/32;
+                    let by=block/blocks;
+                    let bx=block%blocks;
+                    let tile=index%32;
+                    let item=&self.items[(by*4+tile/8)*cols+bx*8+tile%8];
+                    // Cache, bitmap, Match and previously materialized sources
+                    // belong to NEON. Predictors have already advanced in order.
+                    if item.source!=RENDER_DCT || item.extent==0 {return false;}
+                    let task=DecodeTask{slot:slots[block],tile:tile as u8,luma:&item.coeff,
+                        cb:item.cb,cr:item.cr};
+                    let Some(encoded)=task.encode() else {return false;};
+                    out.copy_from_slice(&encoded);
+                }
+                // Only disjoint descriptor ownership is transferred. CPU
+                // fallback may overwrite these exact same descriptors.
+                for block in 0..slots.len() {
+                    for tile in 0..32 {
+                        let i=(block/blocks*4+tile/8)*cols+block%blocks*8+tile%8;
+                        let item=&self.items[i];
+                        let slot=item.slot as usize;
+                        assert!(slot<len);
+                        // SAFETY: these descriptors belong only to checked-out
+                        // GPU jobs. No background workers have started yet.
+                        unsafe {item.write_descriptor(&mut *((descriptors as *mut Descriptor).add(slot)),frame,layout);}
+                    }
+                }
+                true
+            };
             return Ok(target.render_full_mvs_blocks_with(area.x, area.y, cols/8, area.h/32, &|bx, by, dst| {
                 for band in 0..4 {
                     let first = (by*4 + band)*cols + bx*8;
@@ -611,7 +644,7 @@ impl FullStripScratch {
                         render(first+col, dst, band*512+col*8, 64);
                     }
                 }
-            }, during)?);
+            }, during, Some(&encode))?);
         }
         // Partial block rows preserve untouched pixels and bands.
         for row in 0..area.h.div_ceil(8) {

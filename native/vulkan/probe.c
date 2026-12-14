@@ -37,6 +37,7 @@ struct device_choice {
     VkFormat format;
     bool memory_budget;
     bool swapchain;
+    bool independent_queue;
 };
 
 static bool has_extension(const VkExtensionProperties *extensions, uint32_t count,
@@ -197,7 +198,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         destroy_surface = (PFN_vkDestroySurfaceKHR)get_instance(instance, "vkDestroySurfaceKHR");
         surface_support = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)get_instance(instance, "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!destroy_surface || !surface_support) goto cleanup;
-        result = wsi->create(instance, get_instance, wsi->platform, &surface);
+        if (wsi->create) result = wsi->create(instance, get_instance, wsi->platform, &surface);
         if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
     }
     INSTANCE_FN(vkEnumeratePhysicalDevices, enumerate_devices);
@@ -236,13 +237,15 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         for (uint32_t q = 0; q < queue_count; ++q) {
             const VkQueueFlags required_queue = VK_QUEUE_GRAPHICS_BIT | (compute ? VK_QUEUE_COMPUTE_BIT : 0);
             if (queues[q].queueCount && (queues[q].queueFlags & required_queue) == required_queue) {
-                if (wsi) {
+                if (surface) {
                     VkBool32 supported = VK_FALSE;
                     result = surface_support(candidate.physical, q, surface, &supported);
                     if (result != VK_SUCCESS) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
                     if (!supported) continue;
                 }
                 candidate.family = q;
+                candidate.independent_queue = owned && !with_texture && (!wsi || !wsi->create)
+                    && queues[q].queueCount > 1 && (queues[q].queueFlags & VK_QUEUE_COMPUTE_BIT);
                 candidate.timestamp_bits = queues[q].timestampValidBits;
                 graphics = true;
                 break;
@@ -306,12 +309,12 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         break;
     }
     if (choice.physical == VK_NULL_HANDLE) { status = EVNC_VK_NO_DEVICE; goto cleanup; }
-    const float priority = 1.0f;
+    const float priority[] = {1.0f, 0.75f};
     const VkDeviceQueueCreateInfo queue_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = choice.family,
-        .queueCount = 1,
-        .pQueuePriorities = &priority
+        .queueCount = choice.independent_queue ? 2 : 1,
+        .pQueuePriorities = priority
     };
     const char *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, maintenance_device};
     const uint32_t device_extension_count = wsi ? 2 : need_surface ? 1 : 0;
@@ -333,11 +336,16 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
     VkQueue queue = VK_NULL_HANDLE;
     get_queue(device, choice.family, 0, &queue);
     if (queue == VK_NULL_HANDLE) { status = EVNC_VK_DRIVER_FAILURE; goto cleanup; }
+    VkQueue decode_queue = VK_NULL_HANDLE;
+    if (choice.independent_queue) get_queue(device, choice.family, 1, &decode_queue);
     const struct evnc_vk_surface_context surface_context = {
             .instance = instance, .physical = choice.physical, .device = device,
             .queue = queue, .family = choice.family, .surface = surface,
             .get_instance = get_instance, .get_device = get_device,
-            .width = width, .height = height
+            .width = width, .height = height, .timestamp_bits = choice.timestamp_bits,
+            .timestamp_period = choice.properties.limits.timestampPeriod,
+            .decode_queue = decode_queue, .vendor_id = choice.properties.vendorID,
+            .device_id = choice.properties.deviceID, .driver_version = choice.properties.driverVersion
     };
     if (owned && !with_texture) {
         *owned = (struct evnc_vk_platform){
@@ -552,7 +560,7 @@ void evnc_vk_platform_close(struct evnc_vk_platform *owned) {
     if (owned->staging) owned->destroy_buffer(owned->surface.device, owned->staging, NULL);
     if (owned->image) owned->destroy_image(owned->surface.device, owned->image, NULL);
     owned->destroy_device(owned->surface.device, NULL);
-    owned->destroy_surface(owned->surface.instance, owned->surface.surface, NULL);
+    if (owned->surface.surface) owned->destroy_surface(owned->surface.instance, owned->surface.surface, NULL);
     owned->destroy_instance(owned->surface.instance, NULL);
     dlclose(owned->loader);
     memset(owned, 0, sizeof(*owned));
@@ -585,5 +593,20 @@ enum evnc_vk_status evnc_vk_platform_open_compute_texture(uint32_t width, uint32
     enum evnc_vk_status status = run(width, height, staging_bytes, &report,
         NULL, NULL, request, owned, true, true);
     *vk_result = report.vk_result;
+    return status;
+}
+
+
+/* Device lifetime is not a swapchain lifetime. Select graphics now and
+ * re-check physical-device + family against EACH actual Surface at attach.
+ * NULL extension is solely for offscreen qualification, not live WSI. */
+enum evnc_vk_status evnc_vk_platform_open_detached(uint32_t width, uint32_t height,
+        const char *extension, struct evnc_vk_platform *owned, int32_t *result) {
+    if (!owned || !result || !width || !height) return EVNC_VK_INVALID_ARGUMENT;
+    struct evnc_vk_report report = {0};
+    const struct evnc_vk_surface_request request = {.extension = extension};
+    enum evnc_vk_status status = run(width, height, 1, &report, NULL, NULL,
+        extension ? &request : NULL, owned, false, false);
+    *result = report.vk_result;
     return status;
 }

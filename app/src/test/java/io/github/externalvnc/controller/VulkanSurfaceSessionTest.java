@@ -11,12 +11,23 @@ import static org.junit.Assert.assertTrue;
 
 public class VulkanSurfaceSessionTest {
     private static VulkanSurfaceSession session(long generation) throws Exception {
+        return session(generation, 0);
+    }
+
+    private static VulkanSurfaceSession session(long generation, long arenaBytes) throws Exception {
         Constructor<VulkanSurfaceSession> constructor =
                 VulkanSurfaceSession.class.getDeclaredConstructor(
-                        long.class, VulkanSurfaceAdmission.Ticket.class, long.class, boolean.class, java.util.function.Consumer.class);
+                        long.class, VulkanSurfaceAdmission.Ticket.class, long.class, boolean.class, java.util.function.Consumer.class, long.class);
         constructor.setAccessible(true);
         return constructor.newInstance(generation, new VulkanSurfaceAdmission().tryClaim(), 8L * 1024 * 1024, false,
-                (java.util.function.Consumer<String>) ignored -> { });
+                (java.util.function.Consumer<String>) ignored -> { }, arenaBytes);
+    }
+
+    @Test public void directSessionReportsActualAllocationAndNoStaging() throws Exception {
+        var direct = session(9, 100356096);
+        assertFalse(direct.supportsSparseUpload());
+        assertEquals(0, direct.stagingCapacity(33554432));
+        assertEquals(100356096, direct.sharedArenaBytes());
     }
 
     @Test public void experimentalOwnerRequiresExactSparseAbi() throws Exception {
@@ -31,8 +42,9 @@ public class VulkanSurfaceSessionTest {
         assertFalse(VulkanSurfaceSession.acceptsAbi(14));
         assertFalse(VulkanSurfaceSession.acceptsAbi(15));
         assertFalse(VulkanSurfaceSession.acceptsAbi(16));
-        assertTrue(VulkanSurfaceSession.acceptsAbi(17));
-        assertFalse(VulkanSurfaceSession.acceptsAbi(18));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(17));
+        assertTrue(VulkanSurfaceSession.acceptsAbi(18));
+        assertFalse(VulkanSurfaceSession.acceptsAbi(19));
         assertEquals(33_553_408, VulkanSurfaceSession.payloadCapacity(33_554_432, true));
         assertEquals(16777216, VulkanSurfaceSession.payloadCapacity(16777216, false));
         assertEquals(16776192, VulkanSurfaceSession.payloadCapacity(16777216, true));

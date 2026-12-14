@@ -398,7 +398,7 @@ pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usi
             return INVALID;
         }
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.gpu.is_some(){return INVALID;}
+        if held.attempted||held.finished||held.gpu.is_some()||!held.lease.trusted(){return INVALID;}
         held.attempted=true;
         let previous=match o.applied.lock(){Ok(v)=>*v,Err(_)=>return FAILED};
         // SAFETY: pointer alignment, size and stride validated; JNI owns the destination.
@@ -477,7 +477,7 @@ pub unsafe extern "C" fn evnc_frame_surface_plan(id:u64,x:u32,y:u32,w:u32,h:u32,
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.gpu.is_some(){return INVALID;}
+        if held.attempted||held.finished||held.gpu.is_some()||!held.lease.trusted(){return INVALID;}
         let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
         let damage=plan.damage;
         let values=damage.map_or([0;4],|d|[(d.x-crop.x) as i32,(d.y-crop.y) as i32,
@@ -496,7 +496,7 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.gpu.is_some(){return INVALID;}
+        if held.attempted||held.finished||held.gpu.is_some()||!held.lease.trusted(){return INVALID;}
         let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
         if plan.damage.is_none()&&left==right&&top==bottom{
             held.attempted=true;
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.finished||held.attempted||held.plan.is_some()||held.gpu.is_some()
+        if held.finished||held.attempted||held.plan.is_some()||held.gpu.is_some()||!held.lease.trusted()
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let target=held.lease.sequence();
         if target==0||target>i64::MAX as u64||base>target{return INVALID;}
@@ -566,6 +566,35 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan(id:u64,epoch:u64,base:u64,
         if previous.is_none(){2}else if damage.is_some(){1}else{0}
     })
 }
+/// Version-only bridge. Unlike a staging copy, this retains the actual Capture
+/// across Java cancellation. Unpin only after the graphics fence is observed.
+/// SAFETY: out is writable and owner is the current exclusive WSI allocation.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_gpu_snapshot(id:u64,epoch:u64,owner:*mut std::ffi::c_void,
+    out:*mut *const std::ffi::c_void)->i64 {
+    boundary(|| {
+        if out.is_null() || owner.is_null() { return INVALID; }
+        let Some(c)=capture(id) else {return INVALID;};
+        let Ok(mut h)=c.held.lock() else {return FAILED;};
+        let Some(mut plan)=h.gpu else {return INVALID;};
+        let Some(damage)=plan.damage else {return INVALID;};
+        if h.finished || h.attempted || plan.sparse || plan.confirmed || plan.rows!=0
+            || plan.baseline.epoch!=epoch || c.owner.closed.load(Ordering::Acquire) {return INVALID;}
+        let Some(index)=(unsafe { h.lease.prepare_direct(owner) }) else {return INVALID;};
+        plan.rows=damage.h;
+        h.gpu=Some(plan);
+        unsafe { out.write(Arc::into_raw(c.clone()).cast()) };
+        index as i64
+    })
+}
+
+/// SAFETY: ptr is exactly one outstanding reference from evnc_frame_gpu_snapshot.
+/// It is never passed to Java, nor interpreted by the Vulkan library.
+#[no_mangle]
+pub unsafe extern "C" fn evnc_frame_gpu_unpin(ptr:*const std::ffi::c_void) {
+    if !ptr.is_null() { unsafe { drop(Arc::from_raw(ptr.cast::<Capture>())) } }
+}
+
 /// Exclusive renderer acknowledges only the actual committed/queued version.
 /// The unchanged path retains the prior real texture version.
 #[no_mangle]
@@ -573,7 +602,7 @@ pub extern "C" fn evnc_frame_gpu_ack(id:u64,epoch:u64,committed:u64,submitted:u6
     boundary(||{
         let Some(c)=capture(id) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.finished||held.attempted||c.owner.closed.load(Ordering::Acquire){return INVALID;}
+        if held.finished||held.attempted||!held.lease.trusted()||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let Some(mut plan)=held.gpu else{return INVALID;};
         if plan.sparse||plan.baseline.epoch!=epoch||plan.confirmed{return INVALID;}
         let expected=if let Some(damage)=plan.damage{
@@ -606,7 +635,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:
         let Some(bytes)=region.w.checked_mul(region.h).and_then(|n|n.checked_mul(4)) else{return INVALID;};
         if bytes>len||len>16*1024*1024{return INVALID;}
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.lease.sequence()!=sequence
+        if held.attempted||held.finished||!held.lease.trusted()||held.lease.sequence()!=sequence
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         if let Some(plan)=held.gpu{
             let Some(damage)=plan.damage else{return INVALID;};
@@ -643,13 +672,13 @@ unsafe fn copy_gpu_pixels(c:&Capture,lease:&Lease,region:Rect,dst:*mut u32,forma
 
 // The optional GPU retirement proof must not bloat the CPU finish path.
 #[inline(never)]
-fn finish_gpu(c:&Capture,plan:GpuPlan,applied:i32,id:u64)->i64{
+fn finish_gpu(c:&Capture,plan:GpuPlan,applied:i32,id:u64,trusted:bool)->i64{
     // GPU acknowledgement never certifies a CPU output buffer.
     let Ok(mut cpu)=c.owner.applied.lock() else{return FAILED;};
     *cpu=None;
     let Ok(mut gpu)=c.owner.gpu_applied.lock() else{return FAILED;};
     let sparse_proof=!plan.sparse||gpu_sparse::finish(c,id);
-    let confirmed=applied!=0&&plan.confirmed&&sparse_proof&&!c.owner.closed.load(Ordering::Acquire);
+    let confirmed=applied!=0&&trusted&&plan.confirmed&&sparse_proof&&!c.owner.closed.load(Ordering::Acquire);
     *gpu=if confirmed{
         if plan.damage.is_some(){Some(plan.baseline)}else{plan.previous}
     }else{None};
@@ -667,10 +696,11 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
         let Ok(mut h)=c.held.lock() else{return FAILED;};
         h.finished=true;
         if let Some(plan)=h.gpu{
-            return finish_gpu(&c,plan,applied,id);
+            return finish_gpu(&c,plan,applied,id,h.lease.trusted());
         }
         if applied!=0{
             let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
+            if !h.lease.trusted(){*previous=None;return INVALID;}
             if let Some(token)=h.applied{
                 *previous=Some(token);
             }else{

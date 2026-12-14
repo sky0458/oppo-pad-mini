@@ -1,8 +1,8 @@
 package io.github.externalvnc.common;
 
 /** Fixed primitive schema for a single renderer-proven flight.
- * Host monotonic elapsed times, including JNI/driver call overhead; not GPU
- * execution timestamps, actual display latency, or thread CPU time.
+ * Host elapsed times unless explicitly tagged. Device timestamps for UVPP
+ * measure the submitted graphics command, never physical display latency.
  * The caller owns and reuses the array; consumers must not retain it. */
 public final class GpuPresentationTiming {
     private GpuPresentationTiming() { }
@@ -13,6 +13,9 @@ public final class GpuPresentationTiming {
     public static final int NATIVE_FILL = 11, NATIVE_FLUSH = 12, NATIVE_RECORD = 13,
             NATIVE_SUBMIT = 14, NATIVE_FENCE_OBSERVED = 15, NATIVE_CHUNKS = 16, NATIVE_FENCES = 17,
             NATIVE_VALID = 18, NATIVE_FUSED = 19;
+    // ABI 18: only when NATIVE_VALID == DIRECT_SCHEMA. Zero draw means
+    // timestamps unavailable, not zero GPU execution time.
+    public static final int DIRECT_SCHEMA = 2, DIRECT_PUBLISH = 11, DIRECT_DRAW = 12;
     public static final int FUSED_ROUTE = 20;
     // ABI 9 appends five wall-clock recording stages and recording thread CPU.
     public static final int RECORD_RESET = 21, RECORD_BEGIN = 22, RECORD_TRANSFER = 23,

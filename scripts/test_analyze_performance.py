@@ -425,6 +425,32 @@ class PerformanceAnalyzerTest(unittest.TestCase):
         self.assertIsNone(legacy["hitsPerReportedProofChunk"])
         self.assertEqual(1, legacy["missingWindows"])
 
+    def test_unified_requires_zero_upload_exact_proofs_and_one_physical_charge(self):
+        def row(i, proofs, byte_count=0):
+            return analysis.parse_line(line(0, i * 1_000_000_000, extra=(
+                "outputRevision=7 gpuUploadChunks=0 gpuComputeChunks=0 gpuComputeFixedDraws=0 "
+                "gpuTransferChunks=0 gpuRecordCacheHits=0 gpuRecordCacheBuilds=0 "
+                "gpuRejectedLeases=0 gpuStagingCapacityBytes=0 gpuExclusiveBytes=0 "
+                "gpuCanonicalPhysicalBytes=100356096 gpuSharedAccessibleBytes=100356096 uvppCpuAccessibleBytes=100356096 "
+                "gpuCombinedLimitBytes=167772160 nativeReservedBytes=125829120 "
+                "uvppTablePublishHost=5/30/40/60 uvppGraphicsDevice=5/123/200/300 "
+                f"gpuAcceptedSubmissions={i * 4} uvppDirectProofs={proofs} gpuAcceptedUploadBytes={byte_count}")))
+        rows = [row(1, 4), row(2, 8), row(3, 8), row(4, 12, 64)]
+        metrics = rows[0]["metrics"]
+        self.assertFalse(analysis.gpu_budget_exceeded(metrics))
+        for bad in ({"gpuExclusiveBytes": 4}, {"gpuSharedAccessibleBytes": 44},
+                    {"gpuStagingAllocationBytes": 32}, {"nativeReservedBytes": 100}):
+            self.assertTrue(analysis.gpu_budget_exceeded({**metrics, **bad}))
+        self.assertEqual(200, metrics["uvppGraphicsDevice"][2])
+        evidence = analysis.report(rows)["groups"][0]["gpuRouteEvidence"]
+        self.assertEqual(2, evidence["excluded"]["mixedOrUnconfirmed"])
+        self.assertEqual(1, len(evidence["routes"]))
+        route = evidence["routes"][0]
+        self.assertEqual("DIRECT_SSBO", route["route"])
+        self.assertEqual(0, route["stagingCapacityBytes"])
+        self.assertEqual(0, route["chunksPerAcceptedSubmit"])
+        self.assertEqual(4, route["submits"])
+
     def test_compute_damage_uses_its_own_proofs_and_separates_admitted_payloads(self):
         def row(i, cap, source, waits):
             return analysis.parse_line(line(0, i * 2_000_000_000, extra=(

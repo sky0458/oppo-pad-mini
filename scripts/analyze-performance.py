@@ -33,7 +33,7 @@ COUNTERS = BLOCK_COUNTERS + (
     "profileSelectedTiles", "profileSelectedPackets",
     "changedNativeCommits", "heldStripeUpdates", "completedStripeGroups", "stripeTimeouts",
     "overlappingStripPairs", "inlineStripPairs",
-    "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
+    "uvppDirectProofs", "gpuRendererProofs", "gpuSeedProofs", "gpuDeltaProofs", "gpuAcceptedSubmissions",
     "gpuAcceptedUnchanged", "gpuRejectedLeases", "gpuAcceptedUploadBytes", "gpuUploadChunks",
     "gpuDamageProofs", "gpuDamageSourceBytes", "gpuDamagePlannedBytes", "gpuDamageBoundingBytes",
     "gpuDamageRegions", "fullType5", "largeRectangles",
@@ -62,6 +62,7 @@ GAUGES = (
     "sampledPostCpuNs", "sampledPostWallNs", "sampledPostOffCpuNs",
     "gpuAcceptedSubmitFps", "gpuLogicalAckFps", "gpuImageAllocationBytes",
     "gpuStagingAllocationBytes", "gpuStagingCapacityBytes", "gpuAppAllocationBytes", "gpuTextureFormat",
+    "uvppCpuAccessibleBytes", "gpuSharedAccessibleBytes", "gpuCanonicalPhysicalBytes", "gpuExclusiveBytes",
     "gpuAppBudgetLimitBytes", "gpuCombinedLimitBytes", "peakNativeBytes", "peakLease",
 )
 TIMINGS = (
@@ -77,6 +78,7 @@ TIMINGS = (
     "gpuUploadFenceObservedElapsed", "gpuRecordResetHost", "gpuRecordBeginHost", "gpuRecordTransferHost",
     "gpuRecordDrawHost", "gpuRecordEndHost", "gpuRecordThreadCpu", "gpuSoakLeaseAge", "gpuSoakRecordHost",
     "gpuApiToTransferHost", "gpuApiCopyHost", "gpuApiToSampleHost",
+    "uvppTablePublishHost", "uvppGraphicsDevice",
 )
 INPUT_STAGES = ("CAPTURE_AGE", "CONVERSION", "ADMISSION", "WRITER_WAIT", "WRITE", "FLUSH", "CURSOR_CALLBACK")
 INPUT_FIELDS = tuple(stage + suffix for stage in INPUT_STAGES
@@ -359,6 +361,17 @@ def gpu_budget_exceeded(values):
     image = values.get("gpuImageAllocationBytes", 0)
     staging = values.get("gpuStagingAllocationBytes", 0)
     allocated = values.get("gpuAppAllocationBytes", 0)
+    shared = values.get("gpuCanonicalPhysicalBytes")
+    if shared is not None:
+        # Canonical allocation already belongs to nativeReservedBytes. Never
+        # add an accessible alias, or grant a second image/staging allowance.
+        return (shared <= 0 or shared > 160 * mib or (image + staging + allocated) > 0
+                or values.get("gpuExclusiveBytes") != 0
+                or values.get("uvppCpuAccessibleBytes") != shared
+                or values.get("gpuSharedAccessibleBytes") != shared
+                or values.get("gpuCombinedLimitBytes") != 160 * mib
+                or values.get("gpuStagingCapacityBytes") != 0
+                or shared > values.get("nativeReservedBytes", 160 * mib))
     wide = (values.get("gpuStagingCapacityBytes") == 32 * mib - 1024
             and values.get("gpuAppBudgetLimitBytes") == 76 * mib
             and values.get("gpuCombinedLimitBytes") == 236 * mib
@@ -442,10 +455,24 @@ def gpu_route_evidence(records):
         if failures:
             rejected["leaseRejected"] += 1
             continue
-        if not chunks or not submits:
+        shared = v.get("gpuCanonicalPhysicalBytes")
+        direct = shared is not None or old.get("gpuCanonicalPhysicalBytes") is not None
+        if not submits or (not chunks and not direct):
             rejected["idle"] += 1
             continue
-        if compute == chunks and fixed > 0 and fixed == submits:
+        if direct:
+            # Counters are sampled independently. Require full, matched proof
+            # deltas, not merely a missing upload or a selected backend name.
+            if (not shared or shared != old.get("gpuCanonicalPhysicalBytes")
+                    or gpu_budget_exceeded(v) or gpu_budget_exceeded(old)
+                    or any(not isinstance(row.get(k), int) for row in (v, old)
+                           for k in ("uvppDirectProofs", "gpuAcceptedUploadBytes"))
+                    or v["uvppDirectProofs"] - old["uvppDirectProofs"] != submits
+                    or v["gpuAcceptedUploadBytes"] != old["gpuAcceptedUploadBytes"] or chunks):
+                rejected["mixedOrUnconfirmed"] += 1
+                continue
+            route = "DIRECT_SSBO"
+        elif compute == chunks and fixed > 0 and fixed == submits:
             route = "COMPUTE"
         elif transfer == chunks and compute == fixed == 0:
             route = "TRANSFER"
@@ -453,7 +480,7 @@ def gpu_route_evidence(records):
             rejected["mixedOrUnconfirmed"] += 1
             continue
         capacity = v.get("gpuStagingCapacityBytes")
-        if capacity != old.get("gpuStagingCapacityBytes") or (capacity is not None
+        if capacity != old.get("gpuStagingCapacityBytes") or (not direct and capacity is not None
                 and (not isinstance(capacity, int) or capacity <= 0)):
             rejected["stagingChange"] += 1
             continue
@@ -484,7 +511,7 @@ def gpu_route_evidence(records):
                           extraFractionOfPlan=(planned - source) / planned)
         result.append({"outputRevision": revision, "route": route, **entry,
                        "renderProfile": profile, "presentationLimitFps": limit or None,
-                       "stagingCapacityBytes": capacity or None,
+                       "stagingCapacityBytes": 0 if route == "DIRECT_SSBO" else capacity or None,
                        "chunksPerAcceptedSubmit": entry["chunks"] / entry["submits"],
                        "medianAcceptedSubmitFps": statistics.median(rates),
                        "weightedAcceptedSubmitFps": entry["submits"] * 1e9 / entry["elapsedNs"],

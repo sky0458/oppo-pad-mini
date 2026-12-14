@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 #include "desktop_pipeline.h"
 #include "desktop_spirv.h"
+#include "unified_arena.h"
 #include <stdbool.h>
 #include <string.h>
-enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s,
+static enum evnc_vk_status create(struct evnc_desktop_pipeline *s,
         const struct evnc_vk_surface_context *c, VkImage image, VkFormat source_format,
-        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkImageLayout image_layout, VkResult *result) {
+        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkImageLayout image_layout,
+        const struct evnc_uvpp_arena *arena, VkResult *result) {
     s->device = c->device;
     VkDevice device = c->device;
     PFN_vkGetDeviceProcAddr get = c->get_device;
@@ -34,45 +36,50 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
 #undef FIELD
 #undef LOAD
 #define CHECK(call) do { *result = (call); if (*result != VK_SUCCESS) return EVNC_VK_DRIVER_FAILURE; } while (0)
-    const VkImageViewCreateInfo view = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = source_format,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-    };
-    CHECK(create_view(device, &view, NULL, &s->view));
     const bool quarter_turn = transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
                            || transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
     const uint32_t width = quarter_turn ? extent.height : extent.width;
     const uint32_t height = quarter_turn ? extent.width : extent.height;
-    VkFilter filter = VK_FILTER_NEAREST;
-    if (width != c->width || height != c->height) {
-        PFN_vkGetPhysicalDeviceFormatProperties query = (PFN_vkGetPhysicalDeviceFormatProperties)
-            c->get_instance(c->instance, "vkGetPhysicalDeviceFormatProperties");
-        VkFormatProperties properties = {0};
-        if (query) query(c->physical, source_format, &properties);
-        if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-            filter = VK_FILTER_LINEAR;
+    if (!arena) {
+        const VkImageViewCreateInfo view = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = source_format,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        CHECK(create_view(device, &view, NULL, &s->view));
+        VkFilter filter = VK_FILTER_NEAREST;
+        if (width != c->width || height != c->height) {
+            PFN_vkGetPhysicalDeviceFormatProperties query = (PFN_vkGetPhysicalDeviceFormatProperties)
+                c->get_instance(c->instance, "vkGetPhysicalDeviceFormatProperties");
+            VkFormatProperties properties = {0};
+            if (query) query(c->physical, source_format, &properties);
+            if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+                filter = VK_FILTER_LINEAR;
+        }
+        const VkSamplerCreateInfo sampler = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = filter, .minFilter = filter,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .maxLod = 0.0f
+        };
+        CHECK(create_sampler(device, &sampler, NULL, &s->sampler));
     }
-    const VkSamplerCreateInfo sampler = {
-        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = filter, .minFilter = filter,
-        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .maxLod = 0.0f
-    };
-    CHECK(create_sampler(device, &sampler, NULL, &s->sampler));
-    const VkDescriptorSetLayoutBinding binding = {
-        .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT
+    const VkDescriptorType type = arena ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    const uint32_t count = arena ? 2 : 1;
+    const VkDescriptorSetLayoutBinding bindings[] = {
+        {0, type, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {1, type, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}
     };
     const VkDescriptorSetLayoutCreateInfo set_layout = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1, .pBindings = &binding
+        .bindingCount = count, .pBindings = bindings
     };
     CHECK(create_set_layout(device, &set_layout, NULL, &s->set_layout));
-    const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    const VkDescriptorPoolSize size = {type, count};
     const VkDescriptorPoolCreateInfo pool = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size
@@ -87,12 +94,20 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
         .sampler = s->sampler, .imageView = s->view,
         .imageLayout = image_layout
     };
-    const VkWriteDescriptorSet write = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set,
-        .dstBinding = 0, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info
-    };
-    update_set(device, 1, &write, 0, NULL);
+    VkDescriptorBufferInfo buffers[2] = {0};
+    if (arena) {
+        buffers[0] = (VkDescriptorBufferInfo){arena->buffer, 0, arena->pixel_bytes};
+        buffers[1] = (VkDescriptorBufferInfo){arena->buffer, arena->pixel_bytes, arena->table_bytes};
+    }
+    VkWriteDescriptorSet writes[2];
+    for (uint32_t i=0; i<count; ++i) {
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->set, .dstBinding = i,
+            .descriptorCount = 1, .descriptorType = type,
+            .pImageInfo = arena ? NULL : &info, .pBufferInfo = arena ? &buffers[i] : NULL
+        };
+    }
+    update_set(device, count, writes, 0, NULL);
     const VkPipelineLayoutCreateInfo layout = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &s->set_layout
@@ -103,7 +118,8 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
         .codeSize = sizeof(desktop_vert), .pCode = desktop_vert
     };
     CHECK(create_module(device, &module, NULL, &s->vert));
-    module.codeSize = sizeof(desktop_frag); module.pCode = desktop_frag;
+    module.codeSize = arena ? sizeof(direct_frag) : sizeof(desktop_frag);
+    module.pCode = arena ? direct_frag : desktop_frag;
     CHECK(create_module(device, &module, NULL, &s->frag));
     /* Specialized once at owner creation; no per-frame uniform or CPU copy. */
     const uint32_t rotation = (uint32_t)transform;
@@ -156,6 +172,19 @@ enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s
     CHECK(create_pipeline(device, VK_NULL_HANDLE, 1, &pipeline, NULL, &s->pipeline));
     return EVNC_VK_OK;
 #undef CHECK
+}
+
+enum evnc_vk_status evnc_desktop_pipeline_create(struct evnc_desktop_pipeline *s,
+        const struct evnc_vk_surface_context *c, VkImage image, VkFormat format, VkRenderPass pass,
+        VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkImageLayout layout, VkResult *result) {
+    return create(s, c, image, format, pass, extent, transform, layout, NULL, result);
+}
+enum evnc_vk_status evnc_desktop_pipeline_direct(struct evnc_desktop_pipeline *s,
+        const struct evnc_vk_surface_context *c, const struct evnc_uvpp_arena *arena,
+        VkRenderPass pass, VkExtent2D extent, VkSurfaceTransformFlagBitsKHR transform, VkResult *result) {
+    if (!arena || arena->device.surface.device != c->device) return EVNC_VK_INVALID_ARGUMENT;
+    return create(s, c, VK_NULL_HANDLE, VK_FORMAT_UNDEFINED, pass, extent, transform,
+                  VK_IMAGE_LAYOUT_UNDEFINED, arena, result);
 }
 
 void evnc_desktop_pipeline_record(const struct evnc_desktop_pipeline *s, VkCommandBuffer cmd) {

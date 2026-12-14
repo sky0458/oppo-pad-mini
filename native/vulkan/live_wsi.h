@@ -82,6 +82,14 @@ struct evnc_vk_texture_stats {
     uint64_t committed_version, submitted_version, uploaded_bytes, image_bytes, staging_bytes;
     uint32_t format, valid, transaction;
 };
+struct evnc_uvpp_arena;
+/* Caller pins arena from open through proven close. No borrowed table until
+ * the separate direct draw; Surface retirement never owns the VkDevice. */
+enum evnc_vk_status evnc_vk_live_open_direct(uint32_t, uint32_t, uint32_t, uint32_t,
+    evnc_vk_create_surface, void *, evnc_vk_release_platform, struct evnc_uvpp_arena *,
+    struct evnc_vk_live_wsi **, int32_t *);
+uint64_t evnc_vk_live_direct_duration_ns(const struct evnc_vk_live_wsi *);
+enum evnc_vk_live_result evnc_vk_live_direct_draw(struct evnc_vk_live_wsi *, uint64_t);
 enum evnc_vk_status evnc_vk_live_open_texture(uint32_t width, uint32_t height, uint64_t staging,
         const char *extension, evnc_vk_create_surface create, void *platform,
         evnc_vk_release_platform release_platform, const struct evnc_vk_memory_owner *,

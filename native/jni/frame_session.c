@@ -11,6 +11,45 @@
 #include <android/native_window_jni.h>
 #endif
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/system_properties.h>
+#include <string.h>
+/* Cold, process-scoped opt-in. System load of Core must still succeed when
+ * Vulkan is absent. Keep the DSO reference alive through the last Rust Arc. */
+struct evnc_uvpp_map;
+typedef int32_t (*map_v1_fn)(uint32_t, uint32_t, uint64_t, struct evnc_uvpp_map *);
+static pthread_once_t uvpp_once = PTHREAD_ONCE_INIT;
+static map_v1_fn uvpp_map;
+static void uvpp_resolve(void) {
+    char setting[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.externalvnc.uvpp", setting) != 1 || strcmp(setting,"1") != 0) return;
+    void *library = dlopen("libexternal_vnc_vulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+    uvpp_map = (map_v1_fn)dlsym(library,"evnc_uvpp_map_v1");
+    if (!uvpp_map) dlclose(library);
+}
+int32_t evnc_uvpp_enabled(void) {
+    pthread_once(&uvpp_once,uvpp_resolve);
+    return uvpp_map != NULL;
+}
+int32_t evnc_uvpp_create(uint32_t w,uint32_t h,uint64_t limit,struct evnc_uvpp_map *out) {
+    return evnc_uvpp_enabled() ? uvpp_map(w,h,limit,out) : -1;
+}
+#endif
+
+extern int64_t evnc_frame_gpu_snapshot(uint64_t,uint64_t,void *,const void **);
+extern void evnc_frame_gpu_unpin(const void *);
+__attribute__((visibility("default")))
+int64_t evnc_gpu_lease_snapshot_v1(uint64_t capture,uint64_t epoch,void *arena,const void **pin) {
+    return evnc_frame_gpu_snapshot(capture,epoch,arena,pin);
+}
+__attribute__((visibility("default")))
+void evnc_gpu_lease_unpin_v1(const void *pin) {
+    evnc_frame_gpu_unpin(pin);
+}
+
 extern int64_t evnc_frame_required(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 extern int64_t evnc_frame_create(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t);
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);

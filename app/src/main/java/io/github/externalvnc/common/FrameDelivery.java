@@ -37,7 +37,10 @@ public interface FrameDelivery extends AutoCloseable {
     /** Called only after the renderer's Native version proof succeeds.
      * Native finish still independently checks that proof. */
     default boolean recordGpuAcknowledgement(long capture, long uploadedBytes) { return false; }
-    /** Confirmed staging upload bytes, or -1 before GPU proof. Zero is a logical no-op. */
+    /** A direct draw can change visible pixels with exactly zero bytes uploaded. */
+    default boolean recordDirectAcknowledgement(long capture, boolean changed) { return false; }
+    default void recordSharedArena(long allocationBytes) { }
+    /** Confirmed staging upload bytes, or -1 before GPU proof. See noVisibleChange for visibility. */
     default long gpuUploadedBytes() { return -1; }
     /** Advisory renderer timing; consume synchronously, never retain the array. */
     default void recordGpuTiming(long[] timing) { }

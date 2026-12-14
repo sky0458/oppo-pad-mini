@@ -48,6 +48,8 @@ public class VulkanLeasePumpTest {
         boolean fused;
         int busyFinal;
         boolean sparse;
+        long shared;
+        @Override public long sharedArenaBytes() { return shared; }
         final long[] sparsePlan = {0, 8, 80, 1, 80};
         final java.util.ArrayDeque<Integer> sparseSteps = new java.util.ArrayDeque<>();
         int busySparseBegin;
@@ -157,6 +159,13 @@ public class VulkanLeasePumpTest {
         final List<Long> acknowledgements = new ArrayList<>();
         final List<Boolean> finishes = new ArrayList<>();
         boolean confirmed = true;
+        boolean directChanged;
+        long shared;
+        @Override public void recordSharedArena(long bytes) { shared = bytes; }
+        @Override public boolean recordDirectAcknowledgement(long capture, boolean changed) {
+            directChanged = changed;
+            return recordGpuAcknowledgement(capture, 0);
+        }
         boolean claimed;
         long[] timing, allocation;
         @Override public void recordGpuAllocation(long image, long staging, long capacity, long format) {
@@ -177,6 +186,45 @@ public class VulkanLeasePumpTest {
             return confirmed;
         }
         @Override public void finish(boolean applied) { finishes.add(applied); }
+    }
+
+    @Test public void directBypassesEveryUploadStepAndConfirmsOnlyAfterFence() {
+        var backend = new Backend();
+        backend.shared = 100356096;
+        backend.busyPresent = 1;
+        backend.sparse = true;
+        var pump = new VulkanLeasePump(backend, CROP, 0);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.BUSY, pump.advance(() -> true));
+        assertTrue(lease.acknowledgements.isEmpty());
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.APPLIED, pump.advance(() -> true));
+        assertEquals(List.of("plan", "present", "present", "ack"), backend.calls);
+        assertEquals(List.of(0L), lease.acknowledgements);
+        assertEquals(backend.shared, lease.shared);
+        assertTrue(lease.directChanged);
+        backend.kind = 0;
+        var unchanged = new Lease();
+        assertTrue(pump.start(unchanged));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.UNCHANGED, pump.advance(() -> true));
+        assertFalse(unchanged.directChanged);
+    }
+
+    @Test public void directCancellationWhileFencePendingNeverAcknowledges() {
+        var backend = new Backend();
+        backend.shared = 4096;
+        backend.busyPresent = 1;
+        var pump = new VulkanLeasePump(backend, CROP, 0);
+        var lease = new Lease();
+        assertTrue(pump.start(lease));
+        assertEquals(VulkanLeasePump.Result.PROGRESS, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.BUSY, pump.advance(() -> true));
+        assertEquals(VulkanLeasePump.Result.FAILED, pump.advance(() -> false));
+        assertEquals(List.of("plan", "present", "retire"), backend.calls);
+        assertTrue(lease.acknowledgements.isEmpty());
     }
 
     @Test public void seedUsesBoundedRowsAndRetriesOnlyBusyOperation() {

@@ -5,6 +5,30 @@ import org.junit.Test;
 import static org.junit.Assert.assertTrue;
 
 public class NativeGpuMetricsTest {
+    @Test public void sharedArenaIsNotChargedTwiceAndDirectDrawIsNotANoop() {
+        var metrics = new NativeGpuMetrics();
+        metrics.sharedArena(100356096);
+        long[] sample = new long[GpuPresentationTiming.LENGTH];
+        sample[GpuPresentationTiming.KIND] = 2;
+        sample[GpuPresentationTiming.NATIVE_VALID] = GpuPresentationTiming.DIRECT_SCHEMA;
+        sample[GpuPresentationTiming.DIRECT_PUBLISH] = 17000;
+        sample[GpuPresentationTiming.DIRECT_DRAW] = 3800000;
+        metrics.proof(sample);
+        metrics.finished(true, 0, 7800000, true);
+        String report = metrics.report(1000);
+        assertTrue(report.contains("gpuAcceptedSubmissions=1 gpuAcceptedUnchanged=0"));
+        assertTrue(report.contains("gpuAcceptedUploadBytes=0"));
+        assertTrue(report.contains("gpuCanonicalPhysicalBytes=100356096"));
+        assertTrue(report.contains("uvppCpuAccessibleBytes=100356096"));
+        assertTrue(report.contains("uvppDirectProofs=1"));
+        assertTrue(report.contains("gpuExclusiveBytes=0 gpuCombinedLimitBytes=167772160"));
+        assertTrue(report.contains("uvppTablePublishHost=1/17/17/17"));
+        assertTrue(report.contains("uvppGraphicsDevice=1/3800/3800/3800"));
+        sample[GpuPresentationTiming.DIRECT_DRAW] = 0;
+        metrics.proof(sample);
+        assertTrue(metrics.report(2000).contains("uvppGraphicsDevice=1/3800/3800/3800"));
+    }
+
     @Test public void cadenceSeparatesOutputsGeometryAndValidatedComputePayloads() {
         var metrics = new NativeGpuMetrics();
         long[] sample = new long[GpuPresentationTiming.LENGTH];

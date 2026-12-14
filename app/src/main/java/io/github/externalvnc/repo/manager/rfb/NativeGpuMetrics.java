@@ -14,12 +14,14 @@ final class NativeGpuMetrics {
     private final NativeGpuDamageMetrics damage = new NativeGpuDamageMetrics();
     private final NativeLatencySamples elapsed = new NativeLatencySamples(), busyGap = new NativeLatencySamples();
     private final AtomicLong proofs = new AtomicLong(), seeds = new AtomicLong(), deltas = new AtomicLong();
-    private final AtomicLong fusedProofs = new AtomicLong();
+    private final AtomicLong fusedProofs = new AtomicLong(), directProofs = new AtomicLong();
     private final AtomicLong busy = new AtomicLong(), chunks = new AtomicLong(), accepted = new AtomicLong();
     private final AtomicLong unchanged = new AtomicLong(), rejected = new AtomicLong(), bytes = new AtomicLong();
+    private final NativeLatencySamples publish = new NativeLatencySamples(), draw = new NativeLatencySamples();
     private final NativeLatencySamples leaseAge = new NativeLatencySamples();
     private long lastReport, lastAccepted, lastUnchanged;
     private volatile Allocation allocation;
+    private volatile long sharedBytes;
     private volatile NativeGpuCadence cadence;
 
     NativeGpuMetrics() {
@@ -45,10 +47,23 @@ final class NativeGpuMetrics {
         long limit = (uhd ? 76 : 56) * MIB;
         if (image <= 0 || staging <= 0 || capacity <= 0 || capacity > staging
                 || image > limit || staging > limit - image || format <= 0) return;
+        sharedBytes = 0;
         allocation = new Allocation(image, staging, capacity, format, limit);
     }
 
+    void sharedArena(long actual) {
+        if (actual <= 0 || actual > 160 * MIB) return;
+        allocation = null;
+        sharedBytes = actual;
+    }
+
     private String allocationReport() {
+        long shared = sharedBytes;
+        if (shared > 0) return " gpuAllocationScope=sharedCanonical gpuSharedAccessibleBytes=" + shared
+                + " uvppCpuAccessibleBytes=" + shared + " gpuCanonicalPhysicalBytes=" + shared
+                + " gpuImageAllocationBytes=0 gpuStagingAllocationBytes=0 gpuAppAllocationBytes=0"
+                + " gpuStagingCapacityBytes=0 gpuExclusiveBytes=0 gpuCombinedLimitBytes=" + 160 * MIB
+                + " gpuSystemSwapchainBytes=unavailable gpuActualHeapBudget=unavailable";
         Allocation sample = allocation;
         return (sample == null ? " gpuAllocationScope=unavailable" : sample.report())
                 + " gpuSystemSwapchainBytes=unavailable gpuActualHeapBudget=unavailable";
@@ -64,17 +79,31 @@ final class NativeGpuMetrics {
         stages[GpuPresentationTiming.PLAN].record(sample[GpuPresentationTiming.PLAN]);
         stages[GpuPresentationTiming.ACK].record(sample[GpuPresentationTiming.ACK]);
         if (kind != 0) {
-            recordChangedStages(sample);
             (kind == 2 ? seeds : deltas).incrementAndGet();
-            fill = recordUploadStages(sample);
-            damage.record(sample, kind);
-            waits.record(sample);
+            fill = changedProof(sample, kind);
         }
         elapsed.record(sample[GpuPresentationTiming.ELAPSED]);
         busyGap.record(sample[GpuPresentationTiming.BUSY_GAP]);
         busy.addAndGet(sample[GpuPresentationTiming.BUSY_COUNT]);
         chunks.addAndGet(sample[GpuPresentationTiming.CHUNKS]);
         proofs.incrementAndGet();
+        return fill;
+    }
+
+    private long changedProof(long[] sample, long kind) {
+        if (sample[GpuPresentationTiming.NATIVE_VALID] == GpuPresentationTiming.DIRECT_SCHEMA) {
+            stages[GpuPresentationTiming.PRESENT].record(sample[GpuPresentationTiming.PRESENT]);
+            directProofs.incrementAndGet();
+            long publication = sample[GpuPresentationTiming.DIRECT_PUBLISH];
+            long execution = sample[GpuPresentationTiming.DIRECT_DRAW];
+            if (publication > 0) publish.record(publication);
+            if (execution > 0) draw.record(execution);
+            return -1;
+        }
+        recordChangedStages(sample);
+        long fill = recordUploadStages(sample);
+        damage.record(sample, kind);
+        waits.record(sample);
         return fill;
     }
 
@@ -116,11 +145,15 @@ final class NativeGpuMetrics {
     }
 
     void finished(boolean confirmed, long uploaded, long ageNs) {
+        finished(confirmed, uploaded, ageNs, uploaded > 0);
+    }
+
+    void finished(boolean confirmed, long uploaded, long ageNs, boolean changed) {
         if (!confirmed || uploaded < 0) {
             rejected.incrementAndGet();
             return;
         }
-        if (uploaded == 0) unchanged.incrementAndGet();
+        if (!changed) unchanged.incrementAndGet();
         else {
             bytes.addAndGet(uploaded);
             accepted.incrementAndGet();
@@ -177,7 +210,10 @@ final class NativeGpuMetrics {
                 + " gpuPresentHost=" + stages[GpuPresentationTiming.PRESENT].summary()
                 + " gpuAckHost=" + stages[GpuPresentationTiming.ACK].summary()
                 + " gpuLogicalSubmitElapsed=" + elapsed.summary() + " gpuBusyWakeGap=" + busyGap.summary()
-                + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuExecutionTime=unavailable gpuActualDisplayFps=unavailable"
+                + " gpuAcceptedLeaseAge=" + leaseAge.summary() + " gpuActualDisplayFps=unavailable"
+                + " uvppDirectProofs=" + directProofs.get()
+                + " uvppTablePublishHost=" + publish.summary() + " uvppGraphicsDevice=" + draw.summary()
+                + (sharedBytes > 0 ? " gpuExecutionTime=timestampIfAvailable" : " gpuExecutionTime=unavailable")
                 + uploadReport() + damage.report() + waits.report() + allocationReport() + cadenceReport();
     }
 }

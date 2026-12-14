@@ -3,6 +3,8 @@
  * A blocked owner retains the platform/window/budget until process teardown;
  * it must never be replaced or destroyed on an unproven timeout.
  */
+#define _POSIX_C_SOURCE 200809L
+#include <time.h>
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <pthread.h>
@@ -11,9 +13,12 @@
 #include <dlfcn.h>
 #include "gpu_lease_bridge.h"
 #include "../vulkan/live_wsi.h"
+#include "../vulkan/unified_arena.h"
 #include "../vulkan/compute_upload.h"
 #include "../vulkan/sparse_lease.h"
 
+extern enum evnc_vk_status evnc_vk_live_android_open_direct(ANativeWindow *, uint32_t, uint32_t,
+    struct evnc_uvpp_arena *, struct evnc_vk_live_wsi **, int32_t *);
 extern void *evnc_gpu_budget_new(uint32_t uhd_compute);
 extern int32_t evnc_gpu_budget_reserve(void *, uint64_t, uint64_t);
 extern void evnc_gpu_budget_release(void *);
@@ -28,6 +33,19 @@ extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, ui
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static struct evnc_vk_live_wsi *owner;
 static void *budget;
+static struct evnc_uvpp_arena *arena;
+static const void *flight_pin;
+static bool direct_submitted;
+static uint64_t direct_publish_ns, direct_draw_ns;
+static uint64_t monotonic_ns(void) {
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) ? 0 :
+        (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+typedef int64_t (*snapshot_fn)(uint64_t,uint64_t,void *,const void **);
+typedef void (*unpin_fn)(const void *);
+static snapshot_fn snapshot;
+static unpin_fn unpin;
 static pthread_t worker;
 static uint64_t generation;
 static bool stranded;
@@ -96,7 +114,7 @@ static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 17;
+    return 18;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
@@ -110,7 +128,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
-    /* ABI 17 selects V4 for the entire experimental owner lifetime. Resolve
+    /* ABI 18 resolves fallback and direct capabilities before attachment. Resolve
      * the exact Core bridge before acquiring a window or any budget ticket.
      * Missing symbols certify no GPU/window allocation, not a driver failure. */
     if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
@@ -121,16 +139,25 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
         answer = -201;
         goto done;
     }
-    budget = evnc_gpu_budget_new(staging == EVNC_UHD_STAGING_BYTES);
-    if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
-    const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
+    arena = evnc_uvpp_acquire();
     int32_t vk_result = 0;
-    enum evnc_vk_status status = evnc_vk_live_android_open_texture(window,
-        (uint32_t)width, (uint32_t)height, (uint64_t)staging, compute != 0,
-        &admission, &owner, &vk_result);
+    enum evnc_vk_status status;
+    if (arena) {
+        snapshot = (snapshot_fn)dlsym(core_library, "evnc_gpu_lease_snapshot_v1");
+        unpin = (unpin_fn)dlsym(core_library, "evnc_gpu_lease_unpin_v1");
+        status = snapshot && unpin ? evnc_vk_live_android_open_direct(window,
+            (uint32_t)width, (uint32_t)height, arena, &owner, &vk_result) : EVNC_VK_MISSING_ENTRY;
+    } else {
+        budget = evnc_gpu_budget_new(staging == EVNC_UHD_STAGING_BYTES);
+        if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
+        const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
+        status = evnc_vk_live_android_open_texture(window, (uint32_t)width, (uint32_t)height,
+            (uint64_t)staging, compute != 0, &admission, &owner, &vk_result);
+    }
     ANativeWindow_release(window);
     if (status != EVNC_VK_OK) {
-        if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
+        if (arena) {evnc_uvpp_release(arena); arena = NULL;}
+        else if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
         else stranded = true;
         if (!budget && !owner && evnc_vk_live_unoccupied() && !stranded) {
             answer = -200 - (jlong)status;
@@ -140,6 +167,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
         }
         goto done;
     }
+    direct_submitted = false;
     worker = pthread_self();
     output_width = (uint32_t)width; output_height = (uint32_t)height;
     planned = (struct planned_lease){0};
@@ -154,7 +182,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeBegin)(JNIEnv *env, jclass type, jlong id,
         jlong base, jlong target, jboolean seed) {
     UNUSED;
     if (base < 0 || target <= 0 || !enter(id)) return INVALID;
-    if (sparse.capture) return leave(INVALID);
+    if (arena || sparse.capture) return leave(INVALID);
     if (planned.capture && (planned.kind == 0 || planned.base != (uint64_t)base
             || planned.target != (uint64_t)target || (planned.kind == 2) != (seed != 0)))
         return leave(INVALID);
@@ -165,7 +193,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id
     (void)type;
     if (x < 0 || y < 0 || width <= 0 || height <= 0 || stride <= 0 || length <= 0
             || length > 16 * MIB || !pixels || !enter(id)) return INVALID;
-    if (planned.capture || sparse.capture) return leave(INVALID);
+    if (arena || planned.capture || sparse.capture) return leave(INVALID);
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, pixels);
     const void *source = (*env)->GetDirectBufferAddress(env, pixels);
     if (!source || capacity < length) return leave(INVALID);
@@ -185,7 +213,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeUploadLease)(JNIEnv *env, jclass type, jlo
     UNUSED;
     if (capture <= 0 || source_x < 0 || source_y < 0 || x < 0 || y < 0
             || width <= 0 || height <= 0 || !enter(id)) return INVALID;
-    if (!resolve_core() || planned.capture != (uint64_t)capture || planned.kind == 0
+    if (arena || !resolve_core() || planned.capture != (uint64_t)capture || planned.kind == 0
             || (uint64_t)source_x != (uint64_t)planned.crop_x + (uint32_t)x
             || (uint64_t)source_y != (uint64_t)planned.crop_y + (uint32_t)y
             || !planned_band((uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, final != 0))
@@ -247,7 +275,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanSparse)(JNIEnv *env,jclass type,jlong 
     if (capture<=0 || x<0 || y<0 || width<=0 || height<=0 || !destination
             || (*env)->GetArrayLength(env,destination)!=5 || !enter(id)) return -1;
     jint answer=-1;
-    if (!planned.capture && !sparse.capture && resolve_sparse() &&
+    if (!arena && !planned.capture && !sparse.capture && resolve_sparse() &&
             (uint32_t)width==output_width && (uint32_t)height==output_height) {
         int64_t values[5];
         // Conservative initial coefficient: merge only without extra bytes.
@@ -299,14 +327,19 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
     // sparse on success. No new JNI call, allocation, or pixel retention.
     const jlong damage[4] = {(jlong)sparse.source_bytes,(jlong)sparse.planned_bytes,
         (jlong)sparse.bounding_bytes,(jlong)sparse.region_count};
-    bool confirmed = sparse.capture ? evnc_sparse_ack(&sparse,&sparse_bridge,owner,(uint64_t)capture)
+    bool confirmed = !flight_pin && (sparse.capture ? evnc_sparse_ack(&sparse,&sparse_bridge,owner,(uint64_t)capture)
         : planned.capture == (uint64_t)capture
         && (planned.kind == 0 || planned.next_row == planned.bottom)
         && resolve_core() && stats.valid && !stats.transaction && !live.blocked
         && live.accepting && ack_lease((uint64_t)capture, generation,
-            stats.committed_version, stats.submitted_version) == 0;
+            stats.committed_version, stats.submitted_version) == 0);
     if (confirmed) {
-        if (timing && kind != 0) {
+        if (arena && timing && kind != 0) {
+            // ABI 18: no upload timings. Distinct schema tag in NATIVE_VALID.
+            const jlong values[8] = {(jlong)direct_publish_ns,(jlong)direct_draw_ns,0,0,0,0,0,2};
+            (*env)->SetLongArrayRegion(env, timing, 11, 8, values);
+        }
+        if (!arena && timing && kind != 0) {
             struct evnc_vk_upload_timing sample;
             evnc_vk_live_upload_timing(owner, &sample);
             const jlong values[9] = {(jlong)sample.fill_ns, (jlong)sample.flush_ns,
@@ -329,6 +362,50 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
     pthread_mutex_unlock(&gate);
     return confirmed ? JNI_TRUE : JNI_FALSE;
 }
+/* Keep the Rust capture (not a Java pointer) alive through the fence even
+ * if the scheduler cancels its borrowed delivery during a Surface change.
+ * BUSY always returns to the timed worker continuation, never a spin loop. */
+static void release_pin(void) {
+    if (flight_pin) unpin(flight_pin);
+    flight_pin = NULL;
+    direct_submitted = false;
+}
+
+static enum evnc_vk_live_result direct_present(void) {
+    if (!arena || !planned.capture || !planned.kind || planned.next_row == planned.bottom)
+        return INVALID;
+    enum evnc_vk_live_result ready = evnc_vk_live_poll(owner);
+    if (ready != EVNC_LIVE_OK) return ready;
+    if (direct_submitted) {
+        direct_draw_ns = evnc_vk_live_direct_duration_ns(owner);
+        if (atomic_load(&arena->lost)) return EVNC_LIVE_RETIRED;
+        release_pin();
+        planned.next_row = planned.bottom;
+        return EVNC_LIVE_OK;
+    }
+    if (!flight_pin) {
+        uint64_t started = monotonic_ns();
+        int64_t table = snapshot(planned.capture,generation,arena,&flight_pin);
+        if (!flight_pin || table < 0 || table >= UVPP_VERSIONS) return INVALID;
+        VkResult result = evnc_uvpp_publish(arena, (uint32_t)table, planned.crop_x,
+            planned.crop_y, output_width, output_height);
+        if (result != VK_SUCCESS) return EVNC_LIVE_RETIRED;
+        uint64_t ended = monotonic_ns();
+        direct_publish_ns = started && ended > started ? ended - started : 0;
+    }
+    ready = evnc_vk_live_direct_draw(owner, planned.target);
+    if (ready != EVNC_LIVE_OK) return ready;
+    direct_submitted = true;
+    return EVNC_LIVE_BUSY;
+}
+
+JNIEXPORT jlong JNICALL JNI_NAME(nativeArenaBytes)(JNIEnv *env, jclass type, jlong id) {
+    UNUSED;
+    if (!enter(id)) return -1;
+    jlong bytes = arena ? (jlong)arena->allocation : 0;
+    pthread_mutex_unlock(&gate);
+    return bytes;
+}
 JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, jint operation) {
     UNUSED;
     if (!enter(id)) return INVALID;
@@ -343,7 +420,9 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
             result = sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_abort(owner);
             if (result == EVNC_LIVE_OK) planned = (struct planned_lease){0};
             break;
-        case 3: result = sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_frame(owner, 0); break;
+        case 3:
+            result = arena ? direct_present() : sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_frame(owner, 0);
+            break;
         case 4:
             evnc_vk_live_retire(owner);
             planned = (struct planned_lease){0};
@@ -353,7 +432,11 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
         case 5:
             result = evnc_vk_live_close(&owner);
             if (result == EVNC_LIVE_OK) {
-                if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
+                if (arena) {
+                    release_pin();
+                    evnc_uvpp_release(arena);
+                    arena = NULL;
+                } else if (evnc_gpu_budget_dispose(budget) == 0) budget = NULL;
                 else {stranded = true; result = EVNC_LIVE_BLOCKED;}
             }
             break;

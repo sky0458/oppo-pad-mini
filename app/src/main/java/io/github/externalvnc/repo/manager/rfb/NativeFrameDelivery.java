@@ -123,6 +123,16 @@ final class NativeFrameDelivery implements FrameDelivery {
         return true;
     }
 
+    @Override public synchronized boolean recordDirectAcknowledgement(long capture, boolean changed) {
+        if (!recordGpuAcknowledgement(capture, 0)) return false;
+        noVisibleChange = !changed;
+        return true;
+    }
+
+    @Override public synchronized void recordSharedArena(long allocationBytes) {
+        if (!finished && gpuMetrics != null) gpuMetrics.sharedArena(allocationBytes);
+    }
+
     @Override public synchronized long gpuUploadedBytes() { return gpuUploadedBytes; }
 
     @Override public synchronized void recordGpuTiming(long[] timing) {
@@ -135,8 +145,8 @@ final class NativeFrameDelivery implements FrameDelivery {
 
     private void finishGpu(boolean acknowledged) {
         long now = System.nanoTime();
-        gpuMetrics.finished(acknowledged, gpuUploadedBytes, now - acquiredAtNs);
-        if (acknowledged && gpuUploadedBytes > 0)
+        gpuMetrics.finished(acknowledged, gpuUploadedBytes, now - acquiredAtNs, !noVisibleChange);
+        if (acknowledged && !noVisibleChange)
             gpuMetrics.acceptedChange(now, output, metadata.frameGeneration(), gpuUploadedBytes, computeFillNs);
     }
 

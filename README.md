@@ -206,6 +206,10 @@ tr -d '\r\n' < /path/to/private/external-vnc-keystore-password.txt | \
 
 本仓库整体采用 MIT 许可证（[LICENSE](LICENSE)）；其中依据 `noVNC-ARD`（`d699293635083c9e0c30c8f9480993865653772a`）实现的 `ArdThousandsDecoder.java`、`codec/ard/mvs/` 下的 MVS 生产代码及对应测试向量文件作为 MPL 2.0 覆盖文件保留 MPL 2.0 Exhibit A 声明与源码分发义务，其余独立代码（含按 RFC 6143 独立实现的 `ZrleDecoder.java`）沿用 MIT 许可证。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)。
 
+### 统一像素通路（UVPP，测试候选）
+
+[架构、ADB 复验和准入条件](docs/v0.20.2-uvpp.md) 说明如何验证共享像素池、直接绘制和 GPU 混合解码。仅在测试设备上显式申请直绘，普通安装不变。手机的离屏逐像素比对不等于 OPPO Pad Mini 或 HDMI 性能验收。
+
 ### 0.20.2 视频性能采样
 
 连接后将「应用反馈」的日志级别调到 DEBUG，打开「性能诊断（限时采样）」。选择时长，再选远端视频的全屏、小窗或其他场景。不确定时选「混合或不确定」。场景由操作者标记。切换视频显示方式后，用「标记当前场景（继续采样）」记录分界，每次采样最多 64 个标记（含开始）。重新开始会替换上次采样，先结束并导出。

@@ -17,6 +17,7 @@ final class VulkanLeasePump {
         int planLease(long capture, int x, int y, int width, int height, long[] destination);
         int begin(long base, long target, boolean seed);
         int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height);
+        default long sharedArenaBytes() { return 0; }
         default boolean supportsFusedUpload() { return false; }
         default boolean supportsSparseUpload() { return false; }
         default int planSparse(long capture, int x, int y, int width, int height, long[] destination) { return -1; }
@@ -41,6 +42,7 @@ final class VulkanLeasePump {
     private final Backend backend;
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
+    private final boolean direct;
     private final boolean fusedUpload;
     private final boolean sparseUpload;
     private final long[] plan;
@@ -63,10 +65,11 @@ final class VulkanLeasePump {
         this.backend = Objects.requireNonNull(backend);
         timing = new VulkanFlightTiming(Objects.requireNonNull(clock));
         this.crop = Objects.requireNonNull(crop);
-        crop.requireVulkanStaging(stagingBytes);
+        direct = backend.sharedArenaBytes() > 0;
+        if (!direct) crop.requireVulkanStaging(stagingBytes);
         this.stagingBytes = stagingBytes;
         fusedUpload = backend.supportsFusedUpload();
-        sparseUpload = backend.supportsSparseUpload();
+        sparseUpload = !direct && backend.supportsSparseUpload();
         plan = new long[sparseUpload ? VulkanSparsePlan.LENGTH : 6];
     }
 
@@ -89,7 +92,9 @@ final class VulkanLeasePump {
         allocationReported = true;
         // Cold-path only; actual VkMemoryRequirements used for allocation.
         long[] stats = new long[VulkanSurfaceSession.STATS_COUNT];
-        if (backend.stats(stats)) candidate.recordGpuAllocation(stats[3], stats[4], stagingBytes, stats[5]);
+        if (!backend.stats(stats)) return;
+        if (direct) candidate.recordSharedArena(backend.sharedArenaBytes());
+        else candidate.recordGpuAllocation(stats[3], stats[4], stagingBytes, stats[5]);
     }
 
     /** At most one backend operation per ordinary step; no spinning on BUSY. */
@@ -136,6 +141,10 @@ final class VulkanLeasePump {
             return Result.PROGRESS;
         }
         if ((kind != 1 && kind != 2) || !VulkanBandPlan.valid(kind, plan, crop.width(), crop.height())) return fail();
+        if (direct) {
+            phase = Phase.PRESENT;
+            return Result.PROGRESS;
+        }
         nextRow = (int) plan[3];
         long rowBytes = (plan[4] - plan[2]) * 4;
         chunkRows = (int) Math.min(plan[5] - plan[3], stagingBytes / rowBytes);
@@ -202,12 +211,14 @@ final class VulkanLeasePump {
         long bytes = plannedBytes();
         FrameDelivery completed = delivery;
         delivery = null;
-        if (!completed.recordGpuAcknowledgement(capture, bytes)) return fail();
+        boolean confirmed = direct ? completed.recordDirectAcknowledgement(capture, kind != 0)
+                : completed.recordGpuAcknowledgement(capture, bytes);
+        if (!confirmed) return fail();
         return kind == 0 ? Result.UNCHANGED : Result.APPLIED;
     }
 
     private long plannedBytes() {
-        if (kind == 0) return 0;
+        if (direct || kind == 0) return 0;
         return sparseUpload ? plan[VulkanSparsePlan.BYTES] : (plan[4] - plan[2]) * (plan[5] - plan[3]) * 4;
     }
 
