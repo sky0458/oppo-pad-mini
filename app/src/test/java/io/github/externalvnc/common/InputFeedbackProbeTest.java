@@ -11,10 +11,10 @@ public class InputFeedbackProbeTest {
         var probe = new InputFeedbackProbe();
         probe.flushed(InputKind.KEY, 1, 1, true, 10 * MS);
         probe.flushed(InputKind.WHEEL, 1, 1, true, 20 * MS);
-        probe.post(1, 1, 19 * MS, 22 * MS, 100); // KEY eligible; WHEEL not yet eligible
-        probe.post(1, 1, 25 * MS, 30 * MS, 0);
-        probe.post(1, 1, 25 * MS, 30 * MS, 100);
-        probe.post(1, 1, 35 * MS, 40 * MS, 100);
+        probe.post(1, 1, 19 * MS, 22 * MS, PresentOutcome.draw(100)); // KEY eligible; WHEEL not yet eligible
+        probe.post(1, 1, 25 * MS, 30 * MS, PresentOutcome.UNCHANGED);
+        probe.post(1, 1, 25 * MS, 30 * MS, PresentOutcome.draw(0));
+        probe.post(1, 1, 35 * MS, 40 * MS, PresentOutcome.draw(100));
         String result = probe.summary(40 * MS);
         assertTrue(result.contains("inputProxyMatched=2"));
         assertTrue(result.contains("inputProxyReplaced=0"));
@@ -27,9 +27,9 @@ public class InputFeedbackProbeTest {
     @Test public void idleExpiryAndPhysicalVersusTouchpadWheelEvidenceRemainDistinct() {
         var probe = new InputFeedbackProbe();
         probe.flushed(InputKind.WHEEL, 1, 1, true, MS);
-        probe.post(1, 1, 3 * MS, 4 * MS, 100);
+        probe.post(1, 1, 3 * MS, 4 * MS, PresentOutcome.draw(100));
         probe.flushed(InputKind.TOUCHPAD_WHEEL, 1, 1, true, 10 * MS);
-        probe.post(1, 1, 15 * MS, 20 * MS, 100);
+        probe.post(1, 1, 15 * MS, 20 * MS, PresentOutcome.draw(100));
         probe.flushed(InputKind.KEY, 1, 1, true, 30 * MS);
         String first = probe.summary(2031 * MS);
         assertTrue(first.contains("inputProxyWHEELPostSamples=1"));
@@ -37,7 +37,7 @@ public class InputFeedbackProbeTest {
         assertTrue(first.contains("inputProxyExpired=1"));
         assertTrue(first.contains("inputProxyPending=0"));
         assertTrue(probe.summary(3000 * MS).contains("inputProxyExpired=1"));
-        probe.post(1, 1, 3001 * MS, 3002 * MS, 100);
+        probe.post(1, 1, 3001 * MS, 3002 * MS, PresentOutcome.draw(100));
         assertTrue(probe.summary(3002 * MS).contains("inputProxyMatched=2"));
     }
 
@@ -46,7 +46,7 @@ public class InputFeedbackProbeTest {
         probe.flushed(InputKind.KEY, 1, 1, true, 10 * MS);
         probe.flushed(InputKind.WHEEL, 1, 1, true, 20 * MS);
         probe.flushed(InputKind.WHEEL, 1, 1, true, 100 * MS);
-        probe.post(1, 1, 110 * MS, 120 * MS, 100);
+        probe.post(1, 1, 110 * MS, 120 * MS, PresentOutcome.draw(100));
         String result = probe.summary(120 * MS);
         assertTrue(result.contains("inputFeedbackSchema=2"));
         assertTrue(result.contains("inputProxyMatched=2"));
@@ -66,7 +66,7 @@ public class InputFeedbackProbeTest {
         probe.flushed(InputKind.CLICK, 1, 1, true, 2003 * MS);
         assertTrue(probe.summary(2003 * MS).contains("inputProxyPending=2"));
         probe.flushed(InputKind.DRAG, 2, 1, true, 2004 * MS);
-        probe.post(1, 1, 2005 * MS, 2006 * MS, 100);
+        probe.post(1, 1, 2005 * MS, 2006 * MS, PresentOutcome.draw(100));
         String result = probe.summary(2006 * MS);
         assertTrue(result.contains("inputProxyFlushSerial=5 inputProxyMatched=0 inputProxyReplaced=2"));
         assertTrue(result.contains("inputProxyExpired=0 inputProxyInvalidated=3 inputProxyPending=0"));
@@ -76,12 +76,12 @@ public class InputFeedbackProbeTest {
     @Test public void expiryOutputReplacementAndHiddenOutputDoNotMatch() {
         var probe = new InputFeedbackProbe();
         probe.flushed(InputKind.CLICK, 1, 1, true, MS);
-        probe.post(1, 2, 2 * MS, 3 * MS, 100);
+        probe.post(1, 2, 2 * MS, 3 * MS, PresentOutcome.draw(100));
         probe.flushed(InputKind.KEY, 1, 2, true, 10 * MS);
-        probe.post(1, 2, 2000 * MS, 2011 * MS, 100);
+        probe.post(1, 2, 2000 * MS, 2011 * MS, PresentOutcome.draw(100));
         probe.flushed(InputKind.KEY, 1, 2, true, 3000 * MS);
         probe.flushed(InputKind.DRAG, 1, 2, false, 3001 * MS);
-        probe.post(1, 2, 3002 * MS, 3003 * MS, 100);
+        probe.post(1, 2, 3002 * MS, 3003 * MS, PresentOutcome.draw(100));
         String result = probe.summary(3003 * MS);
         assertTrue(result.contains("inputProxyMatched=0"));
         assertTrue(result.contains("inputProxyExpired=1"));

@@ -19,11 +19,11 @@ const FAILED:i64=-2;
 
 struct Writer{session:Session,scratch:Vec<u32>}
 struct Geometry {
-    identity:Identity,reader:Reader,width:usize,height:usize,output_stride:usize,
+    identity:Identity,reader:Reader,width:usize,height:usize,output_stride:usize,arena_owner:usize,
 }
 struct Owner{
     writer:Mutex<Writer>,geometry:Mutex<Geometry>,applied:Mutex<Option<Applied>>,
-    closed:AtomicBool,
+    closed:AtomicBool,admission:Arc<()>,
     gpu_applied:Mutex<Option<GpuBaseline>>,
     // One reusable, fixed-size transaction slot; no per-frame allocation.
     gpu_sparse:Mutex<Option<gpu_sparse::State>>,
@@ -34,13 +34,14 @@ struct SurfacePlan{crop:Rect,damage:Option<Rect>,token:Applied}
 struct GpuBaseline{identity:Identity,crop:Rect,output:u64,epoch:u64,sequence:u64,token:Applied}
 #[derive(Clone,Copy)]
 struct GpuPlan{baseline:GpuBaseline,previous:Option<GpuBaseline>,damage:Option<Rect>,rows:usize,confirmed:bool,sparse:bool}
-struct Held{lease:Lease,applied:Option<Applied>,attempted:bool,finished:bool,plan:Option<SurfacePlan>,gpu:Option<GpuPlan>}
+struct Held{pin:Arc<GraphicsPin>,applied:Option<Applied>,attempted:bool,finished:bool,plan:Option<SurfacePlan>,gpu:Option<GpuPlan>}
 struct Capture{owner:Arc<Owner>,held:Mutex<Held>,identity:Identity,output:u64,width:usize,height:usize,output_stride:usize}
+struct GraphicsPin{lease:Lease,_admission:Arc<()>}
 #[derive(Default)]
 struct Registry{
     next:u64,
     owner:Option<(u64,Arc<Owner>)>,
-    reserved:Weak<Owner>,
+    reserved:Weak<()>,
     capture:Option<(u64,Arc<Capture>)>,
     creating:bool,
 }
@@ -103,6 +104,14 @@ fn required(w:usize,h:usize,tw:usize,th:usize,stride:usize,incremental:bool,pref
     // No application-owned full output allocation exists in this mode.
     pixels.checked_add(stride.checked_mul(h)?)?.checked_add(RAW_PIXELS*4+FIXED)
 }
+// The transport stores its request even when this generation can only afford the heap.
+// Reserve packet/stride scratch once, then let the Store choose mapped or heap within the remainder.
+fn geometry_store_budget(w:usize,h:usize,tw:usize,th:usize,stride:usize,incremental:bool,budget:usize)->Option<usize>{
+    let minimum=required(w,h,tw,th,stride,incremental,false)?;
+    let limit=budget.min(PIXEL_BUDGET);
+    if minimum>limit{return None;}
+    limit.checked_sub(stride.checked_mul(h)?.checked_add(RAW_PIXELS*4+FIXED)?)
+}
 #[no_mangle]
 pub extern "C" fn evnc_frame_create(session:u64,transport:u64,geometry:u64,w:u32,h:u32,
     tw:u32,th:u32,stride:u32,pixel_budget:usize,codec_budget:usize,optimized:i32)->i64{
@@ -132,30 +141,29 @@ fn create(session:u64,transport:u64,geometry:u64,w:u32,h:u32,tw:u32,th:u32,strid
     boundary(||{
         let (w,h,tw,th,stride)=(w as usize,h as usize,tw as usize,th as usize,stride as usize);
         let incremental=incremental!=0;
-        let Some(bytes)=required(w,h,tw,th,stride,incremental,prefer_mapping) else{return INVALID;};
-        if session==0||transport==0||geometry==0||bytes>pixel_budget.min(PIXEL_BUDGET)
-            ||codec_budget>MAX_CODEC||!matches!(policy,0|1|2){return INVALID;}
+        let Some(store_budget)=geometry_store_budget(w,h,tw,th,stride,incremental,pixel_budget) else{return INVALID;};
+        if session==0||transport==0||geometry==0||codec_budget>MAX_CODEC||!matches!(policy,0|1|2){return INVALID;}
         {
             let Ok(mut r)=registry().lock() else{return FAILED;};
             if r.creating||r.reserved.strong_count()!=0||r.owner.is_some()||r.capture.is_some(){return FAILED;}
             r.creating=true;
         }
         let _guard=Creating;
-        let store_budget=Store::required_bytes_with_backing(w,h,tw,th,incremental,prefer_mapping).expect("validated reservation");
         let Ok(s)=Session::new_with_backing(Identity{session,transport,geometry},w,h,tw,th,store_budget,codec_budget,optimized!=0,incremental,policy,prefer_mapping)
             else{return FAILED;};
         let mut scratch=Vec::new();
         if scratch.try_reserve_exact(RAW_PIXELS).is_err(){return FAILED;}
         scratch.resize(RAW_PIXELS,0);
         let reader=s.reader();
+        let arena_owner=s.arena_owner();
         let o=Arc::new(Owner{writer:Mutex::new(Writer{session:s,scratch}),
             geometry:Mutex::new(Geometry{identity:Identity{session,transport,geometry},reader,
-                width:w,height:h,output_stride:stride}),
-            applied:Mutex::new(None),closed:AtomicBool::new(false),gpu_applied:Mutex::new(None),
+                width:w,height:h,output_stride:stride,arena_owner}),
+            applied:Mutex::new(None),closed:AtomicBool::new(false),admission:Arc::new(()),gpu_applied:Mutex::new(None),
             gpu_sparse:Mutex::new(None)});
         let Ok(mut r)=registry().lock() else{return FAILED;};
         let Some(id)=r.id() else{return FAILED;};
-        r.reserved=Arc::downgrade(&o);
+        r.reserved=Arc::downgrade(&o.admission);
         r.owner=Some((id,o));
         id as i64
     })
@@ -178,6 +186,23 @@ pub extern "C" fn evnc_frame_arena_bytes(id:u64)->i64{
         w.session.arena_bytes() as i64
     })
 }
+#[no_mangle]
+pub extern "C" fn evnc_frame_arena_admission(id:u64)->i64{
+    boundary(||writer(id,|w|i64::from(w.session.arena_admission())))
+}
+
+/// Guard cold attachment against the selected arena belonging to a different geometry.
+/// Never contend with a reader holding the geometry mutex through a resize.
+#[no_mangle]
+pub extern "C" fn evnc_frame_gpu_arena_matches(transport:u64,geometry:u64,arena:usize)->i32{
+    let result=boundary(||{
+        let Some(o)=registry().lock().ok().and_then(|r|r.owner.as_ref().map(|(_,o)|o.clone())) else{return 0;};
+        let Ok(g)=o.geometry.try_lock() else{return 0;};
+        i64::from(!o.closed.load(Ordering::Acquire)&&g.identity.transport==transport
+            &&g.identity.geometry==geometry&&g.arena_owner==arena)
+    });
+    i32::from(result==1)
+}
 /// Returns 1 for a live lease (retryable), 0 on success, negative on fatal rejection.
 #[no_mangle]
 pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:u32,stride:u32,budget:usize)->i64{
@@ -189,16 +214,12 @@ pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:
         let Ok(mut writer)=o.writer.lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire)||generation<=g.identity.geometry{return INVALID;}
         let incremental=writer.session.incremental_refresh();
-        let requested=writer.session.prefer_mapping();
-        let limit=budget.min(PIXEL_BUDGET);
-        let prefer_mapping=requested&&required(w,h,tw,th,stride,incremental,true).is_some_and(|n|n<=limit);
-        let Some(bytes)=required(w,h,tw,th,stride,incremental,prefer_mapping) else{return INVALID;};
-        if bytes>limit{return INVALID;}
+        let Some(store_budget)=geometry_store_budget(w,h,tw,th,stride,incremental,budget) else{return INVALID;};
         let identity=Identity{geometry:generation,..g.identity};
-        let Ok(store_budget)=Store::required_bytes_with_backing(w,h,tw,th,incremental,prefer_mapping) else{return INVALID;};
         match writer.session.resize(identity,w,h,tw,th,store_budget){
             Ok(())=>{
-                *g=Geometry{identity,reader:writer.session.reader(),width:w,height:h,output_stride:stride};
+                *g=Geometry{identity,reader:writer.session.reader(),width:w,height:h,output_stride:stride,
+                    arena_owner:writer.session.arena_owner()};
                 let Ok(mut applied)=o.applied.lock() else{return FAILED;};
                 *applied=None;
                 0
@@ -208,18 +229,18 @@ pub extern "C" fn evnc_frame_resize(id:u64,generation:u64,w:u32,h:u32,tw:u32,th:
         }
     })
 }
-/// Store extension v1: geometry-scoped counters; unchanged ABI7 profile schema.
+/// Geometry statistics: v1 16-word prefix or v2 26 words with dispatch counters.
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_store_stats(id:u64,out:*mut i64,len:usize)->i64{
     boundary(||{
-        if out.is_null()||len!=16{return INVALID;}
+        if out.is_null()||!matches!(len,16|26){return INVALID;}
         let Some(o)=owner(id) else{return INVALID;};
         let Ok(w)=o.writer.lock() else{return FAILED;};
         if o.closed.load(Ordering::Acquire){return INVALID;}
         let Some(values)=w.session.store_stats() else{return INVALID;};
-        for (i,n) in values.iter().enumerate(){
-            // SAFETY: caller provides 16 writable i64 values for this call.
-            unsafe{out.add(i).write((*n).min(i64::MAX as u64) as i64);}
+        for (i,n) in values.iter().take(len).enumerate(){
+            // SAFETY: caller provides len writable i64 values for this call.
+            unsafe{out.add(i).write(if len==16 && i==0 {1}else{(*n).min(i64::MAX as u64) as i64});}
         }
         0
     })
@@ -355,7 +376,7 @@ pub extern "C" fn evnc_frame_acquire(id:u64,output:u64)->i64{
         if o.closed.load(Ordering::Acquire)||!r.owner.as_ref().is_some_and(|(n,_)|*n==id)
             ||r.capture.is_some(){return 0;}
         let Some(n)=r.id() else{return FAILED;};
-        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{lease,applied:None,attempted:false,finished:false,plan:None,gpu:None}),identity:g.identity,output,width,height,output_stride})));
+        r.capture=Some((n,Arc::new(Capture{owner:o.clone(),held:Mutex::new(Held{pin:Arc::new(GraphicsPin{lease,_admission:o.admission.clone()}),applied:None,attempted:false,finished:false,plan:None,gpu:None}),identity:g.identity,output,width,height,output_stride})));
         n as i64
     })
 }
@@ -364,7 +385,7 @@ pub extern "C" fn evnc_frame_sequence(id:u64)->i64{
     boundary(||{
         let Some(c)=capture(id) else{return INVALID;};
         let Ok(h)=c.held.lock() else{return FAILED;};
-        i64::try_from(h.lease.sequence()).unwrap_or(FAILED)
+        i64::try_from(h.pin.lease.sequence()).unwrap_or(FAILED)
     })
 }
 #[inline]
@@ -430,14 +451,14 @@ pub unsafe extern "C" fn evnc_frame_apply(id:u64,p:*mut u32,len:usize,stride:usi
             return INVALID;
         }
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.gpu.is_some()||!held.lease.trusted(){return INVALID;}
+        if held.attempted||held.finished||held.gpu.is_some()||!held.pin.lease.trusted(){return INVALID;}
         held.attempted=true;
         let previous=match o.applied.lock(){Ok(v)=>*v,Err(_)=>return FAILED};
         // SAFETY: pointer alignment, size and stride validated; JNI owns the destination.
         let dst=unsafe{std::slice::from_raw_parts_mut(p,needed/4)};
         let mut bytes=0u64;
         let stride=stride/4;
-        let applied=held.lease.apply(previous,c.output,|r,src|{
+        let applied=held.pin.lease.apply(previous,c.output,|r,src|{
             for y in 0..r.h{
                 let start=(r.y+y)*stride+r.x;
                 let target=&mut dst[start..start+r.w];
@@ -496,7 +517,7 @@ fn surface_crop(c:&Capture,x:u32,y:u32,w:u32,h:u32)->Option<Rect>{
 fn surface_damage(c:&Capture,h:&mut Held,crop:Rect)->Result<SurfacePlan,i64>{
     if let Some(plan)=h.plan.filter(|plan|plan.crop==crop){return Ok(plan);}
     let previous=*c.owner.applied.lock().map_err(|_|FAILED)?;
-    let (damage,token)=h.lease.damage_bounds(previous,c.output,crop).map_err(|_|FAILED)?;
+    let (damage,token)=h.pin.lease.damage_bounds(previous,c.output,crop).map_err(|_|FAILED)?;
     let plan=SurfacePlan{crop,damage,token};
     h.plan=Some(plan);
     Ok(plan)
@@ -509,7 +530,7 @@ pub unsafe extern "C" fn evnc_frame_surface_plan(id:u64,x:u32,y:u32,w:u32,h:u32,
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.gpu.is_some()||!held.lease.trusted(){return INVALID;}
+        if held.attempted||held.finished||held.gpu.is_some()||!held.pin.lease.trusted(){return INVALID;}
         let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
         let damage=plan.damage;
         let values=damage.map_or([0;4],|d|[(d.x-crop.x) as i32,(d.y-crop.y) as i32,
@@ -528,7 +549,7 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||held.gpu.is_some()||!held.lease.trusted(){return INVALID;}
+        if held.attempted||held.finished||held.gpu.is_some()||!held.pin.lease.trusted(){return INVALID;}
         let Ok(plan)=surface_damage(&c,&mut held,crop) else{return FAILED;};
         if plan.damage.is_none()&&left==right&&top==bottom{
             held.attempted=true;
@@ -548,7 +569,7 @@ pub unsafe extern "C" fn evnc_frame_surface_apply(id:u64,x:u32,y:u32,w:u32,h:u32
         // validated raw pointer; never construct a reference to its uninitialized pixels.
         let stride=stride/4;
         let mut bytes=0u64;
-        let applied=held.lease.apply_region(expanded,c.output,|tile,src|{
+        let applied=held.pin.lease.apply_region(expanded,c.output,|tile,src|{
             // SAFETY: crop, expanded region, stride, alignment and total
             // length validated; source and system buffer cannot alias.
             bytes+=unsafe{copy_surface_tile(tile,src,expanded,crop,p,stride)};
@@ -581,9 +602,9 @@ unsafe fn gpu_plan<const DIRECT:bool>(id:u64,epoch:u64,base:u64,x:u32,y:u32,w:u3
         let Some(c)=capture(id) else{return INVALID;};
         let Some(crop)=surface_crop(&c,x,y,w,h) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.finished||held.attempted||held.plan.is_some()||held.gpu.is_some()||!held.lease.trusted()
+        if held.finished||held.attempted||held.plan.is_some()||held.gpu.is_some()||!held.pin.lease.trusted()
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
-        let target=held.lease.sequence();
+        let target=held.pin.lease.sequence();
         if target==0||target>i64::MAX as u64||base>target{return INVALID;}
         let prior=match c.owner.gpu_applied.lock(){
             Ok(v)=>*v,
@@ -598,8 +619,8 @@ unsafe fn gpu_plan<const DIRECT:bool>(id:u64,epoch:u64,base:u64,x:u32,y:u32,w:u3
         // the caller explicitly bumped output token to re-seed the same version.
         if previous.is_none()&&base!=0&&target<=base&&!forced_same_version_rebuild{return INVALID;}
         let prior_token=previous.map(|p|p.token);
-        let bounds=if DIRECT{held.lease.direct_damage(prior_token,epoch,crop)}
-            else{held.lease.damage_bounds(prior_token,epoch,crop)};
+        let bounds=if DIRECT{held.pin.lease.direct_damage(prior_token,epoch,crop)}
+            else{held.pin.lease.damage_bounds(prior_token,epoch,crop)};
         let Ok((damage,token))=bounds else{return FAILED;};
         let baseline=GpuBaseline{identity:c.identity,crop,output:c.output,epoch,sequence:target,token};
         let values=damage.map_or([base as i64,target as i64,0,0,0,0],|r|
@@ -611,8 +632,8 @@ unsafe fn gpu_plan<const DIRECT:bool>(id:u64,epoch:u64,base:u64,x:u32,y:u32,w:u3
         if previous.is_none(){2}else if damage.is_some(){1}else{0}
     })
 }
-/// Version-only bridge. Unlike a staging copy, this retains the actual Capture
-/// across Java cancellation. Unpin only after the graphics fence is observed.
+/// Keep the immutable version and its allocation ticket, not the transport
+/// writer or capture metadata, through Java cancellation.
 /// SAFETY: out is writable and owner is the current exclusive WSI allocation.
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_gpu_snapshot(id:u64,epoch:u64,owner:*mut std::ffi::c_void,
@@ -625,10 +646,10 @@ pub unsafe extern "C" fn evnc_frame_gpu_snapshot(id:u64,epoch:u64,owner:*mut std
         let Some(damage)=plan.damage else {return INVALID;};
         if h.finished || h.attempted || plan.sparse || plan.confirmed || plan.rows!=0
             || plan.baseline.epoch!=epoch || c.owner.closed.load(Ordering::Acquire) {return INVALID;}
-        let Some(index)=(unsafe { h.lease.prepare_direct(owner) }) else {return INVALID;};
+        let Some(index)=(unsafe { h.pin.lease.prepare_direct(owner) }) else {return INVALID;};
         plan.rows=damage.h;
         h.gpu=Some(plan);
-        unsafe { out.write(Arc::into_raw(c.clone()).cast()) };
+        unsafe { out.write(Arc::into_raw(h.pin.clone()).cast()) };
         index as i64
     })
 }
@@ -637,7 +658,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_snapshot(id:u64,epoch:u64,owner:*mut std
 /// It is never passed to Java, nor interpreted by the Vulkan library.
 #[no_mangle]
 pub unsafe extern "C" fn evnc_frame_gpu_unpin(ptr:*const std::ffi::c_void) {
-    if !ptr.is_null() { unsafe { drop(Arc::from_raw(ptr.cast::<Capture>())) } }
+    if !ptr.is_null() { unsafe { drop(Arc::from_raw(ptr.cast::<GraphicsPin>())) } }
 }
 
 /// Exclusive renderer acknowledges only the actual committed/queued version.
@@ -647,7 +668,7 @@ pub extern "C" fn evnc_frame_gpu_ack(id:u64,epoch:u64,committed:u64,submitted:u6
     boundary(||{
         let Some(c)=capture(id) else{return INVALID;};
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.finished||held.attempted||!held.lease.trusted()||c.owner.closed.load(Ordering::Acquire){return INVALID;}
+        if held.finished||held.attempted||!held.pin.lease.trusted()||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         let Some(mut plan)=held.gpu else{return INVALID;};
         if plan.sparse||plan.baseline.epoch!=epoch||plan.confirmed{return INVALID;}
         let expected=if let Some(damage)=plan.damage{
@@ -680,14 +701,14 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_region(id:u64,sequence:u64,x:u32,y:
         let Some(bytes)=region.w.checked_mul(region.h).and_then(|n|n.checked_mul(4)) else{return INVALID;};
         if bytes>len||len>16*1024*1024{return INVALID;}
         let Ok(mut held)=c.held.lock() else{return FAILED;};
-        if held.attempted||held.finished||!held.lease.trusted()||held.lease.sequence()!=sequence
+        if held.attempted||held.finished||!held.pin.lease.trusted()||held.pin.lease.sequence()!=sequence
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
         if let Some(plan)=held.gpu{
             let Some(damage)=plan.damage else{return INVALID;};
             if plan.sparse||plan.confirmed||region.x!=damage.x||region.w!=damage.w
                 ||region.y!=damage.y+plan.rows||region.h>damage.h-plan.rows{return INVALID;}
         }
-        let Ok(copied)=(unsafe{copy_gpu_pixels(&c,&held.lease,region,dst,format)}) else{return FAILED;};
+        let Ok(copied)=(unsafe{copy_gpu_pixels(&c,&held.pin.lease,region,dst,format)}) else{return FAILED;};
         if copied!=bytes as u64{return FAILED;}
         if let Some(plan)=held.gpu.as_mut(){plan.rows+=region.h;}
         bytes as i64
@@ -741,11 +762,11 @@ pub extern "C" fn evnc_frame_finish(id:u64,applied:i32)->i64{
         let Ok(mut h)=c.held.lock() else{return FAILED;};
         h.finished=true;
         if let Some(plan)=h.gpu{
-            return finish_gpu(&c,plan,applied,id,h.lease.trusted());
+            return finish_gpu(&c,plan,applied,id,h.pin.lease.trusted());
         }
         if applied!=0{
             let Ok(mut previous)=c.owner.applied.lock() else{return FAILED;};
-            if !h.lease.trusted(){*previous=None;return INVALID;}
+            if !h.pin.lease.trusted(){*previous=None;return INVALID;}
             if let Some(token)=h.applied{
                 *previous=Some(token);
             }else{

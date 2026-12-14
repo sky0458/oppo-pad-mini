@@ -4,9 +4,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Condvar, Mutex, OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::thread;
+use std::time::Instant;
 
 const MAX_WORKERS: usize = 3;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
@@ -21,7 +22,7 @@ struct Task {
 }
 
 // SAFETY: `Task` pointers are only published while `Pool::dispatch` holds `dispatch_lock`
-// and are cleared before `for_each_chunk` returns, so the referenced closure (`F: Sync`)
+// and are cleared before `dispatch_work` returns, so the referenced closure (`F: Sync`)
 // outlives every worker invocation.
 unsafe impl Send for Task {}
 
@@ -61,7 +62,10 @@ pub(crate) fn worker_count() -> usize {
 
 impl Pool {
     fn new() -> Self {
-        let workers = worker_count();
+        Self::spawn(worker_count())
+    }
+
+    fn spawn(workers: usize) -> Self {
         let shared: &'static Shared = Box::leak(Box::new(Shared {
             state: Mutex::new(None),
             wake: Condvar::new(),
@@ -124,31 +128,95 @@ fn worker_loop(shared: &'static Shared) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Ineligible,
+    Unavailable,
+    Busy,
+    Parallel,
+}
+
+/// One instance per geometry and workload. Counters are advisory, never used
+/// for dispatch decisions. Elapsed time is wall time, including overlapped work.
+#[derive(Default)]
+pub(crate) struct DispatchStats {
+    eligible: AtomicU64,
+    parallel: AtomicU64,
+    busy: AtomicU64,
+    parallel_ns: AtomicU64,
+    busy_ns: AtomicU64,
+}
+
+impl DispatchStats {
+    pub(crate) fn unavailable(&self) {
+        self.record(Dispatch::Unavailable, 0);
+    }
+    fn record(&self, dispatch: Dispatch, elapsed: u64) {
+        if matches!(dispatch, Dispatch::Ineligible) { return; }
+        self.eligible.fetch_add(1, Ordering::Relaxed);
+        match dispatch {
+            Dispatch::Busy => {
+                self.busy.fetch_add(1, Ordering::Relaxed);
+                self.busy_ns.fetch_add(elapsed, Ordering::Relaxed);
+            }
+            Dispatch::Parallel => {
+                self.parallel.fetch_add(1, Ordering::Relaxed);
+                self.parallel_ns.fetch_add(elapsed, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> [u64; 5] {
+        [&self.eligible, &self.parallel, &self.busy, &self.parallel_ns, &self.busy_ns]
+            .map(|n| n.load(Ordering::Relaxed))
+    }
+}
+
+pub(crate) fn measured<F: Fn(usize, usize) + Sync, D: FnOnce()>(
+    total: usize, chunk: usize, f: &F, during: D, stats: &DispatchStats,
+) -> bool {
+    let start = (total > chunk.max(1)).then(Instant::now);
+    let dispatch = dispatch_work(total, chunk, f, during, || {
+        (worker_count() != 0).then(|| POOL.get_or_init(Pool::new))
+    });
+    if let Some(start) = start {
+        stats.record(dispatch, start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+    }
+    matches!(dispatch, Dispatch::Parallel)
+}
+
 /// Partition `0..total` into chunks of `chunk_size` across the caller and fixed workers.
 /// If workers are unavailable or busy on another thread (e.g. concurrent reader + presenter),
 /// falls back immediately to inline execution without blocking.
-pub(crate) fn for_each_chunk<F: Fn(usize, usize) + Sync>(total: usize, chunk_size: usize, f: &F) {
-    for_each_chunk_with(total, chunk_size, f, || ());
+#[cfg(test)]
+fn for_each_chunk<F: Fn(usize, usize) + Sync>(total: usize, chunk_size: usize, f: &F) {
+    dispatch_work(total, chunk_size, f, || (), || {
+        (worker_count() != 0).then(|| POOL.get_or_init(Pool::new))
+    });
 }
 
 /// Run reader work on the calling thread while the fixed workers render.
 /// The join also runs on unwind so the workers never outlive borrowed inputs.
-pub(crate) fn for_each_chunk_with<F: Fn(usize, usize) + Sync, D: FnOnce()>(
-    total: usize, chunk_size: usize, f: &F, during: D,
-) -> bool {
+fn dispatch_work<'a, F: Fn(usize, usize) + Sync, D: FnOnce()>(
+    total: usize, chunk_size: usize, f: &F, during: D, pool: impl FnOnce() -> Option<&'a Pool>,
+) -> Dispatch {
     let chunk = chunk_size.max(1);
-    let inline = |during: D| {
+    let inline = |during: D, outcome| {
         if total != 0 { f(0, total); }
         during();
-        false
+        outcome
     };
-    if total <= chunk || worker_count() == 0 { return inline(during); }
-    let pool = POOL.get_or_init(Pool::new);
-    if pool.workers == 0 { return inline(during); }
-    let Ok(_dispatch) = pool.dispatch_lock.try_lock() else { return inline(during); };
+    if total <= chunk { return inline(during, Dispatch::Ineligible); }
+    let Some(pool) = pool().filter(|pool| pool.workers != 0) else {
+        return inline(during, Dispatch::Unavailable);
+    };
+    let Ok(_dispatch) = pool.dispatch_lock.try_lock() else {
+        return inline(during, Dispatch::Busy);
+    };
 
     fn trampoline<F: Fn(usize, usize) + Sync>(data: *const (), start: usize, end: usize) {
-        // SAFETY: `data` points to `f: &F` on the caller's stack for the duration of `for_each_chunk`.
+        // SAFETY: `data` points to `f: &F` on the caller's stack for the duration of `dispatch_work`.
         let func = unsafe { &*(data as *const F) };
         func(start, end);
     }
@@ -188,12 +256,30 @@ pub(crate) fn for_each_chunk_with<F: Fn(usize, usize) + Sync, D: FnOnce()>(
     }
     if let Err(error) = caller { std::panic::resume_unwind(error); }
     assert_eq!(shared.panicked.load(Ordering::Relaxed), 0, "worker task panicked");
-    true
+    Dispatch::Parallel
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_pool_counts_exact_parallel_busy_and_unavailable_attempts() {
+        let pool = Pool::spawn(1);
+        assert_eq!(pool.workers, 1);
+        let stats = DispatchStats::default();
+        let count = AtomicUsize::new(0);
+        let run = |start, end| { count.fetch_add(end - start, Ordering::Relaxed); };
+        stats.record(dispatch_work(8, 2, &run, || (), || Some(&pool)), 100);
+        {
+            let _occupied = pool.dispatch_lock.lock().unwrap();
+            stats.record(dispatch_work(8, 2, &run, || (), || Some(&pool)), 250);
+        }
+        stats.record(dispatch_work(8, 2, &run, || (), || None), 400);
+        stats.record(dispatch_work(1, 2, &run, || (), || panic!("small work requested a pool")), 500);
+        assert_eq!(stats.snapshot(), [3, 1, 1, 100, 250]);
+        assert_eq!(count.load(Ordering::Relaxed), 25);
+    }
 
     #[test]
     fn chunk_dispatch_covers_every_element_exactly_once() {

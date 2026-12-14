@@ -39,6 +39,12 @@ int32_t evnc_uvpp_create(uint32_t w,uint32_t h,uint64_t limit,struct evnc_uvpp_m
 }
 #endif
 
+extern int32_t evnc_frame_gpu_arena_matches(uint64_t,uint64_t,uintptr_t);
+__attribute__((visibility("default")))
+int32_t evnc_gpu_arena_matches_v1(uint64_t transport,uint64_t geometry,const void *arena) {
+    return evnc_frame_gpu_arena_matches(transport,geometry,(uintptr_t)arena);
+}
+
 extern int64_t evnc_frame_gpu_snapshot(uint64_t,uint64_t,void *,const void **);
 extern int64_t evnc_frame_gpu_plan_direct(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t *);
 __attribute__((visibility("default")))
@@ -64,6 +70,7 @@ extern int64_t evnc_frame_create_mode(uint64_t,uint64_t,uint64_t,uint32_t,uint32
 extern int64_t evnc_frame_required_uvpp(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t);
 extern int64_t evnc_frame_create_uvpp(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t);
 extern int64_t evnc_frame_arena_bytes(uint64_t);
+extern int64_t evnc_frame_arena_admission(uint64_t);
 extern int64_t evnc_frame_create_codec(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t,size_t,int32_t,int32_t,int32_t);
 extern int64_t evnc_frame_codec_policy(uint64_t);
 extern int64_t evnc_frame_store_stats(uint64_t,int64_t*,size_t);
@@ -87,6 +94,8 @@ extern int64_t evnc_frame_surface_plan(uint64_t,uint32_t,uint32_t,uint32_t,uint3
 extern int64_t evnc_frame_surface_apply(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
         uint32_t,uint32_t,uint32_t,uint32_t,uint32_t*,size_t,size_t);
 
+#ifndef __ANDROID__
+/* Standalone regression oracle only; Android ships Direct and V4. */
 extern int64_t evnc_frame_gpu_copy_region(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,
         uint32_t*,size_t,uint32_t);
 /* Explicit C export: the Rust archive itself stays hidden. */
@@ -98,12 +107,13 @@ int64_t evnc_gpu_lease_copy_v1(uint64_t capture,uint64_t sequence,
 }
 
 extern int64_t evnc_frame_gpu_plan(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,int64_t*);
-extern int64_t evnc_frame_gpu_ack(uint64_t,uint64_t,uint64_t,uint64_t);
 __attribute__((visibility("default")))
 int64_t evnc_gpu_lease_plan_v1(uint64_t capture,uint64_t epoch,uint64_t base,
         uint32_t x,uint32_t y,uint32_t w,uint32_t h,int64_t *out) {
     return evnc_frame_gpu_plan(capture,epoch,base,x,y,w,h,out);
 }
+#endif
+extern int64_t evnc_frame_gpu_ack(uint64_t,uint64_t,uint64_t,uint64_t);
 __attribute__((visibility("default")))
 int64_t evnc_gpu_lease_ack_v1(uint64_t capture,uint64_t epoch,uint64_t committed,uint64_t submitted) {
     return evnc_frame_gpu_ack(capture,epoch,committed,submitted);
@@ -208,7 +218,7 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCreateCodec)(JNIEnv *env,jclass type,jlon
 JNIEXPORT jint JNICALL ARENA_JNI(nativeArenaVersion)(JNIEnv *env,jclass type) {
     UNUSED;
 #ifdef __ANDROID__
-    return 1;
+    return 2;
 #else
     return 0;
 #endif
@@ -228,6 +238,9 @@ JNIEXPORT jlong JNICALL ARENA_JNI(nativeCreateUvpp)(JNIEnv *env,jclass type,jlon
 }
 JNIEXPORT jlong JNICALL ARENA_JNI(nativeSharedArenaBytes)(JNIEnv *env,jclass type,jlong id) {
     UNUSED;return id>0 ? evnc_frame_arena_bytes((uint64_t)id) : BAD;
+}
+JNIEXPORT jint JNICALL ARENA_JNI(nativeArenaAdmission)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;return id>0 ? (jint)evnc_frame_arena_admission((uint64_t)id) : -1;
 }
 #undef ARENA_JNI
 JNIEXPORT jlong JNICALL JNI_NAME(nativeCodecPolicy)(JNIEnv *env,jclass type,jlong id) {
@@ -250,12 +263,14 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeCreateMode)(JNIEnv *env,jclass type,jlong
 }
 JNIEXPORT jboolean JNICALL JNI_NAME(nativeStoreStats)(JNIEnv *env,jclass type,jlong id,jlongArray target) {
     (void)type;
-    if(!target||(*env)->GetArrayLength(env,target)!=16)return JNI_FALSE;
-    int64_t values[16];
-    if(evnc_frame_store_stats(id,values,16)!=0)return JNI_FALSE;
-    jlong copy[16];
-    for(size_t i=0;i<16;i++)copy[i]=(jlong)values[i];
-    (*env)->SetLongArrayRegion(env,target,0,16,copy);
+    if(!target)return JNI_FALSE;
+    const jsize len=(*env)->GetArrayLength(env,target);
+    if(len!=16&&len!=26)return JNI_FALSE;
+    int64_t values[26];
+    if(evnc_frame_store_stats(id,values,(size_t)len)!=0)return JNI_FALSE;
+    jlong copy[26];
+    for(size_t i=0;i<(size_t)len;i++)copy[i]=(jlong)values[i];
+    (*env)->SetLongArrayRegion(env,target,0,len,copy);
     return (*env)->ExceptionCheck(env)?JNI_FALSE:JNI_TRUE;
 }
 JNIEXPORT jlong JNICALL JNI_NAME(nativeBegin)(JNIEnv *env,jclass type,jlong id) {

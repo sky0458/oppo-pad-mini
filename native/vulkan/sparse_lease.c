@@ -103,29 +103,50 @@ static bool prepare_batch(struct evnc_sparse_lease *s, const struct evnc_sparse_
     cache->count=(uint32_t)count;
     return true;
 }
-int evnc_sparse_advance(struct evnc_sparse_lease *s, const struct evnc_sparse_bridge *b,
+static struct evnc_vk_upload_batch batch_for(const struct evnc_sparse_lease *s) {
+    return (struct evnc_vk_upload_batch){.regions=s->batch.regions,.count=s->batch.count,
+        .bytes=s->batch.bytes,.grid=s->grid};
+}
+int evnc_sparse_stage(struct evnc_sparse_lease *s, const struct evnc_sparse_bridge *b,
         struct evnc_vk_live_wsi *o, uint64_t capture) {
-    if (!s || !b || !b->peek || !b->copy || !o || !capture || s->capture!=capture
-            || s->phase!=EVNC_SPARSE_UPLOADING || !s->remaining) return EVNC_LIVE_INVALID;
-    /* Rust peek is non-consuming and immutable. The WSI call is the sole
-     * readiness/acquisition proof; it never invokes fill on BUSY. Reuse the
-     * exact descriptor list on retries instead of duplicating fence polling
-     * or asking Rust to regenerate the same preview. */
+    if (!s || !b || !b->peek || !b->copy || !o || !capture || s->capture!=capture || !s->remaining)
+        return EVNC_LIVE_INVALID;
+    if (s->phase==EVNC_SPARSE_READY_TO_SUBMIT) return EVNC_SPARSE_STAGED;
+    if (s->phase!=EVNC_SPARSE_UPLOADING) return EVNC_LIVE_INVALID;
     if (!prepare_batch(s,b)) return result_or_fail(s,EVNC_LIVE_INVALID);
     struct fill_context f={.lease=s,.bridge=b};
-    const struct evnc_vk_upload_batch batch={.regions=s->batch.regions,.count=s->batch.count,
-        .bytes=s->batch.bytes,.grid=s->grid};
+    const struct evnc_vk_upload_batch batch=batch_for(s);
     const bool final=s->batch.final;
-    enum evnc_vk_live_result r=final ? evnc_vk_live_finish_batch_fill(o,&batch,fill,&f)
+    enum evnc_vk_live_result r=final ? evnc_vk_live_prepare_final_batch(o,&batch,fill,&f)
         : evnc_vk_live_upload_batch_fill(o,&batch,fill,&f);
     if ((r==EVNC_LIVE_OK && f.calls!=1) || (r==EVNC_LIVE_BUSY && f.calls)) {
         evnc_vk_live_retire(o);return result_or_fail(s,EVNC_LIVE_INVALID);
     }
     if (r!=EVNC_LIVE_OK) return result_or_fail(s,r);
+    if (final) {
+        s->phase=EVNC_SPARSE_READY_TO_SUBMIT;
+        return EVNC_SPARSE_STAGED;
+    }
     s->remaining-=batch.bytes;
     s->batch.count=0;
-    if (final) {s->phase=EVNC_SPARSE_ACK;return EVNC_SPARSE_FINAL;}
     return EVNC_LIVE_OK;
+}
+int evnc_sparse_submit(struct evnc_sparse_lease *s, struct evnc_vk_live_wsi *o, uint64_t capture) {
+    if (!s || !o || !capture || s->capture!=capture || s->phase!=EVNC_SPARSE_READY_TO_SUBMIT ||
+            !s->batch.count || !s->batch.final || s->remaining!=s->batch.bytes)
+        return EVNC_LIVE_INVALID;
+    const struct evnc_vk_upload_batch batch=batch_for(s);
+    enum evnc_vk_live_result r=evnc_vk_live_submit_final_batch(o,&batch);
+    if (r!=EVNC_LIVE_OK) return result_or_fail(s,r);
+    s->remaining=0;
+    s->batch.count=0;
+    s->phase=EVNC_SPARSE_ACK;
+    return EVNC_SPARSE_FINAL;
+}
+int evnc_sparse_advance(struct evnc_sparse_lease *s, const struct evnc_sparse_bridge *b,
+        struct evnc_vk_live_wsi *o, uint64_t capture) {
+    const int stage=evnc_sparse_stage(s,b,o,capture);
+    return stage==EVNC_SPARSE_STAGED ? evnc_sparse_submit(s,o,capture) : stage;
 }
 bool evnc_sparse_ack(struct evnc_sparse_lease *s, const struct evnc_sparse_bridge *b,
         struct evnc_vk_live_wsi *o, uint64_t capture) {

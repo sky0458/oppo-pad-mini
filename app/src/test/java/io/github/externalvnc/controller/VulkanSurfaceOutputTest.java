@@ -115,6 +115,31 @@ public class VulkanSurfaceOutputTest {
         }
     }
 
+    @Test public void recoverableWsiRebuildIsBoundedPerTransportAndGeometry() {
+        var app = (VncApplication) RuntimeEnvironment.getApplication();
+        boolean previous = app.experimentalVulkan();
+        try {
+            app.setExperimentalVulkan(true);
+            var output = new DesktopOutput(app, new DesktopImage(), error -> { throw new AssertionError(error); },
+                    (view, sequence) -> { });
+            var first = (NativeSurfaceOutput) output.getChildAt(0);
+            first.bindFrame(1, 2, 1);
+            output.gpuSurfaceChanged(first);
+            var next = (NativeSurfaceOutput) output.getChildAt(0);
+            assertNotSame(first, next);
+            assertTrue(next.gpuMode());
+            next.bindFrame(1, 3, 1);
+            output.gpuSurfaceChanged(next);
+            var retry = (NativeSurfaceOutput) output.getChildAt(0);
+            assertTrue(retry.gpuMode());
+            retry.bindFrame(1, 3, 2);
+            output.gpuSurfaceChanged(retry);
+            assertFalse(((NativeSurfaceOutput) output.getChildAt(0)).gpuMode());
+        } finally {
+            app.setExperimentalVulkan(previous);
+        }
+    }
+
     @Test public void rebuildNativeOutputConfiguresFreshSurfaceBeforeNotifyAndClearsBinding() {
         var app = (VncApplication) RuntimeEnvironment.getApplication();
         boolean previous = app.experimentalVulkan();

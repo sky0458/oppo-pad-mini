@@ -37,10 +37,23 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
     private final Consumer<NativeSurfaceOutput> changed;
     private final BiConsumer<NativeSurfaceOutput, String> failed;
     private final Consumer<NativeSurfaceOutput> invalidated;
+    private final Consumer<NativeSurfaceOutput> recoverable;
+    record RecoveryKey(long epoch, long generation) { }
+
+    RecoveryKey recoveryKey() {
+        return frameIdentity == null ? null : new RecoveryKey(frameIdentity.epoch(), frameIdentity.generation());
+    }
 
     NativeSurfaceOutput(Context context, boolean gpu, Consumer<NativeSurfaceOutput> changed,
                         BiConsumer<NativeSurfaceOutput, String> failed, Consumer<NativeSurfaceOutput> invalidated) {
+        this(context, gpu, changed, failed, invalidated, invalidated);
+    }
+
+    NativeSurfaceOutput(Context context, boolean gpu, Consumer<NativeSurfaceOutput> changed,
+                        BiConsumer<NativeSurfaceOutput, String> failed, Consumer<NativeSurfaceOutput> invalidated,
+                        Consumer<NativeSurfaceOutput> recoverable) {
         super(context);
+        this.recoverable = recoverable;
         this.gpu = gpu;
         this.changed = changed;
         this.failed = failed;
@@ -119,9 +132,10 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
         Consumer<String> log = geometryLogger(crop, displayIdentity);
         long stagingBytes = VulkanOpenPolicy.requestedCapacity(crop.width(), crop.height());
         var producer = new LazyVulkanOutput(crop, stagingBytes,
-                () -> VulkanSurfaceSession.open(output, crop, stagingBytes, true, log),
+                request -> VulkanSurfaceSession.open(output, crop, stagingBytes, log, request),
                 reason -> ui.post(() -> failed.accept(this, reason)),
-                () -> ui.post(() -> invalidated.accept(this)));
+                () -> ui.post(() -> invalidated.accept(this)), log, VulkanSurfaceSession::available,
+                () -> ui.post(() -> recoverable.accept(this)));
         return new NativeSurfaceTarget(output, crop, producer);
     }
 
@@ -143,8 +157,10 @@ final class NativeSurfaceOutput extends SurfaceView implements SurfaceHolder.Cal
 
     private void retireTarget() {
         var previous = target;
+        if (previous == null) return;
+        previous.stopAdmission();
         target = null;
-        if (previous != null) previous.retire();
+        previous.retire();
     }
 
     void hide() {

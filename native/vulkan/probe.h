@@ -19,7 +19,8 @@ enum evnc_vk_status {
     EVNC_VK_PIXEL_MISMATCH,
     EVNC_VK_INJECTED_FAILURE,
     EVNC_VK_SURFACE_UNSUPPORTED,
-    EVNC_VK_SURFACE_CHANGED
+    EVNC_VK_SURFACE_CHANGED,
+    EVNC_VK_ARENA_OCCUPIED
 };
 
 /* Cold-path capability snapshot, not a renderer or a memory reservation.

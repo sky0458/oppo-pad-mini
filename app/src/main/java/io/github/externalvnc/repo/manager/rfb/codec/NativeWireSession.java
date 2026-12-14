@@ -27,6 +27,16 @@ public final class NativeWireSession implements AutoCloseable {
     private long affectedPixels;
     private long lastPixelDecodedAtNs;
 
+    /** Read once on the RFB thread for the exact geometry, not during a presentation. */
+    public record ArenaAdmission(boolean requested, String reason, int width, int height, long requiredBytes,
+                                 long nativeBudgetBytes, long mappedBytes, int nativeStatus) {
+        public String fields() {
+            return "uvppRequested=" + requested + " uvppReason=" + reason + " geometry=" + width + "x" + height
+                    + " uvppRequiredBytes=" + requiredBytes + " uvppBudgetBytes=" + nativeBudgetBytes
+                    + " sharedArenaBytes=" + mappedBytes + " uvppNativeStatus=" + nativeStatus;
+        }
+    }
+
     public record RectangleOutcome(DecodeResult result) {
         public DecodeEffect effect() { return result.effect(); }
         public long affectedPixels() { return result.affectedPixels(); }
@@ -106,10 +116,10 @@ public final class NativeWireSession implements AutoCloseable {
                                          boolean requestSharedArena) {
         if (!supported(format) || !Boolean.parseBoolean(System.getProperty("externalvnc.nativeZlib", "true"))) return null;
         var spec = new NativeWireGeometry.Spec(width, height, tileWidth, tileHeight, outputStride,
-                Math.min(pixelBudget, LIMIT), incremental, false).selectArena(requestSharedArena);
+                Math.min(pixelBudget, LIMIT), incremental, requestSharedArena);
         if (!spec.fits()) return null;
         var session = NativeFrameSession.CodecSelection.open(logical, transport, geometry, width, height,
-                tileWidth, tileHeight, outputStride, spec.nativeBudget(), codecBudget, incremental, spec.preferArena());
+                tileWidth, tileHeight, outputStride, spec.nativeBudget(), codecBudget, incremental, spec.canRequestMapping());
         return session == null ? null : allocate(session, spec, format, apple, clock, progress);
     }
 
@@ -234,7 +244,9 @@ public final class NativeWireSession implements AutoCloseable {
 
     public synchronized long sharedArenaBytes() { return session.sharedArenaBytes(); }
 
-    public synchronized long reservedBytes() { return geometry.reservedBytes(); }
+    public synchronized ArenaAdmission arenaAdmission() { return geometry.admission(); }
+
+    public synchronized long reservedBytes() { return geometry.reservedBytes(session.sharedArenaBytes()); }
 
     public synchronized String readerTimingSummary() { return timing.summary(); }
 

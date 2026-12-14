@@ -17,6 +17,7 @@ public interface DesktopEvents {
     default boolean usesNativeFrameDelivery() { return false; }
     /** System-owned Android NativeWindow, not an app-owned direct buffer. */
     default boolean usesNativeSurfaceDelivery() { return false; }
+    default RendererRequest rendererRequest() { return RendererRequest.CPU_WINDOW; }
     default void onFrameAvailable(long generation, boolean priority) { }
     /** currentPixels is reader-owned, usable synchronously to seed or recover the render queue. */
     default void onFrameRegions(int width, int height, List<FrameRegion> regions,

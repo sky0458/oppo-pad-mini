@@ -28,6 +28,15 @@ class PerformanceAnalyzerTest(unittest.TestCase):
             self.assertEqual(int(number), row["metrics"][name])
         self.assertEqual(row, analysis.parse_line(json.dumps(row)))
 
+    def test_pool_competition_kept_as_geometry_snapshot_not_transport_delta(self):
+        fields = dict(zip(analysis.POOL_GEOMETRY_SNAPSHOT, (2, 12, 8, 4, 12345, 321, 10, 2, 8, 2345, 432)))
+        extra = " ".join(f"{key}={value}" for key, value in fields.items())
+        row = analysis.parse_line(line(1, 1, extra=extra).replace("[NATIVE_PLANE]", "[NATIVE_MVS_PROFILE]"))
+        for key, value in fields.items():
+            self.assertEqual(row["metrics"][key], value)
+            self.assertNotIn(key, analysis.COUNTERS)
+        self.assertEqual(row, analysis.parse_line(json.dumps(row)))
+
     def test_large_full_uses_adjacent_valid_counts_and_keeps_legacy_coverage_unknown(self):
         def row(t, fields):
             extra = " ".join(f"{k}={v}" for k, v in zip(analysis.BLOCK_COUNTERS, fields))

@@ -35,8 +35,12 @@ final class NativeSurfaceTarget {
     }
 
     VulkanSurfaceProducer.Preparation prepareGpuStep(Executor worker, BooleanSupplier current) {
+        return prepareGpuStep(worker, current, null);
+    }
+
+    VulkanSurfaceProducer.Preparation prepareGpuStep(Executor worker, BooleanSupplier current, VulkanAdmission request) {
         if (gpu == null || retired) return VulkanSurfaceProducer.Preparation.FAILED;
-        return gpu.tryPrepare(worker, () -> !retired && current.getAsBoolean());
+        return gpu.tryPrepare(worker, () -> !retired && current.getAsBoolean(), request);
     }
 
     void failGpu() { if (gpu != null && !retired) gpu.fail(); }
@@ -67,11 +71,17 @@ final class NativeSurfaceTarget {
         }
     }
 
+    void stopAdmission() {
+        // Release-store before any View reconfiguration or BufferQueue replacement.
+        retired = true;
+        if (gpu != null) gpu.stopAdmission();
+    }
+
     void retire() {
         long started = System.nanoTime();
         // Publish retirement intent before waiting for the current producer.
         // The monitor still drains any post already admitted before retirement.
-        retired = true;
+        stopAdmission();
         // GPU retirement drains only an admitted synchronous step, not a fence.
         if (gpu != null) {
             gpu.retire();

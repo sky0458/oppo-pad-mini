@@ -33,7 +33,7 @@ final class VulkanFlightTiming {
         return now;
     }
 
-    void end(int stage, long began, VulkanLeasePump.Result result) {
+    void end(int stage, long began, VulkanLeasePump.Result result, boolean stagedChunk) {
         long now = clock.getAsLong();
         values[stage] += Math.max(0, now - began);
         if (result == VulkanLeasePump.Result.BUSY) {
@@ -41,7 +41,7 @@ final class VulkanFlightTiming {
             busyReturned = now;
             values[GpuPresentationTiming.BUSY_COUNT]++;
         }
-        if (stage == GpuPresentationTiming.UPLOAD && result == VulkanLeasePump.Result.PROGRESS)
+        if (stagedChunk && result == VulkanLeasePump.Result.PROGRESS)
             values[GpuPresentationTiming.CHUNKS]++;
         values[GpuPresentationTiming.ELAPSED] = Math.max(0, now - started);
     }

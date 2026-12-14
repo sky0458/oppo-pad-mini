@@ -4,7 +4,7 @@ package io.github.externalvnc.common;
  * The scheduler owns Lease release, including on failure.
  * abandon is only a quarantine notification, never a foreign-thread GPU call. */
 public interface PresentationContinuation {
-    enum Step { PROGRESS, BUSY, APPLIED, FAILED }
+    enum Step { ATTACHED, PROGRESS, BUSY, APPLIED, FAILED }
     Step advance();
     /** Unconfirmed result or deadline/driver failure while still current. */
     void cancel();

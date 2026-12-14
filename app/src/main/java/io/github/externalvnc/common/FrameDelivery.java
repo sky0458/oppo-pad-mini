@@ -42,6 +42,16 @@ public interface FrameDelivery extends AutoCloseable {
     default void recordSharedArena(long allocationBytes) { }
     /** Confirmed staging upload bytes, or -1 before GPU proof. See noVisibleChange for visibility. */
     default long gpuUploadedBytes() { return -1; }
+    /** Renderer proof before the exact lease ACK. Pixels can change with zero uploaded bytes. */
+    default PresentOutcome gpuOutcome() {
+        long bytes = gpuUploadedBytes();
+        if (bytes < 0) return PresentOutcome.STALE;
+        return noVisibleChange() ? PresentOutcome.UNCHANGED : PresentOutcome.draw(bytes);
+    }
+    enum NativeBacking { HEAP, DIRECT_MAPPED }
+    /** Immutable per-geometry backing carried with the exact lease. */
+    default RendererRequest rendererRequest() { return RendererRequest.CPU_WINDOW; }
+    default NativeBacking nativeBacking() { return NativeBacking.HEAP; }
     /** Advisory renderer timing; consume synchronously, never retain the array. */
     default void recordGpuTiming(long[] timing) { }
     /** Actual Native memory allocation requirements used by this GPU owner. */

@@ -8,31 +8,61 @@ import java.util.concurrent.TimeUnit;
 
 /** Reader-owned geometry and wire reservation, separate from persistent decoder streams. */
 final class NativeWireGeometry implements AutoCloseable {
-    record Spec(int width, int height, int tileWidth, int tileHeight, int stride, long budget, boolean incremental, boolean preferArena) {
+    record Spec(int width, int height, int tileWidth, int tileHeight, int stride, long budget, boolean incremental, boolean requestArena) {
         int wireBytes() { return MvsPacketReader.maxPayloadBytes(width, height); }
         long nativeBudget() { return budget - wireBytes() - NativeLosslessReader.RESERVATION_BYTES; }
 
-        long required() {
-            if (preferArena) {
-                long shared = arenaRequired();
-                if (shared > 0 && shared <= nativeBudget()) return shared;
-            }
-            return NativeFrameSession.requiredBytes(width, height, tileWidth, tileHeight, stride, incremental);
-        }
-
-        private long arenaRequired() {
+        long requiredMapping() {
+            if (!requestArena) return -1;
             return NativeFrameSession.ArenaSelection.required(width, height, tileWidth, tileHeight, stride, incremental);
         }
 
-        Spec selectArena(boolean requested) {
-            if (!requested) return this;
-            long shared = arenaRequired();
-            return shared > 0 && shared <= nativeBudget()
-                    ? new Spec(width, height, tileWidth, tileHeight, stride, budget, incremental, true) : this;
+        boolean canRequestMapping() {
+            // Record the preference in Rust even if this geometry exceeds its current budget.
+            return requestArena && NativeFrameSession.ArenaSelection.availableFor(tileWidth, tileHeight, stride);
+        }
+
+        long requiredHeap() {
+            return NativeFrameSession.requiredBytes(width, height, tileWidth, tileHeight, stride, incremental);
+        }
+
+        long reserved(long arenaBytes) {
+            long bytes = arenaBytes > 0 ? requiredMapping() : requiredHeap();
+            return bytes < 0 ? -1 : bytes + wireBytes() + NativeLosslessReader.RESERVATION_BYTES;
+        }
+
+        NativeWireSession.ArenaAdmission admission(long bytes, int status) {
+            long required = requiredMapping();
+            String reason;
+            if (bytes > 0) reason = "MAPPED";
+            else if (!requestArena) reason = "NOT_REQUESTED";
+            else if (tileWidth != 64 || tileHeight != 32 || stride != 0) reason = "TILE_LAYOUT_OR_OUTPUT";
+            else if (!canRequestMapping()) reason = "ARENA_ABI";
+            else if (required < 0) reason = "SIZE_OR_OVERFLOW";
+            else if (required > nativeBudget()) reason = "PIXEL_BUDGET";
+            else reason = driverReason(status);
+            return new NativeWireSession.ArenaAdmission(requestArena, reason, width, height, required, nativeBudget(), bytes, status);
+        }
+
+        private static String driverReason(int code) {
+            return switch (code) {
+                case -1 -> "VULKAN_BRIDGE_ABI";
+                case 1 -> "VULKAN_GEOMETRY";
+                case 2 -> "VULKAN_LOADER";
+                case 3 -> "VULKAN_ENTRY";
+                case 4 -> "VULKAN_API";
+                case 5 -> "WSI_EXTENSION";
+                case 6 -> "VULKAN_ENUMERATION";
+                case 7 -> "VULKAN_DEVICE_OR_WSI_FEATURE";
+                case 8 -> "VULKAN_DRIVER";
+                case 9 -> "MAPPED_MEMORY_TYPE_OR_ALIGNMENT";
+                case 10 -> "ALLOCATION_OR_STORAGE_LIMIT";
+                default -> "ARENA_ADMISSION_UNAVAILABLE";
+            };
         }
 
         boolean fits() {
-            long bytes = required();
+            long bytes = requiredHeap();
             return bytes > 0 && bytes <= nativeBudget();
         }
     }
@@ -49,9 +79,10 @@ final class NativeWireGeometry implements AutoCloseable {
 
     ByteBuffer buffer() { return memory.buffer(); }
 
-    long reservedBytes() {
-        long required = spec.required();
-        return required < 0 ? -1 : required + spec.wireBytes() + NativeLosslessReader.RESERVATION_BYTES;
+    long reservedBytes(long arenaBytes) { return spec.reserved(arenaBytes); }
+
+    NativeWireSession.ArenaAdmission admission() {
+        return spec.admission(session.sharedArenaBytes(), NativeFrameSession.ArenaSelection.admission(session));
     }
 
     void validate(RectangleHeader h) throws DecodeException {
@@ -62,7 +93,7 @@ final class NativeWireGeometry implements AutoCloseable {
 
     void resize(long generation, int width, int height, int stride) throws IOException {
         var next = new Spec(width, height, spec.tileWidth(), spec.tileHeight(), stride, spec.budget(),
-                spec.incremental(), spec.preferArena());
+                spec.incremental(), spec.requestArena());
         if (!next.fits()) throw new IOException("Native geometry exceeds reservation");
         // Free old packet scratch before admitting the next Store, preventing overlap
         // even when the new geometry has a larger packet cap.

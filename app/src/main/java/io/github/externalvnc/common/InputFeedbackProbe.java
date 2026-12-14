@@ -4,7 +4,7 @@ import io.github.externalvnc.common.FramePipelineProgress.InputKind;
 import java.util.concurrent.TimeUnit;
 
 /** Non-causal proxy: bounded latest/first flush markers per input kind.
- * A positive ordinary Native Post may correlate with multiple kinds, never
+ * A changed, accepted Native frame may correlate with multiple kinds, never
  * proves which input caused the frame, and never stores key values or coordinates. */
 final class InputFeedbackProbe {
     private static final long MAX_AGE_NS = TimeUnit.SECONDS.toNanos(2);
@@ -46,8 +46,8 @@ final class InputFeedbackProbe {
         pendingMask |= 1 << k;
     }
 
-    synchronized void post(long gen, long output, long decodedAt, long returnedAt, long bytes) {
-        if (bytes <= 0 || pendingMask == 0) return;
+    synchronized void post(long gen, long output, long decodedAt, long returnedAt, PresentOutcome outcome) {
+        if (!outcome.changed() || pendingMask == 0) return;
         if (generation != gen || revision != output) {
             invalidate();
             return;

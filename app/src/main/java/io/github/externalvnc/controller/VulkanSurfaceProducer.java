@@ -11,10 +11,15 @@ interface VulkanSurfaceProducer {
     default Preparation tryPrepare(Executor worker, BooleanSupplier current) {
         return current.getAsBoolean() ? Preparation.READY : Preparation.FAILED;
     }
+    default Preparation tryPrepare(Executor worker, BooleanSupplier current, VulkanAdmission request) {
+        return tryPrepare(worker, current);
+    }
     default boolean prepare(Executor worker, BooleanSupplier current) {
         return tryPrepare(worker, current) == Preparation.READY;
     }
     PresentationContinuation start(FrameDelivery delivery, BooleanSupplier current);
+    /** Pre-seal a planned transition before touching the View/BufferQueue. */
+    default void stopAdmission() { }
     void retire();
     default void fail() { retire(); }
     VulkanOutputOwner.State state();

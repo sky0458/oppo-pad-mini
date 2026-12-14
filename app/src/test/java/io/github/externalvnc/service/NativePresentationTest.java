@@ -1,5 +1,7 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.PresentOutcome;
+
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
@@ -160,7 +162,7 @@ public class NativePresentationTest {
                 }
                 long bytes = current.getAsBoolean()
                         ? frame.nativeDelivery.applyNativeSurface(this, 0, 0, frame.width, frame.height) : -1;
-                done.accept(new NativePostResult(bytes, () -> {
+                done.accept(new NativePostResult(PresentOutcome.nativeWindow(bytes), () -> {
                     presentation.onApplied(frame, 1);
                     if (bytes > 0) presentation.onDrawn(frame.generation, revision, frame.sequence, 1, frame.decodedAtNs);
                 }));
@@ -507,17 +509,17 @@ public class NativePresentationTest {
         var h = new Harness();
         h.specialEnabled = true;
         var statuses = new java.util.concurrent.atomic.AtomicInteger();
-        h.overridePrepared = new NativePostResult(-1, null);
+        h.overridePrepared = new NativePostResult(PresentOutcome.STALE, null);
         var missing = h.capture(new Lease(1, 1, true, false));
         h.presentation.applyAsync(missing, Runnable::run, applied -> h.presentation.release(missing, applied));
         assertTrue(h.presentation.ready());
-        h.overridePrepared = new NativePostResult(-2, statuses::incrementAndGet);
+        h.overridePrepared = new NativePostResult(PresentOutcome.FAILED, statuses::incrementAndGet);
         var failed = h.capture(new Lease(1, 2, true, false));
         h.presentation.applyAsync(failed, Runnable::run, applied -> h.presentation.release(failed, applied));
         assertEquals(1, statuses.get());
         assertTrue(h.presentation.ready());
 
-        h.overridePrepared = new NativePostResult(128, statuses::incrementAndGet);
+        h.overridePrepared = new NativePostResult(PresentOutcome.draw(128), statuses::incrementAndGet);
         var lease = new Lease(1, 3, true, false);
         lease.rejectAck = true;
         var rejected = h.capture(lease);
@@ -590,7 +592,7 @@ public class NativePresentationTest {
         var h = new Harness();
         h.specialEnabled = true;
         var statuses = new java.util.concurrent.atomic.AtomicInteger();
-        h.overridePrepared = new NativePostResult(-2, statuses::incrementAndGet, true);
+        h.overridePrepared = new NativePostResult(PresentOutcome.RETRY, statuses::incrementAndGet);
         for (int i = 0; i < 5; i++) {
             var batch = h.capture(new Lease(1, i + 1, true, false));
             h.presentation.applyAsync(batch, Runnable::run, applied -> h.presentation.release(batch, applied));

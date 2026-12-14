@@ -126,6 +126,10 @@ public final class SessionService {
     @FunctionalInterface public interface DiagnosticLog extends PresenterCpuClock {
         void accept(LogLevel level, String category, String message);
 
+        default io.github.externalvnc.common.RendererRequest rendererRequest() {
+            return io.github.externalvnc.common.RendererRequest.CPU_WINDOW;
+        }
+
         default boolean frameTraceEnabled() { return false; }
         default boolean includes(LogLevel level) { return true; }
 
@@ -1165,7 +1169,8 @@ public final class SessionService {
         private final SessionPresentation presentation;
 
         Events(long epoch) {
-            super(id, epoch, ui, clock, log, trafficOrchestrator, displayScope, displays, outputState);
+            super(id, epoch, ui, clock, log, trafficOrchestrator, displayScope, displays, outputState,
+                    log.rendererRequest());
             presentation = new SessionPresentation(clock, SessionExecutors::presentationTimer,
                     presentationWorker, ui, session, frameSync, metrics, pipeline, sessionIdentity(), this::presentationOutput,
                     snapshotCoordinator, recoveryController, SessionService.this::frameSynchronized,

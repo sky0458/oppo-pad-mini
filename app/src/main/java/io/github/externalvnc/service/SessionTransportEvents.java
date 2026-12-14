@@ -13,6 +13,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.RendererRequest;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.ResolutionEvidence;
 import io.github.externalvnc.common.SessionMetrics;
@@ -44,10 +45,12 @@ abstract class SessionTransportEvents implements DesktopEvents {
     private final DisplayScopeController scope;
     private final SessionDisplayController displays;
     private final SessionOutputState outputState;
+    private final RendererRequest rendererRequest;
 
     SessionTransportEvents(long logicalId, long epoch, Executor ui, LongSupplier clock,
                            SessionService.DiagnosticLog log, SessionTrafficOrchestrator traffic,
-                           DisplayScopeController scope, SessionDisplayController displays, SessionOutputState outputState) {
+                           DisplayScopeController scope, SessionDisplayController displays, SessionOutputState outputState,
+                           RendererRequest rendererRequest) {
         this.logicalId = logicalId;
         this.epoch = epoch;
         this.ui = ui;
@@ -57,6 +60,7 @@ abstract class SessionTransportEvents implements DesktopEvents {
         this.scope = scope;
         this.displays = displays;
         this.outputState = outputState;
+        this.rendererRequest = rendererRequest;
         metrics = new SessionMetrics(clock);
         pipeline = new FramePipelineProgress(epoch, clock);
         cursor = new SessionCursor(ui, this::cursorObserver, metrics.interaction(), clock);
@@ -107,6 +111,8 @@ abstract class SessionTransportEvents implements DesktopEvents {
     @Override public boolean usesFrameCapture() { return true; }
     @Override public boolean usesNativeFrameDelivery() { return outputState.nativeSurfaceCapable(); }
     @Override public boolean usesNativeSurfaceDelivery() { return outputState.nativeSurfaceCapable(); }
+
+    @Override public RendererRequest rendererRequest() { return rendererRequest; }
 
     final void runReader(Runnable run, Runnable terminated) {
         if (!isCurrent()) return;

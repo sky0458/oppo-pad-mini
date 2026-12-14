@@ -1,9 +1,8 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.PresentOutcome;
+
 /** Result from the worker. The optional UI action owns only status, never a live lease. */
-public record NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure, NativeGpuPost gpu) {
-    public NativePostResult(long bytes, Runnable status, boolean retryableSurfaceFailure) {
-        this(bytes, status, retryableSurfaceFailure, null);
-    }
-    public NativePostResult(long bytes, Runnable status) { this(bytes, status, false); }
+public record NativePostResult(PresentOutcome outcome, Runnable status, NativeGpuPost gpu) {
+    public NativePostResult(PresentOutcome outcome, Runnable status) { this(outcome, status, null); }
 }

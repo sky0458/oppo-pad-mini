@@ -4,6 +4,8 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.PresentationContinuation;
 import io.github.externalvnc.common.PresentationTimer;
+import io.github.externalvnc.common.PresentationFlightRunner;
+import io.github.externalvnc.common.PresentOutcome;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.service.SessionService.Frame;
 import io.github.externalvnc.service.NativeGpuPost;
@@ -81,7 +83,7 @@ final class ViewerFramePresenter {
                           Consumer<NativePostResult> done) {
         if (frame.nativeDelivery == null) return false;
         if (!current.getAsBoolean() || !sessions.acceptsFrame(frame)) {
-            done.accept(new NativePostResult(-1, null));
+            done.accept(new NativePostResult(PresentOutcome.STALE, null));
             return true;
         }
         binding = null;
@@ -91,7 +93,7 @@ final class ViewerFramePresenter {
             DesktopOutput target = output.get();
             NativeSurfaceTarget surface = target.prepareNative(frame, revision);
             if (surface == null || !current.getAsBoolean()) {
-                done.accept(new NativePostResult(-1, null));
+                done.accept(new NativePostResult(PresentOutcome.STALE, null));
                 return true;
             }
             NativeBinding prepared = new NativeBinding(target, surface, revision, frame.epoch,
@@ -159,67 +161,66 @@ final class ViewerFramePresenter {
             return;
         }
         long elapsed = System.nanoTime() - started;
+        var outcome = PresentOutcome.nativeWindow(bytes);
         // Return ownership to the service before posting the UI status.
-        done.accept(new NativePostResult(bytes, () -> acknowledge(frame, prepared, resized, current, bytes, elapsed),
-                bytes == -2));
+        done.accept(new NativePostResult(outcome,
+                () -> acknowledge(frame, prepared, resized, current, outcome, elapsed)));
     }
 
     private void postGpuPrepared(Frame frame, NativeBinding prepared, boolean resized, BooleanSupplier current,
                                  Executor worker, Consumer<NativePostResult> done) {
-        PreparedVulkanDelivery task;
+        PreparedVulkanDelivery flight;
         try {
-            task = new PreparedVulkanDelivery(frame.nativeDelivery, prepared.surface(), current, worker,
-                    PresentationTimer::schedule, System::nanoTime,
-                    result -> done.accept(gpuPreparedResult(frame, prepared, resized, current, result)));
+            flight = new PreparedVulkanDelivery(frame.nativeDelivery, prepared.surface(), worker, current);
         } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
             prepared.surface().failGpu();
-            done.accept(gpuPreparedResult(frame, prepared, resized, current,
-                    new PreparedVulkanDelivery.Outcome(-2, 0, error)));
+            done.accept(gpuPreparedResult(frame, prepared, resized, current, PresentOutcome.FAILED, 0));
             return;
         }
-        task.run();
+        new PresentationFlightRunner(flight, current, worker, PresentationTimer::schedule, System::nanoTime,
+                (result, ignored) -> done.accept(gpuPreparedResult(frame, prepared, resized, current,
+                        flight.result(result), result.durationNs()))).run();
     }
 
     private NativePostResult gpuPreparedResult(Frame frame, NativeBinding prepared, boolean resized,
-            BooleanSupplier current, PreparedVulkanDelivery.Outcome result) {
-        var proof = new NativeGpuPost(result.durationNs(), () -> {
+            BooleanSupplier current, PresentOutcome outcome, long durationNs) {
+        var proof = new NativeGpuPost(durationNs, () -> {
             if (current.getAsBoolean()) prepared.surface().failGpu();
             else prepared.surface().retire();
         });
-        Runnable status = null;
-        if (result.bytes() >= 0) {
-            status = () -> acknowledge(frame, prepared, resized, current, result.bytes(), result.durationNs());
-        }
-        // GPU failure is handled by the selected output's one-shot fresh-Surface
-        // fallback, not by the generic CPU rendering error (which exits HDMI).
-        return new NativePostResult(result.bytes(), status, false, proof);
+        // GPU failure uses a fresh Surface for CPU fallback, not the generic rendering error.
+        Runnable status = outcome.accepted()
+                ? () -> acknowledge(frame, prepared, resized, current, outcome, durationNs) : null;
+        return new NativePostResult(outcome, status, proof);
     }
 
     private NativePostResult failedPost(Throwable error) {
-        return new NativePostResult(-2, () -> failure.accept(new BusinessException(Code.RENDER_FAILED, error)));
+        return new NativePostResult(PresentOutcome.FAILED,
+                () -> failure.accept(new BusinessException(Code.RENDER_FAILED, error)));
     }
 
     private void acknowledge(Frame frame, NativeBinding prepared, boolean resized,
-                             BooleanSupplier current, long bytes, long elapsed) {
+                             BooleanSupplier current, PresentOutcome outcome, long elapsed) {
         DesktopOutput target = prepared.output();
         if (!current.getAsBoolean() || output.get() != target || !target.owns(prepared.surface())
                 || !sessions.acceptsFrame(frame)) return;
-        if (bytes == -2) {
+        if (outcome.state() == PresentOutcome.State.RETRY) {
             failure.accept(new BusinessException(Code.RENDER_FAILED,
                     new IllegalStateException("NativeWindow post rejected")));
             return;
         }
-        if (bytes < 0) return;
-        acknowledgePixels(frame, target, resized, bytes, elapsed);
+        if (!outcome.accepted()) return;
+        acknowledgePixels(frame, target, resized, outcome, elapsed);
         if (current.getAsBoolean() && output.get() == target && target.owns(prepared.surface())) binding = prepared;
     }
 
-    private void acknowledgePixels(Frame frame, DesktopOutput target, boolean resized, long bytes, long elapsed) {
+    private void acknowledgePixels(Frame frame, DesktopOutput target, boolean resized, PresentOutcome outcome,
+                                   long elapsed) {
         boolean redrawOverlay = resized || image.frameStalled;
         image.appliedNative(frame);
         image.frameStalled = false;
         sessions.frameApplied(frame, elapsed);
-        if (bytes > 0) target.frame.recordPosted(elapsed);
+        if (outcome.changed()) target.frame.recordPosted(elapsed);
         if (redrawOverlay) {
             target.frame.invalidate();
             target.cursor.invalidate();

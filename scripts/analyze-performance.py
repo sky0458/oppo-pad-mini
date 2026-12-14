@@ -45,7 +45,12 @@ COUNTERS = BLOCK_COUNTERS + (
     "coeffDecode", "dctRender", "cacheLoad", "cacheInsert", "storeWrite", "storeCopy",
     "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender")
     for suffix in ("Samples", "SampleNs", "SampleMaxNs"))
-GAUGES = (
+# These cumulative counters reset with the Store, not simply the transport.
+# Preserve the individual snapshot but do not derive transport-wide deltas.
+POOL_GEOMETRY_SNAPSHOT = ("storeV",) + tuple(
+    caller + "Dispatch" + suffix for caller in ("mvs", "staging")
+    for suffix in ("Eligible", "Parallel", "BusyInline", "ParallelWallNs", "BusyInlineWallNs"))
+GAUGES = POOL_GEOMETRY_SNAPSHOT + (
     "gpuCadenceRevision", "gpuCadenceGeneration", "presentationLimitFps",
     "lastSourceSequence", "lastAcknowledgedSource",
     "javaCanonicalBytes", "nativeReservedBytes", "nativePeakBytes", "surfacePeakLockedBufferBytes",

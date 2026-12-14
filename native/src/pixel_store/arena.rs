@@ -73,29 +73,29 @@ pub(super) fn requested(g: Geometry, prefer_mapping: bool) -> Option<usize> {
 }
 
 impl Mapping {
-    pub(super) fn open(g: Geometry, prefer_mapping: bool) -> Result<Option<Arc<Self>>, Error> {
+    pub(super) fn open(g: Geometry, prefer_mapping: bool) -> Result<(Option<Arc<Self>>, i32), Error> {
         #[cfg(target_os = "android")]
         {
-            let Some(cap) = requested(g, prefer_mapping) else { return Ok(None); };
+            let Some(cap) = requested(g, prefer_mapping) else { return Ok((None, -3)); };
             let mut out = std::mem::MaybeUninit::<Mapping>::uninit();
             // The versioned C ABI initializes every field on success, including
             // the drop function, and rolls back fully on failed admission.
             match unsafe { evnc_uvpp_create(g.width as u32, g.height as u32, cap as u64, out.as_mut_ptr()) } {
                 0 => {}
                 -2 => return Err(Error::Budget), // unresolved/quarantined physical allocation
-                _ => return Ok(None),
+                status => return Ok((None, status)),
             }
             let map = unsafe { out.assume_init() };
             if map.owner.is_null() || map.pixels.is_null() || map.tables.is_null()
                 || map.allocation > cap as u64 || map.allocation < (g.count() * SLOTS * SLOT_WORDS * 4) as u64 {
                 return Err(Error::Allocation);
             }
-            Ok(Some(Arc::new(map)))
+            Ok((Some(Arc::new(map)), 0))
         }
         #[cfg(not(target_os = "android"))]
         {
             let _ = (g, prefer_mapping);
-            Ok(None)
+            Ok((None, if prefer_mapping { -1 } else { -3 }))
         }
     }
 

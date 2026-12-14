@@ -17,6 +17,7 @@ final class DesktopOutput extends FrameLayout {
     private final DesktopImage image;
     private NativeSurfaceOutput nativeOutput;
     private final Runnable nativeChanged;
+    private NativeSurfaceOutput.RecoveryKey recoveredGeometry;
 
     DesktopOutput(Context context, DesktopImage image, Consumer<BusinessException> errors, RemoteFrameView.DrawListener drawn) {
         this(context, image, errors, drawn, () -> { });
@@ -28,7 +29,7 @@ final class DesktopOutput extends FrameLayout {
         this.image = image;
         this.nativeChanged = nativeChanged;
         if (context.getApplicationContext() instanceof VncApplication app) {
-            image.vulkan.initialize(app.experimentalVulkan());
+            image.vulkan.initialize(app.rendererRequest().allowsVulkan());
         } else image.vulkan.initialize(false);
         nativeOutput = createSurfaceOutput();
         addView(nativeOutput, new LayoutParams(-1, -1));
@@ -40,7 +41,7 @@ final class DesktopOutput extends FrameLayout {
 
     private NativeSurfaceOutput createSurfaceOutput() {
         return new NativeSurfaceOutput(getContext(), image.vulkan.enabled(), this::surfaceChanged,
-                this::gpuFailed, this::gpuInvalidated);
+                this::gpuFailed, this::gpuInvalidated, this::gpuSurfaceChanged);
     }
 
     private void surfaceChanged(NativeSurfaceOutput source) {
@@ -79,10 +80,13 @@ final class DesktopOutput extends FrameLayout {
     // capability/driver failure. Keep the viewer's Vulkan selection and
     // create a new Surface identity, even when a delayed callback is hidden.
     void gpuInvalidated(NativeSurfaceOutput source) {
-        if (source != nativeOutput) return;
+        if (source == nativeOutput) rebuildVulkan("stale flight");
+    }
+
+    private void rebuildVulkan(String reason) {
         if (getContext().getApplicationContext() instanceof VncApplication app)
             app.diagnostics().log(LogLevel.INFO, "VULKAN", DiagnosticContext.APP, true,
-                    "Rebuild Vulkan: stale flight");
+                    "Rebuild Vulkan: " + reason);
         replaceSurfaceOutput();
         if (isShown()) {
             redraw();
@@ -90,19 +94,37 @@ final class DesktopOutput extends FrameLayout {
         }
     }
 
+    void gpuSurfaceChanged(NativeSurfaceOutput source) {
+        if (source != nativeOutput) return;
+        var key = source.recoveryKey();
+        if (key == null || key.equals(recoveredGeometry)) {
+            fallbackToCpu("repeated recoverable WSI failure");
+            return;
+        }
+        recoveredGeometry = key;
+        rebuildVulkan("recoverable WSI surface change");
+    }
+
     private void gpuFailed(NativeSurfaceOutput source, String reason) {
-        if (source != nativeOutput || !isShown()) return;
+        if (source == nativeOutput && isShown()) fallbackToCpu(reason);
+    }
+
+    private void fallbackToCpu(String reason) {
         image.vulkan.disable();
         if (getContext().getApplicationContext() instanceof VncApplication app)
             app.diagnostics().log(LogLevel.WARN, "VULKAN", DiagnosticContext.APP, true,
                     "Fallback CPU_NATIVE: " + reason);
         replaceSurfaceOutput();
-        redraw();
-        nativeChanged.run();
-        Toast.makeText(getContext(), R.string.vulkan_fallback, Toast.LENGTH_SHORT).show();
+        if (isShown()) {
+            redraw();
+            nativeChanged.run();
+            Toast.makeText(getContext(), R.string.vulkan_fallback, Toast.LENGTH_SHORT).show();
+        }
     }
 
     NativeSurfaceTarget prepareNative(io.github.externalvnc.service.SessionService.Frame delivery, long revision) {
+        image.vulkan.bind(delivery.nativeDelivery.rendererRequest(), delivery.epoch, delivery.nativeDelivery.nativeBacking());
+
         if (nativeOutput.requiresFreshFrame(delivery.epoch, delivery.generation, revision)) replaceSurfaceOutput();
         image.prepareNative(delivery);
         frame.nativeMode(true);

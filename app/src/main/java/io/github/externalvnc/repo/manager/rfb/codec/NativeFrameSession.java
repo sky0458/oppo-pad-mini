@@ -79,12 +79,16 @@ public final class NativeFrameSession implements AutoCloseable {
 
         private static boolean available() {
             if (!NativeFrameSession.AVAILABLE) return false;
-            try { return nativeArenaVersion() == 1; }
+            try { return nativeArenaVersion() == 2; }
             catch (LinkageError | SecurityException unavailable) { return false; }
         }
 
+        static boolean availableFor(int tw, int th, int stride) {
+            return AVAILABLE && tw == 64 && th == 32 && stride == 0;
+        }
+
         static long required(int w, int h, int tw, int th, int stride, boolean incremental) {
-            return AVAILABLE && tw == 64 && th == 32 && stride == 0
+            return availableFor(tw, th, stride)
                     ? nativeRequiredUvpp(w, h, tw, th, stride, incremental) : -1;
         }
         static long bytes(long handle) { return AVAILABLE ? Math.max(0, nativeSharedArenaBytes(handle)) : 0; }
@@ -100,7 +104,10 @@ public final class NativeFrameSession implements AutoCloseable {
         private static native long nativeCreateUvpp(long session, long transport, long geometry, int w, int h,
                                                     int tw, int th, int stride, long pixelBudget, long codecBudget,
                                                     boolean incremental, int policy);
+        static int admission(NativeFrameSession session) { return AVAILABLE ? nativeArenaAdmission(session.handle.get()) : -1; }
+
         private static native long nativeSharedArenaBytes(long id);
+        private static native int nativeArenaAdmission(long id);
     }
 
     public long sharedArenaBytes() {
@@ -156,7 +163,7 @@ public final class NativeFrameSession implements AutoCloseable {
     public String codecPolicy() { return CodecSelection.label(handle.get()); }
 
     public boolean storeStats(long[] destination) {
-        return STORE_V1 && destination != null && destination.length == 16
+        return STORE_V1 && destination != null && (destination.length == 16 || destination.length == 26)
                 && nativeStoreStats(handle.get(), destination);
     }
 

@@ -13,11 +13,9 @@ final class VulkanGeometryDiagnostics {
                 + " shaderTransform=" + stats[20];
     }
 
-    static String route(long arenaBytes, boolean compute) {
-        if (arenaBytes > 0) return " leaseRoute=UVPP_V1 uploadRoute=NONE renderRoute=DIRECT_SSBO"
+    static String route(VulkanAdmission.Route route, long arenaBytes) {
+        if (route == VulkanAdmission.Route.DIRECT_MAPPED) return " leaseRoute=UVPP_V1 uploadRoute=NONE renderRoute=DIRECT_SSBO"
                 + " sharedArenaBytes=" + arenaBytes + " stagingBytes=0 textureBytes=0";
-        return " leaseRoute=SPARSE_V4 uploadRoute=" + (compute ? "COMPUTE" : "TRANSFER")
-                + " stagingPixelOrder=" + (compute ? "NATIVE_BGRA" : "TEXTURE_FORMAT")
-                + " stagingLayout=" + (compute ? "TILE_MAJOR" : "ROW_MAJOR");
+        return " leaseRoute=SPARSE_V4 uploadRoute=COMPUTE stagingPixelOrder=NATIVE_BGRA stagingLayout=TILE_MAJOR";
     }
 }

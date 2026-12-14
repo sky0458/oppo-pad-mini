@@ -551,8 +551,9 @@ static uint32_t sparse_worker_upload(struct evnc_vk_live_wsi *o,struct evnc_spar
     uint64_t original=s->remaining;
     for(int i=0;i<3;++i){
         require(evnc_sparse_advance(s,&worker_bridge,o,capture)==EVNC_LIVE_BUSY,"injected batch BUSY");
-        require(s->remaining==original && s->batch.count && worker_peeks==1 && !worker_copies,
-            "BUSY reuses preview and never consumes copy proof");
+        require(s->remaining==original && s->batch.count && worker_peeks==1 &&
+            worker_copies==(s->batch.final?1u:0u),
+            "BUSY reuses preview and does not repeat the immutable final staging copy");
         require(evnc_sparse_advance(s,&worker_bridge,o,capture+1)==EVNC_LIVE_INVALID,
             "foreign capture never consumes cached preview");
     }

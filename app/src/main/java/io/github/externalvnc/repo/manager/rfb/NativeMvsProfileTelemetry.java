@@ -15,7 +15,7 @@ final class NativeMvsProfileTelemetry {
             "fullCoeffDecode", "fullDctRender", "partialCoeffDecode", "partialDctRender"};
     private final long epoch;
     private final long[] values = new long[HEAD.length + 3 * STAGES.length + 6];
-    private final long[] store = new long[16];
+    private final long[] store = new long[26];
     private boolean storeAvailable;
     private boolean enabled;
 
@@ -51,6 +51,18 @@ final class NativeMvsProfileTelemetry {
                 .append(" scanEntries=").append(store[10]).append(" replaceEntries=").append(store[11])
                 .append(" seedEntries=").append(store[12]).append(" fullRefresh=").append(store[13])
                 .append(" incrementalRefresh=").append(store[14]).append(" denseFallback=").append(store[15]);
+        if (store[0] >= 2) {
+            appendDispatch(line, "mvsDispatch", 16);
+            appendDispatch(line, "stagingDispatch", 21);
+        }
+    }
+
+    private void appendDispatch(StringBuilder line, String key, int offset) {
+        line.append(' ').append(key).append("Eligible=").append(store[offset])
+                .append(' ').append(key).append("Parallel=").append(store[offset + 1])
+                .append(' ').append(key).append("BusyInline=").append(store[offset + 2])
+                .append(' ').append(key).append("ParallelWallNs=").append(store[offset + 3])
+                .append(' ').append(key).append("BusyInlineWallNs=").append(store[offset + 4]);
     }
 
     private void appendSnapshot(StringBuilder line) {

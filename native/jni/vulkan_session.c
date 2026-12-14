@@ -29,7 +29,6 @@ extern enum evnc_vk_status evnc_vk_live_android_open_texture(ANativeWindow *, ui
 #define JNI_NAME(name) Java_io_github_externalvnc_controller_VulkanSurfaceSession_##name
 #define UNUSED (void)env; (void)type
 #define INVALID EVNC_LIVE_INVALID
-#define MIB (1024LL * 1024)
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static struct evnc_vk_live_wsi *owner;
 static void *budget;
@@ -50,14 +49,14 @@ static pthread_t worker;
 static uint64_t generation;
 static bool stranded;
 static void *core_library;
-static evnc_gpu_lease_copy_v1_fn copy_lease;
-static evnc_gpu_lease_plan_v1_fn plan_lease, plan_direct;
-static evnc_gpu_lease_ack_v1_fn ack_lease;
+static evnc_gpu_lease_plan_v1_fn plan_direct;
+static evnc_gpu_lease_ack_v1_fn ack_direct;
 static uint32_t output_width, output_height;
 struct planned_lease {
-    uint64_t capture, base, target;
-    uint32_t crop_x, crop_y, left, right, bottom, next_row;
+    uint64_t capture, target;
+    uint32_t crop_x, crop_y;
     int32_t kind;
+    bool rendered;
 };
 static struct planned_lease planned;
 static struct evnc_sparse_lease sparse;
@@ -79,23 +78,13 @@ static jint leave(enum evnc_vk_live_result result) {
 
 /* Resolve only the versioned bridge, not hidden Rust symbols. Retain the
  * library reference while this process can use the callback. */
-static bool resolve_core(void) {
-    if (copy_lease) return true;
+static bool load_core(void) {
     if (!core_library) core_library = dlopen("libexternal_vnc_core.so", RTLD_NOW | RTLD_LOCAL);
-    if (!core_library) return false;
-    copy_lease = (evnc_gpu_lease_copy_v1_fn)dlsym(core_library, "evnc_gpu_lease_copy_v1");
-    plan_lease = (evnc_gpu_lease_plan_v1_fn)dlsym(core_library, "evnc_gpu_lease_plan_v1");
-    ack_lease = (evnc_gpu_lease_ack_v1_fn)dlsym(core_library, "evnc_gpu_lease_ack_v1");
-    if (!copy_lease || !plan_lease || !ack_lease) {
-        copy_lease = NULL; plan_lease = NULL; ack_lease = NULL;
-        dlclose(core_library); core_library = NULL;
-    }
-    return copy_lease != NULL;
+    return core_library != NULL;
 }
-/* V2 is an additive ABI extension; V1 availability is independent. */
 static bool resolve_sparse(void) {
     if (sparse_bridge.plan) return true;
-    if (!resolve_core()) return false;
+    if (!load_core()) return false;
     struct evnc_sparse_bridge candidate={
         (evnc_gpu_lease_plan_v4_fn)dlsym(core_library,"evnc_gpu_lease_plan_v4"),
         (evnc_gpu_lease_peek_v4_fn)dlsym(core_library,"evnc_gpu_lease_peek_v4"),
@@ -105,33 +94,48 @@ static bool resolve_sparse(void) {
     sparse_bridge=candidate;
     return true;
 }
-struct lease_chunk {uint64_t capture; uint32_t x, y, width, height;};
-static int64_t fill_lease(void *context, uint64_t version, uint32_t format, void *destination, size_t length) {
-    const struct lease_chunk *c = context;
-    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_R8G8B8A8_UNORM) return -1;
-    return copy_lease(c->capture, version, c->x, c->y, c->width, c->height,
-        destination, length, format == VK_FORMAT_B8G8R8A8_UNORM ? 0u : 1u);
+static bool resolve_direct(void) {
+    if (!load_core()) return false;
+    snapshot = (snapshot_fn)dlsym(core_library, "evnc_gpu_lease_snapshot_v1");
+    unpin = (unpin_fn)dlsym(core_library, "evnc_gpu_lease_unpin_v1");
+    plan_direct = (evnc_gpu_lease_plan_v1_fn)dlsym(core_library, "evnc_gpu_lease_plan_direct_v1");
+    ack_direct = (evnc_gpu_lease_ack_v1_fn)dlsym(core_library, "evnc_gpu_lease_ack_v1");
+    return snapshot && unpin && plan_direct && ack_direct;
 }
 JNIEXPORT jint JNICALL JNI_NAME(nativeVersion)(JNIEnv *env, jclass type) {
     UNUSED;
-    return 18;
+    return 19;
 }
 /* -200-status certifies rollback of this open, including WSI occupancy and
  * budget tickets. -100-status is ambiguous and must retain Java admission. */
 JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject surface,
-        jint width, jint height, jint window_width, jint window_height, jlong staging, jboolean compute) {
+        jint width, jint height, jint window_width, jint window_height, jlong staging,
+        jboolean direct, jlong transport, jlong geometry) {
     (void)type;
-    if (!surface || width <= 0 || height <= 0 || staging <= 0
+    if (!surface || width <= 0 || height <= 0 || transport <= 0 || geometry <= 0
             || window_width <= 0 || window_height <= 0 || window_width > width || window_height > height
-            || !evnc_staging_allowed(width, height, compute != 0, (uint64_t)staging)
             || (uint64_t)width * height > 16777216ull) return -101;
     if (pthread_mutex_trylock(&gate) != 0) return -110;
     jlong answer = -110;
     if (owner || stranded || !evnc_vk_live_unoccupied() || generation >= (uint64_t)INT64_MAX) goto done;
-    /* ABI 18 resolves fallback and direct capabilities before attachment. Resolve
-     * the exact Core bridge before acquiring a window or any budget ticket.
-     * Missing symbols certify no GPU/window allocation, not a driver failure. */
-    if (!resolve_sparse()) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
+    /* The mapped route does not allocate, copy or bind a staging buffer.
+     * Its ABI admission is independent of the fallback upload bridge. */
+    arena = direct ? evnc_uvpp_acquire() : NULL;
+    if (!load_core() || (direct ? !resolve_direct() : !resolve_sparse())) {
+        answer = -200 - EVNC_VK_MISSING_ENTRY;
+        goto done;
+    }
+    typedef int32_t (*scope_fn)(uint64_t,uint64_t,const void *);
+    scope_fn matches = (scope_fn)dlsym(core_library, "evnc_gpu_arena_matches_v1");
+    if (!matches) {answer = -200 - EVNC_VK_MISSING_ENTRY; goto done;}
+    if ((direct && !arena) || !matches((uint64_t)transport, (uint64_t)geometry, arena)) {
+        answer = -200 - EVNC_VK_SURFACE_CHANGED;
+        goto done;
+    }
+    if (!arena && (staging <= 0 || !evnc_staging_allowed(width, height, true, (uint64_t)staging))) {
+        answer = -101;
+        goto done;
+    }
     ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
     if (!window) {answer = -201; goto done;}
     if (ANativeWindow_getWidth(window) != window_width || ANativeWindow_getHeight(window) != window_height) {
@@ -139,21 +143,17 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
         answer = -201;
         goto done;
     }
-    arena = evnc_uvpp_acquire();
     int32_t vk_result = 0;
     enum evnc_vk_status status;
     if (arena) {
-        snapshot = (snapshot_fn)dlsym(core_library, "evnc_gpu_lease_snapshot_v1");
-        unpin = (unpin_fn)dlsym(core_library, "evnc_gpu_lease_unpin_v1");
-        plan_direct = (evnc_gpu_lease_plan_v1_fn)dlsym(core_library, "evnc_gpu_lease_plan_direct_v1");
-        status = snapshot && unpin && plan_direct ? evnc_vk_live_android_open_direct(window,
-            (uint32_t)width, (uint32_t)height, arena, &owner, &vk_result) : EVNC_VK_MISSING_ENTRY;
+        status = evnc_vk_live_android_open_direct(window,
+            (uint32_t)width, (uint32_t)height, arena, &owner, &vk_result);
     } else {
         budget = evnc_gpu_budget_new(staging == EVNC_UHD_STAGING_BYTES);
         if (!budget) {ANativeWindow_release(window); answer = -208; goto done;}
         const struct evnc_vk_memory_owner admission = {budget, evnc_gpu_budget_reserve, evnc_gpu_budget_release};
         status = evnc_vk_live_android_open_texture(window, (uint32_t)width, (uint32_t)height,
-            (uint64_t)staging, compute != 0, &admission, &owner, &vk_result);
+            (uint64_t)staging, true, &admission, &owner, &vk_result);
     }
     ANativeWindow_release(window);
     if (status != EVNC_VK_OK) {
@@ -173,61 +173,12 @@ JNIEXPORT jlong JNICALL JNI_NAME(nativeOpen)(JNIEnv *env, jclass type, jobject s
     output_width = (uint32_t)width; output_height = (uint32_t)height;
     planned = (struct planned_lease){0};
     sparse = (struct evnc_sparse_lease){0};
-    sparse_capacity = (uint32_t)staging - (compute ? EVNC_COMPUTE_META_BYTES : 0);
+    sparse_capacity = arena ? 0 : (uint32_t)staging - EVNC_COMPUTE_META_BYTES;
     answer = (jlong)++generation;
 done:
+    if (arena && !owner) {evnc_uvpp_release(arena); arena = NULL;}
     pthread_mutex_unlock(&gate);
     return answer;
-}
-JNIEXPORT jint JNICALL JNI_NAME(nativeBegin)(JNIEnv *env, jclass type, jlong id,
-        jlong base, jlong target, jboolean seed) {
-    UNUSED;
-    if (base < 0 || target <= 0 || !enter(id)) return INVALID;
-    if (arena || sparse.capture) return leave(INVALID);
-    if (planned.capture && (planned.kind == 0 || planned.base != (uint64_t)base
-            || planned.target != (uint64_t)target || (planned.kind == 2) != (seed != 0)))
-        return leave(INVALID);
-    return leave(evnc_vk_live_begin(owner, (uint64_t)base, (uint64_t)target, seed ? 1u : 0u));
-}
-JNIEXPORT jint JNICALL JNI_NAME(nativeUpload)(JNIEnv *env, jclass type, jlong id,
-        jint x, jint y, jint width, jint height, jint stride, jobject pixels, jint length) {
-    (void)type;
-    if (x < 0 || y < 0 || width <= 0 || height <= 0 || stride <= 0 || length <= 0
-            || length > 16 * MIB || !pixels || !enter(id)) return INVALID;
-    if (arena || planned.capture || sparse.capture) return leave(INVALID);
-    const jlong capacity = (*env)->GetDirectBufferCapacity(env, pixels);
-    const void *source = (*env)->GetDirectBufferAddress(env, pixels);
-    if (!source || capacity < length) return leave(INVALID);
-    const struct evnc_vk_upload upload = {(uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height,
-        (size_t)stride, (size_t)length, source};
-    return leave(evnc_vk_live_upload(owner, &upload));
-}
-/* Independent native band check before a possible final combined submit.
- * Rust copy still validates exact immutable capture, version, bytes and rows. */
-static bool planned_band(uint32_t x, uint32_t y, uint32_t width, uint32_t height, bool final) {
-    return x == planned.left && width == planned.right - planned.left
-        && y == planned.next_row && y < planned.bottom && height <= planned.bottom - y
-        && (!final || height == planned.bottom - y);
-}
-JNIEXPORT jint JNICALL JNI_NAME(nativeUploadLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
-        jint source_x, jint source_y, jint x, jint y, jint width, jint height, jboolean final) {
-    UNUSED;
-    if (capture <= 0 || source_x < 0 || source_y < 0 || x < 0 || y < 0
-            || width <= 0 || height <= 0 || !enter(id)) return INVALID;
-    if (arena || !resolve_core() || planned.capture != (uint64_t)capture || planned.kind == 0
-            || (uint64_t)source_x != (uint64_t)planned.crop_x + (uint32_t)x
-            || (uint64_t)source_y != (uint64_t)planned.crop_y + (uint32_t)y
-            || !planned_band((uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, final != 0))
-        return leave(INVALID);
-    struct lease_chunk chunk = {(uint64_t)capture, (uint32_t)source_x, (uint32_t)source_y,
-        (uint32_t)width, (uint32_t)height};
-    enum evnc_vk_live_result result = final
-        ? evnc_vk_live_finish_fill(owner, (uint32_t)x, (uint32_t)y,
-            (uint32_t)width, (uint32_t)height, fill_lease, &chunk)
-        : evnc_vk_live_upload_fill(owner, (uint32_t)x, (uint32_t)y,
-            (uint32_t)width, (uint32_t)height, fill_lease, &chunk);
-    if (result == EVNC_LIVE_OK) planned.next_row += (uint32_t)height;
-    return leave(result);
 }
 static bool valid_planned_bounds(int64_t kind, const int64_t plan[6], jint width, jint height) {
     if (kind == 0) return plan[2] == 0 && plan[3] == 0 && plan[4] == 0 && plan[5] == 0;
@@ -238,7 +189,7 @@ static bool valid_planned_bounds(int64_t kind, const int64_t plan[6], jint width
     return kind == 1 ? plan[0] > 0 : plan[0] == 0 && plan[2] == 0 && plan[3] == 0
         && plan[4] == width && plan[5] == height;
 }
-JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong id, jlong capture,
+JNIEXPORT jint JNICALL JNI_NAME(nativePlanDirect)(JNIEnv *env, jclass type, jlong id, jlong capture,
         jint x, jint y, jint width, jint height, jlongArray destination) {
     (void)type;
     if (capture <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
@@ -248,18 +199,14 @@ JNIEXPORT jint JNICALL JNI_NAME(nativePlanLease)(JNIEnv *env, jclass type, jlong
     evnc_vk_live_texture_stats(owner, &stats);
     struct evnc_vk_live_stats live;
     evnc_vk_live_stats(owner, &live);
-    if (!planned.capture && !sparse.capture && resolve_core() && !stats.transaction && live.accepting && !live.blocked
+    if (arena && !planned.capture && plan_direct && !stats.transaction && live.accepting && !live.blocked
             && (uint32_t)width == output_width && (uint32_t)height == output_height) {
         int64_t plan[6];
-        evnc_gpu_lease_plan_v1_fn planner = arena ? plan_direct : plan_lease;
-        int64_t result = planner((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
+        int64_t result = plan_direct((uint64_t)capture, generation, stats.valid ? stats.committed_version : 0,
             (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height, plan);
         if (valid_planned_bounds(result, plan, width, height)) {
             planned = (struct planned_lease){.capture = (uint64_t)capture,
-                .base = (uint64_t)plan[0], .target = (uint64_t)plan[1],
-                .crop_x = (uint32_t)x, .crop_y = (uint32_t)y,
-                .left = (uint32_t)plan[2], .right = (uint32_t)plan[4],
-                .next_row = (uint32_t)plan[3], .bottom = (uint32_t)plan[5], .kind = (int32_t)result};
+                .target = (uint64_t)plan[1], .crop_x = (uint32_t)x, .crop_y = (uint32_t)y, .kind = (int32_t)result};
             jlong values[6];
             for (size_t i = 0; i < 6; ++i) values[i] = (jlong)plan[i];
             (*env)->SetLongArrayRegion(env, destination, 0, 6, values);
@@ -310,8 +257,14 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeBeginSparse)(JNIEnv *env,jclass type,jlong
 JNIEXPORT jint JNICALL JNI_NAME(nativeAdvanceSparse)(JNIEnv *env,jclass type,jlong id,jlong capture) {
     UNUSED;
     if (capture<=0 || !enter(id)) return INVALID;
-    jint r=sparse_worker_result(evnc_sparse_advance(&sparse,&sparse_bridge,owner,(uint64_t)capture));
+    jint r=sparse_worker_result(evnc_sparse_stage(&sparse,&sparse_bridge,owner,(uint64_t)capture));
     pthread_mutex_unlock(&gate);return (jint)r;
+}
+JNIEXPORT jint JNICALL JNI_NAME(nativeFinishSparse)(JNIEnv *env,jclass type,jlong id,jlong capture) {
+    UNUSED;
+    if (capture<=0 || !enter(id)) return INVALID;
+    jint r=sparse_worker_result(evnc_sparse_submit(&sparse,owner,(uint64_t)capture));
+    pthread_mutex_unlock(&gate);return r;
 }
 /* ABI v7: append bounded native upload attribution to the existing ACK.
  * Never add a second JNI crossing or borrow a pixel buffer for diagnostics. */
@@ -330,10 +283,10 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
     const jlong damage[4] = {(jlong)sparse.source_bytes,(jlong)sparse.planned_bytes,
         (jlong)sparse.bounding_bytes,(jlong)sparse.region_count};
     bool confirmed = !flight_pin && (sparse.capture ? evnc_sparse_ack(&sparse,&sparse_bridge,owner,(uint64_t)capture)
-        : planned.capture == (uint64_t)capture
-        && (planned.kind == 0 || planned.next_row == planned.bottom)
-        && resolve_core() && stats.valid && !stats.transaction && !live.blocked
-        && live.accepting && ack_lease((uint64_t)capture, generation,
+        : arena && planned.capture == (uint64_t)capture
+        && (planned.kind == 0 || planned.rendered)
+        && ack_direct && stats.valid && live.accepting && !live.blocked
+        && ack_direct((uint64_t)capture, generation,
             stats.committed_version, stats.submitted_version) == 0);
     if (confirmed) {
         if (arena && timing && kind != 0) {
@@ -364,7 +317,7 @@ JNIEXPORT jboolean JNICALL JNI_NAME(nativeAckLease)(JNIEnv *env, jclass type, jl
     pthread_mutex_unlock(&gate);
     return confirmed ? JNI_TRUE : JNI_FALSE;
 }
-/* Keep the Rust capture (not a Java pointer) alive through the fence even
+/* Keep the immutable Rust pixel version alive through the fence even
  * if the scheduler cancels its borrowed delivery during a Surface change.
  * BUSY always returns to the timed worker continuation, never a spin loop. */
 static void release_pin(void) {
@@ -373,34 +326,53 @@ static void release_pin(void) {
     direct_submitted = false;
 }
 
-static enum evnc_vk_live_result direct_present(void) {
-    if (!arena || !planned.capture || !planned.kind || planned.next_row == planned.bottom)
-        return INVALID;
+/* Preparation has no Android Surface access: pin and publish on the
+ * owner worker before the bounded acquire/submit/present gate. */
+JNIEXPORT jint JNICALL JNI_NAME(nativePrepareDirect)(JNIEnv *env,jclass type,jlong id,jlong capture) {
+    UNUSED;
+    if (capture<=0 || !enter(id)) return INVALID;
+    if (!arena || planned.capture!=(uint64_t)capture || !planned.kind || planned.rendered || flight_pin)
+        return leave(INVALID);
     enum evnc_vk_live_result ready = evnc_vk_live_poll(owner);
-    if (ready != EVNC_LIVE_OK) return ready;
+    if (ready != EVNC_LIVE_OK) return leave(ready);
+    uint64_t started = monotonic_ns();
+    int64_t table = snapshot(planned.capture,generation,arena,&flight_pin);
+    if (!flight_pin || table < 0 || table >= UVPP_VERSIONS) return leave(INVALID);
+    VkResult result = evnc_uvpp_publish(arena, (uint32_t)table, planned.crop_x,
+        planned.crop_y, output_width, output_height);
+    if (result != VK_SUCCESS) return leave(EVNC_LIVE_RETIRED);
+    uint64_t ended = monotonic_ns();
+    direct_publish_ns = started && ended > started ? ended - started : 0;
+    return leave(EVNC_LIVE_OK);
+}
+
+static enum evnc_vk_live_result direct_present(void) {
+    if (!arena || !planned.capture || !planned.kind || planned.rendered || !flight_pin)
+        return INVALID;
+    // draw() already polls readiness. Only the post-submit steps need a
+    // separate fence check to release the immutable slots.
     if (direct_submitted) {
+        enum evnc_vk_live_result ready = evnc_vk_live_poll(owner);
+        if (ready != EVNC_LIVE_OK) return ready;
         direct_draw_ns = evnc_vk_live_direct_duration_ns(owner);
         if (atomic_load(&arena->lost)) return EVNC_LIVE_RETIRED;
         release_pin();
-        planned.next_row = planned.bottom;
+        planned.rendered = true;
         return EVNC_LIVE_OK;
     }
-    if (!flight_pin) {
-        uint64_t started = monotonic_ns();
-        int64_t table = snapshot(planned.capture,generation,arena,&flight_pin);
-        if (!flight_pin || table < 0 || table >= UVPP_VERSIONS) return INVALID;
-        VkResult result = evnc_uvpp_publish(arena, (uint32_t)table, planned.crop_x,
-            planned.crop_y, output_width, output_height);
-        if (result != VK_SUCCESS) return EVNC_LIVE_RETIRED;
-        uint64_t ended = monotonic_ns();
-        direct_publish_ns = started && ended > started ? ended - started : 0;
-    }
-    ready = evnc_vk_live_direct_draw(owner, planned.target);
+    enum evnc_vk_live_result ready = evnc_vk_live_direct_draw(owner, planned.target);
     if (ready != EVNC_LIVE_OK) return ready;
     direct_submitted = true;
     return EVNC_LIVE_BUSY;
 }
 
+JNIEXPORT jboolean JNICALL JNI_NAME(nativeSurfaceChanged)(JNIEnv *env,jclass type,jlong id) {
+    UNUSED;
+    if (!enter(id)) return JNI_FALSE;
+    bool changed=evnc_vk_live_surface_changed(owner);
+    pthread_mutex_unlock(&gate);
+    return changed ? JNI_TRUE : JNI_FALSE;
+}
 JNIEXPORT jlong JNICALL JNI_NAME(nativeArenaBytes)(JNIEnv *env, jclass type, jlong id) {
     UNUSED;
     if (!enter(id)) return -1;
@@ -413,18 +385,7 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
     if (!enter(id)) return INVALID;
     enum evnc_vk_live_result result;
     switch (operation) {
-        case 0: result = evnc_vk_live_poll(owner); break;
-        case 1:
-            result = sparse.capture || (planned.capture && (planned.kind == 0 || planned.next_row != planned.bottom))
-                ? EVNC_LIVE_INVALID : evnc_vk_live_commit(owner);
-            break;
-        case 2:
-            result = sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_abort(owner);
-            if (result == EVNC_LIVE_OK) planned = (struct planned_lease){0};
-            break;
-        case 3:
-            result = arena ? direct_present() : sparse.capture ? EVNC_LIVE_INVALID : evnc_vk_live_frame(owner, 0);
-            break;
+        case 3: result = direct_present(); break;
         case 4:
             evnc_vk_live_retire(owner);
             planned = (struct planned_lease){0};
@@ -433,6 +394,10 @@ JNIEXPORT jint JNICALL JNI_NAME(nativeStep)(JNIEnv *env, jclass type, jlong id, 
             break;
         case 5:
             result = evnc_vk_live_close(&owner);
+            /* Graphics completion can be proven independently when an
+             * ambiguous presentation keeps the Surface in quarantine. */
+            if (arena && result != EVNC_LIVE_OK && evnc_vk_live_graphics_released(owner))
+                release_pin();
             if (result == EVNC_LIVE_OK) {
                 if (arena) {
                     release_pin();

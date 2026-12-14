@@ -3,6 +3,8 @@ package io.github.externalvnc.controller;
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentationFlightRunner;
+import io.github.externalvnc.common.PresentOutcome;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,23 +15,25 @@ import static org.junit.Assert.*;
 public class PreparedVulkanDeliveryTest {
     private static final class Harness implements FrameDelivery, PresentationContinuation {
         final ArrayDeque<Runnable> worker = new ArrayDeque<>(), timers = new ArrayDeque<>();
-        final List<PreparedVulkanDelivery.Outcome> results = new ArrayList<>();
+        final List<PresentationFlightRunner.Completion> results = new ArrayList<>();
+        final List<PresentOutcome> proofs = new ArrayList<>();
         long now, bytes = 64, delay;
         int steps, progress, cancelled, invalidated, abandoned, finishes;
         boolean current = true, rejectWorker, rejectTimer;
         Step next = Step.BUSY;
-        final PreparedVulkanDelivery task = new PreparedVulkanDelivery(this, this, () -> current, job -> {
+        final PresentationFlightRunner task = new PresentationFlightRunner(this, () -> current, job -> {
             if (rejectWorker) throw new RejectedExecutionException();
             worker.add(job);
         }, (ns, wake) -> {
             if (rejectTimer) throw new RejectedExecutionException();
             delay = ns;
             timers.add(wake);
-        }, () -> now, results::add);
-        @Override public FrameMetadata metadata() { return null; }
+        }, () -> now, (result, failure) -> results.add(result));
+        @Override public FrameMetadata metadata() { return FrameMetadata.legacy(1, 2, 3, true, 0); }
         @Override public int width() { return 4; }
         @Override public int height() { return 4; }
         @Override public long gpuUploadedBytes() { return bytes; }
+        @Override public boolean noVisibleChange() { return bytes == 0; }
         @Override public void finish(boolean applied) { finishes++; }
         @Override public Step advance() {
             steps++;
@@ -44,7 +48,7 @@ public class PreparedVulkanDeliveryTest {
     @Test public void busyYieldsAndDuplicateWakeCannotDuplicateCompletion() {
         var h = new Harness();
         h.task.run();
-        assertEquals(250_000L, h.delay);
+        assertEquals(100_000L, h.delay);
         assertEquals(1, h.timers.size());
         assertTrue(h.results.isEmpty());
         Runnable wake = h.timers.remove();
@@ -55,7 +59,7 @@ public class PreparedVulkanDeliveryTest {
         h.now = 400_000;
         h.worker.remove().run();
         assertEquals(1, h.results.size());
-        assertEquals(64, h.results.get(0).bytes());
+        assertTrue(h.results.get(0).applied());
         assertEquals(400_000L, h.results.get(0).durationNs());
         assertEquals(0, h.cancelled);
         assertEquals(0, h.finishes);
@@ -73,7 +77,7 @@ public class PreparedVulkanDeliveryTest {
         assertEquals(0, h.delay);
         h.resume();
         assertEquals(11, h.steps);
-        assertEquals(0, h.results.get(0).bytes());
+        assertTrue(h.results.get(0).applied());
         assertEquals(0, h.finishes);
     }
 
@@ -85,7 +89,7 @@ public class PreparedVulkanDeliveryTest {
             h.now = 250_000_000;
             h.resume();
             assertEquals(1, h.steps);
-            assertEquals(stale ? -1 : -2, h.results.get(0).bytes());
+            assertEquals(stale ? PresentationFlightRunner.State.STALE : PresentationFlightRunner.State.FAILED, h.results.get(0).state());
             assertEquals(stale ? 0 : 1, h.cancelled);
             assertEquals(stale ? 1 : 0, h.invalidated);
             assertEquals(0, h.finishes);
@@ -99,14 +103,14 @@ public class PreparedVulkanDeliveryTest {
         h.timers.remove().run();
         assertEquals(1, h.abandoned);
         assertEquals(0, h.cancelled);
-        assertEquals(-2, h.results.get(0).bytes());
+        assertEquals(PresentationFlightRunner.State.FAILED, h.results.get(0).state());
         assertEquals(0, h.finishes);
         var timer = new Harness();
         timer.rejectTimer = true;
         timer.task.run();
         assertEquals(1, timer.cancelled);
         assertEquals(0, timer.abandoned);
-        assertEquals(-2, timer.results.get(0).bytes());
+        assertEquals(PresentationFlightRunner.State.FAILED, timer.results.get(0).state());
         assertEquals(0, timer.finishes);
     }
 
@@ -129,11 +133,15 @@ public class PreparedVulkanDeliveryTest {
         @Override public VulkanOutputOwner.State state() { return null; }
     }
 
-    private static PreparedVulkanDelivery admissionTask(Harness h, AdmissionProducer producer) {
+    private static PresentationFlightRunner admissionTask(Harness h, AdmissionProducer producer) {
         var target = new NativeSurfaceTarget(new Object(),
                 new NativeSurfaceGeometry(0, 0, 4, 4, 0, 0, 4, 4), producer);
-        return new PreparedVulkanDelivery(h, target, () -> h.current, h.worker::add,
-                (ns, wake) -> h.timers.add(wake), () -> h.now, h.results::add);
+        var prepared = new PreparedVulkanDelivery(h, target, h.worker::add, () -> h.current);
+        return new PresentationFlightRunner(prepared, () -> h.current, h.worker::add,
+                (ns, wake) -> h.timers.add(wake), () -> h.now, (completion, failure) -> {
+                    h.results.add(completion);
+                    h.proofs.add(prepared.result(completion));
+                });
     }
 
     @Test public void admissionBusyYieldsThenStartsFreshFlightExactlyOnce() {
@@ -152,7 +160,7 @@ public class PreparedVulkanDeliveryTest {
         h.now = 300_000_000;
         h.next = PresentationContinuation.Step.APPLIED;
         h.resume();
-        assertEquals(64, h.results.get(0).bytes());
+        assertEquals(PresentOutcome.draw(64), h.proofs.get(0));
         assertEquals(100_000_000L, h.results.get(0).durationNs());
         assertEquals(2, producer.prepares);
         assertEquals(0, h.finishes);
@@ -166,7 +174,7 @@ public class PreparedVulkanDeliveryTest {
             h.current = !stale;
             h.now = 250_000_000;
             h.resume();
-            assertEquals(stale ? -1 : -2, h.results.get(0).bytes());
+            assertEquals(stale ? PresentationFlightRunner.State.STALE : PresentationFlightRunner.State.FAILED, h.results.get(0).state());
             assertEquals(1, producer.prepares);
             assertEquals(0, producer.starts);
             assertEquals(0, h.finishes);
@@ -177,8 +185,10 @@ public class PreparedVulkanDeliveryTest {
         var h = new Harness();
         h.next = PresentationContinuation.Step.APPLIED;
         h.bytes = -1;
-        h.task.run();
-        assertEquals(-2, h.results.get(0).bytes());
+        var producer = new AdmissionProducer(h);
+        producer.state = VulkanSurfaceProducer.Preparation.READY;
+        admissionTask(h, producer).run();
+        assertEquals(PresentOutcome.FAILED, h.proofs.get(0));
         assertEquals(1, h.cancelled);
         assertEquals(0, h.finishes);
     }

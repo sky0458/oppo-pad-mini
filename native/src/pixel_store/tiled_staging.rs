@@ -90,13 +90,17 @@ impl Lease {
         let ty_start = region.y >> g.th_shift;
         let ty_end = (region.y + region.h - 1) >> g.th_shift;
         let tile_rows = ty_end - ty_start + 1;
-        if expected < 1_048_576 || tile_rows < 8 || crate::parallel::worker_count() == 0 {
+        if expected < 1_048_576 || tile_rows < 8 {
+            return self.copy_staging_region(region, &mut dst[..expected]);
+        }
+        if crate::parallel::worker_count() == 0 {
+            self.owner.staging_dispatch.unavailable();
             return self.copy_staging_region(region, &mut dst[..expected]);
         }
         let bottom = region.y + region.h;
         let dst_ptr = dst.as_mut_ptr() as usize;
         let failed = std::sync::atomic::AtomicBool::new(false);
-        crate::parallel::for_each_chunk(tile_rows, 4, &|r_start, r_end| {
+        crate::parallel::measured(tile_rows, 4, &|r_start, r_end| {
             let sub_top = region.y.max((ty_start + r_start) * g.th);
             let sub_bottom = bottom.min((ty_start + r_end) * g.th);
             let sub = Rect { x: region.x, y: sub_top, w: region.w, h: sub_bottom - sub_top };
@@ -109,7 +113,7 @@ impl Lease {
             if self.copy_staging_region(sub, slice) != Ok(sub_len) {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        });
+        }, || (), &self.owner.staging_dispatch);
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Bounds);
         }
@@ -124,13 +128,17 @@ impl Lease {
         let g = self.owner.geometry;
         let plan = StagingWork::new(g, regions, dst.len())?;
         let total = dst.len();
-        if total < PARALLEL_WORDS || crate::parallel::worker_count() == 0 {
+        if total < PARALLEL_WORDS {
+            return self.copy_staging_span(regions, &plan, 0, dst);
+        }
+        if crate::parallel::worker_count() == 0 {
+            self.owner.staging_dispatch.unavailable();
             return self.copy_staging_span(regions, &plan, 0, dst);
         }
         let (ends, count) = plan.shards(g, regions, total);
         let address = dst.as_mut_ptr() as usize;
         let failed = AtomicBool::new(false);
-        crate::parallel::for_each_chunk(count, 1, &|from, to| {
+        crate::parallel::measured(count, 1, &|from, to| {
             for job in from..to {
                 let start = ends[job];
                 let len = ends[job + 1] - start;
@@ -141,7 +149,7 @@ impl Lease {
                     failed.store(true, Ordering::Relaxed);
                 }
             }
-        });
+        }, || (), &self.owner.staging_dispatch);
         if failed.load(Ordering::Relaxed) { Err(Error::Bounds) } else { Ok(total) }
     }
 
@@ -398,7 +406,7 @@ mod tests {
     #[test]
     fn sparse_compute_batch_exact_for_odd_crops_edges_and_balanced_splits() {
         let (w,h,tw,th)=(1921,1203,64,32);
-        let (_store,reader)=seed(w,h,tw,th);
+        let (store,reader)=seed(w,h,tw,th);
         let lease=reader.acquire().unwrap();
         let regions=[rect(3,7,693,619),rect(701,7,1219,619),rect(0,641,640,500),rect(640,643,1281,560)];
         let words=regions.iter().map(|r| r.w*r.h).sum::<usize>();
@@ -424,12 +432,18 @@ mod tests {
         }
         assert_eq!(lease.copy_gpu_tiled_batch(&regions,&mut input[2..words+2]),Ok(words));
         assert_eq!(&input[2..words+2],expected);
+        let stats = store.diagnostic_snapshot();
+        assert_eq!(stats[0], 2);
+        assert_eq!(stats[16..21], [0; 5]);
+        assert_eq!(stats[21], 1);
+        assert!(stats[22] + stats[23] <= 1);
         assert_eq!([input[0],input[1],input[words+2],input[words+3]],[0xfacefeed;4]);
         let invalid=[rect(1,3,7,11),rect(w-1,h-1,2,2)];
         let mut unchanged=[42;81];
         assert_eq!(lease.copy_gpu_tiled_batch(&invalid,&mut unchanged),Err(Error::Bounds));
         assert_eq!(unchanged,[42;81]);
         assert_eq!(lease.copy_gpu_tiled_batch(&regions,&mut input),Err(Error::Bounds));
+        assert_eq!(store.diagnostic_snapshot()[21..], stats[21..]);
     }
 
     #[test]

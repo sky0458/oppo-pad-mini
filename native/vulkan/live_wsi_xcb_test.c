@@ -133,6 +133,7 @@ static void direct(xcb_connection_t *c, xcb_screen_t *screen) {
     puts("PASS direct WSI: three Surface generations, one arena, 18 draws, zero staging and texture bytes");
 }
 int main(void) {
+    require(evnc_vk_live_test_retirement() == 0, "fault-injected fence and WSI retirement");
     int index = 0;
     xcb_connection_t *c = xcb_connect(NULL, &index);
     require(c && !xcb_connection_has_error(c), "XCB connection");

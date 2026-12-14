@@ -3,7 +3,6 @@ package io.github.externalvnc.controller;
 import android.os.Looper;
 import android.view.Surface;
 import io.github.externalvnc.common.GpuPresentationTiming;
-import java.nio.ByteBuffer;
 import java.util.function.Consumer;
 
 /**
@@ -20,25 +19,26 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static final int INVALID = 4;
     static final int SPARSE_FINAL = 5;
     static final int SPARSE_QUEUE_BUSY = 6;
+    static final int SPARSE_STAGED = 7;
     static final int STATS_COUNT = 21;
-    private static final int WORKER_ABI = 18;
+    private static final int WORKER_ABI = 19;
 
     private static final VulkanSurfaceAdmission ADMISSION = new VulkanSurfaceAdmission();
     private final Thread worker = Thread.currentThread();
     private final VulkanSurfaceAdmission.Ticket ticket;
     private final long stagingCapacity;
     private final long arenaBytes;
-    private final boolean compute;
+    private final VulkanAdmission request;
     private final Consumer<String> geometryLog;
     private long generation;
 
-    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity, boolean compute,
+    private VulkanSurfaceSession(long generation, VulkanSurfaceAdmission.Ticket ticket, long stagingCapacity, VulkanAdmission request,
                                  Consumer<String> geometryLog, long arenaBytes) {
         this.generation = generation;
         this.ticket = ticket;
         this.arenaBytes = arenaBytes;
-        this.stagingCapacity = arenaBytes > 0 ? 0 : stagingCapacity;
-        this.compute = compute;
+        this.stagingCapacity = stagingCapacity;
+        this.request = request;
         this.geometryLog = geometryLog;
     }
 
@@ -60,72 +60,63 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     static boolean available() { return Loader.AVAILABLE; }
 
     /** The caller must exclusively own this Surface producer and be off UI. */
-    static VulkanOpenResult open(Surface surface, NativeSurfaceGeometry crop, long stagingBytes, boolean compute,
-                                     Consumer<String> geometryLog) {
-        int width = crop.width(), height = crop.height();
-        if (Looper.myLooper() == Looper.getMainLooper() || surface == null || !surface.isValid()
-                || width <= 0 || height <= 0 || stagingBytes <= 0 || !available()) return VulkanOpenResult.UNAVAILABLE;
+    static VulkanOpenResult open(Surface surface, NativeSurfaceGeometry crop, long stagingBytes,
+                                 Consumer<String> geometryLog, VulkanAdmission request) {
+        if (!surfaceReady(surface, request)) return VulkanOpenResult.UNAVAILABLE;
         var ticket = ADMISSION.tryClaim();
         if (ticket == null) return VulkanOpenResult.BUSY;
-        var attempt = VulkanOpenPolicy.open(width, stagingBytes,
-                capacity -> nativeOpen(surface, width, height, crop.bufferWidth(), crop.bufferHeight(),
-                        capacity, compute));
-        if (attempt.result() <= 0) {
-            // Only the Native rollback code can release the exact ticket.
-            // An exception or ambiguous negative keeps admission locked.
-            if (attempt.rolledBack()) ticket.releaseProven();
-            throw new IllegalStateException("Vulkan nativeOpen rejected: " + attempt.result()
-                    + " stagingCapacity=" + attempt.capacity() + " compute=" + compute);
-        }
+        boolean direct = request.route() == VulkanAdmission.Route.DIRECT_MAPPED;
+        var attempt = direct ? new VulkanOpenPolicy.Attempt(openNative(surface, crop, 0, request), 0)
+                : VulkanOpenPolicy.open(crop.width(), stagingBytes, capacity -> openNative(surface, crop, capacity, request));
+        if (attempt.result() <= 0) return reject(ticket, attempt, geometryLog, request);
         long arenaBytes = nativeArenaBytes(attempt.result());
-        if (arenaBytes < 0) throw new IllegalStateException("Vulkan arena ownership uncertain");
-        return VulkanOpenResult.ready(new VulkanSurfaceSession(attempt.result(), ticket,
-                payloadCapacity(attempt.capacity(), compute), compute, geometryLog, arenaBytes));
+        if (arenaBytes < 0 || direct != (arenaBytes > 0))
+            throw new IllegalStateException("Vulkan arena ownership uncertain");
+        long payload = direct ? 0 : payloadCapacity(attempt.capacity());
+        return VulkanOpenResult.ready(new VulkanSurfaceSession(attempt.result(), ticket, payload, request, geometryLog, arenaBytes));
     }
 
-    static long payloadCapacity(long allocation, boolean compute) { return allocation - (compute ? 1024 : 0); }
+    private static boolean surfaceReady(Surface surface, VulkanAdmission request) {
+        return request != null && Looper.myLooper() != Looper.getMainLooper() && surface != null
+                && surface.isValid() && available();
+    }
 
+    private static VulkanOpenResult reject(VulkanSurfaceAdmission.Ticket ticket, VulkanOpenPolicy.Attempt attempt,
+                                           Consumer<String> geometryLog, VulkanAdmission request) {
+        // An ambiguous negative retains admission. Only proven native rollback releases it.
+        if (attempt.rolledBack()) ticket.releaseProven();
+        geometryLog.accept("wsiAdmission=REJECTED route=" + request.route() + " nativeStatus=" + attempt.result()
+                + " stagingCapacity=" + attempt.capacity() + scope(request));
+        if (attempt.result() == -214) return VulkanOpenResult.REPLACE;
+        throw new IllegalStateException("Vulkan nativeOpen rejected: " + attempt.result() + " route=" + request.route());
+    }
+
+    private static long openNative(Surface surface, NativeSurfaceGeometry crop, long capacity, VulkanAdmission request) {
+        return nativeOpen(surface, crop.width(), crop.height(), crop.bufferWidth(), crop.bufferHeight(), capacity,
+                request.route() == VulkanAdmission.Route.DIRECT_MAPPED, request.transportEpoch(), request.geometryGeneration());
+    }
+
+    private static String scope(VulkanAdmission request) {
+        return " transport=" + request.transportEpoch() + " geometryGeneration=" + request.geometryGeneration();
+    }
+
+    static long payloadCapacity(long allocation) { return allocation - 1024; }
+
+    @Override public VulkanAdmission.Route route() { return request.route(); }
     @Override public long stagingCapacity(long requested) { return stagingCapacity; }
+    @Override public long sharedArenaBytes() { return arenaBytes; }
 
     private boolean owned() {
         return Thread.currentThread() == worker && generation > 0;
     }
 
-    @Override public int begin(long base, long target, boolean seed) {
-        return owned() ? nativeBegin(generation, base, target, seed) : INVALID;
+    /** Fixed direct schema: base, target, crop-relative left/top/right/bottom. */
+    @Override public int planDirect(long capture, int x, int y, int width, int height, long[] destination) {
+        if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height, destination, VulkanDirectPlan.LENGTH)) return -1;
+        return nativePlanDirect(generation, capture, x, y, width, height, destination);
     }
 
-    /** Synchronous copy into mapped staging. Caller owns input and may reuse it
-     * after return. Buffer offsets are explicit; JNI sees the start of buffer. */
-    int upload(int x, int y, int width, int height, int stride, ByteBuffer pixels, int length) {
-        if (!owned() || !VulkanLeaseArguments.upload(pixels, length)) return INVALID;
-        return nativeUpload(generation, x, y, width, height, stride, pixels, length);
-    }
-
-    /** Direct immutable CPU Lease -> mapped GPU staging; no Java pixel buffer. */
-    @Override public boolean supportsFusedUpload() { return true; }
-
-    /** Successful ABI-18 admission proves the complete V4 bridge before allocating. */
-    @Override public boolean supportsSparseUpload() { return arenaBytes == 0; }
-    @Override public long sharedArenaBytes() { return arenaBytes; }
-
-    @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y, int width, int height) {
-        return uploadLease(capture, sourceX, sourceY, x, y, width, height, false);
-    }
-
-    @Override public int uploadLease(long capture, int sourceX, int sourceY, int x, int y,
-                                     int width, int height, boolean finalBand) {
-        if (!owned() || !VulkanLeaseArguments.band(capture, sourceX, sourceY, x, y, width, height)) return INVALID;
-        return nativeUploadLease(generation, capture, sourceX, sourceY, x, y, width, height, finalBand);
-    }
-
-    /** Fixed schema: base, target, crop-relative left/top/right/bottom. */
-    @Override public int planLease(long capture, int x, int y, int width, int height, long[] destination) {
-        if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height, destination, 6)) return -1;
-        return nativePlanLease(generation, capture, x, y, width, height, destination);
-    }
-
-    /** ABI-18 sparse route. No mid-capture downgrade to V1. */
+    /** Sparse V4 compatibility route. No mid-capture downgrade to V1. */
     @Override public int planSparse(long capture, int x, int y, int width, int height, long[] destination) {
         if (!owned() || !VulkanLeaseArguments.plan(capture, x, y, width, height,
                 destination, VulkanSparsePlan.LENGTH)) return -1;
@@ -140,6 +131,16 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         return owned() && capture > 0 ? nativeAdvanceSparse(generation, capture) : INVALID;
     }
 
+    @Override public int prepareDirect(long capture) {
+        return owned() && capture > 0 ? nativePrepareDirect(generation, capture) : INVALID;
+    }
+
+    @Override public int finishSparse(long capture) {
+        return owned() && capture > 0 ? nativeFinishSparse(generation, capture) : INVALID;
+    }
+
+    @Override public boolean surfaceChanged() { return owned() && nativeSurfaceChanged(generation); }
+
     /** Actual committed/submitted versions are checked in Native. */
     @Override public boolean acknowledgeLease(long capture) {
         return acknowledgeLease(capture, null);
@@ -151,9 +152,6 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
     }
 
     private int step(int operation) { return owned() ? nativeStep(generation, operation) : INVALID; }
-    int poll() { return step(0); }
-    @Override public int commit() { return step(1); }
-    int abort() { return step(2); }
     @Override public int present() { return step(3); }
     @Override public int retire() { return step(4); }
 
@@ -172,25 +170,23 @@ final class VulkanSurfaceSession implements VulkanOutputOwner.Backend {
         if (!owned() || destination == null || destination.length != STATS_COUNT
                 || !nativeStats(generation, destination)) return false;
         geometryLog.accept(VulkanGeometryDiagnostics.nativeGeometry(generation, destination)
-                + " workerAbi=" + WORKER_ABI + VulkanGeometryDiagnostics.route(arenaBytes, compute));
+                + " workerAbi=" + WORKER_ABI + scope(request) + VulkanGeometryDiagnostics.route(request.route(), arenaBytes));
         return true;
     }
 
     private static native int nativeVersion();
     private static native long nativeArenaBytes(long generation);
     private static native long nativeOpen(Surface surface, int width, int height, int bufferWidth,
-                                          int bufferHeight, long stagingBytes, boolean compute);
-    private static native int nativeBegin(long generation, long base, long target, boolean seed);
-    private static native int nativeUpload(long generation, int x, int y, int width, int height,
-                                           int stride, ByteBuffer pixels, int length);
-    private static native int nativeUploadLease(long generation, long capture,
-            int sourceX, int sourceY, int x, int y, int width, int height, boolean finalBand);
-    private static native int nativePlanLease(long generation, long capture,
+                                          int bufferHeight, long stagingBytes, boolean direct, long transport, long geometry);
+    private static native int nativePlanDirect(long generation, long capture,
             int x, int y, int width, int height, long[] destination);
     private static native int nativePlanSparse(long generation, long capture,
             int x, int y, int width, int height, long[] destination);
     private static native int nativeBeginSparse(long generation, long capture);
     private static native int nativeAdvanceSparse(long generation, long capture);
+    private static native int nativePrepareDirect(long generation, long capture);
+    private static native int nativeFinishSparse(long generation, long capture);
+    private static native boolean nativeSurfaceChanged(long generation);
     private static native boolean nativeAckLease(long generation, long capture, long[] timing);
     private static native int nativeStep(long generation, int operation);
     private static native boolean nativeStats(long generation, long[] destination);

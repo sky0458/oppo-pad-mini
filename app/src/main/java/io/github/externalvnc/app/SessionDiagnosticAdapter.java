@@ -5,6 +5,7 @@ import android.os.Debug;
 import io.github.externalvnc.BuildConfig;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.RendererRequest;
 import io.github.externalvnc.service.SessionService;
 
 import java.util.Arrays;
@@ -12,7 +13,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
-/** Android platform diagnostic bridge. No session policy or lifecycle ownership. */
+/** Application diagnostics and cold request input, not session or lifecycle ownership. */
 final class SessionDiagnosticAdapter implements SessionService.DiagnosticLog {
     private static final Set<String> NETWORK_EVENTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "event=APP_BACKGROUNDED", "event=APP_FOREGROUNDED", "event=TRANSPORT_END",
@@ -20,11 +21,15 @@ final class SessionDiagnosticAdapter implements SessionService.DiagnosticLog {
             "event=FOREGROUND_PROBE", "event=FOREGROUND_RECOVERED")));
     private final Context context;
     private final AppLog diagnostics;
+    private final java.util.function.Supplier<RendererRequest> renderer;
 
-    SessionDiagnosticAdapter(Context context, AppLog diagnostics) {
+    SessionDiagnosticAdapter(Context context, AppLog diagnostics, java.util.function.Supplier<RendererRequest> renderer) {
         this.context = context;
         this.diagnostics = diagnostics;
+        this.renderer = renderer;
     }
+
+    @Override public RendererRequest rendererRequest() { return renderer.get(); }
 
     @Override public void accept(LogLevel level, String category, String message) {
         diagnostics.log(level, category, message);

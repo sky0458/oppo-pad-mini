@@ -5,6 +5,7 @@ import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.OperationIdentity;
+import io.github.externalvnc.common.RendererRequest;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
 import io.github.externalvnc.repo.manager.rfb.codec.DecodeException;
@@ -22,9 +23,11 @@ final class NativeFramePublication {
     private final PixelResourceHandoff handoff;
     private final Object reservation;
     private final long epoch;
+    private final RendererRequest renderer;
     private final NativePlaneMetrics nativeMetrics;
     private final StripePresentation stripes;
     private FrameMetadata latest;
+    private FrameDelivery.NativeBacking backing = FrameDelivery.NativeBacking.HEAP;
     private NativeFrameDelivery inFlight;
     private FramebufferPresentation.SnapshotRequest snapshot, inFlightSnapshot;
     private long pixelSequence, pixelAt, encodingSequence, encodingObservation;
@@ -76,6 +79,7 @@ final class NativeFramePublication {
         this.handoff = handoff;
         this.reservation = reservation;
         this.epoch = epoch;
+        renderer = listener.rendererRequest();
         this.nativeMetrics = nativeMetrics;
         stripes = new StripePresentation(stripeTimer, pipeline::nowNs, nativeMetrics,
                 generation -> listener.onFrameAvailable(generation, false));
@@ -201,7 +205,7 @@ final class NativeFramePublication {
         try {
             var meta = deliveryMetadata();
             var delivery = new NativeFrameDelivery(held, meta, geometry.width(), geometry.height(), output,
-                    latest.frameSequence(), rebuild, this::finished, nativeMetrics);
+                    latest.frameSequence(), rebuild, this::finished, nativeMetrics, backing, renderer);
             pipeline.recordValidatedFramePublished(generation, meta.frameSequence(), true, meta.publishedAtNs());
             metrics.timings().framePublished();
             inFlightSnapshot = snapshot;
@@ -285,7 +289,8 @@ final class NativeFramePublication {
         invalidate();
     }
 
-    synchronized long installGeometry(int width, int height) throws DecodeException {
+    synchronized long installGeometry(int width, int height, FrameDelivery.NativeBacking next) throws DecodeException {
+        backing = next;
         long generation = geometry.installMetadata(width, height);
         geometryChanging = false;
         return generation;

@@ -96,10 +96,13 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         uint64_t staging_bytes, struct evnc_vk_report *report,
         evnc_vk_resource_action action, void *context,
         const struct evnc_vk_surface_request *wsi, struct evnc_vk_platform *owned, bool with_texture, bool compute) {
+    // A detached mapped arena has no persistent sampled image or upload buffer.
+    // Framebuffer format and present-capable family are checked on actual attach.
+    bool detached = owned && !with_texture && (!wsi || !wsi->create);
     if (!report) return EVNC_VK_INVALID_ARGUMENT;
     memset(report, 0, sizeof(*report));
     if (!width || !height || (uint64_t)width * height > MAX_PIXELS
-            || !evnc_staging_allowed(width, height, compute, staging_bytes)) {
+            || (!detached && !evnc_staging_allowed(width, height, compute, staging_bytes))) {
         return EVNC_VK_INVALID_ARGUMENT;
     }
     enum evnc_vk_status status = EVNC_VK_MISSING_ENTRY;
@@ -224,8 +227,8 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         struct device_choice candidate = {.physical = physicals[i]};
         get_properties(candidate.physical, &candidate.properties);
         if (candidate.properties.apiVersion < VK_API_VERSION_1_1
-                || width > candidate.properties.limits.maxImageDimension2D
-                || height > candidate.properties.limits.maxImageDimension2D
+                || (!detached && (width > candidate.properties.limits.maxImageDimension2D
+                    || height > candidate.properties.limits.maxImageDimension2D))
                 || (compute && staging_bytes > candidate.properties.limits.maxStorageBufferRange)) continue;
 
         uint32_t queue_count = 0;
@@ -254,7 +257,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
         if (!graphics) continue;
 
         const VkFormat formats[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
-        for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
+        for (size_t f = 0; !detached && f < sizeof(formats) / sizeof(formats[0]); ++f) {
             /* Typed rgba8 storage image; do not assume BGRA storage support. */
             if (compute && formats[f] != VK_FORMAT_R8G8B8A8_UNORM) continue;
             VkFormatProperties format_properties;
@@ -274,7 +277,7 @@ static enum evnc_vk_status run(uint32_t width, uint32_t height,
                 break;
             }
         }
-        if (candidate.format == VK_FORMAT_UNDEFINED) continue;
+        if (!detached && candidate.format == VK_FORMAT_UNDEFINED) continue;
 
         bool maintenance_supported = false;
         uint32_t extension_count = 0;

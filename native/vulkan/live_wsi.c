@@ -37,7 +37,7 @@ struct evnc_vk_live_wsi {
     PFN_vkGetQueryPoolResults query_results;
     struct evnc_wsi_resources r;
     struct evnc_live_texture texture;
-    uint64_t submitted_version;
+    uint64_t submitted_version, direct_version;
     bool textured;
     /* Independent non-transient pool: the primary upload pool may reset
      * after each completed submission without invalidating the static draw. */
@@ -46,6 +46,8 @@ struct evnc_vk_live_wsi {
     VkCommandBuffer compute_draws[EVNC_WSI_MAX_IMAGES];
     /* At most two reusable transfer commands, one per submission role. */
     struct transfer_cache transfers[2];
+    struct transfer_key final_staged;
+    struct evnc_vk_tile_grid final_grid;
     PFN_vkCmdExecuteCommands execute;
 #ifdef EVNC_LIVE_TEST
     uint32_t readback_y, readback_height, next_readback_y;
@@ -56,7 +58,7 @@ struct evnc_vk_live_wsi {
     evnc_vk_release_platform release_window;
     VkFence acquire_done;
     uint32_t index;
-    bool accepting, blocked, held, flight, acquire_pending;
+    bool accepting, blocked, device_lost, held, flight, acquire_pending;
     struct evnc_vk_live_stats stats;
     struct evnc_vk_upload_timing upload_timing;
     uint64_t upload_submitted_at;
@@ -258,22 +260,32 @@ static void upload_fence_observed(struct evnc_vk_live_wsi *o) {
     o->upload_pending = false;
 }
 
-static enum evnc_vk_live_result blocked(struct evnc_vk_live_wsi *o, VkResult result) {
-    o->accepting = false;
-    if (o->arena && result == VK_ERROR_DEVICE_LOST) {
-        evnc_uvpp_lost(o->arena);
-        o->stats.vk_result = result;
-        return EVNC_LIVE_RETIRED;
-    }
-    o->blocked = true;
-    o->stats.vk_result = result;
-    return EVNC_LIVE_BLOCKED;
-}
+/* Only an actual Vulkan DEVICE_LOST result makes fence proof unnecessary.
+ * An arena invalidated by a watchdog is NOT proof that its GPU stopped. */
 static enum evnc_vk_live_result retire_error(struct evnc_vk_live_wsi *o, VkResult result) {
     o->accepting = false;
-    if (result == VK_ERROR_DEVICE_LOST) evnc_uvpp_lost(o->arena);
-    o->stats.vk_result = result;
+    if (!o->stats.vk_result || result == VK_ERROR_DEVICE_LOST) o->stats.vk_result = result;
+    if (result == VK_ERROR_DEVICE_LOST) {
+        o->device_lost = true;
+        evnc_uvpp_lost(o->arena);
+    }
     return EVNC_LIVE_RETIRED;
+}
+static enum evnc_vk_live_result blocked(struct evnc_vk_live_wsi *o, VkResult result) {
+    retire_error(o, result);
+    if (o->device_lost) return EVNC_LIVE_RETIRED;
+    o->blocked = true;
+    return EVNC_LIVE_BLOCKED;
+}
+static bool allocation_failure(VkResult result) {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+static bool presentation_may_have_queued(VkResult result) {
+    /* vkQueuePresentKHR can enqueue wait semaphores even on WSI rejection.
+     * Accept retirement only if its present fence really signals. */
+    return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
+           result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR ||
+           result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
 }
 
 static enum evnc_vk_status attach_surface(struct evnc_vk_live_wsi *o, uint32_t width,
@@ -431,7 +443,7 @@ enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint3
 #endif
 enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
     if (!o) return EVNC_LIVE_INVALID;
-    if (o->blocked) return EVNC_LIVE_BLOCKED;
+    if (o->device_lost) return EVNC_LIVE_RETIRED;
     // Invalid data forbids new work. A timeout is not a retirement proof:
     // still query independent graphics, acquire and present fences.
     if (o->arena && (atomic_load(&o->arena->lost) || atomic_load(&o->arena->detached)))
@@ -440,12 +452,18 @@ enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
     if (o->flight) {
         VkResult result = r->fence_status(r->device, r->submitted);
         if (result == VK_SUCCESS) {o->flight = false; upload_fence_observed(o);}
-        else if (result != VK_NOT_READY) return blocked(o, result);
+        else if (result != VK_NOT_READY) {
+            retire_error(o, result);
+            if (o->device_lost) return EVNC_LIVE_RETIRED;
+        }
     }
     if (o->acquire_pending) {
         VkResult result = r->fence_status(r->device, o->acquire_done);
         if (result == VK_SUCCESS) o->acquire_pending = false;
-        else if (result != VK_NOT_READY) return blocked(o, result);
+        else if (result != VK_NOT_READY) {
+            retire_error(o, result);
+            if (o->device_lost) return EVNC_LIVE_RETIRED;
+        }
     }
     uint32_t pending = 0;
     for (uint32_t i = 0; i < r->count; ++i) {
@@ -453,22 +471,33 @@ enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
         if (!s->pending) continue;
         VkResult result = r->fence_status(r->device, s->presented);
         if (result == VK_SUCCESS) {s->pending = false; ++o->stats.retired;}
-        else if (result == VK_NOT_READY) ++pending;
-        else return blocked(o, result);
+        else {
+            ++pending;
+            if (result != VK_NOT_READY) {
+                retire_error(o, result);
+                if (o->device_lost) return EVNC_LIVE_RETIRED;
+            }
+        }
     }
     /* A successful acquire may be cancelled before queue submission.
      * Prove acquire fence completion and prior present retirement; release
      * image via maintenance1. Its signaled semaphore is never reused. */
-    if (!o->accepting && o->held && !o->acquire_pending && !o->flight && !r->slots[o->index].pending) {
+    if (!o->accepting && !o->blocked && o->held && !o->acquire_pending && !o->flight && !r->slots[o->index].pending) {
         const VkReleaseSwapchainImagesInfoEXT release = {
             .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT,
             .swapchain = r->swapchain, .imageIndexCount = 1, .pImageIndices = &o->index
         };
         VkResult result = r->release_images(r->device, &release);
-        if (result != VK_SUCCESS) return blocked(o, result);
+        if (result != VK_SUCCESS) {
+            retire_error(o, result);
+            /* A temporary allocation failure does not release the image. */
+            if (allocation_failure(result)) return EVNC_LIVE_BUSY;
+            return blocked(o, result);
+        }
         o->held = false;
         ++o->stats.released;
     }
+    if (o->blocked && !o->flight && !o->acquire_pending && pending == 0) return EVNC_LIVE_BLOCKED;
     if (!o->accepting)
         return o->flight || o->held || o->acquire_pending || pending ? EVNC_LIVE_BUSY : EVNC_LIVE_RETIRED;
     return o->flight || o->acquire_pending || (o->held && r->slots[o->index].pending)
@@ -484,7 +513,8 @@ static enum evnc_vk_live_result acquire_image(struct evnc_vk_live_wsi *o) {
     result = r->acquire(r->device, r->swapchain, 0, r->acquired, o->acquire_done, &index);
     if (result == VK_NOT_READY || result == VK_TIMEOUT) return EVNC_LIVE_BUSY;
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR ||
+            result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT || allocation_failure(result))
             return retire_error(o, result);
         return blocked(o, result);
     }
@@ -571,17 +601,23 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         const struct evnc_vk_upload *final, const struct evnc_vk_upload_batch *batch,
         evnc_vk_fill_staging fill, void *context) {
     const bool uploading = final != NULL || batch != NULL;
+    const bool staged = batch && !fill && !context;
+    if (o && o->final_staged.count && !staged) return EVNC_LIVE_INVALID;
     if (batch) {
-        if (final || !o || !o->textured || !fill || !context
+        if (final || !o || !o->textured || (!staged && (!fill || !context))
                 || !evnc_live_texture_check_batch(&o->texture, batch)
                 || batch->bytes != o->texture.batch_remaining) return EVNC_LIVE_INVALID;
+        if (staged && (!transfer_matches(&o->final_staged, &o->texture, batch) ||
+                o->final_grid.width != batch->grid.width || o->final_grid.height != batch->grid.height ||
+                o->final_grid.phase != batch->grid.phase)) return EVNC_LIVE_INVALID;
         /* Seed geometry is independently checked by check_batch, and the
          * exact remaining byte count proves that all rows end at height. */
     } else if (final) {
         if (!o || !o->textured || !evnc_live_texture_check(&o->texture, final)
                 || (o->texture.seed && final->height != o->platform.surface.height - o->texture.next_row))
             return EVNC_LIVE_INVALID;
-    } else if (o && o->textured && (!o->texture.valid || o->texture.transaction)) return EVNC_LIVE_INVALID;
+    } else if (o && o->textured && (o->arena ? !o->direct_version :
+            !o->texture.valid || o->texture.transaction)) return EVNC_LIVE_INVALID;
     enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
     if (ready != EVNC_LIVE_OK) return ready;
     struct evnc_wsi_resources *r = &o->r;
@@ -589,13 +625,15 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
     if (ready != EVNC_LIVE_OK) return ready;
     struct evnc_wsi_slot *s = &r->slots[o->index];
     if (s->pending) return EVNC_LIVE_BUSY;
-    /* All possible BUSY returns precede staging writes. Once a final fill
-     * advances the immutable lease, either submit it or retire this owner. */
+    /* Legacy combined callers fill only after acquire; the split worker
+     * owns already-flushed immutable bytes across BUSY/acquire retries. */
     uint64_t record_started = 0, record_cpu = 0;
     if (uploading) {
-        ready = batch ? stage_batch(o, batch, fill, context) : stage_upload(o, final, fill, context);
-        if (ready == EVNC_LIVE_INVALID) return retire_error(o, VK_ERROR_UNKNOWN);
-        if (ready != EVNC_LIVE_OK) return ready;
+        if (!staged) {
+            ready = batch ? stage_batch(o, batch, fill, context) : stage_upload(o, final, fill, context);
+            if (ready == EVNC_LIVE_INVALID) return retire_error(o, VK_ERROR_UNKNOWN);
+            if (ready != EVNC_LIVE_OK) return ready;
+        }
         record_cpu = thread_cpu_ns();
         record_started = monotonic_ns();
 #ifdef EVNC_LIVE_TEST
@@ -706,7 +744,14 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &s->rendered};
     uint64_t recorded = uploading ? monotonic_ns() : 0;
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
-    if (result != VK_SUCCESS) return blocked(o, result);
+    if (result != VK_SUCCESS) {
+        if (allocation_failure(result)) return retire_error(o, result);
+        /* Unknown submission outcome: do not release the version unless
+         * the submitted fence later signals (or Vulkan reports true loss). */
+        o->flight = true;
+        return blocked(o, result);
+    }
+    o->final_staged.count = 0;
     o->flight = true; ++o->stats.submitted;
     if (uploading) {
         record_interval(o, &o->upload_timing.record_ns, record_started, recorded);
@@ -730,9 +775,16 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &s->rendered,
         .swapchainCount = 1, .pSwapchains = &r->swapchain, .pImageIndices = &o->index};
     result = r->present(o->platform.surface.queue, &present);
-    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return blocked(o, result);
-    s->pending = true; o->held = false; ++o->stats.presents;
-    if (o->textured) o->submitted_version = o->texture.committed;
+    if (!presentation_may_have_queued(result)) {
+        /* Allocation failures leave the image acquired. After graphics
+         * retires, release it without ever reusing the signal semaphore. */
+        if (allocation_failure(result)) return retire_error(o, result);
+        return blocked(o, result);
+    }
+    s->pending = true; o->held = false;
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return retire_error(o, result);
+    ++o->stats.presents;
+    if (o->textured) o->submitted_version = o->arena ? o->direct_version : o->texture.committed;
 #ifdef EVNC_LIVE_TEST
     if (o->textured && !o->arena) o->readback_pending = true;
 #endif
@@ -741,14 +793,10 @@ static enum evnc_vk_live_result draw(struct evnc_vk_live_wsi *o, uint32_t rgba,
 }
 enum evnc_vk_live_result evnc_vk_live_direct_draw(struct evnc_vk_live_wsi *o, uint64_t target) {
     if (!o || !o->arena || !target || o->flight) return EVNC_LIVE_INVALID;
-    uint64_t previous = o->texture.committed;
-    o->texture.valid = true;
-    o->texture.committed = target;
+    uint64_t previous = o->direct_version;
+    o->direct_version = target;
     enum evnc_vk_live_result result = draw(o, 0, NULL, NULL, NULL, NULL);
-    if (result != EVNC_LIVE_OK) {
-        o->texture.committed = previous;
-        o->texture.valid = previous != 0;
-    }
+    if (result != EVNC_LIVE_OK) o->direct_version = previous;
     return result;
 }
 enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *o, uint32_t rgba) {
@@ -771,6 +819,38 @@ enum evnc_vk_live_result evnc_vk_live_finish_batch_fill(struct evnc_vk_live_wsi 
     if (o && o->test_busy_batches) {--o->test_busy_batches; return EVNC_LIVE_BUSY;}
 #endif
     return draw(o, 0, NULL, batch, fill, context);
+}
+enum evnc_vk_live_result evnc_vk_live_prepare_final_batch(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload_batch *batch, evnc_vk_fill_staging fill, void *context) {
+    if (!o || !batch || !fill || !context || !o->textured || o->arena || o->final_staged.count ||
+            !evnc_live_texture_check_batch(&o->texture, batch) ||
+            batch->bytes != o->texture.batch_remaining) return EVNC_LIVE_INVALID;
+    enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
+    if (ready != EVNC_LIVE_OK) return ready;
+    if (o->held) return EVNC_LIVE_BUSY;
+    ready = stage_batch(o, batch, fill, context);
+    if (ready == EVNC_LIVE_OK) {
+        transfer_remember(&o->final_staged, &o->texture, batch);
+        o->final_grid = batch->grid;
+    }
+    return ready;
+}
+enum evnc_vk_live_result evnc_vk_live_submit_final_batch(struct evnc_vk_live_wsi *o,
+        const struct evnc_vk_upload_batch *batch) {
+    if (!batch) return EVNC_LIVE_INVALID;
+#ifdef EVNC_LIVE_TEST
+    if (o && o->test_busy_batches) {--o->test_busy_batches; return EVNC_LIVE_BUSY;}
+#endif
+    return draw(o, 0, NULL, batch, NULL, NULL);
+}
+bool evnc_vk_live_surface_changed(const struct evnc_vk_live_wsi *o) {
+    if (!o || o->device_lost || o->blocked) return false;
+    VkResult cause = o->stats.vk_result;
+    return cause == VK_ERROR_OUT_OF_DATE_KHR || cause == VK_ERROR_SURFACE_LOST_KHR ||
+           cause == VK_SUBOPTIMAL_KHR || cause == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
+}
+bool evnc_vk_live_graphics_released(const struct evnc_vk_live_wsi *o) {
+    return o && (o->device_lost || !o->flight);
 }
 void evnc_vk_live_retire(struct evnc_vk_live_wsi *o) {
     if (o) o->accepting = false;
@@ -803,6 +883,45 @@ void evnc_vk_live_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_st
     for (uint32_t i = 0; i < o->r.count; ++i) stats->pending += o->r.slots[i].pending;
 }
 #ifdef EVNC_LIVE_TEST
+static const VkFence fake_graphics = (VkFence)(uintptr_t)1;
+static VkResult fake_graphics_status, fake_present_status;
+static VKAPI_ATTR VkResult VKAPI_CALL fake_status(VkDevice unused, VkFence fence) {
+    (void)unused;
+    return fence == fake_graphics ? fake_graphics_status : fake_present_status;
+}
+int evnc_vk_live_test_retirement(void) {
+    if (!presentation_may_have_queued(VK_ERROR_OUT_OF_DATE_KHR) ||
+        !presentation_may_have_queued(VK_ERROR_SURFACE_LOST_KHR) ||
+        presentation_may_have_queued(VK_ERROR_OUT_OF_DEVICE_MEMORY)) return 1;
+    struct evnc_vk_live_wsi o = {0};
+    o.accepting = true;
+    o.flight = true;
+    o.r.submitted = fake_graphics;
+    o.r.count = 1;
+    o.r.slots[0].presented = (VkFence)(uintptr_t)2;
+    o.r.slots[0].pending = true;
+    o.r.fence_status = fake_status;
+    fake_graphics_status = VK_NOT_READY;
+    fake_present_status = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (retire_error(&o, VK_ERROR_OUT_OF_DATE_KHR) != EVNC_LIVE_RETIRED ||
+        evnc_vk_live_poll(&o) != EVNC_LIVE_BUSY || evnc_vk_live_graphics_released(&o) ||
+        !evnc_vk_live_surface_changed(&o)) return 2;
+    fake_graphics_status = VK_SUCCESS;
+    if (evnc_vk_live_poll(&o) != EVNC_LIVE_BUSY || !evnc_vk_live_graphics_released(&o)) return 3;
+    fake_present_status = VK_SUCCESS;
+    if (evnc_vk_live_poll(&o) != EVNC_LIVE_RETIRED || o.stats.retired != 1) return 4;
+    o.flight = true;
+    fake_graphics_status = VK_NOT_READY;
+    if (blocked(&o, VK_ERROR_UNKNOWN) != EVNC_LIVE_BLOCKED ||
+        evnc_vk_live_poll(&o) != EVNC_LIVE_BUSY || evnc_vk_live_surface_changed(&o)) return 5;
+    fake_graphics_status = VK_SUCCESS;
+    if (evnc_vk_live_poll(&o) != EVNC_LIVE_BLOCKED || !evnc_vk_live_graphics_released(&o)) return 6;
+    o.flight = true;
+    fake_graphics_status = VK_ERROR_DEVICE_LOST;
+    if (evnc_vk_live_poll(&o) != EVNC_LIVE_RETIRED || !evnc_vk_live_graphics_released(&o) ||
+        evnc_vk_live_surface_changed(&o)) return 7;
+    return 0;
+}
 enum evnc_vk_live_result evnc_vk_live_test_acquire(struct evnc_vk_live_wsi *o) {
     enum evnc_vk_live_result ready = evnc_vk_live_poll(o);
     return ready == EVNC_LIVE_OK ? acquire_image(o) : ready;
@@ -810,7 +929,7 @@ enum evnc_vk_live_result evnc_vk_live_test_acquire(struct evnc_vk_live_wsi *o) {
 #endif
 
 static enum evnc_vk_live_result texture_ready(struct evnc_vk_live_wsi *o) {
-    if (!o || !o->textured) return EVNC_LIVE_INVALID;
+    if (!o || !o->textured || o->final_staged.count) return EVNC_LIVE_INVALID;
     enum evnc_vk_live_result status = evnc_vk_live_poll(o);
     if (status != EVNC_LIVE_OK) return status;
     return o->held ? EVNC_LIVE_BUSY : EVNC_LIVE_OK;
@@ -861,7 +980,11 @@ static enum evnc_vk_live_result submit_upload(struct evnc_vk_live_wsi *o,
     const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1, .pCommandBuffers = &command};
     result = r->submit(o->platform.surface.queue, 1, &submit, r->submitted);
-    if (result != VK_SUCCESS) return blocked(o, result);
+    if (result != VK_SUCCESS) {
+        if (allocation_failure(result)) return retire_error(o, result);
+        o->flight = true;
+        return blocked(o, result);
+    }
     uint64_t submitted = monotonic_ns();
     record_interval(o, &o->upload_timing.submit_ns, recorded, submitted);
     o->upload_submitted_at = submitted;
@@ -967,10 +1090,10 @@ void evnc_vk_live_texture_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk
     memset(stats, 0, sizeof(*stats));
     if (!o || !o->textured) return;
     const struct evnc_live_texture *t = &o->texture;
-    *stats = (struct evnc_vk_texture_stats){.committed_version = t->committed,
+    *stats = (struct evnc_vk_texture_stats){.committed_version = o->arena ? o->direct_version : t->committed,
         .submitted_version = o->submitted_version, .uploaded_bytes = t->uploaded_bytes,
         .image_bytes = o->platform.requirements.image_bytes, .staging_bytes = o->platform.requirements.staging_bytes,
-        .format = o->platform.requirements.format, .valid = t->valid && !t->transaction,
+        .format = o->platform.requirements.format, .valid = o->arena ? o->direct_version != 0 : t->valid && !t->transaction,
         .transaction = t->transaction};
 }
 

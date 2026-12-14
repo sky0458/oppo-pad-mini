@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentationFlightRunner;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -69,11 +70,6 @@ final class PresentationScheduler<T> {
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
     private static final long MAX_WORKER_LEAD_NS = TimeUnit.MILLISECONDS.toNanos(2);
-    private static final long CONTINUATION_POLL_INITIAL_NS = TimeUnit.MICROSECONDS.toNanos(100);
-    private static final long CONTINUATION_POLL_SECOND_NS = TimeUnit.MICROSECONDS.toNanos(150);
-    private static final long CONTINUATION_POLL_NS = TimeUnit.MICROSECONDS.toNanos(250);
-    private static final long CONTINUATION_LIMIT_NS = TimeUnit.MILLISECONDS.toNanos(250);
-    private static final int MAX_CONTINUATION_STEPS = 8;
 
     record Timing(long available, long captureDue, long deadline, long capturedFrom, long capturedAt,
                   long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval, long previousApply,
@@ -312,7 +308,8 @@ final class PresentationScheduler<T> {
                     flight.appliedFrom = clock.getAsLong();
                     PresentationContinuation continuation = target.workerContinuation(batch);
                     if (continuation != null) {
-                        var delivery = new ContinuedDelivery(flight, batch, continuation);
+                        var delivery = new PresentationFlightRunner(continuation, () -> ready(flight), worker,
+                                timer::schedule, clock, (result, error) -> continuationFinished(flight, batch, continuation, result, error));
                         continued = true;
                         delivery.run();
                     } else {
@@ -343,92 +340,17 @@ final class PresentationScheduler<T> {
                 }
             }
         }
-    }
 
-    /** One detached batch, one continuation and at most one delayed wake. It is
-     * deliberately not flight.batch: invalidation must not release a GPU Lease
-     * before the owning worker has stopped using it. */
-    private final class ContinuedDelivery {
-        private final Flight<T> flight;
-        private final T batch;
-        private final PresentationContinuation continuation;
-        private final AtomicLong wake = new AtomicLong();
-        private int busyStreak;
-
-        ContinuedDelivery(Flight<T> flight, T batch, PresentationContinuation continuation) {
-            this.flight = flight;
-            this.batch = batch;
-            this.continuation = continuation;
-        }
-
-        private boolean live() {
-            return ready(flight) && clock.getAsLong() - flight.appliedFrom < CONTINUATION_LIMIT_NS;
-        }
-
-        private PresentationContinuation.Step advanceBounded() {
-            for (int step = 0; step < MAX_CONTINUATION_STEPS; step++) {
-                if (!live()) return PresentationContinuation.Step.FAILED;
-                var outcome = continuation.advance();
-                if (outcome != PresentationContinuation.Step.PROGRESS) return outcome;
-                busyStreak = 0;
-            }
-            return PresentationContinuation.Step.PROGRESS;
-        }
-
-        private long nextBusyPollNs() {
-            int attempt = busyStreak++;
-            if (attempt == 0) return CONTINUATION_POLL_INITIAL_NS;
-            return attempt == 1 ? CONTINUATION_POLL_SECOND_NS : CONTINUATION_POLL_NS;
-        }
-
-        private void run() {
-            PresentationContinuation.Step outcome;
+        private void continuationFinished(Flight<T> flight, T batch, PresentationContinuation continuation,
+                                          PresentationFlightRunner.Completion result, Throwable failure) {
             try {
-                outcome = advanceBounded();
-                if (outcome == PresentationContinuation.Step.PROGRESS || outcome == PresentationContinuation.Step.BUSY) {
-                    delay(outcome == PresentationContinuation.Step.BUSY ? nextBusyPollNs() : 0);
-                    return;
-                }
-            } catch (RuntimeException | LinkageError error) {
-                stop(error);
-                return;
-            }
-            if (outcome == PresentationContinuation.Step.APPLIED && live()) captureDelivery.finishWorker(flight, batch, true, continuation);
-            else stop(null);
-        }
-
-        private void delay(long delayNs) {
-            long ticket = wake.incrementAndGet();
-            timer.schedule(delayNs, () -> dispatch(ticket));
-        }
-
-        private void dispatch(long ticket) {
-            if (!wake.compareAndSet(ticket, ticket + 1)) return;
-            try {
-                worker.execute(this::run);
-            } catch (java.util.concurrent.RejectedExecutionException rejected) {
-                // No native pointer to the Lease survives a synchronous advance.
-                // Quarantine the GPU producer without calling it off-owner.
-                try {
-                    continuation.abandon();
-                    target.failed(rejected);
-                } finally {
-                    captureDelivery.finishWorker(flight, batch, false);
-                }
-            }
-        }
-
-        private void stop(Throwable error) {
-            try {
-                if (error == null) cancelContinuation(flight, continuation);
-                else {
-                    continuation.cancel();
-                    target.failed(new IllegalStateException("Worker continuation failed", error));
-                }
+                if (failure != null)
+                    target.failed(new IllegalStateException("Worker continuation failed", failure));
             } finally {
-                captureDelivery.finishWorker(flight, batch, false);
+                finishWorker(flight, batch, result.applied(), result.applied() ? continuation : null);
             }
         }
+
     }
 
     private void cancelContinuation(Flight<T> flight, PresentationContinuation continuation) {

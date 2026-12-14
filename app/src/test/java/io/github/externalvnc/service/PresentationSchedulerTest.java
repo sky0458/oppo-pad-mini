@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentOutcome;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -59,6 +60,31 @@ public class PresentationSchedulerTest {
         assertTrue(sample.appliedInterval() >= sample.interval());
         assertTrue(h.target.observations.stream().anyMatch(timing ->
                 timing.nextCaptureDue() > timing.appliedFrom()));
+    }
+
+    @Test public void acceptedDirectZeroBytesAndUploadedDrawsShareThirtySixtyNinetyCadence() {
+        for (int fps : new int[]{30, 60, 90}) {
+            List<Long> firstRoute = null;
+            for (long bytes : new long[]{0, 4096}) {
+                Harness h = new Harness();
+                h.target.direct = true;
+                h.target.outcome = PresentOutcome.draw(bytes);
+                h.scheduler.limit(fps);
+                for (int frame = 1; frame <= 400; frame++) {
+                    h.advanceTo(frame * 1_000L / 144);
+                    h.offer(frame, false);
+                    h.drain();
+                }
+                var acceptedTimes = h.target.observations.stream().filter(PresentationScheduler.Timing::applied)
+                        .map(PresentationScheduler.Timing::appliedFrom).toList();
+                assertTrue(acceptedTimes.size() > 2 * fps);
+                long interval = (1_000_000_000L + fps - 1) / fps;
+                for (int i = 1; i < acceptedTimes.size(); i++)
+                    assertTrue(acceptedTimes.get(i) - acceptedTimes.get(i - 1) >= interval);
+                if (firstRoute == null) firstRoute = acceptedTimes;
+                else assertEquals(firstRoute, acceptedTimes);
+            }
+        }
     }
 
     @Test public void fastAndVariableCapturesMaintainPacingAtSixtyAndNinetyFps() {
@@ -998,6 +1024,7 @@ public class PresentationSchedulerTest {
         final List<PresentationScheduler.Timing> observations = new ArrayList<>();
         boolean ready = true, lastAccepted, throwOnApply, throwOnQueue, async, direct, rejectAck;
         PresentationContinuation continuation;
+        PresentOutcome outcome = PresentOutcome.draw(4);
         int latest, lastCaptured, captures, released, failures, noPost;
         long due, retryDelay;
         Runnable duringRelease = () -> { };
@@ -1046,7 +1073,7 @@ public class PresentationSchedulerTest {
         @Override public PresentationContinuation workerContinuation(Integer batch) {
             return continuation;
         }
-        @Override public boolean countsForPacing(Integer batch) { return batch != noPost; }
+        @Override public boolean countsForPacing(Integer batch) { return (batch == noPost ? PresentOutcome.UNCHANGED : outcome).changed(); }
         @Override public boolean workerRelease(Integer batch) { return async; }
         @Override public void release(Integer batch, boolean applied) {
             lastAccepted = applied;

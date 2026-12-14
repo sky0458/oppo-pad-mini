@@ -41,7 +41,6 @@ public final class VncApplication extends Application {
         super.onCreate();
         settings = getSharedPreferences("diagnostics", MODE_PRIVATE);
         System.setProperty("externalvnc.pixelBackend", pixelBackend());
-        publishUnifiedVulkan();
         buildInfo = AppBuildInfo.read(this);
         diagnostics = new AppLog(new File(getFilesDir(), "diagnostics"),
                 LogLevel.fromPreference(settings.contains(LOG_LEVEL) ? settings.getAll().get(LOG_LEVEL) : LogLevel.DEBUG.name()),
@@ -58,7 +57,7 @@ public final class VncApplication extends Application {
         RemoteSession session = new RemoteSession(new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
-                new SessionDiagnosticAdapter(this, diagnostics),
+                new SessionDiagnosticAdapter(this, diagnostics, this::rendererRequest),
                 (context, error) -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", context, false, AppLog.safeFailure(error)));
         sessions.enableNativeSurfaceDelivery();
@@ -131,22 +130,20 @@ public final class VncApplication extends Application {
         System.setProperty("externalvnc.pixelBackend", policy);
     }
 
+    public io.github.externalvnc.common.RendererRequest rendererRequest() {
+        return io.github.externalvnc.common.RendererRequest.of(experimentalVulkan(), unifiedVulkan());
+    }
+
     public boolean experimentalVulkan() { return settings.getBoolean(EXPERIMENTAL_VULKAN, true); }
 
     public void setExperimentalVulkan(boolean enabled) {
         settings.edit().putBoolean(EXPERIMENTAL_VULKAN, enabled).apply();
-        publishUnifiedVulkan();
     }
 
     public boolean unifiedVulkan() { return settings.getBoolean(UNIFIED_VULKAN, false); }
 
     public void setUnifiedVulkan(boolean enabled) {
         settings.edit().putBoolean(UNIFIED_VULKAN, enabled).apply();
-        publishUnifiedVulkan();
-    }
-
-    private void publishUnifiedVulkan() {
-        System.setProperty("externalvnc.unifiedVulkan", Boolean.toString(experimentalVulkan() && unifiedVulkan()));
     }
 
     public void setLogLevel(LogLevel level) {

@@ -7,6 +7,7 @@ import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentOutcome;
 import io.github.externalvnc.common.SessionMetrics;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.service.SessionService.Frame;
@@ -33,7 +34,8 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         PresentationRoute ordinaryUiRoute = PresentationRoute.UI_ORDINARY;
         long workerStartedAt;
         NativePostResult preparedPost;
-        long workerBytes = -1, workerDuration, workerPostReturnedAt, retryDelayNs, sampledCpuNs = -1;
+        PresentOutcome outcome = PresentOutcome.STALE;
+        long workerDuration, workerPostReturnedAt, retryDelayNs, sampledCpuNs = -1;
 
         Batch(Output output, FrameDelivery capture, Frame frame) {
             this.output = output;
@@ -42,20 +44,20 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
 
         String gpuTrace() {
-            return gpuWorker ? " backend=VULKAN uploadBytes=" + workerBytes
+            return gpuWorker ? " backend=VULKAN outcome=" + outcome.state() + " uploadBytes=" + outcome.bytes()
                     + " logicalSubmitNs=" + workerDuration : "";
         }
 
         void prepared(NativePostResult result) {
             preparedPost = result;
+            outcome = result.outcome();
             if (result.gpu() != null) {
                 gpuWorker = true;
-                workerBytes = result.bytes();
                 workerDuration = result.gpu().durationNs();
             }
         }
 
-        boolean countsForPacing() { return (!workerOwned && !gpuWorker) || workerBytes > 0; }
+        boolean countsForPacing() { return outcome.changed(); }
     }
 
     record Trace(BooleanSupplier enabled, ObjLongConsumer<String> log, PresenterCpuSampler cpu) {
@@ -158,7 +160,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         recovery.onOutputApplied(frame.epoch, frame.generation, pipeline.outputGeneration(),
                 frame.sequence, baseline, pixelChange, now);
         session.notifyFrameAppliedForEncodingSwitch(frame.encodingObservationGeneration, frame.generation, frame.sequence);
-        if (frame.nativeDelivery != null && frame.nativeDelivery.noVisibleChange())
+        if (frame.nativeDelivery != null && !visible)
             onNativeUnchanged(frame);
     }
 
@@ -214,7 +216,9 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (!valid(batch)) return false;
         metrics.timings().recordStage(SessionMetrics.Stage.UI_QUEUE, clock.getAsLong() - batch.enqueuedAt);
         boolean applied = batch.output.delivery().apply(frame);
-        return applied && batch.output.equals(output.get());
+        if (!applied || !valid(batch)) return false;
+        batch.outcome = PresentOutcome.draw(0);
+        return true;
     }
 
     @Override public void applyAsync(Batch batch, Executor worker, Consumer<Boolean> done) {
@@ -232,12 +236,17 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         if (batch.output.delivery().nativeOutput.prepareNative(frame, batch.output.revision(), worker, () -> valid(batch),
                 result -> preparedResult(batch, result, done))) return;
         batch.output.delivery().applyAsync(frame, worker, () -> batch.output.equals(output.get()),
-                applied -> done.accept(applied && batch.output.equals(output.get())));
+                applied -> {
+                    boolean current = applied && valid(batch);
+                    if (current) batch.outcome = PresentOutcome.draw(0);
+                    done.accept(current);
+                });
     }
 
     private void preparedResult(Batch batch, NativePostResult result, Consumer<Boolean> done) {
         batch.prepared(result);
-        done.accept(result.bytes() >= 0 && valid(batch));
+        batch.workerPostReturnedAt = clock.getAsLong();
+        done.accept(result.outcome().accepted() && valid(batch));
     }
 
     private boolean valid(Batch batch) {
@@ -284,11 +293,12 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             batch.capture.recordPresentationRoute(PresentationRoute.WORKER);
             long started = clock.getAsLong();
             long cpuStart = trace.cpu().begin(started);
-            batch.workerBytes = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
+            long posted = batch.output.delivery().nativeOutput.postWorker(batch.frame, batch.output.revision(), () -> valid(batch));
+            batch.outcome = PresentOutcome.nativeWindow(posted);
             batch.workerPostReturnedAt = clock.getAsLong();
             batch.workerDuration = batch.workerPostReturnedAt - started;
-            batch.sampledCpuNs = trace.cpu().measure(cpuStart, batch.workerDuration, batch.workerBytes);
-            return batch.workerBytes >= 0 && valid(batch);
+            batch.sampledCpuNs = trace.cpu().measure(cpuStart, batch.workerDuration, posted);
+            return batch.outcome.accepted() && valid(batch);
         }
 
         private PresentationContinuation continueGpu(Batch batch) {
@@ -310,20 +320,24 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             return continuation;
         }
 
-        private boolean finishGpu(Batch batch, boolean accepted) {
-            boolean proof = false;
-            boolean acknowledged;
-            try {
-                batch.workerPostReturnedAt = clock.getAsLong();
-                batch.workerDuration = Math.max(0, batch.workerPostReturnedAt - batch.workerStartedAt);
-                batch.workerBytes = accepted ? batch.capture.gpuUploadedBytes() : -1;
-                proof = accepted && batch.workerBytes >= 0;
-            } finally {
-                // Even a telemetry/adapter error cannot strand the sole capture.
-                acknowledged = batch.capture.finishAcknowledged(proof);
+        private boolean publishProgress(Batch batch) {
+            Frame frame = batch.frame;
+            long now = clock.getAsLong();
+            if (!valid(batch) || !pipeline.recordNativePost(frame.generation, batch.output.revision(), frame.sequence, now,
+                    frame.decodedAtNs, batch.workerPostReturnedAt, batch.outcome)) return false;
+            metrics.applied(batch.workerDuration);
+            if (batch.outcome.changed()) {
+                metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Native logical submission, not compositor display.
+                metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
+                if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
             }
-            return acknowledged;
+            Output binding = batch.output;
+            binding.delivery().nativeOutput.publishWorkerStatus(frame, binding.revision(), now,
+                    status -> binding.equals(output.get()) && accepts.test(status.frame())
+                            && onWorkerStatus(status.frame(), status.revision(), status.atNs(), status.pixelChangeNs()));
+            return true;
         }
+
     }
 
     @Override public boolean countsForPacing(Batch batch) { return batch.countsForPacing(); }
@@ -346,27 +360,57 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         private boolean release(Batch batch, boolean applied) {
             // The binding may change after UI acknowledgement but before worker release.
             boolean accepted = applied && (!workerRelease(batch) || valid(batch));
-            if (batch.preparedPost != null) return releasePrepared(batch, accepted);
-            boolean acknowledged = batch.gpuWorker ? nativeWorker.finishGpu(batch, accepted)
-                    : batch.capture.finishAcknowledged(accepted);
+            boolean acknowledged = finishProof(batch, accepted);
+            if (batch.preparedPost != null) return publishPrepared(batch, acknowledged);
             if (!batch.workerOwned) return acknowledged;
             if (acknowledged) {
                 resetNativeRetry(batch);
-                return publishWorkerProgress(batch);
+                return nativeWorker.publishProgress(batch);
             }
-            if (batch.workerBytes == -2 && valid(batch)) {
+            if (batch.outcome.state() == PresentOutcome.State.RETRY && valid(batch)) {
                 if (scheduleNativeRetry(batch) < 0) failed(new IllegalStateException("NativeWindow retry budget exhausted"));
             }
             return false;
         }
 
-        private boolean releasePrepared(Batch batch, boolean accepted) {
+        /** Both cold and steady routes validate the same renderer outcome before the only lease ACK. */
+        private boolean finishProof(Batch batch, boolean current) {
+            boolean acceptProof = false;
+            boolean acknowledged = false;
+            NativePostResult prepared = batch.preparedPost;
+            try {
+                if (batch.gpuWorker) verifyGpu(batch, prepared);
+                acceptProof = current && batch.outcome.accepted() && (prepared == null || prepared.status() != null);
+            } finally {
+                try {
+                    acknowledged = batch.capture.finishAcknowledged(acceptProof);
+                } finally {
+                    if (!acknowledged && batch.outcome.accepted()) batch.outcome = PresentOutcome.STALE;
+                    if (!acknowledged && prepared != null && prepared.gpu() != null) prepared.gpu().rejected().run();
+                }
+            }
+            return acknowledged;
+        }
+
+        private void verifyGpu(Batch batch, NativePostResult prepared) {
+            batch.workerPostReturnedAt = clock.getAsLong();
+            PresentOutcome proof = batch.capture.gpuOutcome();
+            if (prepared == null) {
+                batch.workerDuration = Math.max(0, batch.workerPostReturnedAt - batch.workerStartedAt);
+                batch.outcome = proof;
+            } else if (!proof.equals(batch.outcome) && batch.outcome.accepted()) {
+                batch.outcome = PresentOutcome.STALE;
+            }
+        }
+
+        private boolean publishPrepared(Batch batch, boolean acknowledged) {
             NativePostResult result = batch.preparedPost;
-            boolean acknowledged = finishPrepared(batch, accepted, result);
             if (result.status() == null || !valid(batch)) return false;
-            if (!acknowledged && result.bytes() >= 0) return false;
-            if (acknowledged) resetNativeRetry(batch);
-            else if (result.retryableSurfaceFailure() && scheduleNativeRetry(batch) >= 0) return false;
+            if (!acknowledged && result.outcome().accepted()) return false;
+            if (acknowledged) {
+                resetNativeRetry(batch);
+                recordPreparedProgress(batch);
+            } else if (result.outcome().state() == PresentOutcome.State.RETRY && scheduleNativeRetry(batch) >= 0) return false;
             pendingSpecial.set(batch);
             batch.output.delivery().nativeOutput.dispatchSpecialStatus(() -> {
                 if (valid(batch)) result.status().run();
@@ -376,27 +420,12 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
             return acknowledged;
         }
 
-        private boolean finishPrepared(Batch batch, boolean accepted, NativePostResult result) {
-            if (result.gpu() == null) return batch.capture.finishAcknowledged(accepted && result.status() != null);
-            boolean acknowledged = false;
-            try {
-                acknowledged = finishGpuProof(batch, accepted, result);
-                return acknowledged;
-            } finally {
-                if (!acknowledged) result.gpu().rejected().run();
-            }
-        }
-
-        private boolean finishGpuProof(Batch batch, boolean accepted, NativePostResult result) {
-            boolean proof = false;
-            boolean acknowledged;
-            try {
-                proof = accepted && result.status() != null && result.bytes() >= 0
-                        && batch.capture.gpuUploadedBytes() == result.bytes();
-            } finally {
-                acknowledged = batch.capture.finishAcknowledged(proof);
-            }
-            return acknowledged;
+        private void recordPreparedProgress(Batch batch) {
+            // Cold special baselines are not input-feedback samples. An ordinary
+            // frame prepared solely for unbound output uses the normal proxy.
+            Frame frame = batch.frame;
+            if (ordinary(frame)) pipeline.recordNativePost(frame.generation, batch.output.revision(),
+                    frame.sequence, clock.getAsLong(), frame.decodedAtNs, batch.workerPostReturnedAt, batch.outcome);
         }
 
         private void resumeAfterSpecial(boolean acknowledged) {
@@ -416,24 +445,6 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
     }
 
     @Override public long retryDelayNs(Batch batch) { return batch.retryDelayNs; }
-
-    private boolean publishWorkerProgress(Batch batch) {
-        Frame frame = batch.frame;
-        long now = clock.getAsLong();
-        if (!valid(batch) || !pipeline.recordNativePost(frame.generation, batch.output.revision(), frame.sequence, now,
-                frame.decodedAtNs, batch.workerPostReturnedAt, batch.workerBytes)) return false;
-        metrics.applied(batch.workerDuration);
-        if (batch.workerBytes > 0) {
-            metrics.drawn(frame.generation, frame.sequence); // Legacy draw counter means Native logical submission, not compositor display.
-            metrics.timings().recordStage(SessionMetrics.Stage.DRAW, batch.workerDuration);
-            if (frame.decodedAtNs > 0) metrics.timings().recordStage(SessionMetrics.Stage.DECODE_TO_DRAW, now - frame.decodedAtNs);
-        }
-        Output binding = batch.output;
-        binding.delivery().nativeOutput.publishWorkerStatus(frame, binding.revision(), now,
-                status -> binding.equals(output.get()) && accepts.test(status.frame())
-                        && onWorkerStatus(status.frame(), status.revision(), status.atNs(), status.pixelChangeNs()));
-        return true;
-    }
 
     /** Coalesced UI-only state, not a lease acknowledgement or a pacing prerequisite. */
     boolean onWorkerStatus(Frame frame, long revision, long now, long pixelChangeNs) {

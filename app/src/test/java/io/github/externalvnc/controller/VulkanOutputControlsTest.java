@@ -30,24 +30,25 @@ public class VulkanOutputControlsTest {
             assertTrue(master.isChecked());
             assertTrue(unified.isEnabled());
             assertFalse(unified.isChecked());
-            assertFalse(Boolean.getBoolean("externalvnc.unifiedVulkan"));
+            assertFalse(app.rendererRequest().triesMapped());
 
             unified.setChecked(true);
             assertTrue(app.unifiedVulkan());
-            assertTrue(Boolean.getBoolean("externalvnc.unifiedVulkan"));
+            assertTrue(app.rendererRequest().triesMapped());
             master.setChecked(false);
             assertTrue(app.unifiedVulkan());
             assertFalse(unified.isEnabled());
-            assertFalse(Boolean.getBoolean("externalvnc.unifiedVulkan"));
+            assertFalse(app.rendererRequest().allowsVulkan());
+            assertFalse(app.rendererRequest().triesMapped());
             master.setChecked(true);
             assertTrue(unified.isChecked());
-            assertTrue(Boolean.getBoolean("externalvnc.unifiedVulkan"));
+            assertTrue(app.rendererRequest().triesMapped());
 
             var reopened = new VulkanOutputControls(context, app);
             assertTrue(((MaterialSwitch) reopened.getChildAt(2)).isChecked());
             unified.setChecked(false);
             assertFalse(app.unifiedVulkan());
-            assertFalse(Boolean.getBoolean("externalvnc.unifiedVulkan"));
+            assertFalse(app.rendererRequest().triesMapped());
         } finally {
             app.setUnifiedVulkan(oldUnified);
             app.setExperimentalVulkan(oldMaster);

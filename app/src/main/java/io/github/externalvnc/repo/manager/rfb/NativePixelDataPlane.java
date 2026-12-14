@@ -85,9 +85,15 @@ final class NativePixelDataPlane implements PixelDataPlane {
         FramebufferState.checkedPixels(width, height);
         publication.beginGeometryChange();
         int stride = listener.usesNativeSurfaceDelivery() ? 0 : width * Integer.BYTES;
-        if (installed) wire.resize(geometry.generation() + 1, width, height, stride);
+        boolean resize = installed;
+        if (resize) wire.resize(geometry.generation() + 1, width, height, stride);
+        var admission = wire.arenaAdmission();
         installed = true;
-        long generation = publication.installGeometry(width, height);
+        FrameDelivery.NativeBacking backing = admission.mappedBytes() > 0
+                ? FrameDelivery.NativeBacking.DIRECT_MAPPED : FrameDelivery.NativeBacking.HEAP;
+        long generation = publication.installGeometry(width, height, backing);
+        if (resize) listener.onDiagnostic(io.github.externalvnc.common.LogLevel.INFO, "CODEC",
+                "arenaPhase=GEOMETRY_RESIZE transport=" + epoch + " geometryGeneration=" + generation + " " + admission.fields());
         nativeMetrics.reserved(wire.reservedBytes());
         return generation;
     }

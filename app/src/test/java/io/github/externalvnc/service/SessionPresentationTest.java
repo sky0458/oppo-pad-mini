@@ -12,6 +12,7 @@ import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.OperationIdentity.OperationType;
 import io.github.externalvnc.common.PresentationContinuation;
+import io.github.externalvnc.common.PresentOutcome;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
@@ -27,13 +28,20 @@ public class SessionPresentationTest {
     private final AtomicReference<SessionPresentation.Output> target = new AtomicReference<>();
     private final AtomicBoolean currentFrame = new AtomicBoolean(true);
     private final FrameSyncCoordinator sync = new FrameSyncCoordinator();
+    private final FrameRecoveryController recovery = new FrameRecoveryController(
+            new io.github.externalvnc.domain.FrameHealthMonitor(), new io.github.externalvnc.domain.FrameRecoveryPolicy(),
+            new io.github.externalvnc.domain.FrameRecoveryBudget(), () -> NOW, new FrameRecoveryActions() {
+                @Override public void setDeltaSuppression(boolean suppress, boolean exhausted) { }
+                @Override public void onStatusChanged(io.github.externalvnc.common.FrameRecoveryStatus status) { }
+                @Override public void log(io.github.externalvnc.common.LogLevel level, String category, String message) { }
+            });
     private final SessionPresentation presentation = new SessionPresentation(() -> NOW,
             (delay, wake) -> () -> { }, Runnable::run, Runnable::run,
             new RemoteSession((profile, user, password, auth, events) -> {
                 throw new AssertionError("Unexpected transport request");
             }), sync, new SessionMetrics(() -> NOW), pipeline,
             new OperationIdentity.SessionIdentity(1, 2), target::get,
-            null, null, (frame, at) -> { }, frame -> currentFrame.get(),
+            null, recovery, (frame, at) -> { }, frame -> currentFrame.get(),
             error -> { throw new AssertionError(error); }, new SessionPresentation.Trace(() -> false, (message, generation) -> { }));
 
     @Test public void legacySnapshotsRequireTrustedPixelsAndAnActiveOwner() {
@@ -100,7 +108,8 @@ public class SessionPresentationTest {
         PresentationRoute route;
         int finishes;
         @Override public void recordPresentationRoute(PresentationRoute selected) { route = selected; }
-        boolean accepted, finalAck = true;
+        boolean accepted, finalAck = true, directChanged;
+        @Override public boolean noVisibleChange() { return bytes == 0 && !directChanged; }
         @Override public FrameMetadata metadata() { return FrameMetadata.legacy(2, 1, 2, false, NOW); }
         @Override public int width() { return 8; }
         @Override public int height() { return 4; }
@@ -166,7 +175,7 @@ public class SessionPresentationTest {
     @Test public void ordinaryUiReasonComesFromAdmissionEvenWhenTheOutputBecomesReady() {
         var lease = new GpuLease();
         var observer = new GpuObserver(lease, -1);
-        observer.prepared = new NativePostResult(-1, null);
+        observer.prepared = new NativePostResult(PresentOutcome.STALE, null);
         var batch = gpuBatch(observer, new ArrayList<>());
         observer.ready = false;
         assertFalse(presentation.workerEligible(batch));
@@ -191,7 +200,7 @@ public class SessionPresentationTest {
         assertTrue(presentation.releaseAccepted(batch, true));
         assertEquals(1, lease.finishes);
         assertTrue(lease.accepted);
-        assertEquals(32, batch.workerBytes);
+        assertEquals(32, batch.outcome.bytes());
         assertTrue(presentation.countsForPacing(batch));
         assertEquals(2, pipeline.snapshot().appliedSequence());
         assertEquals(1, ui.size());
@@ -199,12 +208,45 @@ public class SessionPresentationTest {
         assertEquals(0, observer.cpuCalls);
     }
 
+    @Test public void zeroByteDirectDrawConsumesCadenceAndRecordsInputOnWorker() {
+        directDrawRecordsProof(false);
+    }
+
+    @Test public void zeroByteDirectDrawConsumesCadenceAndRecordsInputAfterUiPreparation() {
+        directDrawRecordsProof(true);
+    }
+
+    private void directDrawRecordsProof(boolean prepared) {
+        var lease = new GpuLease();
+        lease.directChanged = true;
+        var observer = new GpuObserver(lease, 0);
+        var ui = new ArrayList<Runnable>();
+        var batch = gpuBatch(observer, ui);
+        pipeline.recordMeaningfulInputSent(FramePipelineProgress.InputKind.KEY, NOW - 1);
+        if (prepared) {
+            observer.prepared = new NativePostResult(PresentOutcome.draw(0),
+                    () -> presentation.onApplied(batch.frame, 0),
+                    new NativeGpuPost(0, () -> { throw new AssertionError("valid direct proof"); }));
+            presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));
+        } else {
+            assertEquals(PresentationContinuation.Step.APPLIED, presentation.workerContinuation(batch).advance());
+        }
+        assertTrue(presentation.releaseAccepted(batch, true));
+        assertTrue(presentation.countsForPacing(batch));
+        assertEquals(0, batch.outcome.bytes());
+        assertEquals(1, lease.finishes);
+        assertEquals(1, ui.size());
+        ui.remove(0).run();
+        assertTrue(pipeline.inputFeedbackSummary().contains("inputProxyMatched=1"));
+        assertEquals(2, pipeline.snapshot().drawnSequence());
+    }
+
     @Test public void gpuNoChangeDoesNotConsumePhysicalPacingSlot() {
         var lease = new GpuLease();
         var batch = gpuBatch(new GpuObserver(lease, 0), new ArrayList<>());
         assertEquals(PresentationContinuation.Step.APPLIED, presentation.workerContinuation(batch).advance());
         assertTrue(presentation.releaseAccepted(batch, true));
-        assertEquals(0, batch.workerBytes);
+        assertEquals(0, batch.outcome.bytes());
         assertFalse(presentation.countsForPacing(batch));
         assertEquals(1, lease.finishes);
     }
@@ -246,7 +288,7 @@ public class SessionPresentationTest {
         var ui = new ArrayList<Runnable>();
         var status = new java.util.concurrent.atomic.AtomicInteger();
         var rejected = new java.util.concurrent.atomic.AtomicInteger();
-        observer.prepared = new NativePostResult(32, status::incrementAndGet, false,
+        observer.prepared = new NativePostResult(PresentOutcome.draw(32), status::incrementAndGet,
                 new NativeGpuPost(15, rejected::incrementAndGet));
         var batch = gpuBatch(observer, ui);
         var completed = new AtomicBoolean();
@@ -259,7 +301,7 @@ public class SessionPresentationTest {
         assertTrue(lease.accepted);
         assertEquals(0, status.get());
         assertEquals(0, rejected.get());
-        assertEquals(32, batch.workerBytes);
+        assertEquals(32, batch.outcome.bytes());
         assertEquals(15, batch.workerDuration);
         assertEquals(1, ui.size());
         ui.remove(0).run();
@@ -273,7 +315,7 @@ public class SessionPresentationTest {
             var observer = new GpuObserver(lease, 0);
             var ui = new ArrayList<Runnable>();
             var rejected = new java.util.concurrent.atomic.AtomicInteger();
-            observer.prepared = new NativePostResult(0, () -> { }, false,
+            observer.prepared = new NativePostResult(PresentOutcome.UNCHANGED, () -> { },
                     new NativeGpuPost(1, rejected::incrementAndGet));
             var batch = gpuBatch(observer, ui);
             presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));
@@ -293,7 +335,7 @@ public class SessionPresentationTest {
             var observer = new GpuObserver(lease, stale ? 32 : 16);
             var ui = new ArrayList<Runnable>();
             var rejected = new java.util.concurrent.atomic.AtomicInteger();
-            observer.prepared = new NativePostResult(32, () -> { }, false,
+            observer.prepared = new NativePostResult(PresentOutcome.draw(32), () -> { },
                     new NativeGpuPost(1, rejected::incrementAndGet));
             var batch = gpuBatch(observer, ui);
             presentation.applyAsync(batch, Runnable::run, applied -> assertTrue(applied));

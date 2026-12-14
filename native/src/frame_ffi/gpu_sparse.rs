@@ -44,7 +44,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v4(id:u64,epoch:u64,base:u64,
         let Ok(mut held)=c.held.lock() else{return FAILED;};
         if held.finished||held.attempted||held.plan.is_some()||held.gpu.is_some()
             ||c.owner.closed.load(Ordering::Acquire){return INVALID;}
-        let target=held.lease.sequence();
+        let target=held.pin.lease.sequence();
         if target==0||target>i64::MAX as u64||base>target{return INVALID;}
         let prior=match c.owner.gpu_applied.lock(){
             Ok(v)=>*v,
@@ -65,7 +65,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v4(id:u64,epoch:u64,base:u64,
         // The Lease visitor emits pairwise disjoint clipped tile damage
         // (possibly conservative within each tile), before planner merging.
         let mut source_bytes=0u64;
-        let Ok(token)=held.lease.visit_gpu_damage(previous.map(|p|p.token),epoch,crop,|r|{
+        let Ok(token)=held.pin.lease.visit_gpu_damage(previous.map(|p|p.token),epoch,crop,|r|{
             source_bytes+=(r.w as u64)*(r.h as u64)*4;
             valid &= planner.add(sparse_damage::Rect {
                 x:(r.x-crop.x) as u32, y:(r.y-crop.y) as u32, w:r.w as u32, h:r.h as u32,
@@ -81,7 +81,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_plan_v4(id:u64,epoch:u64,base:u64,
         });
         let kind=if previous.is_none(){2}else if damage.is_some(){1}else{0};
         if kind==2&&damage!=Some(crop){return FAILED;}
-        let Ok(grid)=held.lease.gpu_tile_grid(crop) else{return FAILED;};
+        let Ok(grid)=held.pin.lease.gpu_tile_grid(crop) else{return FAILED;};
         let values=[if previous.is_some(){base as i64}else{0},target as i64,
             planned_bytes as i64,plan.regions().len() as i64,plan.bounding_bytes() as i64,
             i64::from(grid[0]),i64::from(grid[1]),i64::from(grid[2]),source_bytes as i64];
@@ -156,7 +156,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v4(id:u64,epoch:u64,target:u64,capa
             // SAFETY: validated preview bounds a contiguous, exclusive stage.
             // The batch helper splits only this slice and joins before return.
             let stage=unsafe{std::slice::from_raw_parts_mut(dst,len/4)};
-            match held.lease.copy_gpu_tiled_batch(&regions[..count],stage){
+            match held.pin.lease.copy_gpu_tiled_batch(&regions[..count],stage){
                 Ok(n)=>n as u64*4, Err(_)=>return FAILED,
             }
         }else{
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn evnc_frame_gpu_copy_v4(id:u64,epoch:u64,target:u64,capa
                 let region=source_region(state,chunk);
                 let expected=(region.w * region.h * 4) as u64;
                 let destination=unsafe{dst.add(chunk.offset as usize/4)};
-                let Ok(bytes)=(unsafe{copy_gpu_pixels(&c,&held.lease,region,destination,format)}) else{return FAILED;};
+                let Ok(bytes)=(unsafe{copy_gpu_pixels(&c,&held.pin.lease,region,destination,format)}) else{return FAILED;};
                 if bytes!=expected{return FAILED;}
                 copied+=bytes;
             }

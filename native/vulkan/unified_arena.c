@@ -231,7 +231,7 @@ enum evnc_vk_status evnc_uvpp_open(uint32_t width, uint32_t height, uint64_t cei
             || (uint64_t)width * height > 16777216 || ceiling > 160u * 1024 * 1024)
         return EVNC_VK_INVALID_ARGUMENT;
     pthread_mutex_lock(&admission);
-    if (active) { pthread_mutex_unlock(&admission); return EVNC_VK_BUDGET_REJECTED; }
+    if (active) { pthread_mutex_unlock(&admission); return EVNC_VK_ARENA_OCCUPIED; }
     struct evnc_uvpp_arena *a = calloc(1, sizeof(*a));
     int32_t result = 0;
     enum evnc_vk_status status = a ? evnc_vk_platform_open_detached(width, height, extension,
@@ -258,11 +258,8 @@ __attribute__((visibility("default")))
 int32_t evnc_uvpp_map_v1(uint32_t width, uint32_t height, uint64_t ceiling, struct evnc_uvpp_map *out) {
     // A quarantined allocation must not silently turn into a second CPU
     // pixel pool. A normal unsupported probe, on the other hand, may fall back.
-    pthread_mutex_lock(&admission);
-    bool occupied = active != NULL;
-    pthread_mutex_unlock(&admission);
-    if (occupied) return -2;
-    return (int32_t)evnc_uvpp_open(width, height, ceiling, "VK_KHR_android_surface", out);
+    enum evnc_vk_status status = evnc_uvpp_open(width, height, ceiling, "VK_KHR_android_surface", out);
+    return status == EVNC_VK_ARENA_OCCUPIED ? -2 : (int32_t)status;
 }
 #endif
 
@@ -280,6 +277,25 @@ VkResult evnc_uvpp_cache(struct evnc_uvpp_arena *a, uint64_t offset, uint64_t by
     return result;
 }
 
+enum { UVPP_FLUSH_BATCH = 64 };
+
+static VkResult flush_publish(struct evnc_uvpp_arena *a, const VkMappedMemoryRange *ranges,
+        uint32_t count) {
+    if (!count) return VK_SUCCESS;
+    VkResult r = a->flush(a->device.surface.device, count, ranges);
+    if (r == VK_ERROR_DEVICE_LOST) evnc_uvpp_lost(a);
+    return r;
+}
+
+static VkResult add_publish_range(struct evnc_uvpp_arena *a, VkMappedMemoryRange *ranges,
+        uint32_t *count, VkDeviceSize offset, VkDeviceSize bytes) {
+    ranges[(*count)++] = (VkMappedMemoryRange){.sType=VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory=a->memory, .offset=offset, .size=bytes == a->allocation - offset ? VK_WHOLE_SIZE : bytes};
+    if (*count < UVPP_FLUSH_BATCH) return VK_SUCCESS;
+    *count = 0;
+    return flush_publish(a, ranges, UVPP_FLUSH_BATCH);
+}
+
 /* Called ONLY with a pinned, immutable table and the prior flight retired.
  * Coalesce disjoint visible slot runs; never flush mutable/draft atoms.
  * Queue submission performs the host->device domain operation. */
@@ -293,19 +309,40 @@ VkResult evnc_uvpp_publish(struct evnc_uvpp_arena *a, uint32_t table, uint32_t x
     t[0] = x; t[1] = y; t[2] = width; t[3] = height;
     t[4] = s->width; t[5] = (s->width + 63) / 64; t[6] = UVPP_HEADER + table * a->tiles;
     t[7] = UVPP_SLOT_BYTES / 4;
-    uint32_t *slots = t + t[6];
+    const uint32_t *slots = t + t[6];
     const bool coherent = a->properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    for (uint32_t i = 0; i < a->tiles;) {
-        const uint32_t first = slots[i];
-        if (first >= a->tiles * UVPP_VERSIONS || first % a->tiles != i) return VK_ERROR_UNKNOWN;
-        uint32_t count = 1;
-        while (i + count < a->tiles && slots[i + count] == first + count) ++count;
-        if (!coherent) {
-            VkResult r = evnc_uvpp_cache(a, (uint64_t)first * UVPP_SLOT_BYTES,
-                (uint64_t)count * UVPP_SLOT_BYTES, false);
-            if (r != VK_SUCCESS) return r;
+    const uint32_t x0 = x / 64, x1 = (x + width - 1) / 64;
+    const uint32_t y0 = y / 32, y1 = (y + height - 1) / 32;
+    VkMappedMemoryRange ranges[UVPP_FLUSH_BATCH];
+    uint32_t used = 0, first = 0, count = 0;
+    // The shader clamps even its bilinear taps to this crop. A slot's atom
+    // alignment is guaranteed at allocation, so adjacent versions of other
+    // tiles can remain writable while we flush only immutable sampled slots.
+    for (uint32_t row = y0; row <= y1; ++row) {
+        for (uint32_t col = x0; col <= x1; ++col) {
+            const uint32_t tile = row * t[5] + col;
+            const uint32_t slot = slots[tile];
+            if (slot >= a->tiles * UVPP_VERSIONS || slot % a->tiles != tile) return VK_ERROR_UNKNOWN;
+            if (coherent) continue;
+            if (count && slot != first + count) {
+                VkResult r = add_publish_range(a, ranges, &used, (VkDeviceSize)first * UVPP_SLOT_BYTES,
+                        (VkDeviceSize)count * UVPP_SLOT_BYTES);
+                if (r != VK_SUCCESS) return r;
+                count = 0;
+            }
+            if (!count) first = slot;
+            ++count;
         }
-        i += count;
     }
-    return evnc_uvpp_cache(a, a->pixel_bytes, a->table_bytes, false);
+    if (coherent) return VK_SUCCESS;
+    if (count) {
+        VkResult r = add_publish_range(a, ranges, &used, (VkDeviceSize)first * UVPP_SLOT_BYTES,
+                (VkDeviceSize)count * UVPP_SLOT_BYTES);
+        if (r != VK_SUCCESS) return r;
+    }
+    // Header and descriptors are prepared by this same presenter; neither
+    // the packet decoder nor the coefficient worker writes these atoms.
+    VkResult r = add_publish_range(a, ranges, &used, a->pixel_bytes, a->table_bytes);
+    if (r != VK_SUCCESS) return r;
+    return flush_publish(a, ranges, used);
 }

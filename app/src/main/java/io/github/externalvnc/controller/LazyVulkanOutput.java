@@ -8,6 +8,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** A Surface identity selects GPU before any producer operation. The first
@@ -16,15 +17,34 @@ import java.util.function.Supplier;
 final class LazyVulkanOutput implements VulkanSurfaceProducer {
     private final NativeSurfaceGeometry crop;
     private final long stagingBytes;
-    private final Supplier<VulkanOpenResult> opener;
+    private final Function<VulkanAdmission, VulkanOpenResult> opener;
+    private final BooleanSupplier availability;
     private final Consumer<String> fallback;
-    private final Runnable invalidation;
+    private final Runnable invalidation, surfaceChanged;
+    private final Consumer<String> lifecycle;
+    private final SurfaceOperationGate surfaceAccess = new SurfaceOperationGate();
     private final AtomicBoolean failed = new AtomicBoolean();
     private volatile VulkanOutputOwner owner;
+    private VulkanAdmission admitted;
     private volatile boolean retired;
 
     LazyVulkanOutput(NativeSurfaceGeometry crop, long stagingBytes,
                      Supplier<VulkanOpenResult> opener, Consumer<String> fallback, Runnable invalidation) {
+        this(crop, stagingBytes, ignored -> opener.get(), fallback, invalidation, ignored -> { }, () -> true);
+    }
+
+    LazyVulkanOutput(NativeSurfaceGeometry crop, long stagingBytes,
+                     Function<VulkanAdmission, VulkanOpenResult> opener, Consumer<String> fallback, Runnable invalidation,
+                     Consumer<String> lifecycle, BooleanSupplier availability) {
+        this(crop, stagingBytes, opener, fallback, invalidation, lifecycle, availability, invalidation);
+    }
+
+    LazyVulkanOutput(NativeSurfaceGeometry crop, long stagingBytes,
+                     Function<VulkanAdmission, VulkanOpenResult> opener, Consumer<String> fallback, Runnable invalidation,
+                     Consumer<String> lifecycle, BooleanSupplier availability, Runnable surfaceChanged) {
+        this.surfaceChanged = Objects.requireNonNull(surfaceChanged);
+        this.availability = Objects.requireNonNull(availability);
+        this.lifecycle = Objects.requireNonNull(lifecycle);
         this.crop = Objects.requireNonNull(crop);
         this.stagingBytes = stagingBytes;
         this.opener = Objects.requireNonNull(opener);
@@ -32,26 +52,57 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         this.invalidation = Objects.requireNonNull(invalidation);
     }
 
-    @Override public synchronized Preparation tryPrepare(Executor worker, BooleanSupplier current) {
+    @Override public Preparation tryPrepare(Executor worker, BooleanSupplier current) {
+        return tryPrepare(worker, current, null);
+    }
+
+    @Override public Preparation tryPrepare(Executor worker, BooleanSupplier current, VulkanAdmission request) {
         if (retired || failed.get() || !current.getAsBoolean()) return Preparation.FAILED;
-        if (owner != null)
-            return owner.state() == VulkanOutputOwner.State.ACTIVE ? Preparation.READY : Preparation.FAILED;
+        var selected = owner;
+        if (selected != null) return matchingOwner(selected, request);
+        return prepareNew(worker, current, request);
+    }
+
+    private Preparation matchingOwner(VulkanOutputOwner selected, VulkanAdmission request) {
+        return selected.state() == VulkanOutputOwner.State.ACTIVE && Objects.equals(request, admitted)
+                ? Preparation.READY : Preparation.FAILED;
+    }
+
+    private Preparation prepareNew(Executor worker, BooleanSupplier current, VulkanAdmission request) {
         try {
-            return openOwner(worker, current);
+            // The loader does not access Android's Surface. Do not make a
+            // destroyed callback wait for dlopen, ABI checks or class loading.
+            if (!availability.getAsBoolean()) return reject("GPU worker unavailable");
+            if (!current.getAsBoolean()) return Preparation.FAILED;
+            if (!surfaceAccess.enter()) return retired ? Preparation.FAILED : Preparation.BUSY;
+            return bind(openAdmitted(request), worker, request, current);
         } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
             return reject(error.getClass().getSimpleName() + ": " + error.getMessage());
         }
     }
 
-    /** Called only while tryPrepare holds the cold-path ownership monitor. */
-    private Preparation openOwner(Executor worker, BooleanSupplier current) {
-        var attempt = opener.get();
-        if (attempt.busy()) return Preparation.BUSY;
+    private VulkanOpenResult openAdmitted(VulkanAdmission request) {
+        try {
+            return retired ? null : opener.apply(request);
+        } finally {
+            surfaceAccess.leave();
+        }
+    }
+
+    private Preparation bind(VulkanOpenResult attempt, Executor worker, VulkanAdmission request,
+                             BooleanSupplier current) {
+        if (attempt == null) return Preparation.FAILED;
+        if (attempt.busy()) return retired ? Preparation.FAILED : Preparation.BUSY;
+        if (attempt.replace()) {
+            invalidate(surfaceChanged);
+            return Preparation.FAILED;
+        }
         var backend = attempt.backend();
         if (backend == null) return reject("GPU unavailable");
+        admitted = request;
         owner = new VulkanOutputOwner(backend, crop, backend.stagingCapacity(stagingBytes), worker,
                 PresentationTimer::schedule, System::nanoTime, () -> reject("GPU flight unconfirmed"),
-                this::invalidated);
+                () -> invalidate(invalidation), () -> invalidate(surfaceChanged), surfaceAccess, lifecycle);
         if (retired || !current.getAsBoolean()) {
             owner.retire();
             return Preparation.FAILED;
@@ -79,10 +130,15 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         return selected == null ? null : selected.state();
     }
 
-    @Override public void retire() {
+    @Override public void stopAdmission() {
         retired = true;
-        VulkanOutputOwner selected;
-        synchronized (this) { selected = owner; }
+        surfaceAccess.seal();
+    }
+
+    @Override public void retire() {
+        stopAdmission();
+        surfaceAccess.awaitQuiescent();
+        VulkanOutputOwner selected = owner;
         if (selected != null) selected.retire();
     }
 
@@ -94,12 +150,12 @@ final class LazyVulkanOutput implements VulkanSurfaceProducer {
         else reject("GPU final proof rejected");
     }
 
-    private void invalidated() {
+    private void invalidate(Runnable notify) {
         if (retired || failed.get()) return;
         retired = true;
         // Never reopen this Surface or convert a later rejection of its old
         // Lease into a viewer-wide CPU fallback.
-        invalidation.run();
+        notify.run();
     }
 
     private Preparation reject(String reason) {

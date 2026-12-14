@@ -70,8 +70,14 @@ impl Session{
     pub(crate) fn new_with_backing(identity:Identity,w:usize,h:usize,tw:usize,th:usize,pixel_budget:usize,
                codec_budget:usize,optimized:bool,incremental:bool,policy:i32,prefer_mapping:bool)->Result<Self,Error>{
         let codec=TransportCodec::new(policy,w,h,codec_budget,optimized)?;
-        let pixels=Store::new_with_backing(identity,w,h,tw,th,pixel_budget.min(PIXEL_BUDGET),incremental,prefer_mapping)?;
+        let budget=pixel_budget.min(PIXEL_BUDGET);
+        let admitted=Self::mapping_fits(w,h,tw,th,incremental,budget,prefer_mapping);
+        let pixels=Store::new_with_backing(identity,w,h,tw,th,budget,incremental,admitted)?;
         Ok(Self{pixels:Some(pixels),codec,open:false,retired:false,retired_traffic:Traffic::default(),incremental,prefer_mapping})
+    }
+    fn mapping_fits(w:usize,h:usize,tw:usize,th:usize,incremental:bool,budget:usize,requested:bool)->bool{
+        requested && (tw,th)==(64,32)
+            && Store::required_bytes_with_backing(w,h,tw,th,incremental,true).is_ok_and(|n|n<=budget)
     }
     pub fn reader(&self)->Reader{self.pixels.as_ref().expect("active geometry").reader()}
     pub fn stats(&self)->Stats{self.codec.stats()}
@@ -92,9 +98,10 @@ impl Session{
         values
     }
     pub(crate) fn incremental_refresh(&self)->bool{self.incremental}
-    pub(crate) fn prefer_mapping(&self)->bool{self.prefer_mapping}
+    pub(crate) fn arena_admission(&self)->i32{self.pixels.as_ref().map_or(-3,Store::mapping_admission)}
+    pub(crate) fn arena_owner(&self)->usize{self.pixels.as_ref().map_or(0,Store::mapping_owner)}
     pub(crate) fn arena_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::shared_bytes)}
-    pub(crate) fn store_stats(&self)->Option<[u64;16]>{self.pixels.as_ref().map(Store::diagnostic_snapshot)}
+    pub(crate) fn store_stats(&self)->Option<[u64;26]>{self.pixels.as_ref().map(Store::diagnostic_snapshot)}
     pub fn pixel_bytes(&self)->usize{self.pixels.as_ref().map_or(0,Store::reservation_bytes)}
     pub fn is_retired(&self)->bool{self.retired}
     pub fn begin(&mut self)->Result<(),Error>{
@@ -144,8 +151,7 @@ impl Session{
         let budget=pixel_budget.min(PIXEL_BUDGET);
         // Keep the frozen preference but allow this geometry to use the
         // ordinary CPU store if its higher Vulkan ceiling would not fit.
-        let prefer_mapping=self.prefer_mapping
-            && Store::required_bytes_with_backing(w,h,tw,th,self.incremental,true)?<=budget;
+        let prefer_mapping=Self::mapping_fits(w,h,tw,th,self.incremental,budget,self.prefer_mapping);
         if Store::required_bytes_with_backing(w,h,tw,th,self.incremental,prefer_mapping)?>budget{return Err(Error::Budget);}
         self.pixels.as_ref().ok_or(Error::Retired)?.retire_for_resize()?;
         self.retired_traffic=self.traffic();
@@ -176,17 +182,20 @@ mod tests{
     #[test]
     fn shared_preference_survives_a_geometry_that_only_fits_the_ordinary_store(){
         let id=Identity{session:1,transport:2,geometry:3};
-        let mut session=Session::new_with_backing(id,129,65,64,32,PIXEL_BUDGET,
-            16*1024*1024,true,true,2,true).unwrap();
         let heap=Store::required_bytes_with_backing(3841,33,64,32,true,false).unwrap();
         let shared=Store::required_bytes_with_backing(3841,33,64,32,true,true).unwrap();
         assert!(shared>heap);
-        session.resize(Identity{geometry:4,..id},3841,33,64,32,heap).unwrap();
+        // Initial HEAP geometry does not clear the request. The host fixture
+        // has no Vulkan bridge; only the next, eligible geometry probes it.
+        let mut session=Session::new_with_backing(id,3841,33,64,32,heap,
+            16*1024*1024,true,true,2,true).unwrap();
         assert_eq!(session.pixel_bytes(),heap);
-        assert!(session.prefer_mapping());
-        session.resize(Identity{geometry:5,..id},3841,33,64,32,shared).unwrap();
-        assert_eq!(session.pixel_bytes(),shared);
-        assert!(session.prefer_mapping());
+        assert_eq!(session.arena_admission(),-3);
+        assert!(session.prefer_mapping);
+        session.resize(Identity{geometry:4,..id},3841,33,64,32,shared).unwrap();
+        assert_eq!(session.pixel_bytes(),heap);
+        assert_eq!(session.arena_admission(),-1);
+        assert!(session.prefer_mapping);
     }
     #[test]
     fn codec_policy_transport_frozen_and_budget(){

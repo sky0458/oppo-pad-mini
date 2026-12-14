@@ -19,12 +19,18 @@ record NativeSurfaceGeometry(int x, int y, int width, int height,
     }
 
     /** Validate the source extent and capacity for one packed RGBA row. */
-    void requireVulkanStaging(long stagingBytes) {
+    void requireVulkanCrop() {
         if (x < 0 || y < 0 || width <= 0 || height <= 0
                 || (long) x + width > Integer.MAX_VALUE
-                || (long) y + height > Integer.MAX_VALUE
-                || stagingBytes < (long) width * 4) {
-            throw new IllegalArgumentException("Invalid crop or staging capacity");
+                || (long) y + height > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Invalid Vulkan crop");
+        }
+    }
+
+    void requireVulkanStaging(long stagingBytes) {
+        requireVulkanCrop();
+        if (stagingBytes < (long) width * 4) {
+            throw new IllegalArgumentException("Invalid Vulkan staging capacity");
         }
     }
 

@@ -14,10 +14,10 @@ public class LazyVulkanOutputTest {
 
     private static final class Backend implements VulkanOutputOwner.Backend {
         int retire, close;
-        @Override public int planLease(long capture, int x, int y, int width, int height, long[] plan) { return -1; }
-        @Override public int begin(long base, long target, boolean seed) { return 0; }
-        @Override public int uploadLease(long capture, int sx, int sy, int x, int y, int width, int height) { return 0; }
-        @Override public int commit() { return 0; }
+        boolean surfaceChanged;
+        @Override public boolean surfaceChanged() { return surfaceChanged; }
+        @Override public VulkanAdmission.Route route() { return VulkanAdmission.Route.DIRECT_MAPPED; }
+        @Override public int planDirect(long capture, int x, int y, int width, int height, long[] plan) { return -1; }
         @Override public int present() { return 0; }
         @Override public boolean acknowledgeLease(long capture) { return false; }
         @Override public int retire() { retire++; return 0; }
@@ -82,6 +82,23 @@ public class LazyVulkanOutputTest {
             assertTrue(failures.isEmpty());
             assertFalse(lazy.prepare(Runnable::run, () -> true));
         }
+    }
+
+    @Test public void classifiedWsiFailureUsesOnlyRecoverableCallbackAfterFencingOwner() {
+        var backend = new Backend();
+        backend.surfaceChanged = true;
+        var recoveries = new AtomicInteger();
+        var lazy = new LazyVulkanOutput(CROP, 80, ignored -> VulkanOpenResult.ready(backend),
+                reason -> { throw new AssertionError(reason); }, () -> { throw new AssertionError(); },
+                ignored -> { }, () -> true, recoveries::incrementAndGet);
+        assertTrue(lazy.prepare(Runnable::run, () -> true));
+        var continuation = lazy.start(lease(), () -> true);
+        assertEquals(PresentationContinuation.Step.FAILED, continuation.advance());
+        continuation.cancel();
+        lazy.fail();
+        assertEquals(1, recoveries.get());
+        assertEquals(1, backend.close);
+        assertEquals(VulkanOutputOwner.State.CLOSED, lazy.state());
     }
 
     @Test public void unavailableOwnerNeverReopensOrUsesCpu() {
@@ -173,6 +190,22 @@ public class LazyVulkanOutputTest {
         assertFalse(lazy.prepare(Runnable::run, () -> true));
         assertEquals(1, opens.get());
         assertEquals(List.of("IllegalStateException: fixture open failed"), failures);
+    }
+
+    @Test public void openedSurfaceCannotBeReusedForAnotherAdmissionRouteOrGeometry() {
+        var opens = new ArrayList<VulkanAdmission>();
+        var opened = new VulkanAdmission(VulkanAdmission.Route.DIRECT_MAPPED, 2, 3);
+        var lazy = new LazyVulkanOutput(CROP, 80, request -> {
+            opens.add(request);
+            return VulkanOpenResult.ready(new Backend());
+        }, reason -> { throw new AssertionError(reason); }, () -> { }, ignored -> { }, () -> true);
+        assertEquals(VulkanSurfaceProducer.Preparation.READY, lazy.tryPrepare(Runnable::run, () -> true, opened));
+        assertEquals(VulkanSurfaceProducer.Preparation.FAILED, lazy.tryPrepare(Runnable::run, () -> true,
+                new VulkanAdmission(VulkanAdmission.Route.COMPAT_SPARSE_COMPUTE, 2, 3)));
+        assertEquals(VulkanSurfaceProducer.Preparation.FAILED, lazy.tryPrepare(Runnable::run, () -> true,
+                new VulkanAdmission(VulkanAdmission.Route.DIRECT_MAPPED, 2, 4)));
+        assertEquals(List.of(opened), opens);
+        lazy.retire();
     }
 
     @Test public void retiredBeforePreparationNeverTouchesNative() {

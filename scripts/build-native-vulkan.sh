@@ -25,23 +25,28 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
     mkdir -p "$output/$abi"
     lib="$output/$abi/libexternal_vnc_vulkan.so"
     "$clang" -std=c11 -O3 -fPIC -shared -Wall -Wextra -Werror -I"$work" \
+        -fvisibility=hidden -ffunction-sections -fdata-sections \
         native/vulkan/probe.c native/vulkan/wsi_resources.c native/vulkan/desktop_pipeline.c \
         native/vulkan/compute_upload.c native/vulkan/live_texture.c native/vulkan/unified_arena.c native/vulkan/unified_decode.c native/vulkan/live_wsi.c native/vulkan/sparse_lease.c native/vulkan/live_wsi_android.c \
         native/jni/vulkan_session.c "$work/budget-$abi.a" \
-        -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 \
+        -Wl,--no-undefined -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 \
         -Wl,-z,common-page-size=16384 -ldl -llog -lm -latomic -landroid -o "$lib"
     "$toolchain/llvm-readelf" -d -W "$lib" > "$work/dynamic-$abi.txt"
     if grep -F 'libvulkan' "$work/dynamic-$abi.txt"; then exit 1; fi
-    "$toolchain/llvm-readelf" -Ws "$lib" > "$work/symbols-$abi.txt"
-    for symbol in Version ArenaBytes Open Begin Upload UploadLease PlanLease PlanSparse BeginSparse AdvanceSparse AckLease Step Stats; do
-        grep -F "Java_io_github_externalvnc_controller_VulkanSurfaceSession_native$symbol" "$work/symbols-$abi.txt" >/dev/null
+    "$toolchain/llvm-readelf" --dyn-syms -W "$lib" > "$work/symbols-$abi.txt"
+    for symbol in Version ArenaBytes Open PlanDirect PrepareDirect PlanSparse BeginSparse AdvanceSparse FinishSparse SurfaceChanged AckLease Step Stats; do
+        name="Java_io_github_externalvnc_controller_VulkanSurfaceSession_native$symbol"
+        awk -v name="$name" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/symbols-$abi.txt"
     done
-    if grep -E 'evnc_vk_live_test_|evnc_vk_wsi_diagnostic|evnc_vk_verify_texture' "$work/symbols-$abi.txt"; then exit 1; fi
+    grep -E 'evnc_uvpp_map_v1$' "$work/symbols-$abi.txt" >/dev/null
+    if grep -E 'evnc_vk_live_test_|evnc_vk_wsi_diagnostic|evnc_vk_verify_texture|VulkanSurfaceSession_native(Begin|Upload|UploadLease|PlanLease)$' "$work/symbols-$abi.txt"; then exit 1; fi
     "$toolchain/llvm-readelf" --dyn-syms -W "$output/$abi/libexternal_vnc_core.so" > "$work/core-$abi.txt"
-    for symbol in copy plan ack snapshot unpin plan_direct; do
+    for symbol in ack snapshot unpin plan_direct; do
         awk -v name="evnc_gpu_lease_${symbol}_v1" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
     done
-    for symbol in ArenaVersion RequiredUvpp CreateUvpp SharedArenaBytes; do
+    grep -E 'evnc_gpu_arena_matches_v1$' "$work/core-$abi.txt" >/dev/null
+    if grep -E 'evnc_gpu_lease_(copy|plan)_v1$' "$work/core-$abi.txt"; then exit 1; fi
+    for symbol in ArenaVersion RequiredUvpp CreateUvpp SharedArenaBytes ArenaAdmission; do
         name="Java_io_github_externalvnc_repo_manager_rfb_codec_NativeFrameSession_00024ArenaSelection_native$symbol"
         awk -v name="$name" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
     done
@@ -49,5 +54,5 @@ for entry in 'arm64-v8a aarch64-linux-android aarch64-linux-android' \
         awk -v name="evnc_gpu_lease_${symbol}_v4" '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 ~ /^[0-9]+$/ && $8 == name {found=1} END {exit !found}' "$work/core-$abi.txt"
     done
     if grep -E 'evnc_gpu_lease_(plan|peek|copy|ack)_v[23]([[:space:]]|$)' "$work/core-$abi.txt"; then exit 1; fi
-    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, V1/V4 and direct UVPP lease bridges, no diagnostic entry points"
+    echo "PASS $abi: packaged Vulkan worker ABI, dynamic loader, V4 and scoped UVPP lease bridges, no retired V1 transfer or diagnostic entry points"
 done

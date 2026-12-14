@@ -249,6 +249,8 @@ impl Version {
 }
 
 struct Published {
+    mvs_dispatch: crate::parallel::DispatchStats,
+    staging_dispatch: crate::parallel::DispatchStats,
     latest: Mutex<Option<Arc<Version>>>,
     leased: AtomicBool,
     geometry: Geometry,
@@ -451,6 +453,7 @@ pub struct Store {
     row: Vec<u32>,
     trust: Trust,
     reservation: usize,
+    mapping_admission: i32,
     traffic: Traffic,
     version_stats: VersionStats,
     pending_refresh: Option<[PendingRefresh; SLOTS]>,
@@ -489,7 +492,14 @@ impl Store {
         let g = Geometry::new(width, height, tw, th)?;
         let reservation = Self::required_bytes_with_backing(width,height,tw,th,incremental,prefer_mapping)?;
         if reservation > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
-        Self::allocate(identity, g, reservation, incremental, arena::Mapping::open(g,prefer_mapping)?)
+        let (mapping, status) = arena::Mapping::open(g, prefer_mapping)?;
+        let actual = if mapping.is_some() { reservation } else {
+            Self::required_bytes_with_backing(width,height,tw,th,incremental,false)?
+        };
+        if actual > budget.min(PIXEL_BUDGET) { return Err(Error::Budget); }
+        let mut store = Self::allocate(identity, g, actual, incremental, mapping)?;
+        store.mapping_admission = status;
+        Ok(store)
     }
 
     fn allocate(identity: Identity, g: Geometry, reservation: usize, incremental: bool,
@@ -518,26 +528,35 @@ impl Store {
         let mut row = capacity(width)?;
         row.resize(width, 0);
         Ok(Self { g, pool, versions, current: 0, working: None, draft: Version::default(), dirty: capacity(n)?, row,
-            trust: Trust::new(g)?, reservation, traffic: Traffic::default(),
+            trust: Trust::new(g)?, reservation, mapping_admission: -3, traffic: Traffic::default(),
             version_stats: VersionStats::default(), pending_refresh,
             publication: Arc::new(Published { latest: Mutex::new(None), leased: AtomicBool::new(false),
-                geometry: g, identity }) })
+                geometry: g, identity, mvs_dispatch: Default::default(), staging_dispatch: Default::default() }) })
     }
 
     pub fn reservation_bytes(&self) -> usize { self.reservation }
+    pub(crate) fn mapping_admission(&self) -> i32 { self.mapping_admission }
+    pub(crate) fn mapping_owner(&self) -> usize {
+        self.versions[self.current].entries[0].block.pixels.arena.as_ref().map_or(0, |a| a.owner as usize)
+    }
+
     pub(crate) fn shared_bytes(&self) -> usize {
         self.versions[self.current].entries[0].block.pixels.arena.as_ref().map_or(0, |a| a.bytes())
     }
     pub fn traffic(&self) -> Traffic { self.traffic }
     pub fn version_stats(&self) -> VersionStats { self.version_stats }
     pub fn version_entry_bytes() -> usize { size_of::<Entry>() }
-    /// Store extension v1: exact geometry-scoped counters, not transport deltas.
-    pub(crate) fn diagnostic_snapshot(&self)->[u64;16]{
+    /// Version 2: geometry-scoped store and pool dispatch counters, not transport deltas.
+    pub(crate) fn diagnostic_snapshot(&self)->[u64;26]{
         let s=self.version_stats;
-        [1,u64::from(self.pending_refresh.is_some()),self.g.tw as u64,self.g.th as u64,
+        let mut values = [0; 26];
+        values[..16].copy_from_slice(&[2,u64::from(self.pending_refresh.is_some()),self.g.tw as u64,self.g.th as u64,
             self.g.count() as u64,self.reservation as u64,s.begins,s.commits,s.aborts,s.refreshes,
             s.scanned_entries,s.replaced_entries,s.seeded_entries,s.full_refreshes,
-            s.incremental_refreshes,s.dense_fallbacks]
+            s.incremental_refreshes,s.dense_fallbacks]);
+        values[16..21].copy_from_slice(&self.publication.mvs_dispatch.snapshot());
+        values[21..].copy_from_slice(&self.publication.staging_dispatch.snapshot());
+        values
     }
     pub fn reader(&self) -> Reader { Reader(self.publication.clone()) }
 
@@ -794,7 +813,7 @@ impl Store {
         });
         let gpu_count=if flight.is_some(){GPU_BLOCKS}else{0};
         let jobs_ptr=jobs[gpu_count..].as_mut_ptr() as usize;
-        let parallel=crate::parallel::for_each_chunk_with(total-gpu_count,4,&|start,end|{
+        let parallel=crate::parallel::measured(total-gpu_count,4,&|start,end|{
             // SAFETY: disjoint job slice `[start..end]`; every non-owned job writes to its
             // exclusive checked-out free block while reading immutable `old_ptr`, and every
             // owned job renders into a stack block before updating its exclusive block.
@@ -821,7 +840,7 @@ impl Store {
                     }
                 }
             }
-        },during);
+        },during,&self.publication.mvs_dispatch);
 
         if let Some(ref mut pending)=flight {
             if let Err(err)=pending.finish() {

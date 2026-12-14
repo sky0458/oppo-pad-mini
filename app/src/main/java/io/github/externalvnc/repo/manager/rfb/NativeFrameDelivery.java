@@ -2,6 +2,8 @@ package io.github.externalvnc.repo.manager.rfb;
 
 import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FrameMetadata;
+import io.github.externalvnc.common.PresentOutcome;
+import io.github.externalvnc.common.RendererRequest;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeWireSession;
 import io.github.externalvnc.repo.manager.rfb.codec.NativeFrameSession;
 import java.nio.ByteBuffer;
@@ -15,17 +17,20 @@ final class NativeFrameDelivery implements FrameDelivery {
     private final long output, commitSequence, nativeSequence;
     private final long acquiredAtNs = System.nanoTime();
     private final boolean baseline;
+    private final NativeBacking backing;
+    private final RendererRequest renderer;
     private BiConsumer<NativeFrameDelivery, Boolean> completed;
     private final NativePlaneMetrics metrics;
     private boolean finished, noVisibleChange;
     private volatile PresentationRoute route;
-    private long gpuUploadedBytes = -1, computeFillNs = -1;
+    private PresentOutcome gpuOutcome = PresentOutcome.STALE;
+    private long computeFillNs = -1;
     private NativeGpuMetrics gpuMetrics;
 
     NativeFrameDelivery(NativeWireSession.PublishedLease published, FrameMetadata metadata,
                         int width, int height, long output, long commitSequence, boolean baseline,
                         BiConsumer<NativeFrameDelivery, Boolean> completed,
-                        NativePlaneMetrics metrics) {
+                        NativePlaneMetrics metrics, NativeBacking backing, RendererRequest renderer) {
         this.published = published;
         this.metadata = metadata;
         this.width = width;
@@ -34,6 +39,8 @@ final class NativeFrameDelivery implements FrameDelivery {
         this.commitSequence = commitSequence;
         this.nativeSequence = published.lease().sequence();
         this.baseline = baseline;
+        this.backing = backing;
+        this.renderer = renderer;
         this.completed = completed;
         this.metrics = metrics;
     }
@@ -42,6 +49,8 @@ final class NativeFrameDelivery implements FrameDelivery {
     @Override public int width() { return width; }
     @Override public int height() { return height; }
     @Override public boolean nativePixels() { return true; }
+    @Override public RendererRequest rendererRequest() { return renderer; }
+    @Override public NativeBacking nativeBacking() { return backing; }
     long output() { return output; }
     long nativeSequence() { return nativeSequence; }
 
@@ -116,16 +125,20 @@ final class NativeFrameDelivery implements FrameDelivery {
     }
 
     @Override public synchronized boolean recordGpuAcknowledgement(long capture, long uploadedBytes) {
-        if (finished || uploadedBytes < 0 || !published.lease().recordGpuAcknowledgement(capture)) return false;
-        gpuUploadedBytes = uploadedBytes;
-        noVisibleChange = uploadedBytes == 0;
-        metrics.delivery(uploadedBytes);
-        return true;
+        if (uploadedBytes < 0) return false;
+        return recordGpuProof(capture, uploadedBytes == 0
+                ? PresentOutcome.UNCHANGED : PresentOutcome.draw(uploadedBytes));
     }
 
     @Override public synchronized boolean recordDirectAcknowledgement(long capture, boolean changed) {
-        if (!recordGpuAcknowledgement(capture, 0)) return false;
-        noVisibleChange = !changed;
+        return recordGpuProof(capture, changed ? PresentOutcome.draw(0) : PresentOutcome.UNCHANGED);
+    }
+
+    private boolean recordGpuProof(long capture, PresentOutcome outcome) {
+        if (finished || !published.lease().recordGpuAcknowledgement(capture)) return false;
+        gpuOutcome = outcome;
+        noVisibleChange = !outcome.changed();
+        metrics.delivery(outcome.bytes());
         return true;
     }
 
@@ -133,10 +146,12 @@ final class NativeFrameDelivery implements FrameDelivery {
         if (!finished && gpuMetrics != null) gpuMetrics.sharedArena(allocationBytes);
     }
 
-    @Override public synchronized long gpuUploadedBytes() { return gpuUploadedBytes; }
+    @Override public synchronized PresentOutcome gpuOutcome() { return gpuOutcome; }
+
+    @Override public synchronized long gpuUploadedBytes() { return gpuOutcome.accepted() ? gpuOutcome.bytes() : -1; }
 
     @Override public synchronized void recordGpuTiming(long[] timing) {
-        if (!finished && gpuMetrics != null && gpuUploadedBytes >= 0) computeFillNs = gpuMetrics.proof(timing);
+        if (!finished && gpuMetrics != null && gpuOutcome.accepted()) computeFillNs = gpuMetrics.proof(timing);
     }
 
     @Override public synchronized void recordGpuAllocation(long imageBytes, long stagingBytes, long capacity, long format) {
@@ -145,9 +160,9 @@ final class NativeFrameDelivery implements FrameDelivery {
 
     private void finishGpu(boolean acknowledged) {
         long now = System.nanoTime();
-        gpuMetrics.finished(acknowledged, gpuUploadedBytes, now - acquiredAtNs, !noVisibleChange);
-        if (acknowledged && !noVisibleChange)
-            gpuMetrics.acceptedChange(now, output, metadata.frameGeneration(), gpuUploadedBytes, computeFillNs);
+        gpuMetrics.finished(acknowledged, gpuUploadedBytes(), now - acquiredAtNs, gpuOutcome.changed());
+        if (acknowledged && gpuOutcome.changed())
+            gpuMetrics.acceptedChange(now, output, metadata.frameGeneration(), gpuOutcome.bytes(), computeFillNs);
     }
 
     @Override public void finish(boolean applied) { finishAcknowledged(applied); }

@@ -14,37 +14,75 @@
 static uint32_t expected[UVPP_BATCH*64];
 
 // Inject a 256-byte non-coherent model even on coherent-only test devices.
-static VkDeviceSize cache_offset, cache_size;
-static unsigned cache_calls;
+static VkMappedMemoryRange seen_ranges[4081];
+static unsigned cache_calls, seen_count, largest_batch;
+static VkResult cache_result;
 static VKAPI_ATTR VkResult VKAPI_CALL capture_range(VkDevice device, uint32_t n,
         const VkMappedMemoryRange *ranges) {
-    REQUIRE(!device && n==1 && ranges && ranges[0].sType==VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
-    cache_offset=ranges[0].offset;
-    cache_size=ranges[0].size;
+    REQUIRE(!device && n && n<=64 && ranges && seen_count+n<=4081);
+    if (n>largest_batch) largest_batch=n;
+    for (uint32_t i=0;i<n;++i) {
+        REQUIRE(ranges[i].sType==VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
+        REQUIRE(ranges[i].offset%256==0 && (ranges[i].size==VK_WHOLE_SIZE || ranges[i].size%256==0));
+        seen_ranges[seen_count++]=ranges[i];
+    }
     ++cache_calls;
-    return VK_SUCCESS;
+    return cache_result;
 }
 static void noncoherent(void) {
-    struct evnc_uvpp_arena a={.atom=256,.allocation=16640,.pixel_bytes=16384,
-        .table_bytes=256,.tiles=2,.flush=capture_range,.invalidate=capture_range};
+    enum { tiles=4080, table_bytes=49152 };
+    struct evnc_uvpp_arena a={.atom=256,.tiles=tiles,.pixel_bytes=tiles*3ull*UVPP_SLOT_BYTES,
+        .table_bytes=table_bytes,.flush=capture_range,.invalidate=capture_range};
+    a.allocation=a.pixel_bytes+a.table_bytes;
     atomic_init(&a.lost,false);
     atomic_init(&a.detached,false);
     OK(evnc_uvpp_cache(&a,255,4,false));
-    REQUIRE(cache_calls==1 && cache_offset==0 && cache_size==512);
-    OK(evnc_uvpp_cache(&a,16639,1,true));
-    REQUIRE(cache_calls==2 && cache_offset==16384 && cache_size==VK_WHOLE_SIZE);
+    REQUIRE(cache_calls==1 && seen_ranges[0].offset==0 && seen_ranges[0].size==512);
+    OK(evnc_uvpp_cache(&a,a.allocation-1,1,true));
+    REQUIRE(cache_calls==2 && seen_ranges[1].offset==a.allocation-256 && seen_ranges[1].size==VK_WHOLE_SIZE);
     REQUIRE(evnc_uvpp_cache(&a,UINT64_MAX,2,true)!=VK_SUCCESS && cache_calls==2);
-    uint32_t tables[64]={0};
-    a.tables=tables;
-    a.tables[UVPP_HEADER+1]=1;
-    a.device.surface.width=128;
-    a.device.surface.height=32;
-    OK(evnc_uvpp_publish(&a,0,0,0,128,32));
-    REQUIRE(cache_calls==4 && cache_offset==16384 && cache_size==VK_WHOLE_SIZE);
+    a.tables=calloc(1,table_bytes);
+    REQUIRE(a.tables);
+    a.device.surface.width=3840;
+    a.device.surface.height=2160;
+    for (uint32_t tile=0;tile<tiles;++tile) a.tables[UVPP_HEADER+tile]=tile;
+    cache_calls=seen_count=largest_batch=0;
+    OK(evnc_uvpp_publish(&a,0,0,0,3840,2160));
+    REQUIRE(cache_calls==1 && seen_count==2 && largest_batch==2);
+    REQUIRE(seen_ranges[0].offset==0 && seen_ranges[0].size==tiles*1ull*UVPP_SLOT_BYTES);
+    REQUIRE(seen_ranges[1].offset==a.pixel_bytes && seen_ranges[1].size==VK_WHOLE_SIZE);
+    for (uint32_t tile=0;tile<tiles;++tile) a.tables[UVPP_HEADER+tile]=tile+(tile%2)*tiles;
+    cache_calls=seen_count=largest_batch=0;
+    OK(evnc_uvpp_publish(&a,0,10,10,640,480));
+    // 11 columns by 16 rows, alternating versions: no descriptor may cover
+    // another tile/version, including otherwise valid slots outside the crop.
+    REQUIRE(cache_calls==3 && seen_count==177 && largest_batch==64);
+    for (uint32_t row=0;row<16;++row) for (uint32_t col=0;col<11;++col) {
+        uint32_t tile=row*60+col, slot=tile+(tile%2)*tiles;
+        REQUIRE(seen_ranges[row*11+col].offset==slot*1ull*UVPP_SLOT_BYTES);
+        REQUIRE(seen_ranges[row*11+col].size==UVPP_SLOT_BYTES);
+    }
+    REQUIRE(seen_ranges[176].offset==a.pixel_bytes && seen_ranges[176].size==VK_WHOLE_SIZE);
+    cache_calls=seen_count=largest_batch=0;
+    OK(evnc_uvpp_publish(&a,0,0,0,3840,2160));
+    REQUIRE(cache_calls==64 && seen_count==4081 && largest_batch==64);
+    cache_calls=seen_count=0;
+    REQUIRE(evnc_uvpp_publish(&a,0,0,0,0,1)!=VK_SUCCESS && cache_calls==0);
+    a.tables[UVPP_HEADER+61]=0;
+    REQUIRE(evnc_uvpp_publish(&a,0,64,32,1,1)!=VK_SUCCESS && cache_calls==0);
+    a.tables[UVPP_HEADER+61]=61+tiles;
     a.properties=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    OK(evnc_uvpp_publish(&a,0,10,10,640,480));
     OK(evnc_uvpp_cache(&a,5,5,false));
-    REQUIRE(cache_calls==4);
+    REQUIRE(cache_calls==0);
+    a.properties=0;
+    cache_result=VK_ERROR_DEVICE_LOST;
+    REQUIRE(evnc_uvpp_publish(&a,0,0,0,1,1)==VK_ERROR_DEVICE_LOST);
+    REQUIRE(atomic_load(&a.lost) && cache_calls==1);
+    REQUIRE(evnc_uvpp_publish(&a,0,0,0,1,1)==VK_ERROR_DEVICE_LOST && cache_calls==1);
+    free(a.tables);
     puts("PASS non-coherent guards: atom expansion, tail, overflow, coalescing, coherent bypass");
+    puts("PASS cropped non-coherent flush: 177 ranges in 3 batches, full fragmented 4081 in 64");
 }
 
 static void graphics(void);
@@ -52,6 +90,7 @@ static void graphics(void);
 static void transaction(void);
 static void packet_trial(void);
 static void resize_trial(void);
+static void resize_re_admission(void);
 #endif
 int main(void) {
     noncoherent();
@@ -60,7 +99,7 @@ int main(void) {
     OK(evnc_uvpp_open(3840,2160,112u*1024*1024,NULL,&map));
     struct evnc_uvpp_arena *a=map.owner;
     REQUIRE(a && map.valid(a) && map.allocation <= 112u*1024*1024 && a->tiles==4080);
-    REQUIRE(evnc_uvpp_open(3840,2160,112u*1024*1024,NULL,&map)==EVNC_VK_BUDGET_REJECTED);
+    REQUIRE(evnc_uvpp_open(3840,2160,112u*1024*1024,NULL,&map)==EVNC_VK_ARENA_OCCUPIED);
     REQUIRE(evnc_uvpp_acquire()==a);
     evnc_uvpp_release(a);
     REQUIRE(evnc_uvpp_cache(a, a->allocation-1, 2, false)!=VK_SUCCESS);
@@ -104,6 +143,7 @@ int main(void) {
 #ifdef EVNC_UVPP_RUST
     transaction();
     resize_trial();
+    resize_re_admission();
     packet_trial();
 #endif
     return 0;
@@ -260,7 +300,7 @@ static uint32_t attempt_hybrid;
 int32_t evnc_uvpp_create(uint32_t w,uint32_t h,uint64_t ceiling,struct evnc_uvpp_map *out) {
     int32_t status=(int32_t)evnc_uvpp_open(w,h,ceiling,NULL,out);
     if (!status) out->trial=attempt_hybrid;
-    return status;
+    return status == EVNC_VK_ARENA_OCCUPIED ? -2 : status;
 }
 extern int64_t evnc_frame_create_mode(uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,
     uint32_t,uint32_t,size_t,size_t,int32_t,int32_t);
@@ -369,6 +409,33 @@ static void transaction(void) {
 }
 
 extern int64_t evnc_frame_resize(uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,size_t);
+extern int64_t evnc_frame_required_uvpp(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,int32_t);
+extern int32_t evnc_frame_gpu_arena_matches(uint64_t,uint64_t,uintptr_t);
+
+/* Reproduce the field budget, including packet and lossless wire scratch.
+ * This oracle never raises the limit or restarts the ordered transport. */
+static void resize_re_admission(void) {
+    const size_t limit=(160u<<20)-(16u<<20)-1769472u;
+    int64_t wide=evnc_frame_required_uvpp(4740,2160,64,32,0,1);
+    int64_t uhd=evnc_frame_required_uvpp(3840,2160,64,32,0,1);
+    REQUIRE(wide>(int64_t)limit && uhd>0 && uhd<=(int64_t)limit);
+    int64_t session=evnc_frame_create_uvpp(51,52,53,4740,2160,64,32,0,limit,16u<<20,1,2);
+    REQUIRE(session>0 && evnc_frame_arena_bytes(session)==0 && !evnc_uvpp_acquire());
+    REQUIRE(evnc_frame_gpu_arena_matches(52,53,0)==1);
+    REQUIRE(evnc_frame_gpu_arena_matches(52,54,0)==0);
+    OK(evnc_frame_resize(session,54,3840,2160,64,32,0,limit));
+    struct evnc_uvpp_arena *mapped=evnc_uvpp_acquire();
+    REQUIRE(mapped && evnc_frame_arena_bytes(session)==(int64_t)mapped->allocation);
+    REQUIRE(evnc_frame_gpu_arena_matches(52,54,(uintptr_t)mapped)==1);
+    REQUIRE(evnc_frame_gpu_arena_matches(52,53,(uintptr_t)mapped)==0);
+    REQUIRE(evnc_frame_gpu_arena_matches(53,54,(uintptr_t)mapped)==0);
+    REQUIRE(evnc_frame_gpu_arena_matches(52,54,0)==0);
+    OK(evnc_frame_close(session));
+    evnc_uvpp_release(mapped);
+    REQUIRE(!evnc_uvpp_acquire());
+    puts("PASS field budget 4740x2160 heap -> 3840x2160 mapped, same transport, strict arena scope");
+}
+
 static void resize_trial(void) {
     // Simulate a still-attached old WSI owner with its own device ref.
     int64_t id=evnc_frame_create_uvpp(1,2,3,133,51,64,32,0,160u<<20,16u<<20,1,2);
