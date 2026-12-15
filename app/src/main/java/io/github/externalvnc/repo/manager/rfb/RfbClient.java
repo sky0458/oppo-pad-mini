@@ -197,7 +197,8 @@ public final class RfbClient implements RemoteConnection {
         resolutions = new RfbResolution(sessionIdentity, listener,
                 () -> !appleServer && allowsTrafficExperiment(TrafficExperiment.REMOTE_RESOLUTION));
         resizeRequests = new RfbResizeRequests(resolutions, sessionIdentity, resolutionDiagnostic, this::resizeState,
-                task -> enqueueOutbound(task, false), writeLock, () -> output, framebuffer::generation, this::finish,
+                task -> enqueueOutbound(task, false), writeLock, () -> output, framebuffer::generation,
+                error -> finish(error, closeRequested),
                 io.github.externalvnc.common.ResolutionQualification.endpointKey(host, port));
         requests = new FramebufferRequestCoordinator(timers,
                 request -> enqueueOutbound(() -> sendNextRequest(request), false,
