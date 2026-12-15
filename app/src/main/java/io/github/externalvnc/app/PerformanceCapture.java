@@ -35,7 +35,7 @@ final class PerformanceCapture {
     private CaptureBuffer data, events, summaries;
     private final java.util.Map<String, Long> lastSample = new java.util.HashMap<>();
     private long filteredRecords;
-    private long session, startNs, durationNs, elapsedNs, droppedBefore;
+    private long session, startNs, durationNs, elapsedNs, droppedBefore, serial;
     private boolean active;
     private Instant started;
     private String environment;
@@ -56,6 +56,7 @@ final class PerformanceCapture {
         lastSample.clear();
         filteredRecords = 0;
         session = sessionId;
+        serial++;
         startNs = clock.getAsLong();
         durationNs = TimeUnit.SECONDS.toNanos(seconds);
         elapsedNs = 0;
@@ -146,6 +147,22 @@ final class PerformanceCapture {
     }
 
     private static long millis(long ns) { return ns < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(ns); }
+
+    record ArchiveWindow(long serial, long delayNs) { }
+
+    synchronized ArchiveWindow archiveWindow(long sessionId) {
+        if (data == null || sessionId != session) return null;
+        update(false);
+        if (hasRecords()) return new ArchiveWindow(serial, 0);
+        return active ? new ArchiveWindow(serial, Math.min(durationNs - elapsedNs,
+                TimeUnit.SECONDS.toNanos(60))) : null;
+    }
+
+    synchronized boolean usable(long token) { return data != null && serial == token && hasRecords(); }
+
+    private boolean hasRecords() {
+        return data.records() > 0 || events != null && (events.records() > 0 || summaries.records() > 0);
+    }
 
     synchronized String export(boolean stop, long dropped) throws IOException {
         if (data == null) throw new IOException("No performance capture");

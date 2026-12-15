@@ -76,6 +76,7 @@ public final class AppLog {
                 return thread;
             });
     private volatile LogLevel level;
+    private volatile long archiveDebugUntilNs;
 
     AppLog(File directory, LogLevel level, AppBuildInfo build, Consumer<IOException> writeFailure) {
         performance = new DiagnosticRetention(directory, "external-vnc", PERFORMANCE_SEGMENT_BYTES);
@@ -93,6 +94,11 @@ public final class AppLog {
 
     public LogLevel level() { return level; }
 
+    boolean includes(LogLevel eventLevel) {
+        long until = archiveDebugUntilNs;
+        return level.includes(eventLevel) || until != 0 && System.nanoTime() - until < 0;
+    }
+
     void setLevel(LogLevel level) { this.level = level; }
 
     public void log(LogLevel eventLevel, String category, String message) {
@@ -103,7 +109,7 @@ public final class AppLog {
                     boolean essential, String message) {
         boolean lifecycle = essential || sessionEvent(eventLevel, category);
         DiagnosticRetention channel = lifecycle ? sessions : "INPUT_ACTIVITY".equals(category) ? inputs : performance;
-        if (!lifecycle && !level.includes(eventLevel)) return;
+        if (!lifecycle && !includes(eventLevel)) return;
         if (!lifecycle && !ordinarySlots.tryAcquire()) {
             channel.drop();
             return;
@@ -196,6 +202,7 @@ public final class AppLog {
     public void startPerformanceCapture(int seconds, DiagnosticContext context, String environment,
                                         CaptureScene scene) throws IOException {
         awaitOrdered(() -> {
+            archiveDebugUntilNs = 0;
             capture.start(seconds, context.sessionId(), redact(environment), Instant.now(), droppedDiagnostics());
             capture.markScene(context.sessionId(), scene);
             return null;
@@ -207,8 +214,50 @@ public final class AppLog {
     }
 
     public String performanceCaptureStatus(boolean stop) throws IOException {
-        return awaitOrdered(() -> capture.status(stop, droppedDiagnostics()));
+        return awaitOrdered(() -> {
+            if (stop) archiveDebugUntilNs = 0;
+            return capture.status(stop, droppedDiagnostics());
+        });
     }
+
+    public record ArchiveRequest(long token, long waitNs) { }
+
+    /** Ordinary logs and capture are both taken on the same ordered writer. */
+    public ArchiveRequest prepareArchive(DiagnosticContext context, String environment) throws IOException {
+        return awaitOrdered(() -> {
+            long session = context.sessionId() > 0 ? context.sessionId() : latestSession;
+            var window = capture.archiveWindow(session);
+            if (window == null) {
+                if (context.sessionId() <= 0) throw new IOException("No current sampling session");
+                capture.start(60, session, redact(environment), Instant.now(), droppedDiagnostics());
+                long wait = TimeUnit.SECONDS.toNanos(60);
+                archiveDebugUntilNs = System.nanoTime() + wait;
+                window = capture.archiveWindow(session);
+            }
+            if (window == null) throw new IOException("No sampling window");
+            return new ArchiveRequest(window.serial(), window.delayNs());
+        });
+    }
+
+    public DiagnosticArchive archive(ArchiveRequest request) throws IOException {
+        return awaitOrdered(() -> {
+            if (!capture.usable(request.token())) throw new IOException("Capture replaced, cleared or empty");
+            Instant now = Instant.now();
+            var selection = new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP);
+            append(sessions, now, LogLevel.INFO, "LOG", DiagnosticContext.APP, "event=EXPORT scope=DIAGNOSTIC_ZIP");
+            String sampled = build.diagnosticSummary() + "\nRun ID: " + runId + "\n"
+                    + capture.export(false, droppedDiagnostics());
+            return new DiagnosticArchive(archiveName(now), sampled, readRetained(selection, now));
+        });
+    }
+
+    private String archiveName(Instant now) {
+        String stamp = FILE_TIME.format(now.atZone(ZoneId.systemDefault()));
+        return "external-vnc-v" + safeFilePart(build.versionName()) + "-" + safeFilePart(build.shortCommit())
+                + "-" + stamp + "-" + UUID.randomUUID().toString().substring(0, 8) + ".zip";
+    }
+
+    private static String safeFilePart(String value) { return value.replaceAll("[^a-zA-Z0-9._-]", "_"); }
 
     private long droppedDiagnostics() {
         return (long) performance.dropped() + sessions.dropped() + inputs.dropped();
@@ -237,6 +286,7 @@ public final class AppLog {
     }
 
     private synchronized void clearRetained() throws IOException {
+        archiveDebugUntilNs = 0;
         capture.clear();
         performance.clear();
         sessions.clear();

@@ -15,6 +15,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -30,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.ZipInputStream;
 
 import static org.junit.Assert.*;
 
@@ -293,6 +295,58 @@ public class AppLogTest {
         } finally {
             exporters.shutdownNow();
         }
+    }
+
+    @Test public void diagnosticZipPairsRedactedCurrentRunAndCapture() throws Exception {
+        var log = newLog(files.newFolder(), LogLevel.WARN);
+        var session = new DiagnosticContext(7, 1, 2);
+        log.log(LogLevel.INFO, "CONNECT", session, true, "event=SESSION_START");
+        var request = log.prepareArchive(session, "network=operator_unlabelled");
+        assertTrue(request.waitNs() > 0);
+        assertEquals(LogLevel.WARN, log.level()); // No preference change.
+        log.log(LogLevel.DEBUG, "NATIVE_PLANE", session, false, "sample here 192.168.1.25");
+        log.log(LogLevel.DEBUG, "NATIVE_PLANE", new DiagnosticContext(8, 1, 2), false, "other session");
+        log.log(LogLevel.WARN, "APP", "ordinary line");
+        log.performanceCaptureStatus(true);
+        assertFalse(log.includes(LogLevel.DEBUG));
+        var bundle = log.archive(request);
+        assertTrue(bundle.fileName().matches("external-vnc-v0\\.16\\.1-0123456789ab-.*\\.zip"));
+        var bytes = new ByteArrayOutputStream();
+        bundle.write(bytes);
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            assertEquals("performance-capture.txt", zip.getNextEntry().getName());
+            var sampled = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(sampled.contains("Capture Session: 7"));
+            assertTrue(sampled.contains("Run ID: " + log.runId()));
+            assertTrue(sampled.contains("sample here"));
+            assertFalse(sampled.contains("192.168.1.25"));
+            assertFalse(sampled.contains("other session"));
+            assertEquals("ordinary-log.txt", zip.getNextEntry().getName());
+            var ordinary = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(ordinary.contains("Run ID: " + log.runId()));
+            assertTrue(ordinary.contains("ordinary line"));
+            assertFalse(ordinary.contains("192.168.1.25"));
+            assertTrue(ordinary.contains("event=EXPORT scope=DIAGNOSTIC_ZIP"));
+            assertNull(zip.getNextEntry());
+        }
+        assertEquals(0, log.prepareArchive(DiagnosticContext.APP, "").waitNs()); // Can export after disconnect.
+        log.clear();
+        assertThrows(IOException.class, () -> log.archive(request));
+        assertThrows(IOException.class, () -> log.prepareArchive(DiagnosticContext.APP, ""));
+    }
+
+    @Test public void diagnosticZipRejectsEmptyOrReplacedCapture() throws Exception {
+        var log = newLog(files.newFolder(), LogLevel.DEBUG);
+        var context = new DiagnosticContext(3, 1, 2);
+        var first = log.prepareArchive(context, "");
+        assertThrows(IOException.class, () -> log.archive(first));
+        log.startPerformanceCapture(30, context, "", CaptureScene.MIXED);
+        log.log(LogLevel.DEBUG, "NATIVE_PLANE", context, false, "fresh sample");
+        var second = log.prepareArchive(context, "");
+        assertEquals(0, second.waitNs());
+        assertThrows(IOException.class, () -> log.archive(first));
+        assertTrue(log.archive(second).performanceCapture().contains("fresh sample"));
+        log.clear();
     }
 
     private static boolean hasRecord(String snapshot, String label, String message) {

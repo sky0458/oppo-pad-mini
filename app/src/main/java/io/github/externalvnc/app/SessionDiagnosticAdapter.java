@@ -36,7 +36,7 @@ final class SessionDiagnosticAdapter implements SessionService.DiagnosticLog {
     }
 
     @Override public boolean includes(LogLevel level) {
-        return diagnostics.level().includes(level);
+        return diagnostics.includes(level);
     }
 
     @Override public long presenterThreadCpuNs() {

@@ -52,6 +52,7 @@ final class FeedbackDialog {
     private final VncApplication application;
     private final AppLog logs;
     private final ActivityResultLauncher<String> export;
+    private final FeedbackZipAction zip;
     private Selection pending;
 
     FeedbackDialog(AppCompatActivity activity, Bundle saved) {
@@ -60,6 +61,7 @@ final class FeedbackDialog {
         logs = application.diagnostics();
         export = activity.registerForActivityResult(
                 new ActivityResultContracts.CreateDocument("text/plain"), this::write);
+        zip = new FeedbackZipAction(activity, this::captureEnvironment);
         Bundle job = saved == null ? null : saved.getBundle(EXPORT_STATE);
         if (job != null && logs.runId().equals(job.getString("run"))) {
             pending = new Selection(Scope.valueOf(job.getString("scope")),
@@ -81,17 +83,18 @@ final class FeedbackDialog {
     void show() {
         String[] actions = {activity.getString(R.string.feedback_level, logs.level().name()),
                 activity.getString(R.string.feedback_view), activity.getString(R.string.feedback_copy),
-                activity.getString(R.string.feedback_export), activity.getString(R.string.feedback_clear),
-                activity.getString(R.string.feedback_performance)};
+                activity.getString(R.string.feedback_export_zip), activity.getString(R.string.feedback_export),
+                activity.getString(R.string.feedback_clear), activity.getString(R.string.feedback_performance)};
         new MaterialAlertDialogBuilder(activity).setTitle(R.string.feedback_title)
                 .setItems(actions, (dialog, index) -> {
                     switch (index) {
                         case 0 -> showLevels();
                         case 1 -> preview();
                         case 2 -> copy();
-                        case 3 -> selectScope();
-                        case 4 -> confirmClear();
-                        case 5 -> showPerformanceCapture();
+                        case 3 -> zip.start();
+                        case 4 -> selectScope();
+                        case 5 -> confirmClear();
+                        case 6 -> showPerformanceCapture();
                         default -> { }
                     }
                 }).setNegativeButton(R.string.feedback_close, null).show();

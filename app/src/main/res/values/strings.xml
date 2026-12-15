@@ -12,6 +12,12 @@
     <string name="feedback_copied">已复制日志（最多最近 128K 字符）</string>
     <string name="feedback_truncated">…（仅显示最近日志，导出可保存全部）</string>
     <string name="feedback_exported">诊断日志已导出至选定位置。</string>
+    <string name="feedback_export_zip">一键导出 ZIP（普通日志＋采样）</string>
+    <string name="feedback_zip_working">正在准备日志 ZIP。没有可用采样时会自动采样，完成后保存。</string>
+    <string name="feedback_zip_busy">正在导出 ZIP，请等这次完成。</string>
+    <string name="feedback_zip_saved">已保存到「下载／ExternalVNC」：%1$s</string>
+    <string name="feedback_zip_failed">未导出日志 ZIP。请确认有可用采样（或正在连接远端），且下载目录有足够空间。</string>
+    <string name="feedback_zip_permission">没有存储权限，无法保存到下载目录。</string>
 
     <string name="error_invalid_profile">请检查连接配置中的主机地址、配置名称和用户名。</string>
     <string name="error_invalid_port">端口必须为 1–65535。</string>
