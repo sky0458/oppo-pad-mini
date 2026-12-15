@@ -61,14 +61,12 @@ public class RfbInputWireTest {
             try { work.write.run(work.count); }
             catch (IOException error) { throw new java.io.UncheckedIOException(error); }
         }, metrics, () -> 1);
-        var move = OutboundScheduler.Kind.MOVE;
-        var input = OutboundScheduler.Kind.INPUT;
-        scheduler.offer(pointer.pointer(move, 1, 2, 0, false, null), false);
-        scheduler.offer(pointer.pointer(move, 3, 4, 0, false, null), false);
-        scheduler.offer(pointer.pointer(input, 3, 4, 1, false, null), false);
-        scheduler.offer(pointer.pointer(move, 5, 7, 1, false, null), false);
-        scheduler.offer(pointer.pointer(move, 8, 10, 1, false, null), false);
-        scheduler.offer(pointer.pointer(input, 8, 10, 0, false, null), true);
+        scheduler.offer(pointer.move(1, 2, 0), false);
+        scheduler.offer(pointer.move(3, 4, 0), false);
+        scheduler.offer(pointer.buttons(3, 4, 0, 1), false);
+        scheduler.offer(pointer.move(5, 7, 1), false);
+        scheduler.offer(pointer.move(8, 10, 1), false);
+        scheduler.offer(pointer.buttons(8, 10, 1, 0), true);
         scheduler.offer(pointer.click(12, 14, 0, 4), false);
         tasks.remove().run();
 

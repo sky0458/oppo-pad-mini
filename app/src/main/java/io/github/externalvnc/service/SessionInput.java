@@ -31,7 +31,7 @@ public final class SessionInput {
     private final LongSupplier clock;
     private final Supplier<InputSettings> settings;
     private long keyboardFenceNs;
-    private boolean keyboardFenceSet, keyboardFilterEnabled;
+    private boolean keyboardFenceSet;
 
     SessionInput(RemoteSession session, DisplayScopeController scope,
                         BooleanSupplier admitted, Supplier<SessionCursor.Position> cursor,
@@ -91,13 +91,6 @@ public final class SessionInput {
     }
 
     boolean key(int sym, boolean down) { return admit() && session.key(sym, down); }
-
-    boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
-
-    void setKeyboardFilterEnabled(boolean enabled) {
-        if (keyboardFilterEnabled && !enabled) release();
-        keyboardFilterEnabled = enabled;
-    }
 
     boolean hardwareKey(int sym, boolean down, boolean repeat, long ageMs) {
         if (!admit() || sym == 0) return false;

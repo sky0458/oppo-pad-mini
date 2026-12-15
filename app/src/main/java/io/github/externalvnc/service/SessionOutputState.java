@@ -9,7 +9,7 @@ final class SessionOutputState {
     private long viewerGeneration;
     private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean visible, visibilityKnown, nativeSurfaceCapable;
-    private boolean switching, viewerControlsBound;
+    private boolean switching, viewerControlsBound, keyboardFilterEnabled;
     private long inputProofRevision = -1L, inputProofEpoch, inputProofGeneration;
     private int refreshLimit = 90;
 
@@ -54,6 +54,14 @@ final class SessionOutputState {
     boolean visible() { return visible; }
     boolean canPresent() { return !visibilityKnown || visible; }
     boolean switching() { return switching; }
+
+    boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
+
+    boolean changeKeyboardFilter(boolean enabled) {
+        boolean release = keyboardFilterEnabled && !enabled;
+        keyboardFilterEnabled = enabled;
+        return release;
+    }
 
     boolean acceptsInput(long epoch, long generation) {
         return canPresent() && !switching && (!viewerControlsBound
