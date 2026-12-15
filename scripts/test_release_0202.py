@@ -123,6 +123,9 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.unpack(raw, artifact, SHA, digest, release.EFFICIENCY)
         self.assertIs(release.RELEASE_REFS[f"refs/heads/{release.EFFICIENCY.branch}"], release.EFFICIENCY)
+        with self.assertRaises(ValueError):
+            release.unpack(raw, artifact, SHA, digest, release.RDP_PLATFORM)
+        self.assertEqual(release.RDP_PLATFORM.directory, "build/release-0210")
 
 
 if __name__ == "__main__":

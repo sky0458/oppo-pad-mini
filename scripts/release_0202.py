@@ -49,7 +49,8 @@ class ReleaseIdentity:
 UVPP = ReleaseIdentity(BRANCH, "0.20.2", 39)
 INTERACTION = ReleaseIdentity("feat/extreme-interaction-v0.20.3", "0.20.3", 40)
 EFFICIENCY = ReleaseIdentity("feat/extreme-efficiency-v0.20.4", "0.20.4", 41)
-RELEASE_REFS = {f"refs/heads/{r.branch}": r for r in (UVPP, INTERACTION, EFFICIENCY)}
+RDP_PLATFORM = ReleaseIdentity("feat/rdp-platform-v0.21.0", "0.21.0", 42)
+RELEASE_REFS = {f"refs/heads/{r.branch}": r for r in (UVPP, INTERACTION, EFFICIENCY, RDP_PLATFORM)}
 
 
 def require(ok, message):
