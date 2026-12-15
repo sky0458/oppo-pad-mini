@@ -5,6 +5,16 @@
     <string name="quality_rdp_server_push">RDP：服务器主动更新；本机只限制呈现上限。提交次数不代表物理可见帧。</string>
     <string name="error_rdp_baseline">Windows 已连接，但没有收到可安全显示的完整桌面。请确认主机正常进入桌面后重试。</string>
     <string name="error_rdp_redirect">Windows 请求切换到另一台服务器。此版本只允许连接配置里的主机，没有跟随跳转。</string>
+    <string name="error_rdp_connection">RDP 连接失败或已中断。请核对 Pad 的网络、Windows 地址和端口。</string>
+    <string name="error_rdp_dns">Pad 无法解析 Windows 主机名。请核对地址，并确认 Pad 所在网络能解析该名称。</string>
+    <string name="error_rdp_tcp">未能建立到 Windows 的 TCP 连接。请确认 Pad 能访问该地址和远程桌面端口。</string>
+    <string name="error_rdp_tls">未能建立 RDP 的 TLS 安全连接。这不代表 Windows 账号或密码错误。</string>
+    <string name="error_rdp_negotiation">未能连接 Windows 或完成 RDP 安全协商。请先核对网络、主机地址和端口；应用不会降级安全设置。</string>
+    <string name="error_rdp_nla_unavailable">未能建立此版本支持的 Windows NLA 会话。应用不会跳过 NLA。</string>
+    <string name="error_rdp_authentication">Windows NLA 身份验证未完成。请核对账号及 Windows 登录密码，不是设备的 Windows Hello PIN。</string>
+    <string name="error_rdp_account_policy">Windows 报告账号状态或登录策略拒绝了远程登录。请在 Windows 上核对该账号的远程桌面权限和状态。</string>
+    <string name="error_rdp_session_init">RDP 未能建立可用的桌面会话。可在应用反馈中导出日志。</string>
+    <string name="error_rdp_graphics_init">RDP 桌面画面初始化失败。可在应用反馈中导出日志。</string>
     <string name="profile_rdp_password">Windows 登录密码</string>
     <string name="connect_rdp">连接 RDP</string>
     <string name="auth_rdp_missing_user">请输入 Windows 用户名。</string>

@@ -12,7 +12,7 @@ final class RdpNativeBridge {
         private static boolean load() {
             try {
                 System.loadLibrary("evnc_rdp");
-                return nativeVersion() == 2;
+                return nativeVersion() == 3;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }

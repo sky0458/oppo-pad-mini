@@ -79,6 +79,25 @@ public class RdpProfileDialogsTest {
         }
     }
 
+    @Test public void rdpFailureLabelsDoNotFallBackToVncOrMisidentifyCredentials() {
+        assertLabel(BusinessException.Code.RDP_CONNECTION_FAILED, R.string.error_rdp_connection);
+        assertLabel(BusinessException.Code.RDP_DNS_FAILED, R.string.error_rdp_dns);
+        assertLabel(BusinessException.Code.RDP_TCP_FAILED, R.string.error_rdp_tcp);
+        assertLabel(BusinessException.Code.RDP_TLS_FAILED, R.string.error_rdp_tls);
+        assertLabel(BusinessException.Code.RDP_NEGOTIATION_FAILED, R.string.error_rdp_negotiation);
+        assertLabel(BusinessException.Code.RDP_CERTIFICATE_REJECTED, R.string.error_rdp_certificate);
+        assertLabel(BusinessException.Code.RDP_NLA_UNAVAILABLE, R.string.error_rdp_nla_unavailable);
+        assertLabel(BusinessException.Code.RDP_AUTHENTICATION_FAILED, R.string.error_rdp_authentication);
+        assertLabel(BusinessException.Code.RDP_ACCOUNT_POLICY_DENIED, R.string.error_rdp_account_policy);
+        assertLabel(BusinessException.Code.RDP_SESSION_INIT_FAILED, R.string.error_rdp_session_init);
+        assertLabel(BusinessException.Code.RDP_GRAPHICS_INIT_FAILED, R.string.error_rdp_graphics_init);
+        assertLabel(BusinessException.Code.CONNECTION_FAILED, R.string.error_connection_failed);
+    }
+
+    private static void assertLabel(BusinessException.Code code, int label) {
+        assertEquals(label, Ui.failureLabel(new BusinessException(code)));
+    }
+
     private static boolean contains(View view, String wanted) {
         if (view instanceof TextView text && wanted.contentEquals(text.getText())) return true;
         if (view instanceof ViewGroup group) {

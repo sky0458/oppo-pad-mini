@@ -1,7 +1,5 @@
 package io.github.externalvnc.repo.manager.rdp;
 
-import io.github.externalvnc.common.BusinessException;
-import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.repo.manager.rdp.RdpKeys.Packet;
 import java.util.function.BooleanSupplier;
 
@@ -48,7 +46,7 @@ final class RdpWirePump {
             }
             if (result > 0) frameAvailable.run();
         }
-        if (!closing.getAsBoolean()) throw new BusinessException(Code.CONNECTION_FAILED);
+        if (!closing.getAsBoolean()) throw RdpFailures.receive(-1);
     }
 
     private boolean drain() {

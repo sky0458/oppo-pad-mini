@@ -132,6 +132,7 @@ final class RdpClient extends RdpInputAdapter {
         BusinessException report;
         TransportCloseReason reason;
         long closingHandle;
+        boolean connected;
         synchronized (this) {
             if (timeout != null) timeout.cancel(false);
             cancelBaselineTimeout();
@@ -140,6 +141,7 @@ final class RdpClient extends RdpInputAdapter {
             report = terminalError == null ? failure : terminalError;
             reason = requested;
             closing = true;
+            connected = live;
             live = false;
             user = password = "";
         }
@@ -147,7 +149,10 @@ final class RdpClient extends RdpInputAdapter {
             if (closingHandle != 0) RdpNativeBridge.nativeClose(closingHandle);
         } finally {
             output.close();
-            if (report != null) sink.onError(report);
+            if (report != null) {
+                sink.onDiagnostic(LogLevel.WARN, "CONNECT", RdpFailures.diagnostic(report.code(), connected));
+                sink.onError(report);
+            }
             sink.onTransportClose(new TransportClose(reason == TransportCloseReason.UNKNOWN
                     ? TransportCloseReason.READER_IO : reason, reason, report == null ? null : report.code(),
                     null, null, -1, -1));

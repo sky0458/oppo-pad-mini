@@ -28,7 +28,24 @@
 #define MAX_H 1080u
 #define MAX_CERT (64u * 1024u)
 #define NO_REDIRECT_ADDRESS_LOOKUP 0x07u
-#define REDIRECT_REJECTED (-6)
+
+/* JNI status values, mirrored by RdpFailures. No upstream strings or peer data cross this boundary. */
+enum rdp_connect_result {
+    RDP_CONNECTED = 0,
+    RDP_AUTH_REJECTED = -2,
+    RDP_CERTIFICATE_REJECTED = -3,
+    RDP_NEGOTIATION_FAILED = -4,
+    RDP_CONNECTION_FAILED = -5,
+    RDP_REDIRECTION_REJECTED = -6,
+    RDP_DNS_FAILED = -7,
+    RDP_TCP_FAILED = -8,
+    RDP_TLS_FAILED = -9,
+    RDP_ACCOUNT_POLICY_DENIED = -10,
+    RDP_SESSION_INIT_FAILED = -11,
+    RDP_NLA_UNAVAILABLE = -12,
+    RDP_AUTHENTICATION_FAILED = -13,
+    RDP_GRAPHICS_INIT_FAILED = -14,
+};
 
 struct bridge {
     rdpContext base; /* first; FreeRDP allocates ContextSize bytes */
@@ -43,6 +60,7 @@ struct bridge {
     uint64_t *coverage;
     uint32_t w, h, missing;
     uint64_t serial;
+    enum rdp_connect_result post_connect_result;
     atomic_bool stopped;
     bool rejected, redirect_rejected, certificate_ok, connected;
 };
@@ -190,7 +208,12 @@ static BOOL post_connect(freerdp *instance) {
     uint32_t h = freerdp_settings_get_uint32(ctx->settings, FreeRDP_DesktopHeight);
     // MS-RDPBCGR selectedProtocol: HYBRID (2), HYBRID_EX (8).
     UINT32 protocol = freerdp_settings_get_uint32(ctx->settings, FreeRDP_SelectedProtocol);
-    if ((protocol != 2 && protocol != 8) || !b->certificate_ok || !size_ok(w, h) || !gdi_init(instance, PIXEL_FORMAT_RGBA32)) return FALSE;
+    b->post_connect_result = RDP_CERTIFICATE_REJECTED;
+    if (!b->certificate_ok) return FALSE;
+    b->post_connect_result = RDP_NLA_UNAVAILABLE;
+    if (protocol != 2 && protocol != 8) return FALSE;
+    b->post_connect_result = RDP_GRAPHICS_INIT_FAILED;
+    if (!size_ok(w, h) || !gdi_init(instance, PIXEL_FORMAT_RGBA32)) return FALSE;
     reset_coverage(b, w, h);
     b->bitmap = ctx->update->BitmapUpdate;
     b->screen_copy = ctx->update->primary->ScrBlt;
@@ -200,6 +223,7 @@ static BOOL post_connect(freerdp *instance) {
     ctx->update->BeginPaint = begin_paint;
     ctx->update->EndPaint = end_paint;
     ctx->update->DesktopResize = resize;
+    b->post_connect_result = RDP_CONNECTED;
     return TRUE;
 }
 
@@ -270,7 +294,7 @@ static void close_bridge(JNIEnv *env, struct bridge *b) {
 
 JNIEXPORT jint JNICALL JNI_RDP(nativeVersion)(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    return 2;
+    return 3;
 }
 
 static pthread_once_t log_setup = PTHREAD_ONCE_INIT;
@@ -329,22 +353,62 @@ JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring hos
     return handle;
 }
 
+static enum rdp_connect_result classify_connect_error(UINT32 error) {
+    switch (error) {
+        case FREERDP_ERROR_DNS_ERROR:
+        case FREERDP_ERROR_DNS_NAME_NOT_FOUND:
+            return RDP_DNS_FAILED;
+        case FREERDP_ERROR_CONNECT_FAILED: // The pinned direct path sets this in its TCP setup.
+            return RDP_TCP_FAILED;
+        case FREERDP_ERROR_TLS_CONNECT_FAILED:
+            return RDP_TLS_FAILED;
+        case FREERDP_ERROR_SECURITY_NEGO_CONNECT_FAILED: // FreeRDP also uses this for failed connections without a specific error.
+            return RDP_NEGOTIATION_FAILED;
+        case FREERDP_ERROR_CONNECT_HYBRID_REQUIRED_BY_SERVER:
+            return RDP_NLA_UNAVAILABLE;
+        case FREERDP_ERROR_CONNECT_LOGON_FAILURE:
+        case FREERDP_ERROR_CONNECT_WRONG_PASSWORD:
+            return RDP_AUTH_REJECTED;
+        case FREERDP_ERROR_AUTHENTICATION_FAILED: // NLA can fail without any proof that the password was wrong.
+        case FREERDP_ERROR_CONNECT_NO_OR_MISSING_CREDENTIALS:
+        case FREERDP_ERROR_CONNECT_KDC_UNREACHABLE:
+            return RDP_AUTHENTICATION_FAILED;
+        case FREERDP_ERROR_INSUFFICIENT_PRIVILEGES:
+        case FREERDP_ERROR_CONNECT_ACCESS_DENIED:
+        case FREERDP_ERROR_CONNECT_ACCOUNT_RESTRICTION:
+        case FREERDP_ERROR_CONNECT_ACCOUNT_DISABLED:
+        case FREERDP_ERROR_CONNECT_ACCOUNT_LOCKED_OUT:
+        case FREERDP_ERROR_CONNECT_ACCOUNT_EXPIRED:
+        case FREERDP_ERROR_CONNECT_CLIENT_REVOKED:
+        case FREERDP_ERROR_CONNECT_LOGON_TYPE_NOT_GRANTED:
+        case FREERDP_ERROR_CONNECT_PASSWORD_EXPIRED:
+        case FREERDP_ERROR_CONNECT_PASSWORD_CERTAINLY_EXPIRED:
+        case FREERDP_ERROR_CONNECT_PASSWORD_MUST_CHANGE:
+        case FREERDP_ERROR_CONNECT_NTLM_BLOCKED:
+            return RDP_ACCOUNT_POLICY_DENIED;
+        case FREERDP_ERROR_MCS_CONNECT_INITIAL_ERROR:
+        case FREERDP_ERROR_POST_CONNECT_FAILED:
+        case FREERDP_ERROR_CONNECT_ACTIVATION_TIMEOUT:
+            return RDP_SESSION_INIT_FAILED;
+        default: // A transport reset can happen at more than one stage; do not guess.
+            return RDP_CONNECTION_FAILED;
+    }
+}
+
 JNIEXPORT jint JNICALL JNI_RDP(nativeConnect)(JNIEnv *env, jclass cls, jlong handle) {
     (void)env; (void)cls;
     struct bridge *b = bridge(handle);
-    if (!b || b->connected || atomic_load(&b->stopped)) return -5;
+    if (!b || b->connected || atomic_load(&b->stopped)) return RDP_CONNECTION_FAILED;
     b->connected = freerdp_connect(b->base.instance);
-    if (b->redirect_rejected) return REDIRECT_REJECTED;
+    if (b->redirect_rejected) return RDP_REDIRECTION_REJECTED;
     if (b->connected) {
         RECTANGLE_16 rect = { 0, 0, (UINT16)(b->w - 1), (UINT16)(b->h - 1) };
         if (b->base.update->RefreshRect) b->base.update->RefreshRect(&b->base, 1, &rect);
-        return 0;
+        return RDP_CONNECTED;
     }
-    if (b->rejected) return -3;
-    const UINT32 error = freerdp_get_last_error(&b->base);
-    if (error == FREERDP_ERROR_AUTHENTICATION_FAILED || error == FREERDP_ERROR_CONNECT_LOGON_FAILURE) return -2;
-    if (error == FREERDP_ERROR_SECURITY_NEGO_CONNECT_FAILED) return -4;
-    return -5;
+    if (b->rejected) return RDP_CERTIFICATE_REJECTED;
+    if (b->post_connect_result != RDP_CONNECTED) return b->post_connect_result;
+    return classify_connect_error(freerdp_get_last_error(&b->base));
 }
 
 JNIEXPORT jint JNICALL JNI_RDP(nativeAwait)(JNIEnv *env, jclass cls, jlong handle) {
@@ -360,7 +424,7 @@ JNIEXPORT jint JNICALL JNI_RDP(nativeAwait)(JNIEnv *env, jclass cls, jlong handl
     if (ready == WAIT_OBJECT_0 + count) return 0;
     uint64_t before = b->serial;
     BOOL received = freerdp_check_event_handles(&b->base);
-    if (b->redirect_rejected) return REDIRECT_REJECTED;
+    if (b->redirect_rejected) return RDP_REDIRECTION_REJECTED;
     if (!received || freerdp_shall_disconnect_context(&b->base)) return -1;
     return b->serial != before && !b->missing ? 1 : 0;
 }

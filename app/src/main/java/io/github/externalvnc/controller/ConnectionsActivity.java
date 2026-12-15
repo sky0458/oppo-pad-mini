@@ -39,6 +39,7 @@ import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
@@ -48,6 +49,7 @@ import io.github.externalvnc.app.AppLog;
 import io.github.externalvnc.app.VncApplication;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.ConnectionCredentials;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.LogLevel;
@@ -62,6 +64,12 @@ public class ConnectionsActivity extends AppCompatActivity {
     private static final String ADD_X = "addX";
     private static final String ADD_Y = "addY";
     private static final String TAILSCALE_PACKAGE = "com.tailscale.ipn";
+    private static final EnumSet<Code> OPEN_TAILSCALE_FAILURES =
+            EnumSet.of(Code.TAILNET_VPN_UNAVAILABLE, Code.TAILNET_ROUTE_UNAVAILABLE);
+    private static final EnumSet<Code> CONNECTION_RETRY_FAILURES = EnumSet.of(
+            Code.CONNECTION_FAILED, Code.TAILNET_DNS_FAILED, Code.TAILNET_TCP_FAILED, Code.TRANSPORT_STALLED,
+            Code.INPUT_BACKLOG, Code.RECONNECT_EXHAUSTED, Code.RDP_CONNECTION_FAILED, Code.RDP_DNS_FAILED,
+            Code.RDP_TCP_FAILED, Code.RDP_TLS_FAILED);
 
     private ProfileService profiles;
     private SessionService sessions;
@@ -378,17 +386,7 @@ public class ConnectionsActivity extends AppCompatActivity {
         } else {
             MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this).setTitle(R.string.connection_error_title)
                     .setMessage(Ui.failureLabel(error)).setNegativeButton(android.R.string.cancel, null);
-            if (profile != null) {
-                builder.setNeutralButton(R.string.profile_edit, (d, which) -> openProfileEditor(profile));
-                switch (error.code()) {
-                    case TAILNET_VPN_UNAVAILABLE, TAILNET_ROUTE_UNAVAILABLE ->
-                            builder.setPositiveButton(R.string.open_tailscale, (d, which) -> openTailscale());
-                    case CONNECTION_FAILED, TAILNET_DNS_FAILED, TAILNET_TCP_FAILED, TRANSPORT_STALLED,
-                            INPUT_BACKLOG, RECONNECT_EXHAUSTED ->
-                            builder.setPositiveButton(R.string.connection_retry, (d, which) -> connect(profile.id, null));
-                    default -> { }
-                }
-            }
+            if (profile != null) addFailureActions(builder, profile, error.code());
             dialog = builder.create();
         }
         connectionDialog = dialog;
@@ -397,6 +395,15 @@ public class ConnectionsActivity extends AppCompatActivity {
             if (connectionDialog == dialog) connectionDialog = null;
         });
         dialog.show();
+    }
+
+    private void addFailureActions(MaterialAlertDialogBuilder builder, ConnectionProfile profile, Code code) {
+        builder.setNeutralButton(R.string.profile_edit, (d, which) -> openProfileEditor(profile));
+        if (OPEN_TAILSCALE_FAILURES.contains(code)) {
+            builder.setPositiveButton(R.string.open_tailscale, (d, which) -> openTailscale());
+        } else if (CONNECTION_RETRY_FAILURES.contains(code)) {
+            builder.setPositiveButton(R.string.connection_retry, (d, which) -> connect(profile.id, null));
+        }
     }
 
     private void openTailscale() {
