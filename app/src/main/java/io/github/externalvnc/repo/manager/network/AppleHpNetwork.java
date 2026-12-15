@@ -40,35 +40,28 @@ public final class AppleHpNetwork {
         Network active = connectivity.getActiveNetwork();
         LinkProperties links = requireLan(connectivity, active);
         InetAddress[] addresses = lanAddresses(active, TailnetAddresses.unbracket(host));
+        if (addresses.length == 0) throw new BusinessException(Code.APPLE_HP_DNS_FAILED);
         for (InetAddress candidate : addresses) {
-            if (allowedAddress(mode, candidate) && onLink(links, candidate)) {
-                var pinned = new AppleHpNetwork(connectivity, mode, active, candidate, null);
-                pinned.requireActiveHandle();
-                return pinned;
-            }
+            if (allowedAddress(mode, candidate) && onLink(links, candidate))
+                return checked(connectivity, mode, active, candidate, null);
         }
         throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
     }
 
     private static AppleHpNetwork resolveTailnet(ConnectivityManager connectivity, String host) {
         var route = new TailnetRoute(connectivity);
-        for (InetAddress candidate : tailnetAddresses(route, host)) {
-            if (!allowedAddress(ConnectionMode.TAILSCALE, candidate)) continue;
-            Network active = route.networkFor(candidate);
-            var pinned = new AppleHpNetwork(connectivity, ConnectionMode.TAILSCALE, active, candidate, route);
-            pinned.requireActiveHandle();
-            return pinned;
+        for (InetAddress candidate : route.resolveWithoutDnsDetails(host)) {
+            if (allowedAddress(ConnectionMode.TAILSCALE, candidate))
+                return checked(connectivity, ConnectionMode.TAILSCALE, route.networkFor(candidate), candidate, route);
         }
         throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
     }
 
-    private static InetAddress[] tailnetAddresses(TailnetRoute tailnet, String host) {
-        try {
-            return tailnet.resolve(host);
-        } catch (BusinessException failure) {
-            // Do not propagate DNS exception messages from the legacy VNC route.
-            throw new BusinessException(failure.code());
-        }
+    private static AppleHpNetwork checked(ConnectivityManager cm, ConnectionMode mode, Network active,
+                                          InetAddress address, TailnetRoute tailnet) {
+        var pinned = new AppleHpNetwork(cm, mode, active, address, tailnet);
+        pinned.requireActiveHandle();
+        return pinned;
     }
 
     private static InetAddress[] lanAddresses(Network network, String host) {
@@ -76,7 +69,7 @@ public final class AppleHpNetwork {
             return network.getAllByName(host);
         } catch (UnknownHostException failure) {
             // The Android exception can include the user's configured hostname.
-            throw new BusinessException(Code.APPLE_HP_DNS_FAILED);
+            return new InetAddress[0];
         }
     }
 

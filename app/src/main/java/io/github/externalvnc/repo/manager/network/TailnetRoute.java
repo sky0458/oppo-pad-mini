@@ -22,7 +22,11 @@ public final class TailnetRoute {
 
     public TailnetRoute(ConnectivityManager connectivity) { this.connectivity = connectivity; }
 
-    public InetAddress[] resolve(String host) {
+    public InetAddress[] resolve(String host) { return resolve(host, true); }
+
+    InetAddress[] resolveWithoutDnsDetails(String host) { return resolve(host, false); }
+
+    private InetAddress[] resolve(String host, boolean exposeDnsCause) {
         if (!TailnetAddresses.isSupportedHost(host))
             throw new BusinessException(Code.TAILNET_ADDRESS_INVALID);
         boolean magicDns = TailnetAddresses.isMagicDnsName(host);
@@ -34,7 +38,7 @@ public final class TailnetRoute {
         } catch (UnknownHostException error) {
             requireVpn();
             Code code = magicDns ? Code.TAILNET_DNS_FAILED : Code.TAILNET_ADDRESS_INVALID;
-            throw new BusinessException(code, error);
+            throw new BusinessException(code, exposeDnsCause ? error : null);
         }
         LinkProperties links = requireVpn();
         List<InetAddress> reachable = new ArrayList<>();
