@@ -159,8 +159,12 @@ for target in "${abis[@]}"; do
         -DWITH_WINPR_TOOLS=OFF -DWITH_MANPAGES=OFF -DWITH_SAMPLE=OFF -DWITH_CCACHE=OFF
     run_logged "$scratch/work/freerdp-build.log" "$cmake" --build "$build" --target freerdp winpr --parallel "$jobs"
     library="$scratch/work/libevnc_rdp.so"
+    # WinPR's Android JNI_OnLoad supplies the VM used by its thread-attach helper.
+    # Do not exclude libwinpr3.a: --exclude-libs wins even over an explicit
+    # global entry in the version script. The script still hides every other API.
     run_logged "$scratch/work/bridge-link.log" "$ndk_bin/${triple}26-clang" -std=c11 -O2 -Wall -Wextra -Werror \
-        -shared -fPIC -fvisibility=hidden -Wl,--no-undefined,--exclude-libs,ALL,-z,max-page-size=16384,-z,common-page-size=16384 \
+        -shared -fPIC -fvisibility=hidden -Wl,--no-undefined,--no-undefined-version,-z,max-page-size=16384,-z,common-page-size=16384 \
+        -Wl,--exclude-libs=libfreerdp3.a:libssl.a:libcrypto.a,--undefined=JNI_OnLoad,--undefined=JNI_OnUnload \
         "-Wl,--version-script=$scratch/exports.map,-soname,libevnc_rdp.so" \
         -isystem "$freerdp/include" -isystem "$build/include" \
         -isystem "$freerdp/winpr/include" -isystem "$build/winpr/include" \
@@ -172,9 +176,11 @@ for target in "${abis[@]}"; do
     "$ndk_bin/llvm-readelf" -Wl "$library" | awk '$1 == "LOAD" { ++n; if ($NF != "0x4000") bad=1 } END {exit (!n || bad)}' \
         || fail "non-16 KiB ELF load segment for $target"
     "$ndk_bin/llvm-nm" -D --defined-only --format=posix "$library" | awk '
-        $1 ~ /^(JNI_OnLoad|JNI_OnUnload|Java_io_github_externalvnc_repo_manager_rdp_RdpNativeBridge_native[[:alnum:]_]+)$/ {++n; next}
+        $1 == "JNI_OnLoad" && $2 == "T" {++load; next}
+        $1 == "JNI_OnUnload" && $2 == "T" {++unload; next}
+        $1 ~ /^Java_io_github_externalvnc_repo_manager_rdp_RdpNativeBridge_native[[:alnum:]_]+$/ && $2 == "T" {++methods; next}
         NF {bad=1; print "unexpected export: " $1 > "/dev/stderr"}
-        END {exit (!n || bad)}' || fail "invalid JNI symbol exports for $target"
+        END {exit (load != 1 || unload != 1 || methods != 13 || bad)}' || fail "invalid JNI symbol exports for $target"
     mkdir -p "$output/jniLibs/$target" "$output/assets/rdp-licenses"
     publish "$freerdp/LICENSE" "$output/assets/rdp-licenses/FreeRDP-LICENSE.txt"
     publish "$freerdp/winpr/libwinpr/sysinfo/cpufeatures/NOTICE" "$output/assets/rdp-licenses/Android-cpufeatures-NOTICE.txt"

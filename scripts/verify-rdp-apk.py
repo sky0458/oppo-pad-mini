@@ -21,6 +21,7 @@ JNI = {JNI_PREFIX + suffix for suffix in (
     "Version", "Open", "Connect", "Await", "Describe", "Snapshot", "Input",
     "Wake", "Abort", "Close", "OpenWindow", "PostWindow", "CloseWindow",
 )}
+JNI_LIFECYCLE = {"JNI_OnLoad", "JNI_OnUnload"}
 SYSTEM = {"libandroid.so", "liblog.so", "libm.so", "libdl.so", "libc.so"}
 UPSTREAM_NOTICES = {
     "FreeRDP-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
@@ -61,9 +62,11 @@ def verify_elf(readelf, path, abi):
         fields = line.split()
         if (len(fields) >= 8 and fields[0].endswith(":") and fields[0][:-1].isdigit()
                 and fields[4] in {"GLOBAL", "WEAK", "UNIQUE"} and fields[6] != "UND"):
-            exports.add(fields[7])
-    names = exports - {"JNI_OnLoad", "JNI_OnUnload"}
-    require(names == JNI, f"{abi}: JNI export inventory differs: {names ^ JNI}")
+            name = fields[7]
+            require(fields[3] == "FUNC" and fields[5] == "DEFAULT", f"{abi}: {name} is not a visible JNI function")
+            exports.add(name)
+    expected = JNI | JNI_LIFECYCLE
+    require(exports == expected, f"{abi}: JNI export inventory differs: {exports ^ expected}")
 
 
 def verify_apk(apk_path, readelf):
@@ -88,7 +91,7 @@ def verify_apk(apk_path, readelf):
             path = Path(workspace, NAME)
             path.write_bytes(apk.read(member))
             verify_elf(readelf, path, abi)
-            print(f"PASS {abi}: RDP packaged ELF, 16 KiB PT_LOAD and {len(JNI)} JNI entry points")
+            print(f"PASS {abi}: RDP packaged ELF, 16 KiB PT_LOAD and {len(JNI)} JNI methods plus OnLoad/OnUnload")
 
 
 def main():
