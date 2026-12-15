@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.DiagnosticContext;
@@ -210,5 +211,101 @@ public class SessionRetryScheduleTest {
         clock.addAndGet(5 * SECOND);
         schedule.noteAutomaticReconnect(CONTEXT);
         assertTrue(events.stream().anyMatch(e -> e.contains("RECONNECT trigger=AUTOMATIC foreground=false bgAgeMs=5000")));
+    }
+    @Test public void retryExhaustionDistinguishesNetworkWaitFromSeedMakingProgress() {
+        var clock = new AtomicLong(SECOND);
+        var budget = new ReconnectBudget(() -> .5);
+        budget.begin(clock.get());
+        var schedule = schedule(budget, clock);
+        var sync = new FrameSyncCoordinator();
+        var events = new Transport(clock);
+        assertFalse(schedule.exhausted(clock.get(), SessionService.State.RECONNECT_WAIT, null, sync));
+        clock.set(budget.deadline());
+        assertTrue(schedule.exhausted(clock.get(), SessionService.State.RECONNECTING, null, sync));
+        assertTrue(schedule.exhausted(clock.get(), SessionService.State.RECONNECT_WAIT, null, sync));
+        assertFalse(schedule.exhausted(clock.get(), SessionService.State.CONNECTED, null, sync));
+        assertTrue(schedule.exhausted(clock.get(), SessionService.State.CONNECTED, events, sync));
+        events.reading = true;
+        assertFalse(schedule.exhausted(clock.get(), SessionService.State.CONNECTED, events, sync));
+        events.validatedFrame = true;
+        events.reading = false;
+        assertFalse(schedule.exhausted(clock.get(), SessionService.State.CONNECTED, events, sync));
+    }
+
+    @Test public void retryBudgetResetsOnlyAfterSixtySecondsOfSynchronizedOutput() {
+        var clock = new AtomicLong(SECOND);
+        var budget = new ReconnectBudget(() -> .5);
+        var schedule = schedule(budget, clock);
+        var sync = new FrameSyncCoordinator();
+        budget.begin(clock.get());
+        assertTrue(sync.onFrameApplied(3, 1, true, clock.get()));
+        assertFalse(schedule.exhausted(61 * SECOND - 1, SessionService.State.CONNECTED, null, sync));
+        assertTrue(budget.running());
+        assertFalse(schedule.exhausted(61 * SECOND, SessionService.State.CONNECTED, null, sync));
+        assertFalse(budget.running());
+    }
+
+    @Test public void observerSlowsOnlyWithTrustedSyncAndConfirmedInactivityOrBackground() {
+        var clock = new AtomicLong(SECOND);
+        var schedule = schedule(new ReconnectBudget(() -> .5), clock);
+        var sync = new FrameSyncCoordinator();
+        var events = new Transport(clock);
+        events.pipeline.recordValidPixelDecoded(clock.get(), true, false);
+        clock.addAndGet(25 * SECOND);
+        assertEquals(1_000, schedule.observerInterval(SessionService.State.CONNECTED, events, sync));
+        assertTrue(sync.onFrameApplied(3, 1, true, clock.get()));
+        assertEquals(2_000, schedule.observerInterval(SessionService.State.CONNECTED, events, sync));
+        assertEquals(1_000, schedule.observerInterval(SessionService.State.CONNECTED, null, sync));
+        assertEquals(1_000, schedule.observerInterval(SessionService.State.RECONNECTING, events, sync));
+        schedule.foreground(false, CONTEXT);
+        assertEquals(5_000, schedule.observerInterval(SessionService.State.CONNECTED, events, sync));
+        assertEquals(1_000, schedule.observerInterval(SessionService.State.RECONNECT_WAIT, events, sync));
+    }
+
+    @Test public void foregroundProofCannotOutliveBackgroundOrBorrowAnotherSessionReconnect() {
+        var clock = new AtomicLong(SECOND);
+        var schedule = schedule(new ReconnectBudget(() -> .5), clock);
+        assertEquals(-1, schedule.foregroundAgeMs());
+        schedule.foreground(false, CONTEXT);
+        assertEquals(-1, schedule.foregroundAgeMs());
+        schedule.foreground(true, DiagnosticContext.APP, SessionService.State.CONNECTED, null);
+        assertFalse(schedule.awaitingOutputProof());
+        schedule.foreground(false, CONTEXT);
+        schedule.foreground(true, CONTEXT, SessionService.State.CONNECTED, null);
+        assertTrue(schedule.awaitingOutputProof());
+        clock.incrementAndGet();
+        assertEquals(0, schedule.foregroundAgeMs());
+        schedule.noteAutomaticReconnect(new DiagnosticContext(9, 2, 3));
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 0);
+        schedule.recordCurrentOutputProof(new DiagnosticContext(1, 2, 0), clock.get(), 7, 1);
+        assertTrue(schedule.awaitingOutputProof());
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 1);
+        assertFalse(schedule.awaitingOutputProof());
+        schedule.foreground(false, CONTEXT);
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 2);
+        assertFalse(schedule.awaitingOutputProof());
+    }
+
+    private static SessionRetrySchedule schedule(ReconnectBudget budget, AtomicLong clock) {
+        return new SessionRetrySchedule(budget, (delay, run) -> () -> { },
+                clock::get, (event, context, detail) -> { }, () -> { });
+    }
+
+    private static final class Transport extends SessionTransportEvents {
+        boolean reading;
+        Transport(AtomicLong clock) {
+            super(1, 2, Runnable::run, clock::get, null, null, null, null, null, null);
+        }
+        @Override boolean readingWithProgress() { return reading; }
+        @Override public void onConnected(String name, int w, int h) { }
+        @Override boolean isCurrent() { return true; }
+        @Override FrameDeliveryCoordinator output() { return null; }
+        @Override SessionPresentation presentation() { return null; }
+        @Override boolean liveRecovery(io.github.externalvnc.common.OperationIdentity id) { return false; }
+        @Override boolean acceptsFrame(SessionService.Frame frame) { return false; }
+        @Override io.github.externalvnc.common.ResolutionEvidence resolutionEvidence() { return null; }
+        @Override void transportChanged() { }
+        @Override void transportHealth(io.github.externalvnc.common.ConnectionHealth health) { }
+        @Override boolean refreshState(io.github.externalvnc.common.FrameRefreshState next) { return false; }
     }
 }
