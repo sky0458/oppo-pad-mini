@@ -114,6 +114,19 @@ public class ArchitectureRulesTest {
     }
 
     @Test
+    public void hpAdmissionCannotOpenSocketsOrFallbackToExistingTransports() {
+        String hp = BASE + ".repo.manager.hp..";
+        noClasses().that().resideInAPackage(hp)
+                .should().dependOnClassesThat().resideInAnyPackage(
+                        BASE + ".repo", BASE + ".repo.manager.rfb..", BASE + ".repo.manager.rdp..",
+                        "java.net..", "javax.net..", "java.nio.channels..", "android..", "androidx..")
+                .check(productionClasses);
+        noClasses().that().resideOutsideOfPackage(hp)
+                .should().dependOnClassesThat().resideInAPackage(hp)
+                .check(productionClasses);
+    }
+
+    @Test
     public void rfbProtocolAndCodecsMustRemainPureJavaExceptConnectivityAdapters() {
         noClasses()
                 .that().resideInAPackage(BASE + ".repo.manager.rfb..")
