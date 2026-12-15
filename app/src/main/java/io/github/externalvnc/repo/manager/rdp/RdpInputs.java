@@ -87,7 +87,7 @@ final class RdpInputs {
         queue.removeIf(batch -> batch.wheel() && batch.touch() == touch && remove(batch));
     }
 
-    private boolean remove(Batch batch) {
+    private synchronized boolean remove(Batch batch) {
         used -= batch.cost();
         return true;
     }

@@ -16,7 +16,7 @@ abstract class RdpInputAdapter implements RemoteConnection {
     abstract void inputAccepted(InputKind kind);
     abstract void inputCongested();
 
-    final void resetInputGeometry(int width, int height) {
+    final synchronized void resetInputGeometry(int width, int height) {
         crop = null;
         input.resetGeometry(width, height);
         releaseInput();

@@ -175,9 +175,9 @@ final class RdpClient extends RdpInputAdapter {
     @Override public boolean selectAppleDisplay(Long id) { return false; }
     @Override public boolean requestDesktopResize(int width, int height) { return false; }
 
-    @Override boolean inputOpen() { return live && !closing && nativeHandle != 0 && output.ready(); }
+    @Override synchronized boolean inputOpen() { return live && !closing && nativeHandle != 0 && output.ready(); }
 
-    @Override void writerWake() { RdpNativeBridge.nativeWake(nativeHandle); }
+    @Override synchronized void writerWake() { RdpNativeBridge.nativeWake(nativeHandle); }
 
     @Override void pointerChanged(int x, int y) {
         output.pointerMoved(x, y);
@@ -187,7 +187,7 @@ final class RdpClient extends RdpInputAdapter {
         if (kind != FramePipelineProgress.InputKind.NONE) pipeline.recordMeaningfulInputAccepted(kind, pipeline.nowNs());
     }
 
-    @Override void inputCongested() {
+    @Override synchronized void inputCongested() {
         terminalError = new BusinessException(Code.INPUT_BACKLOG);
         sink.onInputBacklog();
         closeAfterInput();
