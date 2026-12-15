@@ -945,8 +945,10 @@ public final class SessionService {
             events.frameDrawn(frameSync, epoch, generation, sequence, drawNs, decodedAtNs, revision);
     }
 
-    public boolean keyboardFilterEnabled() { return input.keyboardFilterEnabled(); }
-    public void setKeyboardFilterEnabled(boolean enabled) { input.setKeyboardFilterEnabled(enabled); }
+    public boolean keyboardFilterEnabled() { return outputState.keyboardFilterEnabled(); }
+    public void setKeyboardFilterEnabled(boolean enabled) {
+        if (outputState.changeKeyboardFilter(enabled)) input.release();
+    }
 
     private boolean liveConnection() {
         return state == State.CONNECTED && current != null && !current.manualReconnect;
