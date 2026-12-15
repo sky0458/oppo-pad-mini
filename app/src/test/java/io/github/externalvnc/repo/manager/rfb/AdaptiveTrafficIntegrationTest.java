@@ -429,10 +429,6 @@ public class AdaptiveTrafficIntegrationTest {
     @Test public void watchdogClosesClaimedTargetAndClaimedRollbackWithoutWritingLateBytes() throws Exception {
         for (var gate : List.of(AppleWriteGate.BEFORE_TARGET, AppleWriteGate.BEFORE_ROLLBACK)) {
             try (var wire = new AppleWire(gate)) {
-                // A watchdog close may reset TCP if the peer's baseline
-                // bytes are still unread. Prove the seed was consumed first
-                // so the exact EOF/no-late-bytes assertion is meaningful.
-                assertTrue(wire.seedDelivered.await(4, TimeUnit.SECONDS));
                 assertTrue(wire.throttle());
                 if (gate == AppleWriteGate.BEFORE_ROLLBACK) {
                     assertEquals(250, wire.readSubscription());
@@ -509,6 +505,10 @@ public class AdaptiveTrafficIntegrationTest {
                 input.readFully(new byte[8]);
                 assertEquals(0, readSubscription());
                 sendRawFrame(output, 16, 16, 0x001f);
+                // All three failure probes need a consumed baseline. An
+                // unread incoming seed would turn intentional closure into a
+                // reset unrelated to the outbound wire bytes under assertion.
+                assertTrue(seedDelivered.await(4, TimeUnit.SECONDS));
             } catch (Exception | AssertionError error) {
                 close();
                 throw error;

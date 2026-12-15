@@ -420,7 +420,7 @@ public class SessionServiceTest {
             Output output = new Output();
             viewer.attach(output);
             viewer.start("one", null);
-            dispatchUntil(() -> output.frame != null);
+            dispatchUntil(() -> viewer.state() == SessionService.State.CONNECTED);
             int request = viewer.requestFps();
             assertEquals(60, viewer.presentationLimit());
             viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, false);
