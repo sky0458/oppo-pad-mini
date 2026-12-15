@@ -60,7 +60,9 @@ final class RdpFrames {
         return active;
     }
 
-    synchronized boolean hasFrame() { return !closed && latest != null; }
+    synchronized boolean hasFrame(long generation) {
+        return !closed && latest != null && latest.meta.frameGeneration() == generation;
+    }
 
     synchronized void close() {
         closed = true;

@@ -26,6 +26,8 @@
 #define MAX_W 1920u
 #define MAX_H 1080u
 #define MAX_CERT (64u * 1024u)
+#define NO_REDIRECT_ADDRESS_LOOKUP 0x07u
+#define REDIRECT_REJECTED (-6)
 
 struct bridge {
     rdpContext base; /* first; FreeRDP allocates ContextSize bytes */
@@ -41,7 +43,7 @@ struct bridge {
     uint32_t w, h, missing;
     uint64_t serial;
     atomic_bool stopped;
-    bool rejected, certificate_ok, connected;
+    bool rejected, redirect_rejected, certificate_ok, connected;
 };
 
 static struct bridge *bridge(jlong handle) { return (struct bridge *)(uintptr_t)handle; }
@@ -73,7 +75,14 @@ static int certificate(freerdp *instance, const BYTE *pem, size_t len, const cha
 done:
     b->certificate_ok = accepted;
     if (!accepted) b->rejected = true;
-    return accepted ? 1 : 0;
+    return accepted ? 2 : 0; // Positive trust exists only in this native connection.
+}
+
+static BOOL reject_redirect(freerdp *instance) {
+    struct bridge *b = (struct bridge *)instance->context;
+    b->redirect_rejected = true;
+    b->certificate_ok = false;
+    return FALSE;
 }
 
 static void cover(struct bridge *b, uint32_t start, uint32_t end) {
@@ -220,13 +229,20 @@ static bool set_text(JNIEnv *env, rdpSettings *s, FreeRDP_Settings_Keys_String k
 
 static bool configure(rdpSettings *s, jint port, jint w, jint h) {
     const FreeRDP_Settings_Keys_Bool off[] = { FreeRDP_TlsSecurity, FreeRDP_RdpSecurity,
-        FreeRDP_ExtSecurity, FreeRDP_RdstlsSecurity, FreeRDP_AadSecurity, FreeRDP_IgnoreCertificate,
+        FreeRDP_RdstlsSecurity, FreeRDP_AadSecurity, FreeRDP_IgnoreCertificate,
         FreeRDP_AutoAcceptCertificate, FreeRDP_GatewayEnabled, FreeRDP_SupportGraphicsPipeline,
         FreeRDP_DynamicResolutionUpdate, FreeRDP_DeviceRedirection, FreeRDP_RedirectClipboard,
-        FreeRDP_SupportDynamicChannels, FreeRDP_AudioPlayback, FreeRDP_AudioCapture, FreeRDP_AsyncUpdate };
+        FreeRDP_SupportDynamicChannels, FreeRDP_AudioPlayback, FreeRDP_AudioCapture, FreeRDP_AsyncUpdate,
+        FreeRDP_AutoReconnectionEnabled, FreeRDP_SupportMultitransport, FreeRDP_SupportMultitransportUdp };
     for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); ++i)
         if (!freerdp_settings_set_bool(s, off[i], FALSE)) return false;
-    return freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, TRUE) &&
+    // In the pinned connection.c a set bit skips each address family before Redirect
+    // runs. Skip all families to prevent even DNS lookup of a server-supplied target.
+    return freerdp_settings_set_uint32(s, FreeRDP_RedirectionPreferType, NO_REDIRECT_ADDRESS_LOOKUP) &&
+           freerdp_settings_set_uint32(s, FreeRDP_ProxyType, PROXY_TYPE_IGNORE) &&
+           freerdp_settings_set_uint32(s, FreeRDP_MultitransportFlags, 0) &&
+           freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, TRUE) &&
+           freerdp_settings_set_bool(s, FreeRDP_ExtSecurity, TRUE) &&
            freerdp_settings_set_bool(s, FreeRDP_NegotiateSecurityLayer, TRUE) &&
            freerdp_settings_set_bool(s, FreeRDP_Authentication, TRUE) &&
            freerdp_settings_set_bool(s, FreeRDP_ExternalCertificateManagement, TRUE) &&
@@ -271,6 +287,7 @@ JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring hos
     if (!freerdp_context_new(instance)) { freerdp_free(instance); return 0; }
     struct bridge *b = (struct bridge *)instance->context;
     atomic_init(&b->stopped, false);
+    instance->Redirect = reject_redirect; // FreeRDP calls this before any second RDP dial.
     instance->VerifyX509Certificate = certificate;
     instance->PostConnect = post_connect;
     jclass verifier_class = (*env)->GetObjectClass(env, verifier);
@@ -302,6 +319,7 @@ JNIEXPORT jint JNICALL JNI_RDP(nativeConnect)(JNIEnv *env, jclass cls, jlong han
     struct bridge *b = bridge(handle);
     if (!b || b->connected || atomic_load(&b->stopped)) return -5;
     b->connected = freerdp_connect(b->base.instance);
+    if (b->redirect_rejected) return REDIRECT_REJECTED;
     if (b->connected) {
         RECTANGLE_16 rect = { 0, 0, (UINT16)(b->w - 1), (UINT16)(b->h - 1) };
         if (b->base.update->RefreshRect) b->base.update->RefreshRect(&b->base, 1, &rect);
@@ -326,7 +344,9 @@ JNIEXPORT jint JNICALL JNI_RDP(nativeAwait)(JNIEnv *env, jclass cls, jlong handl
     if (atomic_load(&b->stopped) || ready >= WAIT_OBJECT_0 + count + 1) return -1;
     if (ready == WAIT_OBJECT_0 + count) return 0;
     uint64_t before = b->serial;
-    if (!freerdp_check_event_handles(&b->base) || freerdp_shall_disconnect_context(&b->base)) return -1;
+    BOOL received = freerdp_check_event_handles(&b->base);
+    if (b->redirect_rejected) return REDIRECT_REJECTED;
+    if (!received || freerdp_shall_disconnect_context(&b->base)) return -1;
     return b->serial != before && !b->missing ? 1 : 0;
 }
 

@@ -4,4 +4,5 @@
     <string name="error_rdp_certificate">无法验证 Windows 主机证书。请核对地址及预先确认的证书指纹，不要使用连接时弹出的未知指纹。</string>
     <string name="quality_rdp_server_push">RDP：服务器主动更新；本机只限制呈现上限。提交次数不代表物理可见帧。</string>
     <string name="error_rdp_baseline">Windows 已连接，但没有收到可安全显示的完整桌面。请确认主机正常进入桌面后重试。</string>
+    <string name="error_rdp_redirect">Windows 请求切换到另一台服务器。此版本只允许连接配置里的主机，没有跟随跳转。</string>
 </resources>

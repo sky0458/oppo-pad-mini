@@ -100,6 +100,7 @@ final class Ui {
             case RDP_UNAVAILABLE -> R.string.error_rdp_unavailable;
             case RDP_CERTIFICATE_REJECTED -> R.string.error_rdp_certificate;
             case RDP_BASELINE_UNAVAILABLE -> R.string.error_rdp_baseline;
+            case RDP_REDIRECTION_REJECTED -> R.string.error_rdp_redirect;
             case TAILNET_ADDRESS_INVALID -> R.string.error_tailnet_address;
             case TAILNET_VPN_UNAVAILABLE -> R.string.error_tailnet_vpn;
             case TAILNET_DNS_FAILED -> R.string.error_tailnet_dns;

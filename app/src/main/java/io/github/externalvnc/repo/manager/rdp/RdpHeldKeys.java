@@ -32,8 +32,12 @@ final class RdpHeldKeys {
         boolean present = held.contains(sym);
         if (!down) return present && !repeat ? InputResult.ACCEPTED : InputResult.IGNORED;
         if (repeat) return present && RdpKeys.repeatable(sym) ? InputResult.ACCEPTED : InputResult.IGNORED;
-        if (physical && present) return InputResult.COALESCED;
-        return !present && held.size() >= MAX_KEYS ? InputResult.REJECTED : InputResult.ACCEPTED;
+        return newPress(physical, present);
+    }
+
+    private InputResult newPress(boolean physical, boolean present) {
+        if (present) return physical ? InputResult.COALESCED : InputResult.ACCEPTED;
+        return held.size() >= MAX_KEYS ? InputResult.REJECTED : InputResult.ACCEPTED;
     }
 
     void record(int key, boolean down) {

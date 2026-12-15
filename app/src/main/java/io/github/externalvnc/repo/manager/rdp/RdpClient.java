@@ -27,12 +27,8 @@ final class RdpClient extends RdpInputAdapter {
 
     private final ConnectionProfile profile;
     private final DesktopEvents sink;
-    private final SessionIdentity identity;
     private final FramePipelineProgress pipeline;
-    private final RdpFrames frames = new RdpFrames();
-    private final int[] size = new int[2];
-    private record Geometry(long generation, int width, int height) { }
-    private volatile Geometry geometry = new Geometry(1, RdpFrames.MAX_WIDTH, RdpFrames.MAX_HEIGHT);
+    private final RdpOutput output;
     private String user, password;
     private long nativeHandle;
     private volatile boolean live, closing;
@@ -45,10 +41,11 @@ final class RdpClient extends RdpInputAdapter {
         this.user = user == null ? "" : user;
         this.password = password == null ? "" : password;
         this.sink = sink;
-        identity = sink.sessionIdentity();
+        SessionIdentity identity = sink.sessionIdentity();
         if (identity == null || !sink.usesNativeSurfaceDelivery()) throw new BusinessException(Code.RDP_UNAVAILABLE);
         var existing = sink.pipelineProgress();
         pipeline = existing == null ? new FramePipelineProgress(identity.transportEpoch(), System::nanoTime) : existing;
+        output = new RdpOutput(this, sink, identity, pipeline, this::resetInputGeometry, this::cancelBaselineTimeout, RdpOutput.NATIVE);
         resetInputGeometry(RdpFrames.MAX_WIDTH, RdpFrames.MAX_HEIGHT);
     }
 
@@ -100,33 +97,27 @@ final class RdpClient extends RdpInputAdapter {
     private void runOwner(long handle) {
         int status = RdpNativeBridge.nativeConnect(handle);
         if (closing) return;
-        if (status != 0) throw connectError(status);
+        if (status != 0) throw RdpFailures.connect(status);
         synchronized (this) {
             if (closing) return;
             live = true;
             baselineTimeout = CLOSE_TIMEOUT.schedule(this::expireBaseline, FIRST_FRAME_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         }
-        sink.onFrameGeneration(geometry.generation());
+        sink.onFrameGeneration(output.generation());
         sink.onNegotiated(AuthMode.AUTO, false, false);
-        sink.onConnected("RDP", geometry.width(), geometry.height());
+        sink.onConnected("RDP", output.width(), output.height());
         sink.onDiagnostic(LogLevel.INFO, "RDP", "route=FREERDP_NLA graphics=GDI_RGBA auth=TLS_VERIFIED");
-        publish(handle);
+        output.publish(handle);
 
         while (drain(handle)) {
             int result = RdpNativeBridge.nativeAwait(handle);
-            if (result < 0) break;
-            if (result > 0) publish(handle);
+            if (result < 0) {
+                if (!closing) throw RdpFailures.receive(result);
+                break;
+            }
+            if (result > 0) output.publish(handle);
         }
         if (!closing) throw new BusinessException(Code.CONNECTION_FAILED);
-    }
-
-    private static BusinessException connectError(int status) {
-        return switch (status) {
-            case -2 -> BusinessException.authRejected(AuthMode.AUTO);
-            case -3 -> new BusinessException(Code.RDP_CERTIFICATE_REJECTED);
-            case -4 -> new BusinessException(Code.AUTH_UNSUPPORTED);
-            default -> new BusinessException(Code.CONNECTION_FAILED);
-        };
     }
 
     private boolean drain(long handle) {
@@ -143,23 +134,8 @@ final class RdpClient extends RdpInputAdapter {
         return true;
     }
 
-    private void publish(long handle) {
-        long sequence = RdpNativeBridge.nativeDescribe(handle, size);
-        if (sequence <= 0) return;
-        Geometry current = updateGeometry(size[0], size[1]);
-        long now = pipeline.nowNs();
-        var meta = frames.publish(identity, current.generation(), current.width(), current.height(), sequence, now,
-                (pixels, w, h) -> RdpNativeBridge.nativeSnapshot(handle, pixels, w, h));
-        if (meta == null) return;
-        cancelBaselineTimeout();
-        pipeline.recordValidPixelDecoded(now, false, false);
-        pipeline.recordNativeFrameCommitted(meta, sequence);
-        pipeline.recordObservedEncoding("RDP_GDI");
-        sink.onFrameAvailable(current.generation(), sequence == 1);
-    }
-
     private synchronized void expireBaseline() {
-        if (!closing && live && !frames.hasFrame()) {
+        if (!closing && live && !output.ready()) {
             terminalError = new BusinessException(Code.RDP_BASELINE_UNAVAILABLE);
             abort();
         }
@@ -168,18 +144,6 @@ final class RdpClient extends RdpInputAdapter {
     private synchronized void cancelBaselineTimeout() {
         if (baselineTimeout != null) baselineTimeout.cancel(false);
         baselineTimeout = null;
-    }
-
-    private synchronized Geometry updateGeometry(int width, int height) {
-        if (!RdpFrames.fits(width, height)) throw new BusinessException(Code.FRAMEBUFFER_MEMORY_LIMIT);
-        Geometry previous = geometry;
-        if (previous.width() == width && previous.height() == height) return previous;
-        Geometry now = new Geometry(previous.generation() + 1, width, height);
-        geometry = now;
-        resetInputGeometry(width, height);
-        sink.onFrameGeneration(now.generation());
-        sink.onFramebufferGeometryChanged(width, height, null);
-        return now;
     }
 
     private void finish(BusinessException failure) {
@@ -200,7 +164,7 @@ final class RdpClient extends RdpInputAdapter {
         try {
             if (closingHandle != 0) RdpNativeBridge.nativeClose(closingHandle);
         } finally {
-            frames.close();
+            output.close();
             if (report != null) sink.onError(report);
             sink.onTransportClose(new TransportClose(reason == TransportCloseReason.UNKNOWN
                     ? TransportCloseReason.READER_IO : reason, reason, report == null ? null : report.code(),
@@ -212,21 +176,19 @@ final class RdpClient extends RdpInputAdapter {
     @Override public boolean supportsFrameCapture() { return true; }
 
     @Override public FrameDelivery captureDelivery(SessionIdentity session, long generation, long revision, boolean baseline) {
-        return !live || !identity.equals(session) ? null : frames.acquire(session, generation, revision, baseline);
+        return live ? output.capture(session, generation, revision, baseline) : null;
     }
 
     @Override public boolean requestLocalFrameSnapshot() {
-        if (!live || !frames.hasFrame()) return false;
-        sink.onFrameAvailable(geometry.generation(), true);
-        return true;
+        return live && output.replay();
     }
 
     @Override public boolean requestFullRefresh() { return false; } // Never misreport local replay as remote refresh.
 
     @Override public void setFastColor(boolean enabled) { }
     @Override public void setTargetFps(int fps) { } // RDP is server-driven; local presentation is common.
-    @Override public int getFramebufferWidth() { return geometry.width(); }
-    @Override public int getFramebufferHeight() { return geometry.height(); }
+    @Override public int getFramebufferWidth() { return output.width(); }
+    @Override public int getFramebufferHeight() { return output.height(); }
     @Override public int getInteractionWidth() { return getFramebufferWidth(); }
     @Override public int getInteractionHeight() { return getFramebufferHeight(); }
     @Override public List<RemoteDisplay> getRemoteDisplays() { return List.of(); }
@@ -235,13 +197,12 @@ final class RdpClient extends RdpInputAdapter {
     @Override public boolean selectAppleDisplay(Long id) { return false; }
     @Override public boolean requestDesktopResize(int width, int height) { return false; }
 
-    @Override boolean inputOpen() { return live && !closing && nativeHandle != 0; }
+    @Override boolean inputOpen() { return live && !closing && nativeHandle != 0 && output.ready(); }
 
     @Override void writerWake() { RdpNativeBridge.nativeWake(nativeHandle); }
 
     @Override void pointerChanged(int x, int y) {
-        Geometry at = geometry;
-        sink.onPointerMoved(x, y, at.width(), at.height());
+        output.pointerMoved(x, y);
     }
 
     @Override void inputAccepted(FramePipelineProgress.InputKind kind) {
