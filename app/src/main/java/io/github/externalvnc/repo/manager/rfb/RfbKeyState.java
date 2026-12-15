@@ -23,14 +23,13 @@ final class RfbKeyState {
         int wire = previous != null ? previous : shifted(raw);
         // Distinct raw symbols can collapse to one wire identity (e.g. Shift+a and A).
         // Keep the wire key held until its last accepted raw owner releases.
-        if (hasOtherOwner(raw, wire)) {
-            if (down) held.put(raw, wire);
-            else held.remove(raw);
-            return InputResult.COALESCED;
-        }
+        if (hasOtherOwner(raw, wire)) return record(raw, wire, down, InputResult.COALESCED);
         // An already-held modifier/lock key is one edge, not a new action.
         if (down && previous != null && modifierOrLock(wire)) return InputResult.COALESCED;
-        InputResult result = sender.send(wire, down);
+        return record(raw, wire, down, sender.send(wire, down));
+    }
+
+    private InputResult record(int raw, int wire, boolean down, InputResult result) {
         if (result.accepted()) {
             if (down) held.put(raw, wire);
             else held.remove(raw);
@@ -38,7 +37,14 @@ final class RfbKeyState {
         return result;
     }
 
-    boolean held(int raw) { return held.containsKey(raw); }
+    InputResult hardware(int raw, boolean down, boolean repeat, Sender sendKey) {
+        boolean present = held.containsKey(raw);
+        if (repeat && (!down || !present)) return InputResult.IGNORED;
+        // Accessibility/Activity handoff may deliver the same initial edge
+        // twice. An initial duplication isn't an Android auto-repeat.
+        if (down && !repeat && present) return InputResult.COALESCED;
+        return sendKey.send(raw, down);
+    }
 
     /** A repeated down from the same sole raw owner, never a modifier or alias transition. */
     boolean repeatPulse(int raw) {

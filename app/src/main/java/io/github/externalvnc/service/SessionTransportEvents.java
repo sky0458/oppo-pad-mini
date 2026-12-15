@@ -131,6 +131,16 @@ abstract class SessionTransportEvents implements DesktopEvents {
         if (wake) events.presentation().visibility(events.outputState.canPresent());
     }
 
+    final void frameDrawn(FrameSyncCoordinator sync, long drawnEpoch, long drawnGeneration, long sequence,
+                          long drawNs, long decodedAtNs, long revision) {
+        if (epoch != drawnEpoch || generation != drawnGeneration || revision != outputState.revision()) return;
+        // A reused Java bitmap can prove a new output binding. This is not
+        // physical scanout or input-to-screen evidence.
+        if (sequence > 0 && sequence <= sync.appliedSequence())
+            outputState.recordInputProof(revision, epoch, generation);
+        presentation().onDrawn(drawnGeneration, revision, sequence, drawNs, decodedAtNs);
+    }
+
     final void resetRenderQueue() {
         metrics.renderQueue(0, 0);
         pipeline.recordRenderQueueState(0, 0);

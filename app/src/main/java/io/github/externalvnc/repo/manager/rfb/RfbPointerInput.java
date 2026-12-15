@@ -29,7 +29,17 @@ final class RfbPointerInput {
 
     void reset() { remainderX = remainderY = 0; }
 
-    Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful, InputKind inputKind) {
+    Work buttons(int x, int y, int previous, int buttons) {
+        boolean changed = previous != buttons;
+        return pointer(Kind.INPUT, x, y, buttons, changed, changed ? InputKind.BUTTON : InputKind.NONE);
+    }
+
+    Work move(int x, int y, int buttons) {
+        boolean dragging = buttons != 0;
+        return pointer(Kind.MOVE, x, y, buttons, dragging, dragging ? InputKind.DRAG : InputKind.NONE);
+    }
+
+    private Work pointer(Kind kind, int x, int y, int buttons, boolean meaningful, InputKind inputKind) {
         return new Work(kind, x, y, buttons, 0, 1, meaningful, inputKind,
                 ignored -> wire.pointer(x, y, buttons));
     }

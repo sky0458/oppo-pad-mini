@@ -4,10 +4,14 @@ import io.github.externalvnc.common.TrackpadPinchAction;
 import io.github.externalvnc.common.TrackpadSwipe;
 
 import io.github.externalvnc.common.InputDiagnostics;
+import io.github.externalvnc.common.FramePipelineProgress.InputKind;
+import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Kind;
+import io.github.externalvnc.repo.manager.rfb.OutboundScheduler.Work;
 import io.github.externalvnc.common.SessionMetrics;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -77,6 +81,21 @@ final class RfbInputWire {
             out.write(packet, 0, Math.min(remaining, prepared) * PULSE_BYTES);
         }
         flush(out);
+    }
+
+    Work keyWork(int keysym, boolean pressed, boolean pulse, Runnable loginRearm) {
+        return new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY, ignored -> {
+            key(keysym, pressed, pulse);
+            if (!pressed && keysym == 0xff0d) loginRearm.run();
+        });
+    }
+
+    Work releaseWork(int x, int y, int mask, List<Integer> heldKeys, Runnable close) {
+        return new Work(close == null ? Kind.CONTROL : Kind.CLEANUP, x, y, mask, 0, 1, false, ignored -> {
+            if (mask != 0) pointer(x, y, 0);
+            for (int key : heldKeys) key(key, false);
+            if (close != null) close.run();
+        });
     }
 
     void key(int keysym, boolean pressed) throws IOException {

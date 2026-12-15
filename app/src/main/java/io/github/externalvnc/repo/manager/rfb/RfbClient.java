@@ -79,6 +79,8 @@ public final class RfbClient implements RemoteConnection {
     private final Predicate<TrafficExperiment> experiments;
     private final SessionMetrics metrics;
     private final RfbInputWire inputWire;
+    private final RfbKeyState.Sender physicalKeySender = this::sendKey;
+    private final Runnable loginRearm = this::offerAppleLoginSubmitRearm;
     private final FramePipelineProgress pipeline;
     private volatile PixelDataPlane pixelPlane;
     private final PixelBackendSelector backendSelector;
@@ -108,9 +110,7 @@ public final class RfbClient implements RemoteConnection {
     private boolean inMessage;
     private volatile boolean closing, writingInput, changingInputGeometry;
     private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince, lastPixel;
-    private record TrustedSeed(long generation, long atNs) { }
-    private volatile TrustedSeed lastTrustedSeed;
-    private final AppleWakeRearm wakeRearm = new AppleWakeRearm(); // outbound writer only
+    private final AppleWakeRearm wakeRearm = new AppleWakeRearm();
     private final TransportHealthWatchdog health = new TransportHealthWatchdog();
     private volatile ConnectionHealth healthState = ConnectionHealth.HEALTHY;
     private volatile ScheduledFuture<?> authDeadline, watchdog;
@@ -320,7 +320,7 @@ public final class RfbClient implements RemoteConnection {
         } catch (IOException error) {
             finish(new BusinessException(Code.CONNECTION_FAILED, error), TransportCloseReason.READER_IO);
         } catch (Exception error) {
-            finish(new BusinessException(Code.INTERNAL_ERROR, error));
+            finish(new BusinessException(Code.INTERNAL_ERROR, error), closeRequested);
         } finally {
             close();
             receive.retire();
@@ -445,7 +445,7 @@ public final class RfbClient implements RemoteConnection {
         if (!change.changed() || closed.get()) return;
         ApplePushStatus status = applePush.status(width, height);
         if (status.phase() == VerificationPhase.SEND_OUTCOME_UNKNOWN) {
-            finish(new BusinessException(Code.APPLE_PUSH_SEND_UNCERTAIN, error));
+            finish(new BusinessException(Code.APPLE_PUSH_SEND_UNCERTAIN, error), closeRequested);
         } else {
             requests.updateApplePush(status, applePush.rollbackUnconfirmedAt());
         }
@@ -572,7 +572,7 @@ public final class RfbClient implements RemoteConnection {
             }
         } catch (IOException | RuntimeException error) {
             if (encodingSwitch.onSendFailed(generation, System.nanoTime()) != null) {
-                finish(new BusinessException(Code.ENCODING_SWITCH_UNCERTAIN, error));
+                finish(new BusinessException(Code.ENCODING_SWITCH_UNCERTAIN, error), closeRequested);
                 emitEncodingSwitchEvent();
             }
             return;
@@ -622,7 +622,7 @@ public final class RfbClient implements RemoteConnection {
         var outcome = encodingSwitch.checkTimeout(now);
         if (outcome == EncodingSwitchCoordinator.TimeoutOutcome.NONE) return;
         if (outcome == EncodingSwitchCoordinator.TimeoutOutcome.SEND_UNKNOWN) {
-            finish(new BusinessException(Code.ENCODING_SWITCH_UNCERTAIN));
+            finish(new BusinessException(Code.ENCODING_SWITCH_UNCERTAIN), closeRequested);
         }
         emitEncodingSwitchEvent();
         if (outcome != EncodingSwitchCoordinator.TimeoutOutcome.SEND_UNKNOWN) queueEncodingAtBoundary();
@@ -891,9 +891,9 @@ public final class RfbClient implements RemoteConnection {
         try {
             return pixelPlane.capture(generation, baseline);
         } catch (BusinessException error) {
-            finish(error);
+            finish(error, closeRequested);
         } catch (OutOfMemoryError exhausted) {
-            finish(new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted));
+            finish(new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted), closeRequested);
         }
         return null;
     }
@@ -904,9 +904,9 @@ public final class RfbClient implements RemoteConnection {
         try {
             return pixelPlane.delivery(generation, outputGeneration, baseline);
         } catch (BusinessException error) {
-            finish(error);
+            finish(error, closeRequested);
         } catch (OutOfMemoryError exhausted) {
-            finish(new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted));
+            finish(new BusinessException(BusinessException.Code.FRAMEBUFFER_MEMORY_LIMIT, exhausted), closeRequested);
         }
         return null;
     }
@@ -1097,8 +1097,7 @@ public final class RfbClient implements RemoteConnection {
 
     private void beforePixelPublication(FrameMetadata metadata) {
         long now = System.nanoTime();
-        if (waitingForSeedSince != 0 && metadata.framebufferCompleteTrusted())
-            lastTrustedSeed = new TrustedSeed(metadata.frameGeneration(), now);
+        wakeRearm.observeBaseline(metadata, waitingForSeedSince != 0, now);
         waitingForSeedSince = 0;
         if (metadata.pixelUpdateObserved()) onTrustedPixels(now);
         if (metadata.encodingObservationGeneration() > 0)
@@ -1216,7 +1215,7 @@ public final class RfbClient implements RemoteConnection {
         } catch (IOException error) {
             finish(new BusinessException(Code.CONNECTION_FAILED, error), TransportCloseReason.WRITER_IO);
         } catch (RuntimeException error) {
-            finish(new BusinessException(Code.INTERNAL_ERROR, error));
+            finish(new BusinessException(Code.INTERNAL_ERROR, error), closeRequested);
         } finally {
             writingInput = false;
         }
@@ -1245,11 +1244,8 @@ public final class RfbClient implements RemoteConnection {
     synchronized InputResult sendPointer(int x, int y, int buttons) {
         if (!inputOpen()) return InputResult.CLOSED;
         updateCursor(x, y);
-        int previous = buttonMask;
-        boolean buttonChanged = buttons != previous;
-        InputResult result = submit(pointerInput.pointer(Kind.INPUT, cursorX, cursorY, buttons,
-                        buttonChanged, buttonChanged ? InputKind.BUTTON : InputKind.NONE),
-                (previous & ~buttons) != 0);
+        InputResult result = submit(pointerInput.buttons(cursorX, cursorY, buttonMask, buttons),
+                (buttonMask & ~buttons) != 0);
         if (result.accepted()) buttonMask = buttons;
         return result;
     }
@@ -1277,9 +1273,7 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized InputResult sendAbsoluteMove(int x, int y) {
         if (!inputOpen()) return InputResult.CLOSED;
         updateCursor(x, y);
-        boolean dragging = buttonMask != 0;
-        return submit(pointerInput.pointer(Kind.MOVE, cursorX, cursorY, buttonMask,
-                dragging, dragging ? InputKind.DRAG : InputKind.NONE), false);
+        return submit(pointerInput.move(cursorX, cursorY, buttonMask), false);
     }
 
     @Override public synchronized InputResult click(int button) {
@@ -1322,10 +1316,8 @@ public final class RfbClient implements RemoteConnection {
 
     private void offerAppleWakeRearm(long now, long inbound, boolean key) {
         if (!appleServer || waitingForSeedSince != 0 || messageSince != 0) return;
-        TrustedSeed seed = lastTrustedSeed;
         long generation = framebuffer.generation();
-        if (seed != null && seed.generation() == generation
-                && wakeRearm.shouldRearm(now, inbound, seed.atNs(), generation, key, pipeline.lastActualPixelChangeNs()))
+        if (wakeRearm.rearmForInput(now, inbound, generation, key, pipeline.lastActualPixelChangeNs()))
             requests.offer(RefreshReason.APPLE_REARM, generation);
     }
 
@@ -1333,31 +1325,19 @@ public final class RfbClient implements RemoteConnection {
      * not a claim that a password was entered or that macOS has unlocked. */
     private void offerAppleLoginSubmitRearm() {
         if (!appleServer || waitingForSeedSince != 0) return;
-        TrustedSeed seed = lastTrustedSeed;
         long generation = framebuffer.generation();
-        if (seed != null && seed.generation() == generation
-                && wakeRearm.shouldRearmAfterLoginSubmit(System.nanoTime(), seed.atNs(), generation))
+        if (wakeRearm.rearmForLoginSubmit(System.nanoTime(), generation))
             requests.offer(RefreshReason.APPLE_REARM, generation);
     }
 
     @Override public synchronized InputResult sendHardwareKey(int keysym, boolean pressed, boolean repeat) {
-        if (!inputOpen()) return InputResult.CLOSED;
-        boolean held = keysDown.held(keysym);
-        if (repeat && (!pressed || !held)) return InputResult.IGNORED;
-        // A duplicated initial physical edge (e.g. filter/view handoff) is
-        // not Android auto-repeat and must not become another wire press.
-        if (pressed && !repeat && held) return InputResult.COALESCED;
-        return sendKey(keysym, pressed);
+        return inputOpen() ? keysDown.hardware(keysym, pressed, repeat, physicalKeySender) : InputResult.CLOSED;
     }
 
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
         boolean pulse = appleServer && pressed && keysDown.repeatPulse(keysym);
-        return keysDown.send(keysym, pressed, (wire, down) -> submit(
-                new Work(Kind.INPUT, 0, 0, 0, 0, 1, true, InputKind.KEY,
-                        ignored -> {
-                            inputWire.key(wire, down, pulse);
-                            if (!down && wire == 0xff0d) offerAppleLoginSubmitRearm();
-                        }), !down));
+        return inputOpen() ? keysDown.send(keysym, pressed,
+                (wire, down) -> submit(inputWire.keyWork(wire, down, pulse, loginRearm), !down)) : InputResult.CLOSED;
     }
 
     @Override public synchronized void releaseInput() {
@@ -1369,17 +1349,13 @@ public final class RfbClient implements RemoteConnection {
     }
 
     private boolean queueRelease(boolean end) {
-        List<Integer> keys = keysDown.snapshot();
-        int x = cursorX, y = cursorY, buttons = buttonMask;
-        return outbound.offer(new Work(end ? Kind.CLEANUP : Kind.CONTROL, x, y, buttons, 0, 1,
-                false, ignored -> {
-                    if (buttons != 0) inputWire.pointer(x, y, 0);
-                    for (int key : keys) inputWire.key(key, false);
-                    if (end) {
-                        writingInput = false;
-                        finish(requestedFailure);
-                    }
-                }), true).accepted();
+        return outbound.offer(inputWire.releaseWork(cursorX, cursorY, buttonMask, keysDown.snapshot(),
+                end ? this::finishInputClose : null), true).accepted();
+    }
+
+    private void finishInputClose() {
+        writingInput = false;
+        finish(requestedFailure, closeRequested);
     }
 
     private void clearInput() {
@@ -1400,15 +1376,13 @@ public final class RfbClient implements RemoteConnection {
         } else close();
     }
 
-    @Override public void close() { finish(null); }
+    @Override public void close() { finish(null, closeRequested); }
 
     @Override public void closeWithReason(TransportCloseReason reason, boolean graceful) {
         closeRequested = reason;
         if (graceful) closeAfterInput();
         else close();
     }
-
-    private void finish(BusinessException error) { finish(error, closeRequested); }
 
     // Never hold a writer or input lock while cancelling a blocked socket.
     private void finish(BusinessException error, TransportCloseReason reason) {

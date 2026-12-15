@@ -13,7 +13,11 @@ final class SessionOutputState {
     private long inputProofRevision = -1L, inputProofEpoch, inputProofGeneration;
     private int refreshLimit = 90;
 
-    boolean update(OutputType requested, long generation, boolean visible, boolean switching) {
+    record Transition(boolean rebind, boolean wake, boolean releaseInput) { }
+
+    Transition update(OutputType requested, long generation, boolean visible, boolean switching) {
+        boolean wasVisible = this.visible;
+        boolean wasInteractive = canPresent() && !this.switching;
         OutputType next = requested == null ? OutputType.PAD : requested;
         long nextGeneration = Math.max(0, generation);
         boolean changed = next != type || nextGeneration != viewerGeneration;
@@ -22,11 +26,18 @@ final class SessionOutputState {
         visibility(visible);
         viewerControlsBound = true;
         this.switching = switching;
-        if (changed) rebind();
-        return changed;
+        if (changed) revision.incrementAndGet();
+        return new Transition(changed, changed || wasVisible != visible,
+                changed || (wasInteractive && (!visible || switching)));
     }
 
-    void visibility(boolean value) {
+    Transition expectDraws(boolean value) {
+        boolean release = !value && canPresent();
+        visibility(value);
+        return new Transition(false, true, release);
+    }
+
+    private void visibility(boolean value) {
         visible = value;
         visibilityKnown = true;
     }
@@ -35,7 +46,10 @@ final class SessionOutputState {
     boolean nativeSurfaceCapable() { return nativeSurfaceCapable; }
 
     void hideWhileDetached() { visible = false; }
-    void rebind() { revision.incrementAndGet(); }
+    Transition rebind() {
+        revision.incrementAndGet();
+        return new Transition(true, true, true);
+    }
     long revision() { return revision.get(); }
     boolean visible() { return visible; }
     boolean canPresent() { return !visibilityKnown || visible; }

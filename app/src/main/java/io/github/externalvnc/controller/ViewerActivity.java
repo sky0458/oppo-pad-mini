@@ -125,6 +125,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private int targetFps = 30;
     private float cursorScale = 1f;
     private final PointerSamples capturedMotion = new PointerSamples();
+    private final Runnable cancelCapturedInput = this::cancelInput;
     private boolean immersiveMouse = true;
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -1588,30 +1589,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private boolean handleCapturedPointer(View view, MotionEvent event) {
         if (!controlsFocused() || keyboardVisible || (!sessions.active() && inputTestPresentation == null)) return false;
         if (!acceptsInput()) return true;
-        captured(InputSource.CAPTURED_MOUSE, event.getHistorySize(), event.getEventTime());
-        int action = event.getActionMasked();
-        if (action != MotionEvent.ACTION_CANCEL) {
-            int next = TouchpadView.mouseButtons(action, event.getButtonState(), event.getActionButton(), pressedButtons);
-            if (next != pressedButtons) buttons(next);
-        }
-        switch (action) {
-            case MotionEvent.ACTION_MOVE:
-            case MotionEvent.ACTION_HOVER_MOVE:
-                capturedMotion.captured(event, this);
-                return true;
-            case MotionEvent.ACTION_DOWN:
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_BUTTON_PRESS:
-            case MotionEvent.ACTION_BUTTON_RELEASE:
-                return true;
-            case MotionEvent.ACTION_SCROLL:
-                PointerSamples.wheel(event, this);
-                return true;
-            case MotionEvent.ACTION_CANCEL:
-                cancelInput();
-                return true;
-            default: return false;
-        }
+        return capturedMotion.dispatchCaptured(event, pressedButtons, this, cancelCapturedInput);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {

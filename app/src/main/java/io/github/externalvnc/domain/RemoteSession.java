@@ -13,7 +13,6 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EncodingMode;
 import io.github.externalvnc.common.FrameDelivery;
-import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.RemoteResolution;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.RefreshReason;
@@ -78,11 +77,7 @@ public final class RemoteSession {
         return transport.sendKey(sym, down).accepted();
     }
     public boolean hardwareKey(int sym, boolean down, boolean repeat) {
-        if (!acceptsInput() || sym == 0) return false;
-        InputResult result = transport.sendHardwareKey(sym, down, repeat);
-        // Consume obsolete edges inside the focused remote control so they
-        // cannot turn into a local shortcut or a second delivery path.
-        return result.accepted() || result == InputResult.IGNORED;
+        return acceptsInput() && transport.sendHardwareKey(sym, down, repeat).consumed();
     }
 
     public void move(int x, int y) { forwardInput(c -> c.sendAbsoluteMove(x, y)); }

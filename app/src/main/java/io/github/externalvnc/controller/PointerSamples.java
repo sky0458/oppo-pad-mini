@@ -32,6 +32,30 @@ final class PointerSamples {
         }
     }
 
+    boolean dispatchCaptured(MotionEvent event, int buttons, TouchGesture.Input input, Runnable cancel) {
+        input.captured(InputSource.CAPTURED_MOUSE, event.getHistorySize(), event.getEventTime());
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL) {
+            cancel.run();
+            return true;
+        }
+        int next = TouchpadView.mouseButtons(action, event.getButtonState(), event.getActionButton(), buttons);
+        if (next != buttons) input.buttons(next);
+        return switch (action) {
+            case MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                captured(event, input);
+                yield true;
+            }
+            case MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP,
+                 MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> true;
+            case MotionEvent.ACTION_SCROLL -> {
+                wheel(event, input);
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
     void anchor(MotionEvent event) {
         lastX = event.getX();
         lastY = event.getY();

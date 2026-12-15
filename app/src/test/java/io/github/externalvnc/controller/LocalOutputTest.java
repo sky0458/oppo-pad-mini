@@ -198,6 +198,7 @@ public class LocalOutputTest {
             var root = (SessionSurfaceLayout) activity.findViewById(R.id.pad_desktop).getParent();
             layoutSurface(root);
             var frame = ((DesktopOutput) activity.findViewById(R.id.pad_desktop)).frame;
+            drawPadOutput(activity);
             var initialImage = image(activity).bitmap;
             var initialPipeline = app.sessions().pipelineSnapshot();
             int subscriptions = server.subscriptions.get(), repaints = server.repaints.get();
@@ -326,6 +327,20 @@ public class LocalOutputTest {
         root.layout(0, 0, 850, 600);
     }
 
+    // This fixture's Looper applies the bitmap but does not necessarily run
+    // Window traversal. Exercise the real View drawing code before input.
+    private static void drawPadOutput(ViewerActivity activity) {
+        DesktopOutput output = activity.findViewById(R.id.pad_desktop);
+        layoutSurface((View) output.getParent());
+        var bitmap = android.graphics.Bitmap.createBitmap(output.frame.getWidth(), output.frame.getHeight(),
+                android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            output.frame.draw(new android.graphics.Canvas(bitmap));
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
     private static void touch(View root, float x, float start, float end) {
         long time = SystemClock.uptimeMillis();
         dispatchTouch(root, time, MotionEvent.ACTION_DOWN, x, start);
@@ -365,7 +380,12 @@ public class LocalOutputTest {
             shadowOf(Looper.getMainLooper()).idleFor(250, TimeUnit.MILLISECONDS);
             SessionService sessions = ((VncApplication) activity.getApplication()).sessions();
             activity.findViewById(R.id.control_surface).requestFocus();
-            assertTrue(activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT)));
+            assertFalse(sessions.key('q', true));
+            assertTrue(server.input.isEmpty());
+            drawPadOutput(activity);
+            long now = SystemClock.uptimeMillis();
+            assertTrue(activity.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_SHIFT_LEFT, 0)));
             openControls(activity);
             assertFalse(sessions.key(112, true));
             idleUntil(() -> server.input.size() >= 2);
@@ -411,6 +431,7 @@ public class LocalOutputTest {
             }
             float escapeX = keyboard.getX() + grid.getX() + grid.getWidth() * .035f;
             float escapeY = keyboard.getY() + grid.getY() + grid.getHeight() / 12f;
+            drawPadOutput(activity);
             touch(root, escapeX, escapeY, escapeY);
             idleUntil(() -> server.input.size() == 2);
             assertEquals(List.of("key 65307 1", "key 65307 0"), server.input);
@@ -587,6 +608,7 @@ public class LocalOutputTest {
             assertEquals(.75f, activity.findViewById(R.id.session_tools).getAlpha(), 0);
             assertEquals(View.GONE, activity.findViewById(R.id.connection_menu).getVisibility());
             idleUntil(() -> image(activity).bitmap != null);
+            drawPadOutput(activity);
             View surface = activity.findViewById(R.id.control_surface);
             surface.layout(0, 0, 320, 160);
             surface.requestFocus();
