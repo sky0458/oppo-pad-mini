@@ -4,7 +4,7 @@
 
 ## 设计边界
 
-- 唯一新增的主源码是包内 [MediaAdmission](../app/src/main/java/io/github/externalvnc/repo/manager/hp/MediaAdmission.java)。先检查逻辑会话、传输代次和独立登记的公钥摘要快照，再允许适配器打开控制连接。只接受与登记身份一致、对本通道和本会话完成持钥校验且有获准登录方式的对端。公钥摘要选用 SHA-256(X.509 SubjectPublicKeyInfo)，是本地策略，既不是 RDP 证书摘要，也不是 Apple 线上字段。
+- 登录准入规则位于包内 [MediaAdmission](../app/src/main/java/io/github/externalvnc/repo/manager/hp/MediaAdmission.java)。先检查逻辑会话、传输代次和独立登记的公钥摘要快照，再允许适配器打开控制连接。只接受与登记身份一致、对本通道和本会话完成持钥校验且有获准登录方式的对端。公钥摘要选用 SHA-256(X.509 SubjectPublicKeyInfo)，是本地策略，既不是 RDP 证书摘要，也不是 Apple 线上字段。
 - 单次尝试在进入回调前即被取走。取消可撤销尚未授予的登录许可；不能撤回已发出的请求。成功、拒绝、异常均关闭通道，不自动重试。这里没有生产层网络取消、重连、凭据存储或媒体协商。
 - 原有 VNC/RDP 仍由 `DesktopConnections` 分派。它把非 RDP 配置交给 VNC，因此不能直接增加一个枚举值试连。新增的 [ArchUnit 规则](../app/src/test/java/io/github/externalvnc/ArchitectureRulesTest.java) 禁止主源码接入该包，也限制包内直接依赖网络接口和现有两种后端。
 

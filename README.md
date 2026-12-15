@@ -236,6 +236,6 @@ python3 scripts/analyze-performance.py capture.txt --overlap history.txt --forma
 
 ### Apple 高性能屏幕共享（研究中，暂不可用）
 
-本分支仅实现了独立的登录准入规则，验证范围限于合成对端。尚未接通 Apple 的 High Performance 协议，不会开放媒体通道或出现在连接选项中，现有 VNC 和 RDP 不变。见[准入规则与验证边界](docs/hp-media-admission.md)。
+本分支仅实现了独立的登录准入规则和有界的压缩访问单元队列，验证范围限于合成输入。尚未接通 Apple 的 High Performance 协议，不会开放媒体通道或出现在连接选项中，现有 VNC 和 RDP 不变。见[登录准入](docs/hp-media-admission.md)和[单元队列](docs/hp-access-unit-queue.md)。
 
 感谢 [Open Screen Sharing](https://github.com/nekohasekai/open-screen-sharing) 的作者和贡献者为此方向提供启发。本分支的准入代码和测试均独立编写，未使用其源码或生成的绑定，也不隶属于该项目或 Apple。
