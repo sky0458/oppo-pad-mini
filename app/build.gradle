@@ -181,6 +181,44 @@ dependencies {
     robolectricSdk 'org.robolectric:android-all-instrumented:15-robolectric-12650502-i7@jar'
 }
 
+// Robolectric can modify JCA provider priority. Run the host TLS fixture in its own JVM.
+def hpTlsSuite = 'io.github.externalvnc.repo.manager.hp.MediaAdmissionTlsTest'
+def hpTlsLoopback = tasks.register('testHpTlsLoopback', Test) {
+    group = 'verification'
+    description = 'Runs the six QA-T01 TLS loopback cases in an isolated host JVM.'
+    // Reuse the AGP compilation and runtime classpath, not the base test task's result.
+    def debugTests = tasks.named('testDebugUnitTest', Test).get()
+    dependsOn 'compileDebugUnitTestJavaWithJavac'
+    testClassesDirs = debugTests.testClassesDirs
+    classpath = debugTests.classpath
+    javaLauncher.set(debugTests.javaLauncher)
+    useJUnit()
+    filter {
+        includeTestsMatching hpTlsSuite
+        failOnNoMatchingTests = true
+    }
+    binaryResultsDirectory.set(layout.buildDirectory.dir('test-results/testHpTlsLoopback/binary'))
+    reports {
+        junitXml.required = true
+        junitXml.outputLocation.set(layout.buildDirectory.dir('test-results/testHpTlsLoopback'))
+        html.required = true
+        html.outputLocation.set(layout.buildDirectory.dir('reports/tests/testHpTlsLoopback'))
+    }
+    afterSuite { suite, result ->
+        if (suite.parent == null) {
+            logger.lifecycle("QA-T01 TLS: ${result.testCount} tests, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+            if (result.testCount != 6 || result.skippedTestCount != 0)
+                throw new GradleException('QA-T01 requires all six TLS cases to execute')
+        }
+    }
+}
+tasks.withType(Test).configureEach {
+    if (name == 'testDebugUnitTest') {
+        filter.excludeTestsMatching(hpTlsSuite)
+        finalizedBy(hpTlsLoopback)
+    }
+}
+
 checkstyle {
     toolVersion = '10.17.0'
     configFile = rootProject.file('config/checkstyle/checkstyle.xml')
@@ -321,7 +359,7 @@ def jacocoCoreStateMachineClasses = fileTree(
 
 
 tasks.register('jacocoTestDebugUnitTestReport', JacocoReport) {
-    dependsOn 'testDebugUnitTest'
+    dependsOn 'testDebugUnitTest', hpTlsLoopback
     description = 'Generates JaCoCo XML and HTML code coverage reports for debug unit tests.'
     group = 'verification'
     reports {
@@ -330,7 +368,8 @@ tasks.register('jacocoTestDebugUnitTestReport', JacocoReport) {
     }
     sourceDirectories.setFrom(files('src/main/java'))
     classDirectories.setFrom(jacocoDebugClasses)
-    executionData.setFrom(fileTree(dir: layout.buildDirectory, includes: ['jacoco/testDebugUnitTest.exec']))
+    executionData.setFrom(fileTree(dir: layout.buildDirectory,
+            includes: ['jacoco/testDebugUnitTest.exec', 'jacoco/testHpTlsLoopback.exec']))
 }
 
 tasks.register('jacocoCoreCoverageVerification', JacocoCoverageVerification) {
@@ -393,7 +432,7 @@ tasks.register('verifyPmdComplexity', Exec) {
 tasks.register('qualityGate') {
     description = 'Runs all v0.15.1 CI quality gates: unit tests (incl. ArchUnit), Checkstyle, PMD, SpotBugs, JaCoCo, and Android Lint.'
     group = 'verification'
-    dependsOn 'testDebugUnitTest', 'checkstyleMain', 'pmdMain', 'spotbugsDebug',
+    dependsOn 'testDebugUnitTest', hpTlsLoopback, 'checkstyleMain', 'pmdMain', 'spotbugsDebug',
             'jacocoTestDebugUnitTestReport', 'jacocoCoreCoverageVerification', 'verifyCoreCoverageModules',
             'verifyPmdComplexity', 'lintDebug'
 }

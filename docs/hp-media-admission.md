@@ -17,7 +17,7 @@
 | 六个回环用例 | 匹配：登录 1 次；缺 pin：控制连接 0 次；换身份、仅提供其他方式、证明前取消后迟到成功：均登录 0 次；明确拒绝：登录恰好 1 次。没有媒体开启接口，不把它说成真实 UDP 抓包结果。 |
 | [独立 JCA 验证器](../app/src/test/java/io/github/externalvnc/repo/manager/hp/MediaAdmissionTest.java) | 复制公开身份但无私钥的负例由独立签名验证覆盖：空证明、错误私钥、旧代次、其他通道随机挑战均失败。另测重入、登录回包丢失和登记数组被修改。此处未伪造 TLS 握手，挑战和签名仅为测试数据。 |
 
-通过现有 Android CI 的 `android-quality` 任务（含 `:app:qualityGate`）核验上述断言；本说明记录的是预期，不是执行结果。Apple 的握手、身份来源、媒体协商、路由和设备性能仍未知。
+通过现有 Android CI 的 `android-quality` 任务（含 `:app:qualityGate`）核验上述断言。六例 TLS 回环由 `:app:testHpTlsLoopback` 在独立 JVM 执行，防止 Robolectric 改变全局加密提供方后影响 JSSE 内部调用。运行 `:app:testDebugUnitTest` 也会执行该任务。回环报告在 `app/build/test-results/testHpTlsLoopback/`，随 CI 证据上传；原 JVM 报告、静态检查和覆盖率门禁全部保留。本说明记录的是预期，不是执行结果。Apple 的握手、身份来源、媒体协商、路由和设备性能仍未知。
 
 ## 来源记录（2026-12-15 UTC）
 
