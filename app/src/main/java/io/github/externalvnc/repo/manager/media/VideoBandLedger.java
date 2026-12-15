@@ -59,19 +59,28 @@ public final class VideoBandLedger {
                              int changedMask, boolean endOfFrame) {
         if (!owns(callbackEpoch)) return rejected(Admission.STALE);
         if (!validCoordinates(frameId, band)) return rejected(Admission.INVALID);
-        boolean newFrame = frameId != lastFrame;
-        if ((newFrame && !canStart(frameId)) || (!newFrame && lastEnded)) {
+        if (frameId == lastFrame) return appendBand(band, changedMask, endOfFrame);
+        return startFrame(frameId, band, changedMask, endOfFrame);
+    }
+
+    private Submission startFrame(long frameId, int band, int mask, boolean endOfFrame) {
+        if (!canStart(frameId) || mask != (1 << band)) return rejected(Admission.INVALID);
+        if (pending.size() == MAX_PENDING_FRAMES || ticketsFull()) return rejected(Admission.FULL);
+        var frame = new Frame(frameId, bands);
+        pending.addLast(frame);
+        lastFrame = frameId;
+        return register(frame, band, mask, endOfFrame);
+    }
+
+    private Submission appendBand(int band, int mask, boolean endOfFrame) {
+        Frame frame = pending.peekLast();
+        if (lastEnded || frame == null || mask != (frame.mask | (1 << band)))
             return rejected(Admission.INVALID);
-        }
-        Frame frame = newFrame ? null : pending.peekLast();
-        int mask = (frame == null ? 0 : frame.mask) | (1 << band);
-        if (changedMask != mask) return rejected(Admission.INVALID);
-        if (atCapacity(newFrame)) return rejected(Admission.FULL);
-        if (frame == null) {
-            frame = new Frame(frameId, bands);
-            pending.addLast(frame);
-            lastFrame = frameId;
-        }
+        if (ticketsFull()) return rejected(Admission.FULL);
+        return register(frame, band, mask, endOfFrame);
+    }
+
+    private Submission register(Frame frame, int band, int mask, boolean endOfFrame) {
         long ticket = ++nextTicket;
         frame.latest[band] = ticket;
         frame.mask = mask;
@@ -85,10 +94,7 @@ public final class VideoBandLedger {
         return frameId > 0 && band >= 0 && band < bands && nextTicket < Long.MAX_VALUE;
     }
 
-    private boolean atCapacity(boolean newFrame) {
-        return outstanding.size() == MAX_OUTSTANDING_TICKETS
-                || (newFrame && pending.size() == MAX_PENDING_FRAMES);
-    }
+    private boolean ticketsFull() { return outstanding.size() == MAX_OUTSTANDING_TICKETS; }
 
     private boolean canStart(long frameId) {
         return lastEnded && (lastFrame == 0

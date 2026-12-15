@@ -2,6 +2,12 @@
 
 在 Android 平板上通过 VNC 操作家里的 Mac。应用支持局域网地址和 Tailscale 跨网连接，默认将远端桌面显示在当前屏幕。接入独立 HDMI 显示器后，可以把同一会话的画面移到外屏，继续用 Pad 控制。应用使用 Android 标准接口，最低支持 Android 8.0（API 26）。
 
+## 0.21.1 开发分支状态
+
+当前分支仍为 **MIT**，只包含原创的协议选择、网络准入和媒体基础，**没有接通 Apple High Performance，也没有可开启的 HP 入口**。现有 VNC（包括 ARD MVS 和 Apple Push）及 0.21.0 的 RDP 路径继续保留，默认行为不变；它们不等同于 Apple High Performance。若已有配置指定 HP，本版本明确提示不可用，不发送凭据，也不会自动换协议。
+
+[Open Screen Sharing](https://github.com/nekohasekai/open-screen-sharing) 仅作为已锁定的技术参考，没有复制或集成其代码、生成物或媒体组件。开发 CI 结果不是 HP 上屏、4K60 或可发布证明。详见[准入与验证](docs/v0.21.1-apple-hp-admission.md)。
+
 ## 在 Pad 上连接 Mac
 
 1. 在 Mac 的「系统设置 → 通用 → 共享 → 屏幕共享」开启共享，并授权要登录的本地用户。终端命令 `id -un` 可以查看当前用户的短用户名。
