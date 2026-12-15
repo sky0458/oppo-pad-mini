@@ -64,7 +64,8 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/evnc-rdp.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-cp -- "$root/native/rdp/rdp_bridge.c" "$scratch/rdp_bridge.c"
+cp -- "$root/native/rdp/rdp_bridge.c" "$root/native/rdp/runtime_home.h" "$scratch/"
+shasum -a 256 "$scratch/runtime_home.h"
 bridge_digest=$(shasum -a 256 "$scratch/rdp_bridge.c")
 echo "RDP bridge SHA-256: ${bridge_digest%% *}"
 mkdir -p "$output"

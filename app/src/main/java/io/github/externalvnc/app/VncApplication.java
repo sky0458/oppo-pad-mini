@@ -58,7 +58,8 @@ public final class VncApplication extends Application {
         Handler main = new Handler(Looper.getMainLooper());
         ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
         RemoteSession session = new RemoteSession(new DesktopConnections(
-                new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC), BuildConfig.RDP_CANDIDATE));
+                new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC), BuildConfig.RDP_CANDIDATE,
+                this::getNoBackupFilesDir));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
                 new SessionDiagnosticAdapter(this, diagnostics, this::rendererRequest),

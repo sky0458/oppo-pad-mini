@@ -13,11 +13,13 @@ import io.github.externalvnc.common.OperationIdentity.SessionIdentity;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.TransportClose;
 import io.github.externalvnc.common.TransportCloseReason;
+import java.io.File;
 import java.security.GeneralSecurityException;
 import java.util.List;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** One authenticated FreeRDP transport and one ordered owner. No library code is entered from Surface callbacks. */
 final class RdpClient extends RdpInputAdapter {
@@ -29,6 +31,7 @@ final class RdpClient extends RdpInputAdapter {
     private final DesktopEvents sink;
     private final FramePipelineProgress pipeline;
     private final RdpOutput output;
+    private final Supplier<File> appPrivateDirectory;
     private String user, password;
     private long nativeHandle;
     private volatile boolean live, closing;
@@ -36,8 +39,9 @@ final class RdpClient extends RdpInputAdapter {
     private ScheduledFuture<?> timeout, baselineTimeout;
     private BusinessException terminalError;
 
-    RdpClient(ConnectionProfile profile, String user, String password, DesktopEvents sink) {
+    RdpClient(ConnectionProfile profile, String user, String password, DesktopEvents sink, Supplier<File> appPrivateDirectory) {
         this.profile = profile;
+        this.appPrivateDirectory = appPrivateDirectory;
         this.user = user == null ? "" : user;
         this.password = password == null ? "" : password;
         this.sink = sink;
@@ -84,7 +88,7 @@ final class RdpClient extends RdpInputAdapter {
         try {
             var verifier = new RdpCertificateVerifier(profile.host, profile.port, profile.serverCertificateSha256);
             nativeHandle = RdpNativeBridge.nativeOpen(profile.host, profile.port, user, password,
-                    RdpFrames.MAX_WIDTH, RdpFrames.MAX_HEIGHT, verifier);
+                    RdpFrames.MAX_WIDTH, RdpFrames.MAX_HEIGHT, verifier, RdpStorage.initialize(appPrivateDirectory.get()));
             if (nativeHandle == 0) throw new BusinessException(Code.RDP_UNAVAILABLE);
             return nativeHandle;
         } catch (GeneralSecurityException | IllegalArgumentException error) {

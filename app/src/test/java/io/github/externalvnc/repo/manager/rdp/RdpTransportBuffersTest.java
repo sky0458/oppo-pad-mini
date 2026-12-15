@@ -56,7 +56,7 @@ public class RdpTransportBuffersTest {
         var routes = new DesktopConnections((profile, u, pw, m, events) -> {
             vncCalls.incrementAndGet();
             return null;
-        }, false);
+        }, false, () -> { throw new AssertionError("VNC and disabled RDP must not initialize RDP storage"); });
         var mode = io.github.externalvnc.common.ConnectionMode.DIRECT;
         var auth = io.github.externalvnc.common.AuthMode.AUTO;
         var vnc = new io.github.externalvnc.common.ConnectionProfile("profile-a", "Mac", "localhost", 5900,

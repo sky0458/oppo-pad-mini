@@ -2,6 +2,7 @@
  * FreeRDP client adapter. The Java transport owns the protocol thread and
  * drains asynchronous wake/abort users before freeing the native handle.
  */
+#include "runtime_home.h"
 #include <jni.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -227,7 +228,7 @@ static bool set_text(JNIEnv *env, rdpSettings *s, FreeRDP_Settings_Keys_String k
     return ok;
 }
 
-static bool configure(rdpSettings *s, jint port, jint w, jint h) {
+static bool configure(rdpSettings *s, jint port, jint w, jint h, const char *private_directory) {
     const FreeRDP_Settings_Keys_Bool off[] = { FreeRDP_TlsSecurity, FreeRDP_RdpSecurity,
         FreeRDP_RdstlsSecurity, FreeRDP_AadSecurity, FreeRDP_IgnoreCertificate,
         FreeRDP_AutoAcceptCertificate, FreeRDP_GatewayEnabled, FreeRDP_SupportGraphicsPipeline,
@@ -238,7 +239,10 @@ static bool configure(rdpSettings *s, jint port, jint w, jint h) {
         if (!freerdp_settings_set_bool(s, off[i], FALSE)) return false;
     // In the pinned connection.c a set bit skips each address family before Redirect
     // runs. Skip all families to prevent even DNS lookup of a server-supplied target.
-    return freerdp_settings_set_uint32(s, FreeRDP_RedirectionPreferType, NO_REDIRECT_ADDRESS_LOOKUP) &&
+    return freerdp_settings_set_string(s, FreeRDP_HomePath, private_directory) &&
+           freerdp_settings_set_string(s, FreeRDP_ConfigPath, private_directory) &&
+           freerdp_settings_set_string(s, FreeRDP_ActionScript, NULL) &&
+           freerdp_settings_set_uint32(s, FreeRDP_RedirectionPreferType, NO_REDIRECT_ADDRESS_LOOKUP) &&
            freerdp_settings_set_uint32(s, FreeRDP_ProxyType, PROXY_TYPE_IGNORE) &&
            freerdp_settings_set_uint32(s, FreeRDP_MultitransportFlags, 0) &&
            freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, TRUE) &&
@@ -266,7 +270,7 @@ static void close_bridge(JNIEnv *env, struct bridge *b) {
 
 JNIEXPORT jint JNICALL JNI_RDP(nativeVersion)(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    return 1;
+    return 2;
 }
 
 static pthread_once_t log_setup = PTHREAD_ONCE_INIT;
@@ -276,10 +280,8 @@ static void disable_upstream_logs(void) {
     WLog_SetLogLevel(WLog_GetRoot(), WLOG_OFF);
 }
 
-JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring host, jint port,
-        jstring user, jstring password, jint w, jint h, jobject verifier) {
-    (void)cls;
-    if (!size_ok((uint32_t)w, (uint32_t)h) || port <= 0 || port > UINT16_MAX || !verifier) return 0;
+static jlong open_bridge(JNIEnv *env, jstring host, jint port, jstring user, jstring password,
+                         jint w, jint h, jobject verifier, const char *private_directory) {
     pthread_once(&log_setup, disable_upstream_logs);
     freerdp *instance = freerdp_new();
     if (!instance) return 0;
@@ -299,7 +301,7 @@ JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring hos
     b->coverage = calloc((MAX_W * MAX_H + 63u) / 64u, sizeof(*b->coverage));
     if (!b->verifier || !b->command || !b->coverage) goto fail;
     rdpSettings *s = b->base.settings;
-    if (!configure(s, port, w, h) || !set_text(env, s, FreeRDP_ServerHostname, host) ||
+    if (!configure(s, port, w, h, private_directory) || !set_text(env, s, FreeRDP_ServerHostname, host) ||
         !set_text(env, s, FreeRDP_Username, user) || !set_text(env, s, FreeRDP_Password, password)) goto fail;
     const char *endpoint = freerdp_settings_get_string(s, FreeRDP_ServerHostname);
     if (!endpoint || !*endpoint) goto fail;
@@ -312,6 +314,19 @@ JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring hos
 fail:
     close_bridge(env, b);
     return 0;
+}
+
+JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring host, jint port,
+        jstring user, jstring password, jint w, jint h, jobject verifier, jstring directory) {
+    (void)cls;
+    if (!size_ok((uint32_t)w, (uint32_t)h) || port <= 0 || port > UINT16_MAX || !verifier || !directory) return 0;
+    const char *private_directory = (*env)->GetStringUTFChars(env, directory, NULL);
+    if (!private_directory) return 0;
+    jlong handle = 0;
+    if (evnc_rdp_home_init(private_directory))
+        handle = open_bridge(env, host, port, user, password, w, h, verifier, private_directory);
+    (*env)->ReleaseStringUTFChars(env, directory, private_directory);
+    return handle;
 }
 
 JNIEXPORT jint JNICALL JNI_RDP(nativeConnect)(JNIEnv *env, jclass cls, jlong handle) {
