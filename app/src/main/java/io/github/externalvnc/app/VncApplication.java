@@ -31,7 +31,9 @@ public final class VncApplication extends Application {
     private static final String PIXEL_BACKEND = "pixel_backend";
     private static final String EXPERIMENTAL_VULKAN = "experimental_vulkan_presentation";
     private static final String UNIFIED_VULKAN = "unified_vulkan_presentation";
+    private static final String THERMAL_PROTECTION = "thermal_presentation_protection";
     private SharedPreferences settings;
+    private AndroidThermalMonitor thermalMonitor;
     private AppBuildInfo buildInfo;
     private AppLog diagnostics;
     private SessionService sessions;
@@ -61,6 +63,8 @@ public final class VncApplication extends Application {
                 (context, error) -> diagnostics.log(error.code() == BusinessException.Code.INTERNAL_ERROR
                         ? LogLevel.ERROR : LogLevel.WARN, "RFB", context, false, AppLog.safeFailure(error)));
         sessions.enableNativeSurfaceDelivery();
+        thermalMonitor = new AndroidThermalMonitor(this, thermal -> sessions.observeEfficiency(thermal, thermalProtection()));
+        thermalMonitor.start();
         observeDefaultNetwork(connectivity, main);
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
@@ -144,6 +148,13 @@ public final class VncApplication extends Application {
 
     public void setUnifiedVulkan(boolean enabled) {
         settings.edit().putBoolean(UNIFIED_VULKAN, enabled).apply();
+    }
+
+    public boolean thermalProtection() { return settings.getBoolean(THERMAL_PROTECTION, false); }
+
+    public void changeThermalProtection(boolean enabled) {
+        settings.edit().putBoolean(THERMAL_PROTECTION, enabled).apply();
+        sessions.observeEfficiency(thermalMonitor.latest(), enabled);
     }
 
     public void setLogLevel(LogLevel level) {

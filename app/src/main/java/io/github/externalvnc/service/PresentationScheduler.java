@@ -69,7 +69,6 @@ final class PresentationScheduler<T> {
     static final long UNSET = Long.MIN_VALUE;
     private static final long MIN_PRIORITY_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MAX_PREPARATION_NS = TimeUnit.MILLISECONDS.toNanos(34);
-    private static final long MAX_WORKER_LEAD_NS = TimeUnit.MILLISECONDS.toNanos(2);
 
     record Timing(long available, long captureDue, long deadline, long capturedFrom, long capturedAt,
                   long enqueued, long appliedFrom, long appliedAt, long nextCaptureDue, long interval, long previousApply,
@@ -150,12 +149,18 @@ final class PresentationScheduler<T> {
 
     synchronized void wakePending() { arm(); }
 
-    void limit(int fps) {
+    void limit(int fps) { updateLimit(fps, true); }
+
+    /** Repace future captures, never invalidate an already-owned buffer for a thermal limit. */
+    void limitAfterFlight(int fps) { updateLimit(fps, false); }
+
+    private void updateLimit(int fps, boolean cancelOwned) {
         Runnable discard;
         synchronized (this) {
             int next = Math.max(1, fps);
             if (limit == next || closed) return;
             limit = next;
+            if (!cancelOwned && active != null) return;
             discard = invalidate(false);
         }
         if (discard != null) discard.run();
@@ -208,7 +213,7 @@ final class PresentationScheduler<T> {
     private void arm() {
         if (closed || suspended || active != null || cancelWake != null || !pending || !target.ready()) return;
         long now = clock.getAsLong();
-        long interval = interval();
+        long interval = PresentationTimingPolicy.interval(limit);
         boolean urgent = priority && (lastPriority == UNSET || now - lastPriority >= MIN_PRIORITY_INTERVAL_NS);
         long deadline = urgent || lastApplied == UNSET ? now : Math.max(now, lastApplied + interval);
         long preparation = target.workerReady() ? Math.min(workerLeadNs, interval / 4)
@@ -221,8 +226,6 @@ final class PresentationScheduler<T> {
         target.due(deadline);
         cancelWake = timer.schedule(started - now, () -> wake(revision, slot));
     }
-
-    private long interval() { return (1_000_000_000L + limit - 1) / limit; }
 
     private void cancelTimer() {
         wakeId++;
@@ -500,18 +503,6 @@ final class PresentationScheduler<T> {
         target.observed(batch, flight.timing(acknowledged, next));
     }
 
-    private long captureLead(Flight<T> flight) {
-        long capture = flight.capturedAt - flight.slot.captureDue();
-        if (!smooth) return Math.max(0L, Math.min(MAX_WORKER_LEAD_NS, capture - 250_000L));
-        // Absorb wake jitter only under sustained delivery pressure. arm() also
-        // caps the lead at a quarter-period. Never advance the actual submit.
-        long late = Math.max(0L, flight.appliedFrom - Math.max(flight.slot.deadline(), flight.capturedAt));
-        long service = flight.appliedAt.get() - flight.appliedFrom;
-        long pressure = Math.max(0L, service - flight.slot.interval() * 3 / 4);
-        long allowance = Math.min(1_000_000L, late + pressure);
-        return Math.min(4_000_000L, Math.max(0L, capture) + allowance);
-    }
-
     private synchronized long complete(Flight<T> flight, boolean applied, boolean paced, long retryDelay) {
         if (active != flight) return UNSET;
         if (applied && !flight.resetPacing) {
@@ -522,7 +513,9 @@ final class PresentationScheduler<T> {
             if (flight.directWorker) {
                 // Include timer dispatch and worker queue, not only capture service time.
                 // Bounded lead retains strict apply spacing and exactly one lease.
-                long observed = captureLead(flight);
+                long observed = PresentationTimingPolicy.measure(smooth, flight.capturedAt - flight.slot.captureDue(),
+                        flight.appliedFrom - Math.max(flight.slot.deadline(), flight.capturedAt),
+                        flight.appliedAt.get() - flight.appliedFrom, flight.slot.interval());
                 // Fast attack, slow decay avoids oscillating after a single
                 // fast capture between two delayed dispatches.
                 workerLeadNs = Math.max(observed, (3 * workerLeadNs + observed) / 4);

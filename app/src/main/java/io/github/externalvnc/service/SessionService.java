@@ -1,5 +1,6 @@
 package io.github.externalvnc.service;
 
+import io.github.externalvnc.common.EfficiencyStatus;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.DisplaySelection;
 import io.github.externalvnc.common.DisplaySelection.Crop;
@@ -144,7 +145,6 @@ public final class SessionService {
         Runnable schedule(long delayMillis, Runnable task);
     }
 
-    private static final long SECOND = 1_000_000_000L;
     private final RemoteSession session;
     private final AdaptiveResolution adaptiveResolution;
     private final SavedProfiles profiles;
@@ -191,6 +191,7 @@ public final class SessionService {
     private EndpointFamily endpointFamily;
     private volatile ConnectionHealth health = ConnectionHealth.DISCONNECTED;
     private FrameRefreshState frameRefreshState = FrameRefreshState.CURRENT;
+    private final SessionEfficiency efficiency;
     private final SessionOutputState outputState = new SessionOutputState();
     private volatile FrameRecoveryStatus recoveryStatus = FrameRecoveryStatus.initial();
 
@@ -244,12 +245,16 @@ public final class SessionService {
         displays = new SessionDisplayController(session, new DisplayActions(), delays, clock, ui, this::diagnostic);
         input = new SessionInput(session, displayScope, this::acceptsInput, () -> current.cursor.position(),
                 this::inputDiagnostics, clock, () -> sessionSettings.input);
-        statusPulse = new SessionPulse(1000, delays, this::active, this::tick);
+        budget = new ReconnectBudget(jitter);
+        retries = new SessionRetrySchedule(budget, delays, clock, this::lifecycle, this::retryWhenReady);
+        statusPulse = new SessionPulse(() -> retries.observerInterval(state, current, frameSync), delays, this::active, this::tick);
+        efficiency = new SessionEfficiency(delays, ignored -> {
+            Events events = current;
+            if (events != null) events.presentation.resourceLimit(presentationLimit());
+        });
         recoveryPulse = new SessionPulse(TimeUnit.NANOSECONDS.toMillis(healthMonitor.config().checkIntervalNs()),
                 backgroundDelays, this::active, this::evaluateFrameHealthBackground);
         presentationWorker = snapshotWorker;
-        budget = new ReconnectBudget(jitter);
-        retries = new SessionRetrySchedule(budget, delays, clock, this::lifecycle, this::retryWhenReady);
         trafficOrchestrator = new SessionTrafficOrchestrator(new SessionTrafficOrchestrator.Host() {
             @Override public void applyTargetFps(int fps, Reason reason) {
                 int old = requestFps;
@@ -264,7 +269,7 @@ public final class SessionService {
 
             @Override public SessionFrameRates.Limits measuredLimits(int requestBudget) {
                 return outputState.visible()
-                        ? new SessionFrameRates.Limits(targetFps, requestFps(), requestBudget, outputState.limit(90)) : null;
+                        ? new SessionFrameRates.Limits(targetFps, requestFps(), requestBudget, efficiency.clamp(outputState.limit(90))) : null;
             }
 
             @Override public boolean applyMeasuredRate(boolean local, Adjustment change) {
@@ -603,19 +608,13 @@ public final class SessionService {
 
     private void tick() {
         long now = clock.getAsLong();
-        boolean waitingForNetwork = state == State.RECONNECTING || state == State.RECONNECT_WAIT;
-        boolean waitingForRemoteSeed = state == State.CONNECTED && current != null && !current.validatedFrame;
-        if (budget.expired(now) && (waitingForNetwork || (waitingForRemoteSeed && !current.readingWithProgress()))) {
+        if (retries.exhausted(now, state, current, frameSync)) {
             fail(new BusinessException(Code.RECONNECT_EXHAUSTED));
             return;
         }
-        if (budget.running() && frameSync.sync() == FrameSyncState.SYNCED
-                && now - frameSync.synchronizedAt() >= 60 * SECOND) {
-            budget.reset();
-        }
         if (state == State.CONNECTED && current != null) {
             updateQuality(now);
-            adaptiveResolution.update(now, current.metrics);
+            if (!efficiency.limited()) adaptiveResolution.update(now, current.metrics);
             current.performance.update(now, current.metrics, current.pipeline.snapshot(now),
                     trafficOrchestrator.pressure().summary());
         }
@@ -748,10 +747,9 @@ public final class SessionService {
     }
 
     private void resetQuality(boolean skipNextWindow) {
-        long windows = current == null ? 0L : current.metrics.completedWindows();
-        QualitySettings quality = sessionSettings.quality;
-        trafficOrchestrator.reset(quality, requestFps, sessionSettings.trafficControl,
-                serverPush, session.frameWidth(), session.frameHeight(), windows, skipNextWindow);
+        trafficOrchestrator.reset(sessionSettings.quality, requestFps, sessionSettings.trafficControl,
+                serverPush, session.frameWidth(), session.frameHeight(),
+                current == null ? 0L : current.metrics.completedWindows(), skipNextWindow);
     }
 
     public enum DefaultNetworkChange { AVAILABLE, CHANGED, LOST }
@@ -762,7 +760,9 @@ public final class SessionService {
         if (!active() && !canRetry()) return;
         lifecycle("DEFAULT_NETWORK_CHANGED", diagnosticContext(), "change=" + change + " state=" + state);
         // The transport may still be routed through the same VPN. Recovery requires transport evidence.
-        if (state == State.CONNECTED) resetQuality(true);
+        if (state == State.CONNECTED)
+            trafficOrchestrator.onDefaultNetworkChanged(sessionSettings.quality, targetFps, requestFps(),
+                    current == null ? 0 : current.metrics.completedWindows(), clock.getAsLong());
     }
 
     private void preemptAutoTraffic(PreemptionCause cause, String detail) {
@@ -788,7 +788,7 @@ public final class SessionService {
 
     private boolean applyMeasuredRate(boolean local, Adjustment change) {
         int old = local ? targetFps : requestFps;
-        if (old == change.fps()) return false;
+        if (old == change.fps() || local && efficiency.limited()) return false;
         if (local) setTargetFps(change.fps());
         else setRequestFps(change.fps());
         trafficOrchestrator.recordAdjustment(sessionSettings.quality.mode(), old, change.fps(), change.reason());
@@ -813,6 +813,7 @@ public final class SessionService {
 
     public void setForeground(boolean visible) {
         retries.foreground(visible, diagnosticContext(), state, () -> session.redraw(RefreshReason.HEALTH_PROBE));
+        statusPulse.restart();
     }
 
     public DiagnosticContext diagnosticContext() {
@@ -923,7 +924,6 @@ public final class SessionService {
 
     private void frameSynchronized(Frame frame, long now) {
         trafficOrchestrator.onTransientFrameSynced(now);
-        retries.completeForegroundRecovery(diagnosticContext(), now, frame.generation, frame.sequence);
         diagnostic(LogLevel.INFO, "FRAME_SYNC", "Synchronized generation=" + frame.generation
                 + " sequence=" + frame.sequence + " size=" + frame.width + "x" + frame.height);
         notifyTransport(false);
@@ -991,7 +991,11 @@ public final class SessionService {
         if (outputState.changeRefreshRate(refreshRate)) updatePresentationLimit();
     }
 
-    public int presentationLimit() { return outputState.limit(FrameRate.normalize(targetFps)); }
+    public int presentationLimit() { return efficiency.clamp(outputState.limit(FrameRate.normalize(targetFps))); }
+
+    public void observeEfficiency(EfficiencyStatus.Thermal level, boolean allowed) { efficiency.update(level, allowed); }
+
+    public EfficiencyStatus efficiencyStatus() { return efficiency.status(); }
 
     public int requestFps() { return serverPush ? 0 : requestFps; }
 
@@ -1185,6 +1189,7 @@ public final class SessionService {
                             (message, frameGeneration) -> log.accept(LogLevel.DEBUG, "PRESENTER_CPU",
                                     new DiagnosticContext(id, epoch, frameGeneration), false, message))));
             presentation.configure(viewerSettings().renderProfile, presentationLimit());
+            presentation.observeForegroundProofs(retries, outputState::visible);
         }
 
         @Override boolean isCurrent() { return current == this; }

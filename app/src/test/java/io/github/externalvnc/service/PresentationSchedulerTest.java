@@ -38,6 +38,26 @@ public class PresentationSchedulerTest {
         assertEquals(List.of(1, 2, 3, 4), h.target.frames);
     }
 
+    @Test public void thermalCapRetainsAlreadyOwnedFlightAndRepacesTheNextOne() {
+        Harness h = new Harness();
+        h.scheduler.limit(60);
+        h.offer(1, false);
+        h.runTimer();
+        h.worker.removeFirst().run();
+        assertEquals(1, h.ui.size());
+        h.offer(2, false);
+        h.scheduler.limitAfterFlight(30);
+        assertEquals(0, h.target.released);
+        h.ui.removeFirst().run();
+        assertEquals(List.of(1), h.target.frames);
+        assertTrue(h.target.lastAccepted);
+        h.advanceTo(18);
+        assertEquals(List.of(1), h.target.frames);
+        h.advanceTo(35);
+        assertEquals(List.of(1, 2), h.target.frames);
+        assertEquals(2, h.target.released);
+    }
+
     @Test public void eightMillisecondCaptureFitsWithinTheThirtyFpsPeriod() {
         Harness h = new Harness();
         h.captureMs = 8;

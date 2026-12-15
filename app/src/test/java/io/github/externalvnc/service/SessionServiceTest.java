@@ -405,6 +405,24 @@ public class SessionServiceTest {
         }
     }
 
+    @Test public void thermalPolicyOnlyChangesOptedInOutputCapNotRequestRate() {
+        var time = new ManualTime();
+        SessionService viewer = createService(new RemoteSession((p, u, pw, m, events) -> {
+            throw new AssertionError("A local cap must not start a transport");
+        }), reader, time);
+        viewer.changeQuality(new QualitySettings(QualityMode.HIGH, 60, 60, QualitySettings.Color.RGB888, true));
+        int request = viewer.requestFps();
+        int previous = viewer.presentationLimit();
+        viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, false);
+        assertEquals(previous, viewer.presentationLimit());
+        viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, true);
+        assertEquals(Math.min(30, previous), viewer.presentationLimit());
+        assertEquals(request, viewer.requestFps());
+        viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.UNKNOWN, true);
+        assertEquals(previous, viewer.presentationLimit());
+        assertEquals(request, viewer.requestFps());
+    }
+
     @Test public void backgroundCloseKeepsOnePendingRetryAndRunsItOnForeground() throws Exception {
         try (LoopbackDesktop server = new LoopbackDesktop()) {
             ManualTime time = new ManualTime();
@@ -413,6 +431,7 @@ public class SessionServiceTest {
             profile("one", server.port(), "", AuthMode.AUTO);
             Output output = new Output();
             viewer.attach(output);
+            viewer.setOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false);
             long logical = viewer.start("one", null);
             try {
                 dispatchUntil(() -> output.frame != null);
@@ -430,6 +449,9 @@ public class SessionServiceTest {
                 time.advance(0);
                 dispatchUntil(() -> output.frame.epoch > previousEpoch);
                 viewer.frameApplied(output.frame, 0);
+                assertFalse(lifecycle.stream().anyMatch(message -> message.contains("event=FOREGROUND_RECOVERED")));
+                time.advance(1);
+                viewer.frameDrawn(output.frame.epoch, output.frame.generation, output.frame.sequence);
                 assertEquals(2, server.authentications.get());
                 assertEquals(logical, viewer.id());
                 for (String event : List.of("TRANSPORT_END", "READER_RETURN", "TRANSPORT_END_ENQUEUED",
@@ -442,7 +464,8 @@ public class SessionServiceTest {
                 assertTrue(lifecycle.stream().anyMatch(message -> message.contains("event=TRANSPORT_END")
                         && message.contains("source=") && message.contains("foreground=false")));
                 assertTrue(lifecycle.stream().anyMatch(message -> message.contains("event=FOREGROUND_RECOVERED")
-                        && message.contains("backgroundMs=360000")));
+                        && message.contains("backgroundMs=360000") && message.contains("mode=RECONNECT")
+                        && message.contains("evidence=APPLICATION_OUTPUT_PROOF")));
             } finally {
                 viewer.disconnect();
             }

@@ -144,11 +144,17 @@ final class SessionFrameRates {
     }
 
     void reset(QualitySettings quality, long lastWindow) {
+        reset(quality, lastWindow, true);
+    }
+
+    QualitySettings reset(QualitySettings quality, long lastWindow, boolean measuredRates) {
+        var requestPolicy = quality.requestPolicy();
         presentation = new AdaptiveFrameRate(quality, Reason.LOCAL_RENDER_PRESSURE);
-        request = new AdaptiveFrameRate(quality.requestPolicy(), Reason.RECEIVE_DECODE_PRESSURE);
+        request = new AdaptiveFrameRate(requestPolicy, Reason.RECEIVE_DECODE_PRESSURE);
         this.lastWindow = lastWindow;
         framebufferGeneration = outputGeneration = -1;
         decision = null;
+        return measuredRates ? requestPolicy : quality;
     }
 
     void evaluate(SessionMetrics metrics, FramePipelineProgress pipeline, long now, boolean enabled,
@@ -185,6 +191,19 @@ final class SessionFrameRates {
         if (limits == null || limits.request() <= 0 || verifying() || !settled(window, pipeline)) return false;
         var next = request.limitForBudget(limits.request(), action.toFps(), window.request(), now);
         return apply(logicalId, pipeline, Axis.REQUEST, limits.request(), next, action.token(), changes);
+    }
+
+    int cancelNetworkProbe(int currentPresentation, int currentRequest, AdjustmentConsumer changes) {
+        if (!verifying() || decision == null || decision.result() != Result.VERIFYING) return currentRequest;
+        boolean local = decision.axis() == Axis.PRESENTATION;
+        int effective = local ? currentPresentation : currentRequest;
+        if (effective == decision.effectiveFps()
+                && changes.apply(local, new Adjustment(decision.before(), Reason.PROBE_REVERTED, Effect.NONE))) {
+            effective = decision.before();
+        }
+        cancel();
+        decision = decision.withResult(Result.CANCELLED, effective);
+        return local ? currentRequest : effective;
     }
 
     void cancel() {

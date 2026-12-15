@@ -141,6 +141,9 @@ enum evnc_vk_status evnc_vk_live_open(uint32_t width, uint32_t height,
         evnc_vk_release_platform release_platform, struct evnc_vk_live_wsi **out, int32_t *vk_result);
 enum evnc_vk_live_result evnc_vk_live_frame(struct evnc_vk_live_wsi *, uint32_t rgba);
 enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *);
+/* Only after a successful direct draw; BUSY can omit unrelated WSI checks.
+ * OK still requires the same full owner proof as evnc_vk_live_poll. */
+enum evnc_vk_live_result evnc_vk_live_poll_direct_completion(struct evnc_vk_live_wsi *);
 enum evnc_vk_live_result evnc_vk_live_prepare_final_batch(struct evnc_vk_live_wsi *,
     const struct evnc_vk_upload_batch *, evnc_vk_fill_staging, void *context);
 enum evnc_vk_live_result evnc_vk_live_submit_final_batch(struct evnc_vk_live_wsi *,

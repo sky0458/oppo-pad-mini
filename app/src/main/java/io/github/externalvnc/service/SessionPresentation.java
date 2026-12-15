@@ -66,6 +66,12 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         }
     }
 
+    private ForegroundOutputProof foregroundProof = ForegroundOutputProof.NONE;
+
+    void observeForegroundProofs(SessionRetrySchedule retries, BooleanSupplier visible) {
+        foregroundProof = new ForegroundOutputProof(retries, visible, output, frameSync, identity);
+    }
+
     private final PresentationScheduler<Batch> scheduler;
     private final LongSupplier clock;
     private final RemoteSession session;
@@ -117,6 +123,11 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         metrics.timings().presentationTarget(fps);
         scheduler.limit(fps);
     }
+    void resourceLimit(int fps) {
+        metrics.timings().presentationTarget(fps);
+        scheduler.limitAfterFlight(fps);
+    }
+
     void suspend() { scheduler.suspend(); }
     void generationChanged() { scheduler.reset(); }
 
@@ -166,6 +177,7 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
 
     void onDrawn(long generation, long outputRevision, long sequence, long drawNs, long decodedAtNs) {
         long now = clock.getAsLong();
+        foregroundProof.drawn(generation, outputRevision, sequence, now);
         if (!frameSync.onFrameDrawn(sequence, now)) return;
         metrics.drawn(generation, sequence);
         metrics.timings().recordStage(SessionMetrics.Stage.DRAW, drawNs);
@@ -452,7 +464,10 @@ final class SessionPresentation implements PresentationScheduler.Target<SessionP
         frameSync.onFrameApplied(frame.generation, frame.sequence, false, now);
         frameSync.onFrameDrawn(frame.sequence, now);
         recovery.onOutputApplied(frame.epoch, frame.generation, revision, frame.sequence, false, pixelChangeNs, now);
-        if (pixelChangeNs > 0) recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
+        if (pixelChangeNs > 0) {
+            recovery.onFrameDrawn(frame.epoch, frame.generation, revision, frame.sequence, now);
+            foregroundProof.drawn(frame.generation, revision, frame.sequence, now);
+        }
         return true;
     }
 

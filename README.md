@@ -223,3 +223,9 @@ python3 scripts/analyze-performance.py capture.txt --overlap history.txt --forma
 查看 `eligible` 为 True 的窗口，按会话、输出版本和场景分组。跨场景窗口标为 TRANSITION，旧导出没有标签时为 UNLABELLED。分别采集「4K 原画质」和「4K 流畅」时，核对日志中的 `renderProfile`、`presentationLimitFps` 和 Vulkan 的 `surfaceExtent`。每秒 GPU 接受的有效提交数描述客户端提交情况，实际显示帧率需要独立测量。
 
 诊断中的 `largeRead` 和 `largeDecode` 分别记录大矩形的收包与解码耗时。`QUALITY` 的 `decodeScope=rectangleSum` 以每次更新内的矩形解码耗时之和计量。`NATIVE_MVS_PROFILE` 中的 `blockTiles` 和 `mixedBlockTiles` 可用于确认大帧走并行块解码。报告中的 `changedNativeCommits`、`lastSourceSequence`、`lastAcknowledgedSource` 和分带计数用于区分解码提交、分带合并与输出确认。移动网络下的半屏错时、主机对照和验收命令见 [v0.20.2 验收记录](docs/v0.20.2-validation.md#第三轮半屏错时与移动网络)。
+
+### 0.20.4 能效与恢复
+
+「设置 → 显示 → 高温保护（本机呈现）」默认关闭。开启后，系统报告严重发热时只限制本机呈现上限（最多 30 帧），不会改变远端分辨率、编码或色彩。温度连续 30 秒处于正常或轻度后自动解除；系统不提供温控信号时不启用限制。连接页的「画质」状态可查看限制和恢复原因。原画质满载验收应关闭此开关，另测高温策略，不混算。
+
+静态或后台减少非关键状态刷新，协议解码、真实画面更新、输入与恢复仍有独立路径。前台恢复日志区分 `ORDINARY` 和 `RECONNECT`，`APPLICATION_OUTPUT_PROOF` 是当前输出的应用绘制或提交证据，不是物理屏幕响应。弱网自适应仍以用户已选设置为准，默认网络回调不代表已发生 Tailscale 直连/DERP 切换。外接功率计、同场网络及物理屏幕验收见[能效规程](docs/v0.20.4-efficiency-validation.md)。

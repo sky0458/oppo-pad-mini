@@ -149,6 +149,7 @@ final class SettingsPanel extends ScrollView {
         });
         settings.addView(selector);
         settings.addView(new VulkanOutputControls(context, application));
+        settings.addView(new EfficiencyControls(context, application));
     }
 
     private MaterialSwitch toggle(int label, boolean value) {

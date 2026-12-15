@@ -101,12 +101,45 @@ public class SessionRetryScheduleTest {
             alarms.get(0).run();
             assertEquals(1, calls.get());
             clock.addAndGet(150_000_000L);
-            schedule.completeForegroundRecovery(CONTEXT, clock.get(), 5, 12);
-            schedule.completeForegroundRecovery(CONTEXT, clock.get(), 5, 13);
+            schedule.recordCurrentOutputProof(new DiagnosticContext(1, 3, 3), clock.get(), 5, 12);
+            schedule.recordCurrentOutputProof(new DiagnosticContext(1, 3, 3), clock.get(), 5, 13);
             assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
             assertTrue(events.stream().anyMatch(e -> e.contains("FOREGROUND_RECOVERED recoveryMs=150 backgroundMs="
                     + (bgSec * 1000))));
         }
+    }
+
+    @Test public void ordinaryProofRequiresCurrentIdentityAndReportsBudgetMiss() {
+        var clock = new AtomicLong(SECOND);
+        var events = new ArrayList<String>();
+        var schedule = new SessionRetrySchedule(new ReconnectBudget(() -> .5), (delay, run) -> () -> { },
+                clock::get, (event, context, detail) -> events.add(event + " " + detail), () -> { });
+        schedule.foreground(false, CONTEXT, SessionService.State.CONNECTED, null);
+        schedule.foreground(true, CONTEXT, SessionService.State.CONNECTED, null);
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 1);
+        clock.addAndGet(SECOND + 1);
+        schedule.recordCurrentOutputProof(new DiagnosticContext(1, 1, 3), clock.get(), 7, 1);
+        schedule.recordCurrentOutputProof(new DiagnosticContext(9, 2, 3), clock.get(), 7, 1);
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 0, 1);
+        assertEquals(0, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 1);
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 2);
+        assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
+        assertTrue(events.stream().anyMatch(e -> e.contains("mode=ORDINARY targetMs=1000 withinTarget=false")));
+    }
+
+    @Test public void overdueProofReportsExpiredOnceWithoutArmingATimer() {
+        var clock = new AtomicLong(SECOND);
+        var events = new ArrayList<String>();
+        var schedule = new SessionRetrySchedule(new ReconnectBudget(() -> .5), (delay, run) -> {
+            throw new AssertionError("tracking must not schedule a timer");
+        }, clock::get, (event, context, detail) -> events.add(event), () -> { });
+        schedule.foreground(false, CONTEXT, SessionService.State.CONNECTED, null);
+        schedule.foreground(true, CONTEXT, SessionService.State.CONNECTED, null);
+        clock.addAndGet(16 * SECOND);
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 1);
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 7, 2);
+        assertEquals(List.of("APP_BACKGROUNDED", "APP_FOREGROUNDED", "FOREGROUND_RECOVERY_EXPIRED"), events);
     }
 
     @Test public void foregroundProbeAndReconnectWindowRespectThresholdsAndReset() {
@@ -144,13 +177,15 @@ public class SessionRetryScheduleTest {
         clock.addAndGet(2 * SECOND);
         schedule.noteAutomaticReconnect(CONTEXT);
         clock.addAndGet(100_000_000L);
-        schedule.completeForegroundRecovery(CONTEXT, clock.get(), 1, 2);
-        assertTrue(events.stream().anyMatch(e -> e.startsWith("FOREGROUND_RECOVERED recoveryMs=100")));
+        schedule.recordCurrentOutputProof(CONTEXT, clock.get(), 1, 2);
+        assertEquals(0, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
+        schedule.recordCurrentOutputProof(new DiagnosticContext(1, 3, 3), clock.get(), 1, 2);
+        assertTrue(events.stream().anyMatch(e -> e.startsWith("FOREGROUND_RECOVERED recoveryMs=2100")));
 
         // Outside 15s window or while backgrounded, noteAutomaticReconnect does not arm stale recovery.
         clock.addAndGet(20 * SECOND);
         schedule.noteAutomaticReconnect(CONTEXT);
-        schedule.completeForegroundRecovery(CONTEXT, clock.get(), 1, 3);
+        schedule.recordCurrentOutputProof(new DiagnosticContext(1, 3, 3), clock.get(), 1, 3);
         assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
 
         // Connecting / reconnecting / reconnect_wait foreground returns arm recovery, and resetAll clears it.
@@ -160,7 +195,7 @@ public class SessionRetryScheduleTest {
             clock.addAndGet(4 * SECOND);
             schedule.foreground(true, CONTEXT, state, null);
             schedule.resetAll();
-            schedule.completeForegroundRecovery(CONTEXT, clock.get(), 1, 4);
+            schedule.recordCurrentOutputProof(new DiagnosticContext(1, 3, 3), clock.get(), 1, 4);
         }
         assertEquals(1, events.stream().filter(e -> e.startsWith("FOREGROUND_RECOVERED ")).count());
 

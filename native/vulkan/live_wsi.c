@@ -441,7 +441,7 @@ enum evnc_vk_status evnc_vk_live_test_open_rotated_texture(uint32_t width, uint3
     return open_owner(NULL, width, height, staging, width, height, extension, create, platform, NULL, budget, transform, compute != 0, out, vk_result);
 }
 #endif
-enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
+static enum evnc_vk_live_result poll_owner(struct evnc_vk_live_wsi *o, bool direct_pending) {
     if (!o) return EVNC_LIVE_INVALID;
     if (o->device_lost) return EVNC_LIVE_RETIRED;
     // Invalid data forbids new work. A timeout is not a retirement proof:
@@ -452,7 +452,11 @@ enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
     if (o->flight) {
         VkResult result = r->fence_status(r->device, r->submitted);
         if (result == VK_SUCCESS) {o->flight = false; upload_fence_observed(o);}
-        else if (result != VK_NOT_READY) {
+        else if (result == VK_NOT_READY && direct_pending && o->arena && o->accepting && !o->blocked && !o->held) {
+            // A successful direct draw already queued present. Acquire/present
+            // proof is still required before ACK, but cannot advance this flight.
+            return EVNC_LIVE_BUSY;
+        } else if (result != VK_NOT_READY) {
             retire_error(o, result);
             if (o->device_lost) return EVNC_LIVE_RETIRED;
         }
@@ -502,6 +506,14 @@ enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
         return o->flight || o->held || o->acquire_pending || pending ? EVNC_LIVE_BUSY : EVNC_LIVE_RETIRED;
     return o->flight || o->acquire_pending || (o->held && r->slots[o->index].pending)
         ? EVNC_LIVE_BUSY : EVNC_LIVE_OK;
+}
+
+enum evnc_vk_live_result evnc_vk_live_poll(struct evnc_vk_live_wsi *o) {
+    return poll_owner(o, false);
+}
+
+enum evnc_vk_live_result evnc_vk_live_poll_direct_completion(struct evnc_vk_live_wsi *o) {
+    return poll_owner(o, true);
 }
 
 static enum evnc_vk_live_result acquire_image(struct evnc_vk_live_wsi *o) {
@@ -885,9 +897,15 @@ void evnc_vk_live_stats(const struct evnc_vk_live_wsi *o, struct evnc_vk_live_st
 #ifdef EVNC_LIVE_TEST
 static const VkFence fake_graphics = (VkFence)(uintptr_t)1;
 static VkResult fake_graphics_status, fake_present_status;
+static unsigned fake_graphics_queries, fake_wsi_queries;
 static VKAPI_ATTR VkResult VKAPI_CALL fake_status(VkDevice unused, VkFence fence) {
     (void)unused;
-    return fence == fake_graphics ? fake_graphics_status : fake_present_status;
+    if (fence == fake_graphics) {
+        ++fake_graphics_queries;
+        return fake_graphics_status;
+    }
+    ++fake_wsi_queries;
+    return fake_present_status;
 }
 int evnc_vk_live_test_retirement(void) {
     if (!presentation_may_have_queued(VK_ERROR_OUT_OF_DATE_KHR) ||
@@ -920,6 +938,41 @@ int evnc_vk_live_test_retirement(void) {
     fake_graphics_status = VK_ERROR_DEVICE_LOST;
     if (evnc_vk_live_poll(&o) != EVNC_LIVE_RETIRED || !evnc_vk_live_graphics_released(&o) ||
         evnc_vk_live_surface_changed(&o)) return 7;
+    struct evnc_uvpp_arena arena = {0};
+    struct evnc_vk_live_wsi direct = {0};
+    direct.arena = &arena;
+    direct.accepting = direct.flight = direct.acquire_pending = true;
+    direct.r.submitted = fake_graphics;
+    direct.r.count = 1;
+    direct.r.slots[0].pending = true;
+    direct.r.slots[0].presented = (VkFence)(uintptr_t)2;
+    direct.acquire_done = (VkFence)(uintptr_t)3;
+    direct.r.fence_status = fake_status;
+    fake_graphics_status = fake_present_status = VK_NOT_READY;
+    fake_graphics_queries = fake_wsi_queries = 0;
+    if (evnc_vk_live_poll(&direct) != EVNC_LIVE_BUSY || fake_graphics_queries != 1 ||
+        fake_wsi_queries != 2) return 8;
+    fake_graphics_queries = fake_wsi_queries = 0;
+    if (evnc_vk_live_poll_direct_completion(&direct) != EVNC_LIVE_BUSY ||
+        fake_graphics_queries != 1 || fake_wsi_queries != 0 ||
+        evnc_vk_live_graphics_released(&direct)) return 9;
+    fake_graphics_status = VK_SUCCESS;
+    if (evnc_vk_live_poll_direct_completion(&direct) != EVNC_LIVE_BUSY ||
+        fake_graphics_queries != 2 || fake_wsi_queries != 2 ||
+        !evnc_vk_live_graphics_released(&direct)) return 10;
+    fake_present_status = VK_SUCCESS;
+    if (evnc_vk_live_poll_direct_completion(&direct) != EVNC_LIVE_OK ||
+        fake_graphics_queries != 2 || fake_wsi_queries != 4 || direct.stats.retired != 1) return 11;
+    direct.flight = true;
+    direct.r.slots[0].pending = true;
+    fake_graphics_status = VK_ERROR_UNKNOWN;
+    if (evnc_vk_live_poll_direct_completion(&direct) != EVNC_LIVE_BUSY ||
+        fake_graphics_queries != 3 || fake_wsi_queries != 5 || direct.accepting ||
+        evnc_vk_live_graphics_released(&direct)) return 12;
+    fake_graphics_status = VK_ERROR_DEVICE_LOST;
+    if (evnc_vk_live_poll_direct_completion(&direct) != EVNC_LIVE_RETIRED ||
+        fake_graphics_queries != 4 || fake_wsi_queries != 5 ||
+        !evnc_vk_live_graphics_released(&direct) || !atomic_load(&arena.lost)) return 13;
     return 0;
 }
 enum evnc_vk_live_result evnc_vk_live_test_acquire(struct evnc_vk_live_wsi *o) {

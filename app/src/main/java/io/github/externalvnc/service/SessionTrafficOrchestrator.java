@@ -116,8 +116,7 @@ final class SessionTrafficOrchestrator {
                boolean serverPush, int frameWidth, int frameHeight,
                long completedWindows, boolean skipNextWindow) {
         TrafficControlPreferences tcPrefs = TrafficExperiment.admit(prefs, experiments);
-        frameRates.reset(quality, completedWindows);
-        QualitySettings requestQuality = measuredRates ? quality.requestPolicy() : quality;
+        QualitySettings requestQuality = frameRates.reset(quality, completedWindows, measuredRates);
         if (skipNextWindow && controller != null) {
             controller.reconfigureQuality(requestQuality, targetFps);
         } else {
@@ -130,12 +129,29 @@ final class SessionTrafficOrchestrator {
                     ? TrafficControlMode.ApplePushStatus.defaultPush(frameWidth, frameHeight)
                     : TrafficControlMode.ApplePushStatus.standardRfb();
         }
+        resetWindow(requestQuality, targetFps, skipNextWindow ? completedWindows + 1L : completedWindows);
+    }
+
+    private void resetWindow(QualitySettings requestQuality, int targetFps, long nextWindow) {
         qualityStage = requestQuality.fixedFps() == 0 ? Stage.WARMING_UP : Stage.FIXED;
         lastAdjustment = Reason.NONE;
         previousFps = targetFps;
-        sampledWindow = skipNextWindow ? completedWindows + 1L : completedWindows;
+        sampledWindow = nextWindow;
         networkWindows = 0;
         assessment = new Assessment(List.of(Bottleneck.UNKNOWN), io.github.externalvnc.common.TrafficPressure.Level.NORMAL);
+    }
+
+    void onDefaultNetworkChanged(QualitySettings quality, int presentationFps, int requestFps,
+                                 long completedWindows, long now) {
+        if (controller == null) return;
+        var previousRate = frameRates.decision();
+        // The old path can no longer verify a temporary rate. Restore only
+        // its still-owned value; encoding and Apple-push keep their tokens.
+        int effectiveRequest = frameRates.cancelNetworkProbe(presentationFps, requestFps, host::applyMeasuredRate);
+        recordRateDecision(previousRate, now);
+        QualitySettings requestQuality = frameRates.reset(quality, completedWindows, measuredRates);
+        controller.reconfigureQuality(requestQuality, effectiveRequest);
+        resetWindow(requestQuality, effectiveRequest, completedWindows + 1);
     }
 
     void recordAdjustment(QualityMode mode, int previous, int currentFps, Reason reason) {

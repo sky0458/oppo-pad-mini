@@ -352,7 +352,7 @@ static enum evnc_vk_live_result direct_present(void) {
     // draw() already polls readiness. Only the post-submit steps need a
     // separate fence check to release the immutable slots.
     if (direct_submitted) {
-        enum evnc_vk_live_result ready = evnc_vk_live_poll(owner);
+        enum evnc_vk_live_result ready = evnc_vk_live_poll_direct_completion(owner);
         if (ready != EVNC_LIVE_OK) return ready;
         direct_draw_ns = evnc_vk_live_direct_duration_ns(owner);
         if (atomic_load(&arena->lost)) return EVNC_LIVE_RETIRED;

@@ -108,12 +108,13 @@ static void direct(xcb_connection_t *c, xcb_screen_t *screen) {
                 if (result==EVNC_LIVE_BUSY) pause_poll();
             }
             require(result==EVNC_LIVE_OK && evnc_vk_live_submission_pending(o),"direct bounded flight");
-            for (int i=0;i<10000 && evnc_vk_live_submission_pending(o);++i) {
-                result=evnc_vk_live_poll(o);
+            result=EVNC_LIVE_BUSY;
+            for (int i=0;i<10000 && result==EVNC_LIVE_BUSY;++i) {
+                result=evnc_vk_live_poll_direct_completion(o);
                 require(result==EVNC_LIVE_BUSY || result==EVNC_LIVE_OK,"direct fence query");
                 if (result==EVNC_LIVE_BUSY) pause_poll();
             }
-            require(!evnc_vk_live_submission_pending(o),"direct graphics fence retired");
+            require(result==EVNC_LIVE_OK && !evnc_vk_live_submission_pending(o),"direct graphics and owner proof");
             struct evnc_vk_texture_stats stats;
             evnc_vk_live_texture_stats(o,&stats);
             require(stats.committed_version==version && stats.submitted_version==version &&

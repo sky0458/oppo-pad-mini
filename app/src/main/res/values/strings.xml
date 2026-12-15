@@ -523,4 +523,11 @@
     <string name="vulkan_unified_title">Vulkan 零拷贝（UVPP，实验）</string>
     <string name="vulkan_unified_hint">断开并重新连接后生效。设备支持时直接绘制共享像素，不复制到上传缓冲；不支持则保留兼容路径。不降分辨率，不开启实验 GPU 解码。</string>
     <string name="vulkan_fallback">Vulkan 不可用，已切换 CPU 呈现</string>
+    <string name="efficiency_protection_title">高温保护（本机呈现）</string>
+    <string name="efficiency_protection_help">默认关闭。设备严重发热时，本机出屏上限降至 30 帧，冷却后自动恢复；不改变远端分辨率、编码或色彩。</string>
+    <string name="efficiency_state_hot">能效：系统报告严重发热，保护上限为 30 帧</string>
+    <string name="efficiency_state_cooling">能效：等待设备持续冷却 30 秒，再恢复原出屏上限</string>
+    <string name="efficiency_state_ready">能效：高温保护待命，当前未限帧</string>
+    <string name="efficiency_state_unavailable">能效：系统温控信号不可用，未限帧</string>
+    <string name="efficiency_state_monitor_hot">能效：系统报告严重发热，未启用本机限帧</string>
 </resources>

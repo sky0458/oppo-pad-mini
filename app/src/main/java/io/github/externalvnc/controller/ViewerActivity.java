@@ -498,8 +498,17 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         resumed = true;
         if (touchpad != null && !controlOverlay.openOrOpening()) touchpad.requestFocus();
         updateInputFocus();
-        if (sessions != null && sessions.attachedTo(this)) sessions.setForeground(true);
+        if (sessions != null && sessions.attachedTo(this)) {
+            sessions.setForeground(true);
+            refreshOutputProof();
+        }
         requestImmersiveCapture();
+    }
+
+    private void refreshOutputProof() {
+        RemoteFrameView frame = activeOutput().frame;
+        frame.requireOutputProof();
+        frame.postInvalidateOnAnimation();
     }
 
     @Override protected void onPause() {
@@ -1134,6 +1143,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         };
         if (reason != 0) text.append('\n').append(getString(R.string.quality_recent_change, getText(reason),
                 info.previousFps(), targetFps));
+        EfficiencyControls.append(this, text, sessions.efficiencyStatus());
         fpsStatus.setText(text);
         if (expandedStats) {
             StringBuilder diag = new StringBuilder();
