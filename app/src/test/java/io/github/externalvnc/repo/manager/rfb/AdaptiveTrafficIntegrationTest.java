@@ -429,6 +429,10 @@ public class AdaptiveTrafficIntegrationTest {
     @Test public void watchdogClosesClaimedTargetAndClaimedRollbackWithoutWritingLateBytes() throws Exception {
         for (var gate : List.of(AppleWriteGate.BEFORE_TARGET, AppleWriteGate.BEFORE_ROLLBACK)) {
             try (var wire = new AppleWire(gate)) {
+                // A watchdog close may reset TCP if the peer's baseline
+                // bytes are still unread. Prove the seed was consumed first
+                // so the exact EOF/no-late-bytes assertion is meaningful.
+                assertTrue(wire.seedDelivered.await(4, TimeUnit.SECONDS));
                 assertTrue(wire.throttle());
                 if (gate == AppleWriteGate.BEFORE_ROLLBACK) {
                     assertEquals(250, wire.readSubscription());
@@ -463,6 +467,7 @@ public class AdaptiveTrafficIntegrationTest {
     private enum AppleWriteGate { PARTIAL_TARGET, BEFORE_TARGET, AFTER_TARGET, BEFORE_ROLLBACK }
 
     private static final class AppleWire implements AutoCloseable {
+        final CountDownLatch seedDelivered = new CountDownLatch(1);
         final CountDownLatch writerAtGate = new CountDownLatch(1);
         final CountDownLatch releaseWriter = new CountDownLatch(1);
         final ExecutorService reader = Executors.newSingleThreadExecutor();
@@ -486,7 +491,7 @@ public class AdaptiveTrafficIntegrationTest {
                 client = new RfbClient(server.getInetAddress().getHostAddress(), server.getLocalPort(), "", "",
                         AuthMode.AUTO, new DesktopEvents() {
                             @Override public void onConnected(String desktop, int width, int height) { }
-                            @Override public void onFrame(int w, int h, int[] pixels) { }
+                            @Override public void onFrame(int w, int h, int[] pixels) { seedDelivered.countDown(); }
                             @Override public void onError(BusinessException error) { failure.set(error); }
                             @Override public void onDisconnected() { }
                             @Override public void onDiagnostic(LogLevel level, String message) { }
