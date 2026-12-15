@@ -120,6 +120,9 @@ class ReleaseTest(unittest.TestCase):
         release.unpack(raw, artifact, SHA, digest, target)
         with self.assertRaises(ValueError):
             release.unpack(raw, artifact, SHA, digest, release.UVPP)
+        with self.assertRaises(ValueError):
+            release.unpack(raw, artifact, SHA, digest, release.EFFICIENCY)
+        self.assertIs(release.RELEASE_REFS[f"refs/heads/{release.EFFICIENCY.branch}"], release.EFFICIENCY)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, feat/extreme-interaction-v0.20.3, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, feat/extreme-interaction-v0.20.3, feat/extreme-efficiency-v0.20.4, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -18,6 +18,10 @@ on:
         default: false
       publish_0203:
         description: I confirm device acceptance and authorize public release of this exact 0203 APK
+        type: boolean
+        default: false
+      publish_0204:
+        description: I confirm device acceptance and authorize public release of this exact 0204 APK
         type: boolean
         default: false
       candidate_run:
@@ -51,7 +55,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plan:
-    if: ${{ !inputs.publish_0202 && !inputs.publish_0203 }}
+    if: ${{ !inputs.publish_0202 && !inputs.publish_0203 && !inputs.publish_0204 }}
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.plan.outputs.source }}
@@ -97,10 +101,12 @@ jobs:
               "refs/heads/feat/gpu-performance-v0.20.1": ("0.20.1", "38"),
               "refs/heads/feat/pipeline-performance-v0.20.2": ("0.20.2", "39"),
               "refs/heads/feat/extreme-interaction-v0.20.3": ("0.20.3", "40"),
+              "refs/heads/feat/extreme-efficiency-v0.20.4": ("0.20.4", "41"),
           }
           pipeline_candidate_refs = {
               "refs/heads/feat/pipeline-performance-v0.20.2",
               "refs/heads/feat/extreme-interaction-v0.20.3",
+              "refs/heads/feat/extreme-efficiency-v0.20.4",
           }
           cleanup = False
           version_name, version_code = "", ""
@@ -1212,8 +1218,9 @@ jobs:
   publish-release-0202:
     if: >-
       github.event_name == 'workflow_dispatch' && github.repository == 'sky0458/oppo-pad-mini' &&
-      ((inputs.publish_0202 == true && !inputs.publish_0203 && github.ref == 'refs/heads/feat/pipeline-performance-v0.20.2') ||
-      (inputs.publish_0203 == true && !inputs.publish_0202 && github.ref == 'refs/heads/feat/extreme-interaction-v0.20.3'))
+      ((inputs.publish_0202 == true && !inputs.publish_0203 && !inputs.publish_0204 && github.ref == 'refs/heads/feat/pipeline-performance-v0.20.2') ||
+      (inputs.publish_0203 == true && !inputs.publish_0202 && !inputs.publish_0204 && github.ref == 'refs/heads/feat/extreme-interaction-v0.20.3') ||
+      (inputs.publish_0204 == true && !inputs.publish_0202 && !inputs.publish_0203 && github.ref == 'refs/heads/feat/extreme-efficiency-v0.20.4'))
     runs-on: ubuntu-latest
     concurrency:
       group: android-publish-${{ github.ref }}
@@ -1238,7 +1245,7 @@ jobs:
       - name: Verify original signed APK, full matrix and same-SHA deep audit
         env:
           GH_TOKEN: ${{ github.token }}
-          DEVICE_ACCEPTED: ${{ inputs.publish_0202 || inputs.publish_0203 }}
+          DEVICE_ACCEPTED: ${{ inputs.publish_0202 || inputs.publish_0203 || inputs.publish_0204 }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
           AUDIT_RUN: ${{ inputs.audit_run }}
@@ -1255,6 +1262,7 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/feat/pipeline-performance-v0.20.2) tag=v0.20.2; out=build/release-0202 ;;
             refs/heads/feat/extreme-interaction-v0.20.3) tag=v0.20.3; out=build/release-0203 ;;
+            refs/heads/feat/extreme-efficiency-v0.20.4) tag=v0.20.4; out=build/release-0204 ;;
             *) exit 1 ;;
           esac
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
