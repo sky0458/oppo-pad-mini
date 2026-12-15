@@ -213,7 +213,7 @@ final class ProfileDialogs {
         boolean submit(SaveRdp save) {
             error.clear();
             if (username.value().trim().isEmpty()) {
-                username.error(R.string.auth_missing_user);
+                username.error(R.string.auth_rdp_missing_user);
                 return false;
             }
             String normalized;
@@ -256,25 +256,25 @@ final class ProfileDialogs {
                                    Consumer<ConnectionCredentials> connect) {
         LinearLayout fields = form(context);
         boolean rdp = profile.protocol == RemoteProtocol.RDP;
-        int authLabel = rdp ? R.string.profile_rdp_auth : Ui.authLabel(mode);
+        var labels = CredentialLabels.forProtocol(rdp, mode, failure);
         fields.addView(Ui.text(context, context.getString(R.string.auth_prompt_description,
-                profile.name, context.getString(authLabel)),
+                profile.name, context.getString(labels.auth())),
                 com.google.android.material.R.style.TextAppearance_Material3_TitleSmall));
-        fields.addView(Ui.text(context, context.getText(Ui.failureLabel(failure)),
+        fields.addView(Ui.text(context, context.getText(labels.failure()),
                 com.google.android.material.R.style.TextAppearance_Material3_BodyMedium));
-        Field username = mode == AuthMode.VNC_PASSWORD ? null :
-                field(fields, R.id.username, R.string.profile_username, TEXT, profile.username);
-        Field password = field(fields, R.id.profile_password, Ui.passwordLabel(mode), PASSWORD, "");
+        Field username = !rdp && mode == AuthMode.VNC_PASSWORD ? null
+                : field(fields, R.id.username, labels.username(), TEXT, profile.username);
+        Field password = field(fields, R.id.profile_password, labels.password(), PASSWORD, "");
         if (canUseSavedPassword) password.layout.setHelperText(context.getString(R.string.password_saved_hint));
 
         AlertDialog dialog = builder(context, fields)
                 .setTitle(failure.code() == BusinessException.Code.AUTH_REJECTED
                         ? R.string.auth_enter_again : R.string.auth_enter_credentials)
-                .setPositiveButton(R.string.connect, null)
+                .setPositiveButton(labels.connect(), null)
                 .setNegativeButton(android.R.string.cancel, null).create();
         boolean requiresUsername = rdp || mode.requiresUsername();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            ConnectionCredentials entered = enteredCredentials(mode, username, password, requiresUsername, canUseSavedPassword);
+            ConnectionCredentials entered = enteredCredentials(mode, username, password, labels, requiresUsername, canUseSavedPassword);
             if (entered == null) return;
             dialog.dismiss();
             connect.accept(entered);
@@ -282,21 +282,41 @@ final class ProfileDialogs {
         return dialog;
     }
 
-    private static ConnectionCredentials enteredCredentials(AuthMode mode, Field username, Field password,
-                                                             boolean requiresUsername, boolean canUseSavedPassword) {
-        String typedUsername = username == null ? null : username.value().trim();
-        if (requiresUsername && username != null && typedUsername.isEmpty()) {
-            username.error(R.string.auth_missing_user);
-            return null;
-        }
-        String typedPassword = password.value();
-        if (typedPassword.isEmpty() && !canUseSavedPassword) {
-            int message = switch (mode) {
+    private record CredentialLabels(int auth, int failure, int username, int password, int connect,
+                                    int missingUsername, int missingPassword) {
+        static CredentialLabels forProtocol(boolean rdp, AuthMode mode, BusinessException failure) {
+            if (rdp) return new CredentialLabels(R.string.profile_rdp_auth, windowsFailure(failure),
+                    R.string.profile_rdp_username, R.string.profile_rdp_password, R.string.connect_rdp,
+                    R.string.auth_rdp_missing_user, R.string.auth_rdp_missing_password);
+            int missingPassword = switch (mode) {
                 case MAC_ACCOUNT, MAC_CBC_COMPAT -> R.string.auth_missing_mac_password;
                 case VNC_PASSWORD -> R.string.auth_missing_vnc_password;
                 case AUTO -> R.string.error_auth_required;
             };
-            password.error(message);
+            return new CredentialLabels(Ui.authLabel(mode), Ui.failureLabel(failure), R.string.profile_username,
+                    Ui.passwordLabel(mode), R.string.connect, R.string.auth_missing_user, missingPassword);
+        }
+
+        private static int windowsFailure(BusinessException failure) {
+            if (failure.code() == BusinessException.Code.AUTH_REJECTED) return R.string.auth_rdp_rejected;
+            var missing = failure.missingCredentials();
+            if (missing == null) return Ui.failureLabel(failure);
+            if (!missing.username) return R.string.auth_rdp_missing_password;
+            return missing.password ? R.string.auth_rdp_missing_account : R.string.auth_rdp_missing_user;
+        }
+    }
+
+    private static ConnectionCredentials enteredCredentials(AuthMode mode, Field username, Field password,
+                                                             CredentialLabels labels, boolean requiresUsername,
+                                                             boolean canUseSavedPassword) {
+        String typedUsername = username == null ? null : username.value().trim();
+        if (requiresUsername && username != null && typedUsername.isEmpty()) {
+            username.error(labels.missingUsername());
+            return null;
+        }
+        String typedPassword = password.value();
+        if (typedPassword.isEmpty() && !canUseSavedPassword) {
+            password.error(labels.missingPassword());
             return null;
         }
         return new ConnectionCredentials(mode, typedUsername, typedPassword.isEmpty() ? null : typedPassword);

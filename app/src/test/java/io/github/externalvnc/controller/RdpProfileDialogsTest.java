@@ -7,11 +7,16 @@ import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.os.Looper;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 import android.widget.EditText;
 import androidx.appcompat.app.AlertDialog;
 import io.github.externalvnc.R;
 import io.github.externalvnc.app.MainActivity;
 import io.github.externalvnc.common.AuthMode;
+import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.ConnectionCredentials;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.RemoteProtocol;
@@ -46,6 +51,40 @@ public class RdpProfileDialogsTest {
             assertFalse(dialog.isShowing());
             assertEquals("a".repeat(64), saved.get());
         }
+    }
+
+    @Test public void rdpCredentialPromptNeverAsksForAMacPassword() {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            var activity = controller.get();
+            var profile = new ConnectionProfile("test", "Desk", "test.example", 3389, "tester", AuthMode.AUTO,
+                    ConnectionMode.DIRECT, 0, 0, RemoteProtocol.RDP, "");
+            var saved = new AtomicReference<ConnectionCredentials>();
+            var missing = BusinessException.authRequired(AuthMode.AUTO, BusinessException.AuthPhase.PREFLIGHT, false, true);
+            AlertDialog dialog = ProfileDialogs.credentials(activity, profile, AuthMode.AUTO, missing, false, saved::set);
+            dialog.show();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(activity.getText(R.string.connect_rdp), dialog.getButton(AlertDialog.BUTTON_POSITIVE).getText());
+            assertEquals(activity.getText(R.string.profile_rdp_username), input(dialog, R.id.username).getHint());
+            assertEquals(activity.getText(R.string.profile_rdp_password), input(dialog, R.id.profile_password).getHint());
+            View root = dialog.getWindow().getDecorView();
+            assertTrue(contains(root, activity.getString(R.string.auth_rdp_missing_password)));
+            assertFalse(contains(root, activity.getString(R.string.auth_missing_mac_password)));
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            assertTrue(dialog.isShowing());
+            assertNull(saved.get());
+            input(dialog, R.id.profile_password).setText("fixture-only");
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            assertEquals("fixture-only", saved.get().password);
+            assertFalse(dialog.isShowing());
+        }
+    }
+
+    private static boolean contains(View view, String wanted) {
+        if (view instanceof TextView text && wanted.contentEquals(text.getText())) return true;
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) if (contains(group.getChildAt(i), wanted)) return true;
+        }
+        return false;
     }
 
     private static EditText input(AlertDialog dialog, int id) {
