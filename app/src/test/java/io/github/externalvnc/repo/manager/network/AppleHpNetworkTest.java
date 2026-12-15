@@ -59,7 +59,7 @@ public class AppleHpNetworkTest {
         InetAddress local = InetAddress.getByName("172.29.235.8");
         InetAddress gateway = InetAddress.getByName("172.29.235.1");
         LinkProperties links = links("wlan0", "172.29.235.2/24", local, 24);
-        links.addRoute(new RouteInfo(new IpPrefix(local, 32), gateway, "wlan0"));
+        links.addRoute(route("wlan0", local, 32, gateway));
         Dns dns = activate(manager, links, false);
         dns.answers = new InetAddress[]{local};
         assertEquals(Code.APPLE_HP_ROUTE_UNAVAILABLE, assertThrows(BusinessException.class,
@@ -71,7 +71,7 @@ public class AppleHpNetworkTest {
         InetAddress node = InetAddress.getByName("100.64.0.8");
         InetAddress external = InetAddress.getByName("192.0.2.8");
         LinkProperties links = links("tun0", "100.64.0.2/32", node, 10);
-        links.addRoute(route("tun0", external, 24));
+        links.addRoute(route("tun0", external, 24, null));
         Dns dns = activate(manager, links, true);
         dns.answers = new InetAddress[] {external, node};
         assertEquals(Code.APPLE_HP_ROUTE_UNAVAILABLE, assertThrows(BusinessException.class,
@@ -122,13 +122,13 @@ public class AppleHpNetworkTest {
         LinkProperties links = new LinkProperties();
         links.setInterfaceName(name);
         links.setLinkAddresses(List.of(ReflectionHelpers.callConstructor(LinkAddress.class, from(String.class, local))));
-        links.addRoute(route(name, target, prefix));
+        links.addRoute(route(name, target, prefix, null));
         return links;
     }
 
-    private static RouteInfo route(String name, InetAddress target, int prefix) {
+    private static RouteInfo route(String name, InetAddress target, int prefix, InetAddress gateway) {
         return ReflectionHelpers.callConstructor(RouteInfo.class,
-                from(IpPrefix.class, new IpPrefix(target, prefix)), from(InetAddress.class, null),
+                from(IpPrefix.class, new IpPrefix(target, prefix)), from(InetAddress.class, gateway),
                 from(String.class, name), from(int.class, RouteInfo.RTN_UNICAST));
     }
 
