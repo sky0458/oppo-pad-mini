@@ -53,6 +53,7 @@ public class SessionServiceTest {
     private final List<String> lifecycle = new CopyOnWriteArrayList<>();
     private final List<String> frameTrace = new CopyOnWriteArrayList<>();
     private volatile boolean traceEnabled;
+    private QualitySettings initialQuality;
     private final SessionService service = createService(new RemoteSession((profile, user, pass, mode, events) ->
             new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader);
 
@@ -76,7 +77,9 @@ public class SessionServiceTest {
             @Override public void remove(String id) { fail("Connection removed password"); }
         };
         ViewerPreferences settings = new ViewerPreferences(new ViewerSettingsStore() {
-            @Override public ViewerSettings read(ViewerSettings defaults) { return defaults; }
+            @Override public ViewerSettings read(ViewerSettings defaults) {
+                return initialQuality == null ? defaults : defaults.withQuality(initialQuality);
+            }
             @Override public void save(ViewerSettings value) { fail("Connection changed preferences"); }
         });
         if (time != null) {
@@ -412,12 +415,12 @@ public class SessionServiceTest {
             var time = new ManualTime();
             SessionService viewer = createService(new RemoteSession((p, u, pw, m, events) ->
                     new RfbClient(p.host, p.port, u, pw, m, events)), reader, time);
+            initialQuality = new QualitySettings(QualityMode.HIGH, 60, 60, QualitySettings.Color.RGB888, true);
             profile("one", server.port(), "", AuthMode.AUTO);
             Output output = new Output();
             viewer.attach(output);
             viewer.start("one", null);
             dispatchUntil(() -> output.frame != null);
-            viewer.changeQuality(new QualitySettings(QualityMode.HIGH, 60, 60, QualitySettings.Color.RGB888, true));
             int request = viewer.requestFps();
             assertEquals(60, viewer.presentationLimit());
             viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, false);
