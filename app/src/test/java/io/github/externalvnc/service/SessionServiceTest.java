@@ -28,6 +28,8 @@ import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
 import io.github.externalvnc.common.FramePipelineProgress;
+import io.github.externalvnc.common.QualityMode;
+import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.BusinessException;
@@ -405,22 +407,29 @@ public class SessionServiceTest {
         }
     }
 
-    @Test public void thermalPolicyOnlyChangesOptedInOutputCapNotRequestRate() {
-        var time = new ManualTime();
-        SessionService viewer = createService(new RemoteSession((p, u, pw, m, events) -> {
-            throw new AssertionError("A local cap must not start a transport");
-        }), reader, time);
-        viewer.changeQuality(new QualitySettings(QualityMode.HIGH, 60, 60, QualitySettings.Color.RGB888, true));
-        int request = viewer.requestFps();
-        int previous = viewer.presentationLimit();
-        viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, false);
-        assertEquals(previous, viewer.presentationLimit());
-        viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, true);
-        assertEquals(Math.min(30, previous), viewer.presentationLimit());
-        assertEquals(request, viewer.requestFps());
-        viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.UNKNOWN, true);
-        assertEquals(previous, viewer.presentationLimit());
-        assertEquals(request, viewer.requestFps());
+    @Test public void thermalPolicyOnlyChangesOptedInOutputCapNotRequestRate() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            var time = new ManualTime();
+            SessionService viewer = createService(new RemoteSession((p, u, pw, m, events) ->
+                    new RfbClient(p.host, p.port, u, pw, m, events)), reader, time);
+            profile("one", server.port(), "", AuthMode.AUTO);
+            Output output = new Output();
+            viewer.attach(output);
+            viewer.start("one", null);
+            dispatchUntil(() -> output.frame != null);
+            viewer.changeQuality(new QualitySettings(QualityMode.HIGH, 60, 60, QualitySettings.Color.RGB888, true));
+            int request = viewer.requestFps();
+            assertEquals(60, viewer.presentationLimit());
+            viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, false);
+            assertEquals(60, viewer.presentationLimit());
+            viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.SEVERE, true);
+            assertEquals(30, viewer.presentationLimit());
+            assertEquals(request, viewer.requestFps());
+            viewer.observeEfficiency(io.github.externalvnc.common.EfficiencyStatus.Thermal.UNKNOWN, true);
+            assertEquals(60, viewer.presentationLimit());
+            assertEquals(request, viewer.requestFps());
+            viewer.disconnect();
+        }
     }
 
     @Test public void backgroundCloseKeepsOnePendingRetryAndRunsItOnForeground() throws Exception {

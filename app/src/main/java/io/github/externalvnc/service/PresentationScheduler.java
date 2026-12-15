@@ -322,12 +322,8 @@ final class PresentationScheduler<T> {
             } catch (RuntimeException error) {
                 target.failed(error);
             } finally {
-                if (!continued) finishWorker(flight, batch, applied);
+                if (!continued) finishWorker(flight, batch, applied, null);
             }
-        }
-
-        private void finishWorker(Flight<T> flight, T batch, boolean applied) {
-            finishWorker(flight, batch, applied, null);
         }
 
         private void finishWorker(Flight<T> flight, T batch, boolean applied, PresentationContinuation continuation) {

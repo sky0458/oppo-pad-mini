@@ -36,7 +36,6 @@ import io.github.externalvnc.common.FrameRecoveryStatus;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameSyncState;
-import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.InputSettings;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.QualityAdjustmentReason;
@@ -244,7 +243,7 @@ public final class SessionService {
         this.clock = clock;
         displays = new SessionDisplayController(session, new DisplayActions(), delays, clock, ui, this::diagnostic);
         input = new SessionInput(session, displayScope, this::acceptsInput, () -> current.cursor.position(),
-                this::inputDiagnostics, clock, () -> sessionSettings.input);
+                () -> SessionTransportEvents.interactionDiagnostics(current), clock, () -> sessionSettings.input);
         budget = new ReconnectBudget(jitter);
         retries = new SessionRetrySchedule(budget, delays, clock, this::lifecycle, this::retryWhenReady);
         statusPulse = new SessionPulse(() -> retries.observerInterval(state, current, frameSync), delays, this::active, this::tick);
@@ -1030,10 +1029,6 @@ public final class SessionService {
     public SessionInput input() { return input; }
     public void focus(boolean focused) { input.focus(focused); }
     public void trimFrameBuffers() { session.trimFrameBuffers(); }
-    private InputDiagnostics inputDiagnostics() {
-        Events events = current;
-        return events == null ? null : events.metrics.interaction();
-    }
     public boolean key(int sym, boolean down) {
         return input.key(viewerSettings().keyboard.mapKeysym(sym), down);
     }
