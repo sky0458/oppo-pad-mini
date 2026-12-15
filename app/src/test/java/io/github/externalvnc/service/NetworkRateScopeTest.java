@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.AdaptiveRateDecision.Result;
@@ -41,6 +42,28 @@ public class NetworkRateScopeTest {
         h.routeChanged();
         assertEquals(20, h.request);
         assertEquals(Result.IMPROVED, h.rates.decision().result());
+    }
+
+    @Test public void routeChangeReportsActualRateWhenRollbackCannotReachOwner() {
+        var h = new Harness();
+        h.beginVerification();
+        int[] attempts = {0};
+        int effective = h.rates.cancelNetworkProbe(30, h.request, (local, adjustment) -> {
+            assertFalse(local);
+            assertEquals(30, adjustment.fps());
+            assertEquals(io.github.externalvnc.domain.AdaptiveQualityController.Reason.PROBE_REVERTED,
+                    adjustment.reason());
+            attempts[0]++;
+            return false;
+        });
+        assertEquals(20, effective);
+        assertEquals(20, h.rates.decision().effectiveFps());
+        assertEquals(Result.CANCELLED, h.rates.decision().result());
+        assertFalse(h.rates.verifying());
+        assertEquals(20, h.rates.cancelNetworkProbe(30, h.request, (local, adjustment) -> {
+            throw new AssertionError("A cancelled rollback must not run again");
+        }));
+        assertEquals(1, attempts[0]);
     }
 
     private static final class Harness {
