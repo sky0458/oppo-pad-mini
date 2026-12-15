@@ -291,6 +291,19 @@ public class SessionFrameRatesTest {
         assertEquals(0, h.rates.decision().budgetToken());
     }
 
+    @Test public void networkChangeRestoresOnlyAnOwnedProvisionalPresentationRate() {
+        var h = new Harness(0);
+        for (int i = 0; i < 4; i++) h.liveWindow(2, 0, 38, 0);
+        assertTrue(h.rates.verifying());
+        assertEquals(20, h.presentationFps);
+        assertEquals(0, h.rates.cancelNetworkProbe(h.presentationFps, h.requestFps, h::adjust));
+        assertEquals(30, h.presentationFps);
+        assertEquals(Reason.PROBE_REVERTED, h.adjustments.get(h.adjustments.size() - 1));
+        assertEquals(Result.CANCELLED, h.rates.decision().result());
+        assertEquals(30, h.rates.decision().effectiveFps());
+        assertFalse(h.rates.verifying());
+    }
+
     private static final class Harness {
         final AtomicLong now = new AtomicLong(SECOND);
         final SessionMetrics metrics = new SessionMetrics(now::get);
