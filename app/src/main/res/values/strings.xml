@@ -540,4 +540,6 @@
     <string name="profile_certificate_pin_hint">只填写从可信渠道独立核对的 64 位十六进制指纹</string>
     <string name="profile_certificate_pin_invalid">请输入 64 位十六进制证书指纹，或留空</string>
     <string name="profile_rdp_credential_warning">修改地址、端口、用户名或证书后，请重新输入或取消记住密码。</string>
+    <string name="error_apple_hp_route_unavailable">苹果高性能需要当前所选的局域网或 Tailnet 路由。</string>
+    <string name="error_apple_hp_dns_failed">无法在所选局域网解析这台 Mac。</string>
 </resources>

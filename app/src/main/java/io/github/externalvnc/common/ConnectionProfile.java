@@ -59,6 +59,7 @@ public final class ConnectionProfile {
 
     public boolean sameCredentialEndpoint(ConnectionProfile other) {
         return protocol == other.protocol && host.equals(other.host) && port == other.port
+                && (protocol != RemoteProtocol.APPLE_HP || connectionMode == other.connectionMode)
                 && serverCertificateSha256.equals(other.serverCertificateSha256)
                 && username.equals(other.username);
     }
