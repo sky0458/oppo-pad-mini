@@ -58,9 +58,7 @@ public final class VideoBandLedger {
     public Submission submit(long callbackEpoch, long frameId, int band,
                              int changedMask, boolean endOfFrame) {
         if (!owns(callbackEpoch)) return rejected(Admission.STALE);
-        if (frameId <= 0 || band < 0 || band >= bands || nextTicket == Long.MAX_VALUE) {
-            return rejected(Admission.INVALID);
-        }
+        if (!validCoordinates(frameId, band)) return rejected(Admission.INVALID);
         boolean newFrame = frameId != lastFrame;
         if ((newFrame && !canStart(frameId)) || (!newFrame && lastEnded)) {
             return rejected(Admission.INVALID);
@@ -68,10 +66,7 @@ public final class VideoBandLedger {
         Frame frame = newFrame ? null : pending.peekLast();
         int mask = (frame == null ? 0 : frame.mask) | (1 << band);
         if (changedMask != mask) return rejected(Admission.INVALID);
-        if (outstanding.size() == MAX_OUTSTANDING_TICKETS
-                || (newFrame && pending.size() == MAX_PENDING_FRAMES)) {
-            return rejected(Admission.FULL);
-        }
+        if (atCapacity(newFrame)) return rejected(Admission.FULL);
         if (frame == null) {
             frame = new Frame(frameId, bands);
             pending.addLast(frame);
@@ -84,6 +79,15 @@ public final class VideoBandLedger {
         frame.remaining++;
         outstanding.put(ticket, frame);
         return new Submission(Admission.ACCEPTED, ticket);
+    }
+
+    private boolean validCoordinates(long frameId, int band) {
+        return frameId > 0 && band >= 0 && band < bands && nextTicket < Long.MAX_VALUE;
+    }
+
+    private boolean atCapacity(boolean newFrame) {
+        return outstanding.size() == MAX_OUTSTANDING_TICKETS
+                || (newFrame && pending.size() == MAX_PENDING_FRAMES);
     }
 
     private boolean canStart(long frameId) {

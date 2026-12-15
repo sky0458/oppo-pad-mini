@@ -1,10 +1,7 @@
 package io.github.externalvnc.repo.manager.media;
 
 import android.media.MediaCodec;
-import android.media.MediaCodecInfo;
-import android.media.MediaCodecList;
 import android.media.MediaFormat;
-import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -72,7 +69,7 @@ public final class DirectVideoCodec implements AutoCloseable {
     private void open(String name, MediaFormat format, Surface surface) {
         if (closing.get()) return;
         try {
-            if (!surface.isValid() || !qualifies(name, format)) {
+            if (!surface.isValid() || !CodecVideoFormat.qualifies(name, format)) {
                 fail(Failure.HARDWARE_UNAVAILABLE);
                 return;
             }
@@ -84,23 +81,6 @@ public final class DirectVideoCodec implements AutoCloseable {
         } catch (IOException | RuntimeException unavailable) {
             fail(Failure.CODEC);
         }
-    }
-
-    private static boolean qualifies(String name, MediaFormat format) {
-        String mime = format.getString(MediaFormat.KEY_MIME);
-        if (!MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime) && !MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime))
-            return false;
-        for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (info.getName().equals(name) && !info.isEncoder() && confirmedHardware(info))
-                return info.getCapabilitiesForType(mime).isFormatSupported(format);
-        }
-        return false;
-    }
-
-    private static boolean confirmedHardware(MediaCodecInfo info) {
-        if (Build.VERSION.SDK_INT >= 29) return info.isHardwareAccelerated() && !info.isSoftwareOnly();
-        // Older platform APIs cannot distinguish vendor software from hardware reliably.
-        return false;
     }
 
     public EncodedVideoQueue.Admission offer(EncodedVideoQueue.Unit unit, long nowNs) {
@@ -184,22 +164,12 @@ public final class DirectVideoCodec implements AutoCloseable {
         @Override public void onOutputFormatChanged(MediaCodec source, MediaFormat format) {
             if (!current(source)) return;
             try {
-                if (visibleExtent(format, MediaFormat.KEY_WIDTH, "crop-left", "crop-right") != expectedWidth
-                        || visibleExtent(format, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom") != expectedHeight)
+                if (!CodecVideoFormat.hasExpectedVisibleSize(format, expectedWidth, expectedHeight))
                     fail(Failure.FORMAT_CHANGED);
             } catch (RuntimeException error) {
                 fail(Failure.CODEC);
             }
         }
-    }
-
-    private static int visibleExtent(MediaFormat format, String sizeKey, String startKey, String endKey) {
-        int size = format.getInteger(sizeKey);
-        boolean hasStart = format.containsKey(startKey), hasEnd = format.containsKey(endKey);
-        if (!(hasStart || hasEnd)) return size;
-        if (!(hasStart && hasEnd)) return -1;
-        int start = format.getInteger(startKey), end = format.getInteger(endKey);
-        return start >= 0 && end >= start && end < size ? end - start + 1 : -1;
     }
 
     private void output(MediaCodec source, int index, MediaCodec.BufferInfo info) {

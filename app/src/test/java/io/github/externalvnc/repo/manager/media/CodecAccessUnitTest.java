@@ -13,7 +13,8 @@ public class CodecAccessUnitTest {
     @Test public void copiesDirectlyToSlicedCodecViewWithExactStartCodes() {
         byte[] wire = {99, 0, 0, 0, 3, 0x65, 1, 2, 0, 0, 0, 2, 0x41, 4, 99};
         var source = ByteBuffer.wrap(wire, 1, wire.length - 2).asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
-        var target = ByteBuffer.allocateDirect(18).order(ByteOrder.LITTLE_ENDIAN).position(4);
+        ByteBuffer target = ByteBuffer.allocateDirect(18).order(ByteOrder.LITTLE_ENDIAN);
+        target.position(4);
         target.limit(4 + source.remaining());
         assertTrue(CodecAccessUnit.write(source, target));
 
@@ -22,12 +23,14 @@ public class CodecAccessUnitTest {
         assertEquals(ByteOrder.LITTLE_ENDIAN, target.order());
         int end = target.position();
         byte[] output = new byte[end - 4];
-        target.position(4).get(output);
+        target.position(4);
+        target.get(output);
         assertArrayEquals(new byte[] {0, 0, 0, 1, 0x65, 1, 2, 0, 0, 0, 1, 0x41, 4}, output);
     }
 
     @Test public void failedLengthOrTruncationKeepsPositionAndNeverMakesAValidAu() {
-        var target = ByteBuffer.allocateDirect(14).position(1);
+        ByteBuffer target = ByteBuffer.allocateDirect(14);
+        target.position(1);
         // First NAL is complete; second is truncated.
         var truncated = ByteBuffer.wrap(new byte[] {0, 0, 0, 1, 0x41, 0, 0, 0, 9, 1});
         assertFalse(CodecAccessUnit.write(truncated, target));
