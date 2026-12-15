@@ -36,4 +36,5 @@
     <item type="id" name="tools_keyboard_dismiss"/>
     <item type="id" name="tools_keyboard_swap_alt_command"/>
     <item type="id" name="tools_remote_display_list"/>
+    <item name="profile_certificate_pin" type="id"/>
 </resources>

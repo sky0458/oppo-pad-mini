@@ -18,11 +18,13 @@ import com.google.android.material.textfield.TextInputLayout;
 import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
+import io.github.externalvnc.BuildConfig;
 import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionCredentials;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.RemoteProtocol;
 
 /** Forms emit values on explicit submission. They never load a password into a field. */
 final class ProfileDialogs {
@@ -32,6 +34,31 @@ final class ProfileDialogs {
     interface Save {
         void submit(String name, String host, String port, String username,
                     AuthMode mode, ConnectionMode connectionMode, String password, boolean remember);
+    }
+
+    interface ProtocolSave {
+        void submit(String name, String host, String port, String username, AuthMode mode,
+                    ConnectionMode connectionMode, String password, boolean remember, RemoteProtocol protocol, String pin);
+    }
+
+    static void manage(Context context, ConnectionProfile profile, boolean hasPassword,
+                       ProtocolSave save, Consumer<AlertDialog> show) {
+        SaveRdp rdp = (name, host, port, username, pin, password, remember) ->
+                save.submit(name, host, port, username, AuthMode.AUTO, ConnectionMode.DIRECT,
+                        password, remember, RemoteProtocol.RDP, pin);
+        if (profile != null && profile.protocol == RemoteProtocol.RDP) {
+            show.accept(editRdp(context, profile, hasPassword, rdp));
+            return;
+        }
+        AlertDialog editor = edit(context, profile, hasPassword,
+                (name, host, port, username, mode, connectionMode, password, remember) ->
+                        save.submit(name, host, port, username, mode, connectionMode, password, remember,
+                                RemoteProtocol.VNC, ""));
+        if (profile == null && BuildConfig.RDP_CANDIDATE) {
+            editor.setButton(AlertDialog.BUTTON_NEUTRAL, context.getText(R.string.profile_rdp_add),
+                    (dialog, which) -> show.accept(editRdp(context, null, false, rdp)));
+        }
+        show.accept(editor);
     }
 
     private ProfileDialogs() { }
@@ -119,12 +146,119 @@ final class ProfileDialogs {
         return dialog;
     }
 
+    interface SaveRdp {
+        void submit(String name, String host, String port, String username, String pin, String password,
+                    boolean remember);
+    }
+
+    static AlertDialog editRdp(Context context, ConnectionProfile profile, boolean hasPassword, SaveRdp save) {
+        var fields = new RdpFields(form(context), profile, hasPassword);
+        AlertDialog dialog = builder(context, fields.root)
+                .setTitle(profile == null ? R.string.profile_rdp_add : R.string.profile_rdp_edit)
+                .setPositiveButton(R.string.profile_save, null)
+                .setNegativeButton(android.R.string.cancel, null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            if (fields.submit(save)) dialog.dismiss();
+        }));
+        return dialog;
+    }
+
+    private static final class RdpFields {
+        final LinearLayout root;
+        final Field name, host, port, username, pin, password;
+        final TextViewError error;
+        final MaterialSwitch remember;
+        final ConnectionProfile profile;
+        final boolean hasPassword;
+
+        RdpFields(LinearLayout root, ConnectionProfile profile, boolean hasPassword) {
+            this.root = root;
+            this.profile = profile;
+            this.hasPassword = hasPassword;
+            Context context = root.getContext();
+            root.addView(Ui.text(context, context.getText(R.string.profile_rdp_nla),
+                    com.google.android.material.R.style.TextAppearance_Material3_BodyMedium));
+            name = field(root, R.id.profile_name, R.string.profile_name, TEXT, profile == null ? "" : profile.name);
+            host = field(root, R.id.host, R.string.profile_host, TEXT | InputType.TYPE_TEXT_VARIATION_URI,
+                    profile == null ? "" : profile.host);
+            port = field(root, R.id.port, R.string.profile_port, InputType.TYPE_CLASS_NUMBER,
+                    profile == null ? "3389" : Integer.toString(profile.port));
+            username = field(root, R.id.username, R.string.profile_rdp_username, TEXT,
+                    profile == null ? "" : profile.username);
+            pin = field(root, R.id.profile_certificate_pin, R.string.profile_certificate_pin,
+                    TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, profile == null ? "" : profile.serverCertificateSha256);
+            pin.layout.setHelperText(context.getString(R.string.profile_certificate_pin_hint));
+            remember = rememberSwitch(context);
+            root.addView(remember);
+            password = field(root, R.id.profile_password, R.string.profile_password, PASSWORD, "");
+            configurePassword(context);
+            error = new TextViewError(root);
+        }
+
+        private MaterialSwitch rememberSwitch(Context context) {
+            MaterialSwitch control = new MaterialSwitch(context);
+            control.setId(R.id.remember_password);
+            control.setText(R.string.remember_password);
+            control.setChecked(hasPassword);
+            return control;
+        }
+
+        private void configurePassword(Context context) {
+            password.layout.setVisibility(hasPassword ? View.VISIBLE : View.GONE);
+            if (hasPassword) password.layout.setHelperText(context.getString(R.string.profile_rdp_credential_warning));
+            remember.setOnCheckedChangeListener((view, checked) ->
+                    password.layout.setVisibility(checked ? View.VISIBLE : View.GONE));
+        }
+
+        boolean submit(SaveRdp save) {
+            error.clear();
+            if (username.value().trim().isEmpty()) {
+                username.error(R.string.auth_missing_user);
+                return false;
+            }
+            String normalized;
+            try {
+                normalized = ConnectionProfile.normalizeCertificatePin(pin.value());
+            } catch (IllegalArgumentException invalid) {
+                pin.error(R.string.profile_certificate_pin_invalid);
+                return false;
+            }
+            if (needsNewPassword(normalized)) {
+                password.error(R.string.profile_rdp_credential_warning);
+                return false;
+            }
+            return persist(save, normalized);
+        }
+
+        private boolean needsNewPassword(String normalized) {
+            return hasPassword && profile != null && remember.isChecked() && password.value().isEmpty()
+                    && (!profile.host.equals(host.value().trim())
+                    || !Integer.toString(profile.port).equals(port.value().trim())
+                    || !profile.serverCertificateSha256.equals(normalized)
+                    || !profile.username.equals(username.value().trim()));
+        }
+
+        private boolean persist(SaveRdp save, String normalized) {
+            try {
+                save.submit(name.value().trim(), host.value().trim(), port.value().trim(),
+                        username.value().trim(), normalized, remember.isChecked() ? password.value() : "",
+                        remember.isChecked());
+                return true;
+            } catch (BusinessException failure) {
+                error.show(Ui.failureLabel(failure));
+                return false;
+            }
+        }
+    }
+
     static AlertDialog credentials(Context context, ConnectionProfile profile, AuthMode mode,
                                    BusinessException failure, boolean canUseSavedPassword,
                                    Consumer<ConnectionCredentials> connect) {
         LinearLayout fields = form(context);
+        boolean rdp = profile.protocol == RemoteProtocol.RDP;
+        int authLabel = rdp ? R.string.profile_rdp_auth : Ui.authLabel(mode);
         fields.addView(Ui.text(context, context.getString(R.string.auth_prompt_description,
-                profile.name, context.getString(Ui.authLabel(mode))),
+                profile.name, context.getString(authLabel)),
                 com.google.android.material.R.style.TextAppearance_Material3_TitleSmall));
         fields.addView(Ui.text(context, context.getText(Ui.failureLabel(failure)),
                 com.google.android.material.R.style.TextAppearance_Material3_BodyMedium));
@@ -138,27 +272,34 @@ final class ProfileDialogs {
                         ? R.string.auth_enter_again : R.string.auth_enter_credentials)
                 .setPositiveButton(R.string.connect, null)
                 .setNegativeButton(android.R.string.cancel, null).create();
+        boolean requiresUsername = rdp || mode.requiresUsername();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String typedUsername = username == null ? null : username.value().trim();
-            if (mode.requiresUsername() && typedUsername.isEmpty()) {
-                username.error(R.string.auth_missing_user);
-                return;
-            }
-            String typedPassword = password.value();
-            if (typedPassword.isEmpty() && !canUseSavedPassword) {
-                int message = switch (mode) {
-                    case MAC_ACCOUNT, MAC_CBC_COMPAT -> R.string.auth_missing_mac_password;
-                    case VNC_PASSWORD -> R.string.auth_missing_vnc_password;
-                    case AUTO -> R.string.error_auth_required;
-                };
-                password.error(message);
-                return;
-            }
+            ConnectionCredentials entered = enteredCredentials(mode, username, password, requiresUsername, canUseSavedPassword);
+            if (entered == null) return;
             dialog.dismiss();
-            connect.accept(new ConnectionCredentials(mode, typedUsername,
-                    typedPassword.isEmpty() ? null : typedPassword));
+            connect.accept(entered);
         }));
         return dialog;
+    }
+
+    private static ConnectionCredentials enteredCredentials(AuthMode mode, Field username, Field password,
+                                                             boolean requiresUsername, boolean canUseSavedPassword) {
+        String typedUsername = username == null ? null : username.value().trim();
+        if (requiresUsername && username != null && typedUsername.isEmpty()) {
+            username.error(R.string.auth_missing_user);
+            return null;
+        }
+        String typedPassword = password.value();
+        if (typedPassword.isEmpty() && !canUseSavedPassword) {
+            int message = switch (mode) {
+                case MAC_ACCOUNT, MAC_CBC_COMPAT -> R.string.auth_missing_mac_password;
+                case VNC_PASSWORD -> R.string.auth_missing_vnc_password;
+                case AUTO -> R.string.error_auth_required;
+            };
+            password.error(message);
+            return null;
+        }
+        return new ConnectionCredentials(mode, typedUsername, typedPassword.isEmpty() ? null : typedPassword);
     }
 
     private static LinearLayout form(Context context) {

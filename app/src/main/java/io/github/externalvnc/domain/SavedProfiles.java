@@ -8,6 +8,7 @@ import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.TailnetAddresses;
+import io.github.externalvnc.common.RemoteProtocol;
 import io.github.externalvnc.repo.ProfileStore;
 
 public final class SavedProfiles {
@@ -20,18 +21,47 @@ public final class SavedProfiles {
 
     public ConnectionProfile edit(ConnectionProfile old, String name, String host, String portText,
                                   String username, AuthMode mode, ConnectionMode connectionMode) {
+        return edit(old, name, host, portText, username, mode, connectionMode,
+                old == null ? RemoteProtocol.VNC : old.protocol, old == null ? "" : old.serverCertificateSha256);
+    }
+
+    public ConnectionProfile edit(ConnectionProfile old, String name, String host, String portText,
+                                  String username, AuthMode mode, ConnectionMode connectionMode,
+                                  RemoteProtocol protocol, String pin) {
+        if (old != null && old.protocol != protocol) throw new BusinessException(Code.INVALID_PROFILE);
+        validateAddress(host, name, username, connectionMode);
+        return create(old, name, host, parsePort(portText), username, mode, connectionMode, protocol, pin);
+    }
+
+    private static void validateAddress(String host, String name, String username, ConnectionMode connectionMode) {
         if (host.isEmpty() || host.length() > 253 || username.length() > 256 || name.length() > 100)
             throw new BusinessException(Code.INVALID_PROFILE);
         if (connectionMode == ConnectionMode.TAILSCALE && !TailnetAddresses.isSupportedHost(host))
             throw new BusinessException(Code.TAILNET_ADDRESS_INVALID);
-        int port;
+    }
+
+    private static int parsePort(String portText) {
         try {
-            port = Integer.parseInt(portText);
+            int port = Integer.parseInt(portText);
             if (port < 1 || port > 65535) throw new NumberFormatException();
-        } catch (NumberFormatException error) { throw new BusinessException(Code.INVALID_PORT, error); }
-        return new ConnectionProfile(old == null ? UUID.randomUUID().toString() : old.id,
-                name.isEmpty() ? "Mac 连接" : name, host, port, username, mode, connectionMode,
-                old == null ? System.currentTimeMillis() : old.createdAt, old == null ? 0 : old.lastConnectedAt);
+            return port;
+        } catch (NumberFormatException error) {
+            throw new BusinessException(Code.INVALID_PORT, error);
+        }
+    }
+
+    private static ConnectionProfile create(ConnectionProfile old, String name, String host, int port,
+                                            String username, AuthMode mode, ConnectionMode connectionMode,
+                                            RemoteProtocol protocol, String pin) {
+        try {
+            String defaultName = protocol == RemoteProtocol.RDP ? "Windows 连接" : "Mac 连接";
+            return new ConnectionProfile(old == null ? UUID.randomUUID().toString() : old.id,
+                    name.isEmpty() ? defaultName : name, host, port, username, mode, connectionMode,
+                    old == null ? System.currentTimeMillis() : old.createdAt, old == null ? 0 : old.lastConnectedAt,
+                    protocol, pin);
+        } catch (IllegalArgumentException error) {
+            throw new BusinessException(Code.INVALID_PROFILE, error);
+        }
     }
 
     public void save(ConnectionProfile profile) {

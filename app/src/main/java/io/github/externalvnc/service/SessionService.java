@@ -1,6 +1,7 @@
 package io.github.externalvnc.service;
 
 import io.github.externalvnc.common.EfficiencyStatus;
+import io.github.externalvnc.common.RemoteProtocol;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.DisplaySelection;
 import io.github.externalvnc.common.DisplaySelection.Crop;
@@ -429,7 +430,8 @@ public final class SessionService {
             Runnable run = session.start(profileSnapshot, credentials.username, credentials.password,
                     credentials.mode, requestFps, fastColor, effectiveEncoding, events);
             diagnostic(LogLevel.DEBUG, retrying ? "RECONNECT" : "RFB", "TCP dial mode=" + connectionMode
-                    + " epoch=" + epoch + " retry=" + budget.attempts() + " encMode=" + effectiveEncoding);
+                    + " epoch=" + epoch + " retry=" + budget.attempts() + " protocol=" + profileSnapshot.protocol
+                    + " encMode=" + effectiveEncoding);
             publish(retrying ? State.RECONNECTING : State.CONNECTING);
             reader.execute(() -> events.runReader(run, () -> transportEnded(events)));
         } catch (BusinessException error) {
@@ -957,6 +959,7 @@ public final class SessionService {
             || state == State.RECONNECT_WAIT || state == State.RECONNECTING; }
     public State state() { return state; }
     public String profileId() { return profileId; }
+    public RemoteProtocol protocol() { return profileSnapshot == null ? RemoteProtocol.VNC : profileSnapshot.protocol; }
     public String desktop() { return desktop; }
     public ConnectionMode connectionMode() { return connectionMode; }
     public EndpointFamily endpointFamily() { return endpointFamily; }

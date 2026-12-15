@@ -229,3 +229,7 @@ python3 scripts/analyze-performance.py capture.txt --overlap history.txt --forma
 「设置 → 显示 → 高温保护（本机呈现）」默认关闭。开启后，系统报告严重发热时只限制本机呈现上限（最多 30 帧），不会改变远端分辨率、编码或色彩。温度连续 30 秒处于正常或轻度后自动解除；系统不提供温控信号时不启用限制。连接页的「画质」状态可查看限制和恢复原因。原画质满载验收应关闭此开关，另测高温策略，不混算。
 
 静态或后台减少非关键状态刷新，协议解码、真实画面更新、输入与恢复仍有独立路径。前台恢复日志区分 `ORDINARY` 和 `RECONNECT`，`APPLICATION_OUTPUT_PROOF` 是当前输出的应用绘制或提交证据，不是物理屏幕响应。弱网自适应仍以用户已选设置为准，默认网络回调不代表已发生 Tailscale 直连/DERP 切换。外接功率计、同场网络及物理屏幕验收见[能效规程](docs/v0.20.4-efficiency-validation.md)。
+
+### 0.21.0 Windows RDP（签名测试候选）
+
+仅含 RDP 模块的候选包显示「新增 RDP 连接」。使用可信 Windows 主机与 NLA；默认验证系统证书链和主机名，或在添加配置前独立核对 SHA‑256 指纹。现有 Mac/VNC 配置不变。基础 RDP 画面限 1080p，Windows、Pad 和 HDMI 放行判据参见 [RDP 验收](docs/v0.21.0-rdp-validation.md)。

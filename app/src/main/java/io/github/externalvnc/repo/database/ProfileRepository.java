@@ -4,6 +4,7 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.repo.ProfileStore;
+import io.github.externalvnc.common.RemoteProtocol;
 import java.util.UUID;
 import org.json.JSONObject;
 
@@ -99,20 +100,32 @@ public final class ProfileRepository implements ProfileStore {
         if (id.length() < 4 || id.length() > 128 || name.length() > 100 || host.length() > 253
                 || username.length() > 256 || port < 1 || port > 65535)
             throw new JSONException("Invalid profile metadata");
-        AuthMode mode;
-        try { mode = AuthMode.valueOf(value.optString("authMode", "AUTO")); }
-        catch (IllegalArgumentException ignored) { mode = AuthMode.AUTO; }
-        ConnectionMode connectionMode;
+        return configured(value, id, name, host, port, username);
+    }
+
+    private static ConnectionProfile configured(JSONObject value, String id, String name, String host,
+                                                int port, String username) throws JSONException {
         try {
-            connectionMode = value.has("connectionMode")
+            ConnectionMode connectionMode = value.has("connectionMode")
                     ? ConnectionMode.valueOf(value.getString("connectionMode")) : ConnectionMode.DIRECT;
+            RemoteProtocol protocol = value.has("protocol")
+                    ? RemoteProtocol.valueOf(value.getString("protocol")) : RemoteProtocol.VNC;
+            String pin = value.has("serverCertificateSha256") ? value.getString("serverCertificateSha256") : "";
+            if (protocol == RemoteProtocol.RDP && value.getInt("port") != port)
+                throw new JSONException("Invalid RDP port");
+            return new ConnectionProfile(id, name, host, port, username, authMode(value), connectionMode,
+                    value.optLong("createdAt", System.currentTimeMillis()), value.optLong("lastConnectedAt", 0),
+                    protocol, pin);
         } catch (IllegalArgumentException invalid) {
-            JSONException error = new JSONException("Invalid connection mode");
+            JSONException error = new JSONException("Invalid protocol metadata");
             error.initCause(invalid);
             throw error;
         }
-        return new ConnectionProfile(id, name, host, port, username, mode, connectionMode,
-                value.optLong("createdAt", System.currentTimeMillis()), value.optLong("lastConnectedAt", 0));
+    }
+
+    private static AuthMode authMode(JSONObject value) {
+        try { return AuthMode.valueOf(value.optString("authMode", "AUTO")); }
+        catch (IllegalArgumentException ignored) { return AuthMode.AUTO; }
     }
 
     private void persist(List<ConnectionProfile> next, String selected) {
@@ -122,7 +135,8 @@ public final class ProfileRepository implements ProfileStore {
                     .put("id", profile.id).put("name", profile.name).put("host", profile.host)
                     .put("port", profile.port).put("username", profile.username)
                     .put("authMode", profile.authMode.name()).put("connectionMode", profile.connectionMode.name())
-                    .put("createdAt", profile.createdAt)
+                    .put("protocol", profile.protocol.name())
+                    .put("serverCertificateSha256", profile.serverCertificateSha256).put("createdAt", profile.createdAt)
                     .put("lastConnectedAt", profile.lastConnectedAt));
         } catch (JSONException error) {
             throw new IllegalStateException("Invalid profile data", error);

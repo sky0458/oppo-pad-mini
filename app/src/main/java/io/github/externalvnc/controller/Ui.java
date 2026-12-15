@@ -82,11 +82,6 @@ final class Ui {
             case TRANSPORT_STALLED -> R.string.session_frame_stalled;
             case INPUT_BACKLOG -> R.string.error_input_backlog;
             case RECONNECT_EXHAUSTED -> R.string.error_reconnect_exhausted;
-            case TAILNET_ADDRESS_INVALID -> R.string.error_tailnet_address;
-            case TAILNET_VPN_UNAVAILABLE -> R.string.error_tailnet_vpn;
-            case TAILNET_DNS_FAILED -> R.string.error_tailnet_dns;
-            case TAILNET_ROUTE_UNAVAILABLE -> R.string.error_tailnet_route;
-            case TAILNET_TCP_FAILED -> R.string.error_tailnet_tcp;
             case PROTOCOL_ERROR -> R.string.error_protocol;
             case DISPLAY_FAILED -> R.string.error_display;
             case RENDER_FAILED -> R.string.error_render;
@@ -96,6 +91,21 @@ final class Ui {
             case LOG_EXPORT -> R.string.error_log_export;
             case LOG_CLEAR -> R.string.error_log_clear;
             case INTERNAL_ERROR -> R.string.error_internal;
+            default -> remoteConnectionFailure(failure.code());
+        };
+    }
+
+    private static int remoteConnectionFailure(BusinessException.Code code) {
+        return switch (code) {
+            case RDP_UNAVAILABLE -> R.string.error_rdp_unavailable;
+            case RDP_CERTIFICATE_REJECTED -> R.string.error_rdp_certificate;
+            case RDP_BASELINE_UNAVAILABLE -> R.string.error_rdp_baseline;
+            case TAILNET_ADDRESS_INVALID -> R.string.error_tailnet_address;
+            case TAILNET_VPN_UNAVAILABLE -> R.string.error_tailnet_vpn;
+            case TAILNET_DNS_FAILED -> R.string.error_tailnet_dns;
+            case TAILNET_ROUTE_UNAVAILABLE -> R.string.error_tailnet_route;
+            case TAILNET_TCP_FAILED -> R.string.error_tailnet_tcp;
+            default -> R.string.error_internal;
         };
     }
 

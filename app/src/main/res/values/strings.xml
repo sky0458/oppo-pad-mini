@@ -530,4 +530,13 @@
     <string name="efficiency_state_ready">能效：高温保护待命，当前未限帧</string>
     <string name="efficiency_state_unavailable">能效：系统温控信号不可用，未限帧</string>
     <string name="efficiency_state_monitor_hot">能效：系统报告严重发热，未启用本机限帧</string>
+    <string name="profile_rdp_add">添加 Windows RDP 连接</string>
+    <string name="profile_rdp_edit">编辑 Windows RDP 连接</string>
+    <string name="profile_rdp_nla">RDP · NLA 身份验证 · Android 默认网络</string>
+    <string name="profile_rdp_auth">RDP · Windows NLA</string>
+    <string name="profile_rdp_username">Windows 用户名</string>
+    <string name="profile_certificate_pin">证书 SHA-256（可选）</string>
+    <string name="profile_certificate_pin_hint">只填写从可信渠道独立核对的 64 位十六进制指纹</string>
+    <string name="profile_certificate_pin_invalid">请输入 64 位十六进制证书指纹，或留空</string>
+    <string name="profile_rdp_credential_warning">修改地址、端口、用户名或证书后，请重新输入或取消记住密码。</string>
 </resources>

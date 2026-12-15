@@ -32,6 +32,8 @@ android {
     compileSdk 35
 
     defaultConfig {
+        buildConfigField 'boolean', 'RDP_CANDIDATE', providers.gradleProperty('rdpCandidate').orElse('false').get()
+                .toBoolean().toString()
         applicationId 'io.github.externalvnc'
         minSdk 26
         targetSdk 35
@@ -100,6 +102,35 @@ if (providers.gradleProperty('nativeCandidate').orElse('false').get().toBoolean(
     tasks.configureEach {
         if (name == 'preBuild' || name.endsWith('JniLibFolders')) dependsOn buildNativeCore
     }
+}
+
+// Separate opt-in RDP build: no FreeRDP initialization or dependency on ordinary VNC builds.
+if (providers.gradleProperty('rdpCandidate').orElse('false').get().toBoolean()) {
+    def supplied = providers.gradleProperty('rdpStageDir')
+    if (supplied.isPresent() && providers.environmentVariable('CI').orElse('').get()) {
+        throw new GradleException('CI requires RDP sources to be rebuilt from the pinned dependencies')
+    }
+    def rdpStage = supplied.isPresent() ? file(supplied.get()) : layout.buildDirectory.dir('generated/rdp').get().asFile
+    if (supplied.isPresent()) {
+        ['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'].each { abi ->
+            if (!new File(rdpStage, "jniLibs/${abi}/libevnc_rdp.so").isFile())
+                throw new GradleException("Missing local RDP ABI: ${abi}")
+        }
+        if (!new File(rdpStage, 'assets/rdp-licenses').isDirectory())
+            throw new GradleException('Missing local RDP notices')
+    } else {
+        def buildRdp = tasks.register('buildNativeRdp', Exec) {
+            workingDir rootProject.projectDir
+            inputs.files(rootProject.fileTree('native/rdp'), rootProject.file('scripts/build-native-rdp.sh'))
+            outputs.dir(rdpStage)
+            commandLine 'bash', 'scripts/build-native-rdp.sh', '--abi', 'all', '--output', rdpStage.absolutePath
+        }
+        tasks.configureEach {
+            if (name == 'preBuild' || name.endsWith('JniLibFolders') || name.endsWith('Assets')) dependsOn buildRdp
+        }
+    }
+    android.sourceSets.main.jniLibs.srcDir(new File(rdpStage, 'jniLibs'))
+    android.sourceSets.main.assets.srcDir(new File(rdpStage, 'assets'))
 }
 
 def gitOutput = { List<String> arguments ->

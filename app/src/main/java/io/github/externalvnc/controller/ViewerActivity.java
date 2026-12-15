@@ -1014,8 +1014,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         FrameRecoveryStatus recovery = info.recovery();
         FramePipelineProgress.Snapshot pipeline = info.pipeline();
         StringBuilder text = new StringBuilder(getString(R.string.quality_presentation_limit, sessions.presentationLimit()));
-        text.append('\n').append(serverPush ? getText(R.string.quality_server_push)
-                : getString(R.string.quality_request_fps_value, sessions.requestFps()));
+        ViewerProtocolStatus.append(this, text, sessions, serverPush);
         var resolution = sessions.remoteResolution();
         int resolutionStatus = switch (resolution.phase()) {
             case QUEUED, SENDING, WAITING_GEOMETRY, WAITING_BASELINE -> R.string.remote_resolution_pending;

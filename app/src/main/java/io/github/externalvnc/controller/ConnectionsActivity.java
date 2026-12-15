@@ -279,21 +279,22 @@ public class ConnectionsActivity extends AppCompatActivity {
         hideSearchKeyboard();
         String id = profile == null ? null : profile.id;
         if (profileDialog != null) profileDialog.dismiss();
-        AlertDialog editor = ProfileDialogs.edit(this, profile, id != null && profiles.hasPassword(id),
-                (name, host, port, username, mode, connectionMode, password, remember) -> {
+        ProfileDialogs.manage(this, profile, id != null && profiles.hasPassword(id),
+                (name, host, port, username, mode, connectionMode, password, remember, protocol, pin) -> {
                     try {
-                        profiles.save(id, name, host, port, username, mode, connectionMode, password, remember);
+                        profiles.save(id, name, host, port, username, mode, connectionMode, password, remember, protocol, pin);
                         refreshProfiles();
                     } catch (BusinessException error) {
                         log(error);
                         throw error;
                     }
+                }, editor -> {
+                    profileDialog = editor;
+                    editor.setOnDismissListener(d -> {
+                        if (profileDialog == editor) profileDialog = null;
+                    });
+                    editor.show();
                 });
-        profileDialog = editor;
-        editor.setOnDismissListener(d -> {
-            if (profileDialog == editor) profileDialog = null;
-        });
-        editor.show();
     }
 
     private void confirmDelete(ConnectionProfile profile) {

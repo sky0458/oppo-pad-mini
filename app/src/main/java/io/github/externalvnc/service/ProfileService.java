@@ -5,6 +5,7 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.RemoteProtocol;
 import io.github.externalvnc.domain.SavedProfiles;
 import io.github.externalvnc.domain.ViewerPreferences;
 import io.github.externalvnc.common.ViewerSettings;
@@ -35,6 +36,19 @@ public final class ProfileService {
                                   boolean remember) {
         ConnectionProfile old = profiles.find(id);
         ConnectionProfile updated = profiles.edit(old, name, host, port, username, mode, connectionMode);
+        return persist(old, updated, password, remember);
+    }
+
+    public ConnectionProfile save(String id, String name, String host, String port, String username,
+                                  AuthMode mode, ConnectionMode connectionMode, String password, boolean remember,
+                                  RemoteProtocol protocol, String pin) {
+        ConnectionProfile old = profiles.find(id);
+        ConnectionProfile updated = profiles.edit(old, name, host, port, username, mode, connectionMode, protocol, pin);
+        return persist(old, updated, password, remember);
+    }
+
+    private ConnectionProfile persist(ConnectionProfile old, ConnectionProfile updated, String password, boolean remember) {
+        retireOldRdpCredentials(old, updated, password, remember);
         profiles.save(updated);
         try {
             passwords.update(updated.id, password, remember);
@@ -44,6 +58,15 @@ public final class ProfileService {
             throw error;
         }
         return updated;
+    }
+
+    private void retireOldRdpCredentials(ConnectionProfile old, ConnectionProfile updated, String password,
+                                         boolean remember) {
+        if (old == null || updated.protocol != RemoteProtocol.RDP || updated.sameCredentialEndpoint(old)
+                || !passwords.has(old.id)) return;
+        if (remember && password.isEmpty()) throw new BusinessException(BusinessException.Code.CREDENTIAL_WRITE);
+        // Clear before exposing the new endpoint, even if the profile write later fails.
+        passwords.update(old.id, "", false);
     }
 
     public void delete(String id) {

@@ -21,6 +21,7 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.RemoteProtocol;
 
 final class ConnectionCards extends RecyclerView.Adapter<ConnectionCards.Card> {
     private final Consumer<ConnectionProfile> connect;
@@ -91,9 +92,10 @@ final class ConnectionCards extends RecyclerView.Adapter<ConnectionCards.Card> {
                 ? context.getString(R.string.profile_default_title, profile.name) : profile.name);
         String host = profile.host;
         if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";
+        int auth = profile.protocol == RemoteProtocol.RDP ? R.string.profile_rdp_auth : Ui.authLabel(profile.authMode);
         card.detail.setText(context.getString(R.string.profile_details,
                 host + ":" + profile.port, context.getString(Ui.connectionLabel(profile.connectionMode)),
-                context.getString(Ui.authLabel(profile.authMode))));
+                context.getString(auth)));
         card.more.setContentDescription(context.getString(R.string.profile_actions, profile.name));
         card.itemView.setOnClickListener(view -> connect.accept(profile));
         card.more.setOnClickListener(view -> actions.accept(view, profile));
