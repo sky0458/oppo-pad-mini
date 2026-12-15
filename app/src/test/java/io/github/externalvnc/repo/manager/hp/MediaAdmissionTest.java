@@ -3,6 +3,7 @@ package io.github.externalvnc.repo.manager.hp;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import io.github.externalvnc.common.OperationIdentity.SessionIdentity;
 import io.github.externalvnc.repo.manager.hp.MediaAdmission.Result;
@@ -21,12 +22,16 @@ import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.Before;
 import org.junit.Test;
 
 /** In-process fixture only. No wire format, credential values, sockets or platform services. */
 public class MediaAdmissionTest {
     private static final SessionIdentity OWNER = new SessionIdentity(8, 3);
+    private static final int WAIT_SECONDS = 10;
     private KeyPair enrolled;
     private byte[] pin;
     private Fixture channel;
@@ -115,6 +120,43 @@ public class MediaAdmissionTest {
         assertTerminal(gate, channel, Result.CANCELLED, "key", "verify", "mode", "close");
     }
 
+    @Test public void cancellationFencesLateProofAndConcurrentRestart() throws Exception {
+        channel.sign(enrolled.getPrivate(), OWNER);
+        var proofReady = new CountDownLatch(1);
+        var releaseProof = new CountDownLatch(1);
+        channel.afterVerifiedProof = () -> {
+            proofReady.countDown();
+            await(releaseProof, "Test did not release the held proof");
+        };
+        var gate = new MediaAdmission(OWNER, pin, channel);
+        var owner = Executors.newSingleThreadExecutor();
+        try {
+            var original = owner.submit(() -> {
+                return gate.runBlocking();
+            });
+            await(proofReady, "The transport did not verify the proof");
+            gate.cancel();
+            assertEquals(Result.ALREADY_USED, gate.runBlocking());
+            releaseProof.countDown();
+            assertEquals(Result.CANCELLED, original.get(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertEquals(Result.ALREADY_USED, gate.runBlocking());
+            assertEquals(List.of("key", "verify", "close"), channel.calls);
+        } finally {
+            releaseProof.countDown();
+            owner.shutdownNow();
+            assertTrue("Transport owner did not stop", owner.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void await(CountDownLatch gate, String message) {
+        try {
+            assertTrue(message, gate.await(WAIT_SECONDS, TimeUnit.SECONDS));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(message, interrupted);
+        }
+    }
+
     private static void assertTerminal(MediaAdmission gate, Fixture attempt, Result result,
                                        String... expectedCalls) throws Exception {
         assertEquals(result, gate.runBlocking());
@@ -136,6 +178,7 @@ public class MediaAdmissionTest {
         byte[] proof;
         MediaAdmission reenterOnLogin, cancelOnMode;
         IOException failure;
+        Runnable afterVerifiedProof;
 
         Fixture(PublicKey claim) {
             this.claim = claim;
@@ -165,7 +208,9 @@ public class MediaAdmissionTest {
             var verifier = Signature.getInstance("SHA256withECDSA");
             verifier.initVerify(key);
             includeContext(verifier, owner);
-            return verifier.verify(proof);
+            boolean verified = verifier.verify(proof);
+            if (verified && afterVerifiedProof != null) afterVerifiedProof.run();
+            return verified;
         }
 
         @Override public boolean approvedLoginAvailable() {
