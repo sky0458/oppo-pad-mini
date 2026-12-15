@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, feat/extreme-interaction-v0.20.3, feat/extreme-efficiency-v0.20.4, feat/rdp-platform-v0.21.0, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, feat/extreme-interaction-v0.20.3, feat/extreme-efficiency-v0.20.4, feat/rdp-platform-v0.21.0, feat/apple-high-performance-v0.21.1, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -69,6 +69,7 @@ jobs:
       version_name: ${{ steps.plan.outputs.version_name }}
       version_code: ${{ steps.plan.outputs.version_code }}
       version_key: ${{ steps.plan.outputs.version_key }}
+      rdp: ${{ steps.plan.outputs.rdp }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,12 +108,14 @@ jobs:
               "refs/heads/feat/extreme-interaction-v0.20.3": ("0.20.3", "40"),
               "refs/heads/feat/extreme-efficiency-v0.20.4": ("0.20.4", "41"),
               "refs/heads/feat/rdp-platform-v0.21.0": ("0.21.0", "42"),
+              "refs/heads/feat/apple-high-performance-v0.21.1": ("0.21.1", "43"),
           }
           pipeline_candidate_refs = {
               "refs/heads/feat/pipeline-performance-v0.20.2",
               "refs/heads/feat/extreme-interaction-v0.20.3",
               "refs/heads/feat/extreme-efficiency-v0.20.4",
               "refs/heads/feat/rdp-platform-v0.21.0",
+              "refs/heads/feat/apple-high-performance-v0.21.1",
           }
           cleanup = False
           version_name, version_code = "", ""
@@ -203,6 +206,7 @@ jobs:
               print("version_name="+version_name,file=out)
               print("version_code="+version_code,file=out)
               print("version_key="+version_name.replace(".", ""),file=out)
+              print("rdp="+str(version_name in {"0.21.0", "0.21.1"}).lower(),file=out)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"Mode: {mode}; source: {sha}", file=out)
               print("Tasks: "+", ".join(tasks), file=out)
@@ -220,6 +224,7 @@ jobs:
     env:
       SOURCE_SHA: ${{ needs.plan.outputs.source }}
       EXPECTED_VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+      RDP_CANDIDATE: ${{ needs.plan.outputs.rdp }}
       EXPECTED_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
       TASK: ${{ matrix.task }}
       RUSTUP_TOOLCHAIN: '1.85.1'
@@ -299,7 +304,7 @@ jobs:
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
           "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
-          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+          if [[ "$RDP_CANDIDATE" == "true" ]]; then
             "$sdkmanager" --sdk_root="$sdk_root" "cmake;3.22.1"
           fi
       - name: Install shader compiler for packaged Vulkan backend
@@ -775,7 +780,7 @@ jobs:
           cache_args=()
 
           if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
-          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then native_args+=(-PrdpCandidate=true); fi
+          if [[ "$RDP_CANDIDATE" == "true" ]]; then native_args+=(-PrdpCandidate=true); fi
           for attempt in 1 2 3; do
             if gradle --no-daemon "${cache_args[@]}" --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"; then
               break
@@ -856,12 +861,12 @@ jobs:
           set -euo pipefail
           export GITHUB_SHA="$SOURCE_SHA"
           rdp_args=()
-          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then rdp_args=(-PrdpCandidate=true); fi
+          if [[ "$RDP_CANDIDATE" == "true" ]]; then rdp_args=(-PrdpCandidate=true); fi
           gradle --no-daemon --console=plain -PnativeCandidate=true "${rdp_args[@]}" :app:assembleRelease
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
           test -s "$apk"
           python3 scripts/verify-native-apk.py "$apk"
-          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+          if [[ "$RDP_CANDIDATE" == "true" ]]; then
             python3 scripts/verify-rdp-apk.py "$apk" --readelf "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           fi
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
@@ -906,7 +911,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify-native-apk.py app/build/outputs/apk/debug/app-debug.apk
-          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+          if [[ "$RDP_CANDIDATE" == "true" ]]; then
             python3 scripts/verify-rdp-apk.py app/build/outputs/apk/debug/app-debug.apk --readelf "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           fi
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
@@ -952,6 +957,7 @@ jobs:
     env:
       SOURCE_SHA: ${{ needs.plan.outputs.source }}
       EXPECTED_VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+      RDP_CANDIDATE: ${{ needs.plan.outputs.rdp }}
       EXPECTED_VERSION_CODE: ${{ needs.plan.outputs.version_code }}
     permissions:
       contents: read
@@ -981,7 +987,7 @@ jobs:
           fi
           printf 'ANDROID_HOME=%s\n' "$sdk_root" >> "$GITHUB_ENV"
       - name: Install pinned ELF verifier for the RDP signed artifacts
-        if: needs.plan.outputs.version_name == '0.21.0'
+        if: needs.plan.outputs.rdp == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1050,7 +1056,7 @@ jobs:
           apk="build/candidate/external-vnc-v${EXPECTED_VERSION_NAME}.apk"
           bash scripts/sign-test-apk.sh build/candidate-input/app-release-unsigned.apk "$apk"
           python3 scripts/verify-native-apk.py "$apk"
-          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+          if [[ "$RDP_CANDIDATE" == "true" ]]; then
             readelf="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
             python3 scripts/verify-rdp-apk.py "$apk" --readelf "$readelf"
             python3 scripts/verify-rdp-apk.py build/test-apk/external-vnc-test.apk --readelf "$readelf"
