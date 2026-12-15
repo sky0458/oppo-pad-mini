@@ -405,6 +405,12 @@ jobs:
           test -s "$RUNNER_TEMP/native-mvs-profile.csv"
           test -s "$RUNNER_TEMP/native-reader-timing.csv"
           test -s "$RUNNER_TEMP/native-codec-wire-compare.csv"
+      - name: Verify exact input and pixel marker IDs over the production RFB loopback
+        if: matrix.task == 'native-jni' && fromJSON(needs.plan.outputs.version_code) >= 40
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/input-marker-loopback.sh "$SOURCE_SHA" | tee "$RUNNER_TEMP/input-marker-loopback.log"
       - name: Gate / frozen-loopback
         if: matrix.task == 'frozen-loopback'
         shell: bash
