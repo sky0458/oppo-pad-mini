@@ -1,5 +1,6 @@
 package io.github.externalvnc.app;
 
+import io.github.externalvnc.app.DiagnosticArchive.CaptureStatus;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.common.LogLevel;
@@ -35,7 +36,7 @@ import java.util.regex.Pattern;
 
 /** File storage for app-private, size-capped diagnostics. */
 public final class AppLog {
-    public enum Scope { CURRENT_RUN, CURRENT_SESSION, ALL_HISTORY, PERFORMANCE_CAPTURE }
+    public enum Scope { CURRENT_RUN, CURRENT_SESSION, ALL_HISTORY, PERFORMANCE_CAPTURE, CURRENT_AND_PREVIOUS_RUN }
 
     public record Selection(Scope scope, DiagnosticContext context) { }
 
@@ -228,7 +229,7 @@ public final class AppLog {
             long session = context.sessionId() > 0 ? context.sessionId() : latestSession;
             var window = capture.archiveWindow(session);
             if (window == null) {
-                if (context.sessionId() <= 0) throw new IOException("No current sampling session");
+                if (context.sessionId() <= 0) return new ArchiveRequest(0, 0);
                 capture.start(60, session, redact(environment), Instant.now(), droppedDiagnostics());
                 long wait = TimeUnit.SECONDS.toNanos(60);
                 archiveDebugUntilNs = System.nanoTime() + wait;
@@ -241,13 +242,16 @@ public final class AppLog {
 
     public DiagnosticArchive archive(ArchiveRequest request) throws IOException {
         return awaitOrdered(() -> {
-            if (!capture.usable(request.token())) throw new IOException("Capture replaced, cleared or empty");
+            CaptureStatus status = request.token() == 0 ? CaptureStatus.NO_CURRENT_SESSION : capture.archiveStatus(request.token());
             Instant now = Instant.now();
-            var selection = new Selection(Scope.CURRENT_RUN, DiagnosticContext.APP);
-            append(sessions, now, LogLevel.INFO, "LOG", DiagnosticContext.APP, "event=EXPORT scope=DIAGNOSTIC_ZIP");
-            String sampled = build.diagnosticSummary() + "\nRun ID: " + runId + "\n"
-                    + capture.export(false, droppedDiagnostics());
-            return new DiagnosticArchive(archiveName(now), sampled, readRetained(selection, now));
+            var scope = status == CaptureStatus.NO_CURRENT_SESSION ? Scope.CURRENT_AND_PREVIOUS_RUN : Scope.CURRENT_RUN;
+            var selection = new Selection(scope, DiagnosticContext.APP);
+            append(sessions, now, LogLevel.INFO, "LOG", DiagnosticContext.APP,
+                    "event=EXPORT scope=DIAGNOSTIC_ZIP capture=" + status + " ordinary=" + scope);
+            String sampled = status == CaptureStatus.AVAILABLE
+                    ? build.diagnosticSummary() + "\nRun ID: " + runId + "\n" + capture.export(false, droppedDiagnostics())
+                    : null;
+            return new DiagnosticArchive(archiveName(now), sampled, readRetained(selection, now), status);
         });
     }
 
@@ -318,7 +322,8 @@ public final class AppLog {
     }
 
     private synchronized String readRetained(Selection selection, Instant exportedAt) throws IOException {
-        Snapshot snapshot = new Snapshot(selection);
+        String previous = selection.scope() == Scope.CURRENT_AND_PREVIOUS_RUN ? previousRun() : null;
+        Snapshot snapshot = new Snapshot(selection, previous);
         performance.read(line -> snapshot.add(line, snapshot.performanceRange));
         sessions.read(line -> snapshot.add(line, snapshot.sessionRange));
         inputs.read(line -> snapshot.add(line, snapshot.inputRange));
@@ -327,6 +332,7 @@ public final class AppLog {
         return build.diagnosticSummary()
                 + "\nExport Scope: " + selection.scope() + "\nExport Time: " + TIME.format(exportedAt)
                 + "\nRun ID: " + runId + "\nApp Run Start: " + TIME.format(runStarted)
+                + snapshot.previousRunHeader()
                 + "\nLog Time Range: " + snapshot.range + sessionSummary(selection)
                 + channelSummary("Performance", snapshot.performanceRange, performance)
                 + channelSummary("Session Events", snapshot.sessionRange, sessions)
@@ -339,6 +345,31 @@ public final class AppLog {
                 + "\nLegacy Records: " + snapshot.legacy
                 + "\nDropped This Run: " + (performance.dropped() + sessions.dropped() + inputs.dropped())
                 + "\n\n" + contents;
+    }
+
+    private String previousRun() throws IOException {
+        var previous = new PriorRun(runId);
+        performance.read(previous::observe);
+        sessions.read(previous::observe);
+        inputs.read(previous::observe);
+        return previous.id;
+    }
+
+    /** A restart includes one identifiable retained run, never the entire historical store. */
+    private static final class PriorRun {
+        private final String current;
+        private String id, timestamp = "";
+
+        PriorRun(String current) { this.current = current; }
+
+        void observe(String line) {
+            Matcher entry = IDENTIFIED_LINE.matcher(line);
+            if (!entry.matches() || current.equals(entry.group(4))) return;
+            String observed = entry.group(1);
+            if (observed.compareTo(timestamp) < 0) return;
+            id = entry.group(4);
+            timestamp = observed;
+        }
     }
 
     private static String channelSummary(String name, TimeRange range, DiagnosticRetention retention) {
@@ -363,6 +394,7 @@ public final class AppLog {
 
     private final class Snapshot {
         private final Selection selection;
+        private final String previous;
         private final List<Entry> entries = new ArrayList<>();
         private final Set<String> builds = new HashSet<>();
         private final TimeRange range = new TimeRange();
@@ -370,11 +402,20 @@ public final class AppLog {
         private final TimeRange inputRange = new TimeRange();
         private boolean legacy, runStartRetained;
 
-        Snapshot(Selection selection) { this.selection = selection; }
+        Snapshot(Selection selection, String previous) {
+            this.selection = selection;
+            this.previous = previous;
+        }
+
+        String previousRunHeader() {
+            if (selection.scope() != Scope.CURRENT_AND_PREVIOUS_RUN) return "";
+            return "\nPrevious Retained Run ID: " + (previous == null ? "NONE" : previous);
+        }
 
         private boolean includes(Matcher entry) {
             return switch (selection.scope()) {
                 case CURRENT_RUN -> runId.equals(entry.group(4));
+                case CURRENT_AND_PREVIOUS_RUN -> runId.equals(entry.group(4)) || entry.group(4).equals(previous);
                 case CURRENT_SESSION -> runId.equals(entry.group(4)) && selection.context().sessionId() > 0
                         && Long.toString(selection.context().sessionId()).equals(entry.group(5));
                 case ALL_HISTORY -> true;

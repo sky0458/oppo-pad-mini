@@ -14,7 +14,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 
-/** One visible file only after both entries have been written and closed. */
+/** One visible ZIP only after every declared entry has been written and closed. */
 final class DiagnosticDownloads {
     private static final String FOLDER = "ExternalVNC";
 

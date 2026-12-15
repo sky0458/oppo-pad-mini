@@ -6,11 +6,22 @@ import java.nio.charset.StandardCharsets;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-/** The two already-redacted, bounded snapshots; encoding and compression are outside the log writer. */
-public record DiagnosticArchive(String fileName, String performanceCapture, String ordinaryLog) {
+/** Already-redacted, bounded snapshots; no empty entry masquerades as a performance capture. */
+public record DiagnosticArchive(String fileName, String performanceCapture, String ordinaryLog, CaptureStatus status) {
+    public enum CaptureStatus { AVAILABLE, NO_CURRENT_SESSION, CAPTURE_EMPTY, CAPTURE_REPLACED_OR_CLEARED }
+
+    public boolean hasPerformanceCapture() { return status == CaptureStatus.AVAILABLE; }
+
     public void write(OutputStream output) throws IOException {
         try (ZipOutputStream zip = new ZipOutputStream(output)) {
-            writeEntry(zip, "performance-capture.txt", performanceCapture);
+            if (hasPerformanceCapture()) {
+                writeEntry(zip, "performance-capture.txt", performanceCapture);
+            } else {
+                writeEntry(zip, "performance-capture-unavailable.txt",
+                        "Performance Capture: UNAVAILABLE\nReason: " + status.name()
+                        + "\nNo earlier or replacement performance capture was substituted.\n"
+                        + "The scope and time range of the ordinary logs are recorded in ordinary-log.txt.\n");
+            }
             writeEntry(zip, "ordinary-log.txt", ordinaryLog);
         }
     }

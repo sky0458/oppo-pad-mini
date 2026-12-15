@@ -158,7 +158,10 @@ final class PerformanceCapture {
                 TimeUnit.SECONDS.toNanos(60))) : null;
     }
 
-    synchronized boolean usable(long token) { return data != null && serial == token && hasRecords(); }
+    synchronized DiagnosticArchive.CaptureStatus archiveStatus(long token) {
+        if (data == null || serial != token) return DiagnosticArchive.CaptureStatus.CAPTURE_REPLACED_OR_CLEARED;
+        return hasRecords() ? DiagnosticArchive.CaptureStatus.AVAILABLE : DiagnosticArchive.CaptureStatus.CAPTURE_EMPTY;
+    }
 
     private boolean hasRecords() {
         return data.records() > 0 || events != null && (events.records() > 0 || summaries.records() > 0);

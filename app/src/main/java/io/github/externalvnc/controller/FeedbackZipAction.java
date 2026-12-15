@@ -82,7 +82,8 @@ final class FeedbackZipAction {
             var archive = app.diagnostics().archive(request);
             DiagnosticDownloads.save(app.getContentResolver(), archive);
             ACTIVE.set(false);
-            toast(app, app.getString(R.string.feedback_zip_saved, archive.fileName()));
+            int saved = archive.hasPerformanceCapture() ? R.string.feedback_zip_saved : R.string.feedback_zip_logs_only;
+            toast(app, app.getString(saved, archive.fileName()));
         } catch (IOException | RuntimeException failure) {
             fail(app, failure);
         }

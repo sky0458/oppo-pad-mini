@@ -5,6 +5,7 @@ import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.DiagnosticContext;
 import io.github.externalvnc.app.AppLog.Scope;
 import io.github.externalvnc.app.AppLog.Selection;
+import io.github.externalvnc.app.DiagnosticArchive.CaptureStatus;
 
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.LogLevel;
@@ -298,7 +299,11 @@ public class AppLogTest {
     }
 
     @Test public void diagnosticZipPairsRedactedCurrentRunAndCapture() throws Exception {
-        var log = newLog(files.newFolder(), LogLevel.WARN);
+        var directory = files.newFolder();
+        var earlier = newLog(directory, LogLevel.WARN);
+        earlier.log(LogLevel.WARN, "APP", "from an older process");
+        snapshotAfterWrites(earlier);
+        var log = newLog(directory, LogLevel.WARN);
         var session = new DiagnosticContext(7, 1, 2);
         log.log(LogLevel.INFO, "CONNECT", session, true, "event=SESSION_START");
         var request = log.prepareArchive(session, "network=operator_unlabelled");
@@ -311,6 +316,7 @@ public class AppLogTest {
         assertFalse(log.includes(LogLevel.DEBUG));
         var bundle = log.archive(request);
         assertTrue(bundle.fileName().matches("external-vnc-v0\\.16\\.1-0123456789ab-.*\\.zip"));
+        assertTrue(bundle.hasPerformanceCapture());
         var bytes = new ByteArrayOutputStream();
         bundle.write(bytes);
         try (var zip = new ZipInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
@@ -326,27 +332,81 @@ public class AppLogTest {
             assertTrue(ordinary.contains("Run ID: " + log.runId()));
             assertTrue(ordinary.contains("ordinary line"));
             assertFalse(ordinary.contains("192.168.1.25"));
+            assertFalse(ordinary.contains("from an older process"));
             assertTrue(ordinary.contains("event=EXPORT scope=DIAGNOSTIC_ZIP"));
             assertNull(zip.getNextEntry());
         }
         assertEquals(0, log.prepareArchive(DiagnosticContext.APP, "").waitNs()); // Can export after disconnect.
         log.clear();
-        assertThrows(IOException.class, () -> log.archive(request));
-        assertThrows(IOException.class, () -> log.prepareArchive(DiagnosticContext.APP, ""));
+        assertEquals(CaptureStatus.CAPTURE_REPLACED_OR_CLEARED, log.archive(request).status());
     }
 
-    @Test public void diagnosticZipRejectsEmptyOrReplacedCapture() throws Exception {
+    @Test public void diagnosticZipNeverPublishesAnEmptyOrReplacementWindowAsRequestedCapture() throws Exception {
         var log = newLog(files.newFolder(), LogLevel.DEBUG);
         var context = new DiagnosticContext(3, 1, 2);
         var first = log.prepareArchive(context, "");
-        assertThrows(IOException.class, () -> log.archive(first));
+        var empty = log.archive(first);
+        assertEquals(CaptureStatus.CAPTURE_EMPTY, empty.status());
+        assertFalse(empty.hasPerformanceCapture());
+        assertNull(empty.performanceCapture());
         log.startPerformanceCapture(30, context, "", CaptureScene.MIXED);
         log.log(LogLevel.DEBUG, "NATIVE_PLANE", context, false, "fresh sample");
         var second = log.prepareArchive(context, "");
         assertEquals(0, second.waitNs());
-        assertThrows(IOException.class, () -> log.archive(first));
+        var replaced = log.archive(first);
+        assertEquals(CaptureStatus.CAPTURE_REPLACED_OR_CLEARED, replaced.status());
+        assertFalse(replaced.hasPerformanceCapture());
+        assertNull(replaced.performanceCapture());
         assertTrue(log.archive(second).performanceCapture().contains("fresh sample"));
         log.clear();
+    }
+
+    @Test public void diagnosticZipAfterRestartKeepsOnePriorRunWithNoPretendPerformanceLog() throws Exception {
+        var directory = files.newFolder();
+        String old = "2020-01-02T03:04:05.000Z [INFO] [APP] @v1 version=0.1 versionCode=1 buildSha=old buildTime=old "
+                + "buildType=debug worktree=CLEAN runId=excluded-old-run session=0 epoch=0 generation=0 | excluded old run\n";
+        Files.write(new File(directory, "external-vnc.log").toPath(), old.getBytes(StandardCharsets.UTF_8));
+        var previous = newLog(directory, LogLevel.DEBUG);
+        var session = new DiagnosticContext(5, 1, 1);
+        previous.startPerformanceCapture(30, session, "", CaptureScene.MIXED);
+        previous.log(LogLevel.DEBUG, "NATIVE_PLANE", session, false, "previous session sample");
+        previous.crash(new IOException("secret-details"));
+        snapshotAfterWrites(previous);
+        previous.performanceCaptureStatus(true);
+        var restarted = newLog(directory, LogLevel.WARN);
+        restarted.log(LogLevel.WARN, "APP", "first post restart");
+        var request = restarted.prepareArchive(DiagnosticContext.APP, "");
+        assertEquals(0, request.waitNs());
+        var bundle = restarted.archive(request);
+        assertEquals(CaptureStatus.NO_CURRENT_SESSION, bundle.status());
+        assertFalse(bundle.hasPerformanceCapture());
+        assertNull(bundle.performanceCapture());
+        var bytes = new ByteArrayOutputStream();
+        bundle.write(bytes);
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            assertEquals("performance-capture-unavailable.txt", zip.getNextEntry().getName());
+            String status = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(status.contains("Reason: NO_CURRENT_SESSION"));
+            assertFalse(status.contains("previous session sample"));
+            assertEquals("ordinary-log.txt", zip.getNextEntry().getName());
+            String ordinary = new String(zip.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(ordinary.contains("Export Scope: CURRENT_AND_PREVIOUS_RUN"));
+            assertTrue(ordinary.contains("Run ID: " + restarted.runId()));
+            assertTrue(ordinary.contains("Previous Retained Run ID: " + previous.runId()));
+            assertTrue(ordinary.contains("first post restart"));
+            assertTrue(ordinary.contains("previous session sample"));
+            assertTrue(ordinary.contains("[ERROR] [CRASH]"));
+            assertFalse(ordinary.contains("secret-details"));
+            assertFalse(ordinary.contains("excluded-old-run"));
+            assertNull(zip.getNextEntry());
+        }
+    }
+
+    @Test public void diagnosticsOnFreshLaunchDoNotInventAFormerRun() throws Exception {
+        var log = newLog(files.newFolder(), LogLevel.WARN);
+        var archive = log.archive(log.prepareArchive(DiagnosticContext.APP, ""));
+        assertEquals(CaptureStatus.NO_CURRENT_SESSION, archive.status());
+        assertTrue(archive.ordinaryLog().contains("Previous Retained Run ID: NONE"));
     }
 
     private static boolean hasRecord(String snapshot, String label, String message) {
