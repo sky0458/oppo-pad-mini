@@ -12,6 +12,7 @@ import io.github.externalvnc.common.FrameMetadata;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.LogLevel;
+import io.github.externalvnc.common.InputDiagnostics;
 import io.github.externalvnc.common.OperationIdentity;
 import io.github.externalvnc.common.RendererRequest;
 import io.github.externalvnc.common.RemoteResolution;
@@ -139,6 +140,10 @@ abstract class SessionTransportEvents implements DesktopEvents {
         if (sequence > 0 && sequence <= sync.appliedSequence())
             outputState.recordInputProof(revision, epoch, generation);
         presentation().onDrawn(drawnGeneration, revision, sequence, drawNs, decodedAtNs);
+    }
+
+    static InputDiagnostics interactionDiagnostics(SessionTransportEvents events) {
+        return events == null ? null : events.metrics.interaction();
     }
 
     final void resetRenderQueue() {
