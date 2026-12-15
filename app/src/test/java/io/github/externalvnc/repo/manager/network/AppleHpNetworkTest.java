@@ -40,9 +40,9 @@ public class AppleHpNetworkTest {
     @Test public void directRejectsPublicAnswersAndRequiresCurrentOnLinkPhysicalNetwork() throws Exception {
         var manager = connectivity();
         InetAddress publicAddress = InetAddress.getByName("192.0.2.8");
-        InetAddress offLink = InetAddress.getByName("192.168.51.8");
-        InetAddress local = InetAddress.getByName("192.168.50.8");
-        LinkProperties links = links("wlan0", "192.168.50.2/24", local, 24);
+        InetAddress offLink = InetAddress.getByName("172.29.236.8");
+        InetAddress local = InetAddress.getByName("172.29.235.8");
+        LinkProperties links = links("wlan0", "172.29.235.2/24", local, 24);
         Dns dns = activate(manager, links, false);
         dns.answers = new InetAddress[] {publicAddress, offLink, local};
         var selected = AppleHpNetwork.resolve(manager, ConnectionMode.DIRECT, "local.invalid");
@@ -76,8 +76,8 @@ public class AppleHpNetworkTest {
 
     @Test public void diagnosticsExcludeDnsNamesAndFailedDnsNeverSwitchesRoute() throws Exception {
         var manager = connectivity();
-        InetAddress local = InetAddress.getByName("192.168.50.8");
-        Dns dns = activate(manager, links("wlan0", "192.168.50.2/24", local, 24), false);
+        InetAddress local = InetAddress.getByName("172.29.235.8");
+        Dns dns = activate(manager, links("wlan0", "172.29.235.2/24", local, 24), false);
         assertEquals(Code.APPLE_HP_ROUTE_UNAVAILABLE, assertThrows(BusinessException.class,
                 () -> AppleHpNetwork.resolve(manager, ConnectionMode.DIRECT, "mac.tailnet.ts.net")).code());
         assertNull(dns.host);
