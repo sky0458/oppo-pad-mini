@@ -664,7 +664,7 @@ public final class SessionService {
         target.observer.onTransportStatus(info);
         if (periodic) SessionTelemetry.publishPerformance(target, info, framePerformance(), viewerSettings().quality,
                 currentRuntimeEncodingMode(), encodingFallback.fallbackCount(), clock.getAsLong(), this::diagnostic,
-                log.includes(LogLevel.DEBUG) ? inputDiagnostics() : null);
+                log.includes(LogLevel.DEBUG) ? SessionTransportEvents.interactionDiagnostics(current) : null);
     }
 
     public void observeState(Consumer<Status> observer) { stateObservers.add(observer); }
