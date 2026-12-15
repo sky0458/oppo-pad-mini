@@ -16,6 +16,10 @@ on:
         description: I confirm device acceptance and authorize public release of this exact 0202 APK
         type: boolean
         default: false
+      publish_0203:
+        description: I confirm device acceptance and authorize public release of this exact 0203 APK
+        type: boolean
+        default: false
       candidate_run:
         description: Successful 0202 candidate run_id.attempt
         type: string
@@ -47,7 +51,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plan:
-    if: ${{ !inputs.publish_0202 }}
+    if: ${{ !inputs.publish_0202 && !inputs.publish_0203 }}
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.plan.outputs.source }}
@@ -1201,12 +1205,12 @@ jobs:
 
   publish-release-0202:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.publish_0202 == true &&
-      github.repository == 'sky0458/oppo-pad-mini' &&
-      github.ref == 'refs/heads/feat/pipeline-performance-v0.20.2'
+      github.event_name == 'workflow_dispatch' && github.repository == 'sky0458/oppo-pad-mini' &&
+      ((inputs.publish_0202 == true && !inputs.publish_0203 && github.ref == 'refs/heads/feat/pipeline-performance-v0.20.2') ||
+      (inputs.publish_0203 == true && !inputs.publish_0202 && github.ref == 'refs/heads/feat/extreme-interaction-v0.20.3'))
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-v0.20.2
+      group: android-publish-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       actions: read
@@ -1228,7 +1232,7 @@ jobs:
       - name: Verify original signed APK, full matrix and same-SHA deep audit
         env:
           GH_TOKEN: ${{ github.token }}
-          DEVICE_ACCEPTED: ${{ inputs.publish_0202 }}
+          DEVICE_ACCEPTED: ${{ inputs.publish_0202 || inputs.publish_0203 }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
           AUDIT_RUN: ${{ inputs.audit_run }}
@@ -1242,15 +1246,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/feat/pipeline-performance-v0.20.2) tag=v0.20.2; out=build/release-0202 ;;
+            refs/heads/feat/extreme-interaction-v0.20.3) tag=v0.20.3; out=build/release-0203 ;;
+            *) exit 1 ;;
+          esac
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
-          if grep -Fxq v0.20.2 <<< "$releases"; then
+          if grep -Fxq "$tag" <<< "$releases"; then
             echo "::error::Existing release cannot be replaced"
             exit 1
           fi
           current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
           test "$current" = "$GITHUB_SHA"
-          gh release create v0.20.2 build/release-0202/external-vnc-v0.20.2.apk build/release-0202/SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.20.2" --generate-notes
+          gh release create "$tag" "$out/external-vnc-$tag.apk" "$out/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --generate-notes
 
   cleanup-obsolete:
     needs: [plan, selected]

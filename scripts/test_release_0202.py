@@ -103,6 +103,24 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.check_certificate(report)
 
+    def test_interaction_candidate_cannot_reuse_uvpp_branch_or_apk(self):
+        target = release.INTERACTION
+        self.assertIs(release.RELEASE_REFS[f"refs/heads/{target.branch}"], target)
+        jobs = dict(jobs=self.jobs, total_count=len(self.jobs))
+        with self.assertRaises(ValueError):
+            release.validate_run(self.run_info, jobs, (42, 2), SHA, True, target)
+        run = dict(self.run_info, head_branch=target.branch)
+        release.validate_run(run, jobs, (42, 2), SHA, True, target)
+        identity = dict(applicationId="io.github.externalvnc", versionName=target.version, versionCode=target.code,
+                        buildType="release", commitSha=SHA, worktree="CLEAN")
+        apk = archive({"assets/external-vnc-build.json": json.dumps(identity)})
+        digest = hashlib.sha256(apk).hexdigest()
+        raw = archive({target.apk: apk, release.SUMS: f"{digest}  {target.apk}\n"})
+        artifact = dict(digest="sha256:" + hashlib.sha256(raw).hexdigest())
+        release.unpack(raw, artifact, SHA, digest, target)
+        with self.assertRaises(ValueError):
+            release.unpack(raw, artifact, SHA, digest, release.UVPP)
+
 
 if __name__ == "__main__":
     unittest.main()
