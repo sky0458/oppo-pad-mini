@@ -286,6 +286,9 @@ public class SessionServiceTest {
             service.input().focus(true);
             service.frameApplied(rotated.frame, 1);
             service.move(2, 2);
+            // This test expects an observed hover on the rebound output. A
+            // disconnect may legitimately cancel it while still queued.
+            dispatchUntil(() -> server.input.contains("pointer 0 2 2"));
             service.input().buttons(1);
             assertTrue(service.key(97, true));
             service.disconnect();

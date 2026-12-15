@@ -109,29 +109,7 @@ final class RdpClient extends RdpInputAdapter {
         sink.onDiagnostic(LogLevel.INFO, "RDP", "route=FREERDP_NLA graphics=GDI_RGBA auth=TLS_VERIFIED");
         output.publish(handle);
 
-        while (drain(handle)) {
-            int result = RdpNativeBridge.nativeAwait(handle);
-            if (result < 0) {
-                if (!closing) throw RdpFailures.receive(result);
-                break;
-            }
-            if (result > 0) output.publish(handle);
-        }
-        if (!closing) throw new BusinessException(Code.CONNECTION_FAILED);
-    }
-
-    private boolean drain(long handle) {
-        // One bounded queue window; continuous movement must not starve protocol reads.
-        for (int jobs = 0; jobs < 64; jobs++) {
-            var batch = input.poll();
-            if (batch == null) return !closing;
-            for (var packet : batch.packets()) {
-                if (!RdpNativeBridge.nativeInput(handle, packet.kind(), packet.code(), packet.x(), packet.y())) return false;
-            }
-            if (batch.close()) return false;
-        }
-        if (input.pending() > 0) RdpNativeBridge.nativeWake(handle);
-        return true;
+        new RdpWirePump(handle, input, () -> closing, () -> output.publish(handle), RdpWirePump.NATIVE).run();
     }
 
     private synchronized void expireBaseline() {
