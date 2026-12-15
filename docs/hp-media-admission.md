@@ -13,7 +13,7 @@
 | 路径 | 观测和断言 |
 | --- | --- |
 | [回环 TLS](../app/src/test/java/io/github/externalvnc/repo/manager/hp/MediaAdmissionTlsTest.java) | 从 `RemoteSession.start` 进入，注入仅限测试的工厂，不加载真实配置。每例独立回环端口和 TLS 1.3 上下文。服务端统计实际连接、假登录、过早登录及其他请求，等待流结束及工作线程退出。额外工厂调用、切换认证、意外传输操作均失败。不是 UI、正式协议分派或物理设备测试。 |
-| [临时证书](../app/src/test/java/io/github/externalvnc/repo/manager/hp/LoopbackCertificates.java) | 在 CI 临时目录生成同一测试 CA、相同 IP 身份的不同叶证书。客户端只信任此 CA 并核对 IP。匹配和换身份都必须完成 TLS 握手，换身份仅因预登记公钥不同被拒。测试密钥不进仓库、包或日志。 |
+| [临时证书](../app/src/test/java/io/github/externalvnc/repo/manager/hp/LoopbackCertificates.java) | 在 CI 临时目录生成同一测试 CA、相同 IP 身份的不同叶证书。夹具显式使用 CI 的 Temurin 17 自带 SunJSSE 及 PKIX，不依赖其他测试可能改变的全局 provider 顺序。客户端只信任此 CA 并核对 IP。匹配和换身份都必须完成 TLS 握手，换身份仅因预登记公钥不同被拒。测试密钥不进仓库、包或日志。 |
 | 六个回环用例 | 匹配：登录 1 次；缺 pin：控制连接 0 次；换身份、仅提供其他方式、证明前取消后迟到成功：均登录 0 次；明确拒绝：登录恰好 1 次。没有媒体开启接口，不把它说成真实 UDP 抓包结果。 |
 | [独立 JCA 验证器](../app/src/test/java/io/github/externalvnc/repo/manager/hp/MediaAdmissionTest.java) | 复制公开身份但无私钥的负例由独立签名验证覆盖：空证明、错误私钥、旧代次、其他通道随机挑战均失败。另测重入、登录回包丢失和登记数组被修改。此处未伪造 TLS 握手，挑战和签名仅为测试数据。 |
 

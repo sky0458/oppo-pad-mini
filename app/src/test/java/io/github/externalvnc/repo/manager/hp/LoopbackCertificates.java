@@ -20,6 +20,9 @@ import javax.net.ssl.TrustManagerFactory;
 /** One ephemeral test CA; issue distinct, equally trusted leaves for the same loopback IP. */
 final class LoopbackCertificates {
     static final String TLS = "TLSv1.3";
+    // Robolectric can change the host JVM's provider order. Use the CI JDK's JSSE
+    // provider in this fixture without modifying process-wide security settings.
+    private static final String JSSE = "SunJSSE";
     private static final String PASSWORD_ENV = "FIXTURE_STORE_PASSWORD";
     private final String password = UUID.randomUUID().toString();
     private final Path issuerStore;
@@ -34,7 +37,7 @@ final class LoopbackCertificates {
         var anchors = KeyStore.getInstance("PKCS12");
         anchors.load(null, null);
         anchors.setCertificateEntry("issuer", issuer);
-        trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trust = TrustManagerFactory.getInstance("PKIX", JSSE);
         trust.init(anchors);
     }
 
@@ -59,15 +62,15 @@ final class LoopbackCertificates {
         KeyStore keys = load(store);
         char[] pass = password.toCharArray();
         keys.setKeyEntry("leaf", keys.getKey("leaf", pass), pass, new Certificate[] {signed, issuer});
-        var managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        var managers = KeyManagerFactory.getInstance("SunX509", JSSE);
         managers.init(keys, pass);
-        var server = SSLContext.getInstance(TLS);
+        var server = SSLContext.getInstance(TLS, JSSE);
         server.init(managers.getKeyManagers(), trust.getTrustManagers(), null);
         return new Identity(server, MessageDigest.getInstance("SHA-256").digest(signed.getPublicKey().getEncoded()));
     }
 
     SSLContext client() throws Exception {
-        var client = SSLContext.getInstance(TLS);
+        var client = SSLContext.getInstance(TLS, JSSE);
         client.init(null, trust.getTrustManagers(), null);
         return client;
     }
