@@ -14,6 +14,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
+import java.security.GeneralSecurityException;
 import java.security.PublicKey;
 import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
@@ -36,7 +37,8 @@ public class MediaAdmissionTlsTest {
     private static LoopbackCertificates ca;
     private static final SessionIdentity OWNER = new SessionIdentity(1, 1);
     private static final int TIMEOUT_MS = 10_000;
-    private static final int ALLOWED_AND_OTHER = 'B', OTHER_ONLY = 'O', LOGIN = 'L', ACCEPT = 'Y', REJECT = 'N';
+    private static final String ALLOWED = "qa-t01-login", OTHER = "qa-t01-other";
+    private static final byte LOGIN = 'L', ACCEPT = 'Y', REJECT = 'N';
 
     @BeforeClass public static void createIssuer() throws Exception {
         ca = new LoopbackCertificates(KEYS.getRoot().toPath());
@@ -44,39 +46,39 @@ public class MediaAdmissionTlsTest {
 
     @Test public void matchedIdentity() throws Exception {
         var registered = ca.issue();
-        exercise(registered, registered.pin(), ALLOWED_AND_OTHER, ACCEPT, false, Result.AUTHENTICATED, 1);
+        exercise(registered, registered.pin(), true, ACCEPT, false, Result.AUTHENTICATED, 1);
     }
 
     @Test public void absentPin() throws Exception {
-        exercise(ca.issue(), null, ALLOWED_AND_OTHER, ACCEPT, false, Result.IDENTITY_REQUIRED, 0);
+        exercise(ca.issue(), null, true, ACCEPT, false, Result.IDENTITY_REQUIRED, 0);
     }
 
     @Test public void changedIdentityStillPassesNormalTlsAndFailsOnlyTheIndependentPin() throws Exception {
         var registered = ca.issue();
         var changed = ca.issue();
-        exercise(changed, registered.pin(), ALLOWED_AND_OTHER, ACCEPT, false, Result.IDENTITY_MISMATCH, 0);
+        exercise(changed, registered.pin(), true, ACCEPT, false, Result.IDENTITY_MISMATCH, 0);
     }
 
     @Test public void authenticatedPeerUnsupportedLoginMode() throws Exception {
         var registered = ca.issue();
-        exercise(registered, registered.pin(), OTHER_ONLY, ACCEPT, false, Result.AUTHENTICATION_MODE_UNAVAILABLE, 0);
+        exercise(registered, registered.pin(), false, ACCEPT, false, Result.AUTHENTICATION_MODE_UNAVAILABLE, 0);
     }
 
     @Test public void explicitLoginRejection() throws Exception {
         var registered = ca.issue();
-        exercise(registered, registered.pin(), ALLOWED_AND_OTHER, REJECT, false, Result.AUTHENTICATION_REJECTED, 1);
+        exercise(registered, registered.pin(), true, REJECT, false, Result.AUTHENTICATION_REJECTED, 1);
     }
 
     @Test public void cancelBeforePeerProof() throws Exception {
         var registered = ca.issue();
-        exercise(registered, registered.pin(), ALLOWED_AND_OTHER, ACCEPT, true, Result.CANCELLED, 0);
+        exercise(registered, registered.pin(), true, ACCEPT, true, Result.CANCELLED, 0);
     }
 
-    private static void exercise(LoopbackCertificates.Identity offered, byte[] pin, int mode, int reply,
+    private static void exercise(LoopbackCertificates.Identity offered, byte[] pin, boolean allowLogin, byte reply,
                                  boolean cancel, Result expected, int logins) throws Exception {
         byte[] original = pin == null ? null : pin.clone();
         var verified = new AtomicBoolean();
-        try (var peer = new Peer(offered.server(), mode, reply, verified)) {
+        try (var peer = new Peer(offered.server(), allowLogin, reply, verified)) {
             var client = new Client(ca.client(), peer.endpoint(), verified);
             var gate = new MediaAdmission(OWNER, pin, client);
             if (cancel) client.beforeHandshake = gate::cancel;
@@ -101,7 +103,13 @@ public class MediaAdmissionTlsTest {
             return (RemoteConnection) Proxy.newProxyInstance(RemoteConnection.class.getClassLoader(),
                     new Class<?>[] {RemoteConnection.class}, (proxy, method, args) -> {
                         switch (method.getName()) {
-                            case "runBlocking" -> outcome.set(gate.runBlocking());
+                            case "runBlocking" -> {
+                                try {
+                                    outcome.set(gate.runBlocking());
+                                } catch (IOException | GeneralSecurityException failure) {
+                                    throw new AssertionError("Synthetic client failed", failure);
+                                }
+                            }
                             case "closeWithReason" -> gate.cancel();
                             case "setTargetFps", "setFastColor", "setEncodingMode" -> { }
                             default -> throw new AssertionError("Unexpected transport operation");
@@ -124,17 +132,17 @@ public class MediaAdmissionTlsTest {
         private final ExecutorService worker = Executors.newSingleThreadExecutor();
         private final Future<Observed> observed;
 
-        Peer(SSLContext context, int mode, int reply, AtomicBoolean verified) throws IOException {
+        Peer(SSLContext context, boolean allowLogin, byte reply, AtomicBoolean verified) throws IOException {
             var loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
             listener = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0, 1, loopback);
             listener.setEnabledProtocols(new String[] {LoopbackCertificates.TLS});
             listener.setSoTimeout(TIMEOUT_MS);
-            observed = worker.submit(() -> observe(mode, reply, verified));
+            observed = worker.submit(() -> observe(allowLogin, reply, verified));
         }
 
         InetSocketAddress endpoint() { return (InetSocketAddress) listener.getLocalSocketAddress(); }
 
-        private Observed observe(int mode, int reply, AtomicBoolean verified) throws IOException {
+        private Observed observe(boolean allowLogin, byte reply, AtomicBoolean verified) throws IOException {
             SSLSocket accepted;
             try {
                 accepted = (SSLSocket) listener.accept();
@@ -144,18 +152,22 @@ public class MediaAdmissionTlsTest {
             }
             try (accepted) {
                 accepted.setSoTimeout(TIMEOUT_MS);
+                var parameters = accepted.getSSLParameters();
+                parameters.setApplicationProtocols(allowLogin ? new String[] {ALLOWED, OTHER} : new String[] {OTHER});
+                accepted.setSSLParameters(parameters);
                 accepted.startHandshake();
+                assertEquals(allowLogin ? ALLOWED : OTHER, accepted.getApplicationProtocol());
                 var output = accepted.getOutputStream();
                 var input = accepted.getInputStream();
-                output.write(mode);
-                output.flush();
+                byte[] request = new byte[1];
+                byte[] response = {reply};
                 int logins = 0, early = 0, other = 0;
-                for (int item; (item = input.read()) != -1;) {
-                    if (item == LOGIN) {
+                while (input.read(request) != -1) {
+                    if (request[0] == LOGIN) {
                         logins++;
                         if (!verified.get()) early++;
                     } else other++;
-                    output.write(reply);
+                    output.write(response);
                     output.flush();
                 }
                 return new Observed(1, logins, early, other);
@@ -168,9 +180,13 @@ public class MediaAdmissionTlsTest {
         }
 
         @Override public void close() throws Exception {
-            listener.close();
-            worker.shutdownNow();
-            assertTrue(worker.awaitTermination(15, TimeUnit.SECONDS));
+            try {
+                // Do not lose server failures when a client assertion fails before reading the counters.
+                finish();
+            } finally {
+                worker.shutdownNow();
+                assertTrue(worker.awaitTermination(15, TimeUnit.SECONDS));
+            }
         }
     }
 
@@ -180,7 +196,7 @@ public class MediaAdmissionTlsTest {
         private final AtomicBoolean verified;
         private Socket transport;
         private SSLSocket tls;
-        private int offer, attempts, handshakes;
+        private int attempts, handshakes;
         private Runnable beforeHandshake;
 
         Client(SSLContext context, InetSocketAddress target, AtomicBoolean verified) {
@@ -198,13 +214,13 @@ public class MediaAdmissionTlsTest {
             tls.setSoTimeout(TIMEOUT_MS);
             var parameters = tls.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            // Synthetic names only. The negotiated mode is covered by this same TLS handshake.
+            parameters.setApplicationProtocols(new String[] {ALLOWED, OTHER});
             tls.setSSLParameters(parameters);
             if (beforeHandshake != null) beforeHandshake.run();
             tls.startHandshake();
             assertEquals(LoopbackCertificates.TLS, tls.getSession().getProtocol());
             handshakes++;
-            offer = tls.getInputStream().read();
-            if (offer != ALLOWED_AND_OTHER && offer != OTHER_ONLY) throw new IOException("Missing test offer");
             return tls.getSession().getPeerCertificates()[0].getPublicKey();
         }
 
@@ -215,15 +231,16 @@ public class MediaAdmissionTlsTest {
             return bound;
         }
 
-        @Override public boolean approvedLoginAvailable() { return offer == ALLOWED_AND_OTHER; }
+        @Override public boolean approvedLoginAvailable() { return ALLOWED.equals(tls.getApplicationProtocol()); }
 
         @Override public boolean loginOnce() throws IOException {
             assertTrue("Login before local verification", verified.get());
-            tls.getOutputStream().write(LOGIN);
+            tls.getOutputStream().write(new byte[] {LOGIN});
             tls.getOutputStream().flush();
-            int reply = tls.getInputStream().read();
-            if (reply != ACCEPT && reply != REJECT) throw new IOException("Missing test reply");
-            return reply == ACCEPT;
+            byte[] response = new byte[1];
+            int count = tls.getInputStream().read(response);
+            if (count != 1 || (response[0] != ACCEPT && response[0] != REJECT)) throw new IOException("Missing test reply");
+            return response[0] == ACCEPT;
         }
 
         @Override public void close() throws IOException {
