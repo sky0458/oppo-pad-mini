@@ -89,9 +89,30 @@ public class RdpProfileDialogsTest {
         assertLabel(BusinessException.Code.RDP_NLA_UNAVAILABLE, R.string.error_rdp_nla_unavailable);
         assertLabel(BusinessException.Code.RDP_AUTHENTICATION_FAILED, R.string.error_rdp_authentication);
         assertLabel(BusinessException.Code.RDP_ACCOUNT_POLICY_DENIED, R.string.error_rdp_account_policy);
+        assertLabel(BusinessException.Code.RDP_ACCOUNT_FORMAT_INVALID, R.string.profile_rdp_account_format);
         assertLabel(BusinessException.Code.RDP_SESSION_INIT_FAILED, R.string.error_rdp_session_init);
         assertLabel(BusinessException.Code.RDP_GRAPHICS_INIT_FAILED, R.string.error_rdp_graphics_init);
         assertLabel(BusinessException.Code.CONNECTION_FAILED, R.string.error_connection_failed);
+    }
+
+    @Test public void malformedDomainIsNotSavedAndTheValidIdentityIsNotRewritten() {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            var profile = new ConnectionProfile("test", "Desk", "test.example", 3389, "tester", AuthMode.AUTO,
+                    ConnectionMode.DIRECT, 0, 0, RemoteProtocol.RDP, "");
+            var saved = new AtomicReference<String>();
+            AlertDialog dialog = ProfileDialogs.editRdp(controller.get(), profile, false,
+                    (name, host, port, user, pin, password, remember) -> saved.set(user));
+            dialog.show();
+            shadowOf(Looper.getMainLooper()).idle();
+            input(dialog, R.id.username).setText("LAB\\");
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            assertTrue(dialog.isShowing());
+            assertNull(saved.get());
+            input(dialog, R.id.username).setText("LAB\\tester");
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            assertFalse(dialog.isShowing());
+            assertEquals("LAB\\tester", saved.get());
+        }
     }
 
     private static void assertLabel(BusinessException.Code code, int label) {

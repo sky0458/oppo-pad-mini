@@ -24,6 +24,7 @@ import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionCredentials;
 import io.github.externalvnc.common.ConnectionMode;
 import io.github.externalvnc.common.ConnectionProfile;
+import io.github.externalvnc.common.RdpAccountName;
 import io.github.externalvnc.common.RemoteProtocol;
 
 /** Forms emit values on explicit submission. They never load a password into a field. */
@@ -185,12 +186,13 @@ final class ProfileDialogs {
                     profile == null ? "3389" : Integer.toString(profile.port));
             username = field(root, R.id.username, R.string.profile_rdp_username, TEXT,
                     profile == null ? "" : profile.username);
+            username.layout.setHelperText(context.getString(R.string.profile_rdp_account_format));
             pin = field(root, R.id.profile_certificate_pin, R.string.profile_certificate_pin,
                     TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, profile == null ? "" : profile.serverCertificateSha256);
             pin.layout.setHelperText(context.getString(R.string.profile_certificate_pin_hint));
             remember = rememberSwitch(context);
             root.addView(remember);
-            password = field(root, R.id.profile_password, R.string.profile_password, PASSWORD, "");
+            password = field(root, R.id.profile_password, R.string.profile_rdp_password, PASSWORD, "");
             configurePassword(context);
             error = new TextViewError(root);
         }
@@ -216,6 +218,7 @@ final class ProfileDialogs {
                 username.error(R.string.auth_rdp_missing_user);
                 return false;
             }
+            if (!validAccount()) return false;
             String normalized;
             try {
                 normalized = ConnectionProfile.normalizeCertificatePin(pin.value());
@@ -228,6 +231,16 @@ final class ProfileDialogs {
                 return false;
             }
             return persist(save, normalized);
+        }
+
+        private boolean validAccount() {
+            try {
+                RdpAccountName.parse(username.value().trim());
+                return true;
+            } catch (BusinessException invalid) {
+                username.error(R.string.profile_rdp_account_format);
+                return false;
+            }
         }
 
         private boolean needsNewPassword(String normalized) {

@@ -10,6 +10,7 @@ import io.github.externalvnc.common.FrameDelivery;
 import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.LogLevel;
 import io.github.externalvnc.common.OperationIdentity.SessionIdentity;
+import io.github.externalvnc.common.RdpAccountName;
 import io.github.externalvnc.common.RemoteDisplay;
 import io.github.externalvnc.common.TransportClose;
 import io.github.externalvnc.common.TransportCloseReason;
@@ -86,8 +87,9 @@ final class RdpClient extends RdpInputAdapter {
         }
         if (!RdpNativeBridge.available()) throw new BusinessException(Code.RDP_UNAVAILABLE);
         try {
+            var account = RdpAccountName.parse(user);
             var verifier = new RdpCertificateVerifier(profile.host, profile.port, profile.serverCertificateSha256);
-            nativeHandle = RdpNativeBridge.nativeOpen(profile.host, profile.port, user, password,
+            nativeHandle = RdpNativeBridge.nativeOpen(profile.host, profile.port, account.username(), account.domain(), password,
                     RdpFrames.MAX_WIDTH, RdpFrames.MAX_HEIGHT, verifier, RdpStorage.initialize(appPrivateDirectory.get()));
             if (nativeHandle == 0) throw new BusinessException(Code.RDP_UNAVAILABLE);
             return nativeHandle;

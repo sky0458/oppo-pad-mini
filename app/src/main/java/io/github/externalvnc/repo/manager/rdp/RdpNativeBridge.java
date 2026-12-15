@@ -12,7 +12,7 @@ final class RdpNativeBridge {
         private static boolean load() {
             try {
                 System.loadLibrary("evnc_rdp");
-                return nativeVersion() == 3;
+                return nativeVersion() == 4;
             } catch (LinkageError | SecurityException unavailable) {
                 return false;
             }
@@ -22,7 +22,7 @@ final class RdpNativeBridge {
     static boolean available() { return Library.AVAILABLE; }
 
     private static native int nativeVersion();
-    static native long nativeOpen(String host, int port, String user, String password, int width, int height,
+    static native long nativeOpen(String host, int port, String user, String domain, String password, int width, int height,
                                   RdpCertificateVerifier verifier, String appPrivateDirectory);
     static native int nativeConnect(long handle);
     static native int nativeAwait(long handle);

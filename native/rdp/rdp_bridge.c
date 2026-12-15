@@ -294,7 +294,7 @@ static void close_bridge(JNIEnv *env, struct bridge *b) {
 
 JNIEXPORT jint JNICALL JNI_RDP(nativeVersion)(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    return 3;
+    return 4;
 }
 
 static pthread_once_t log_setup = PTHREAD_ONCE_INIT;
@@ -304,7 +304,7 @@ static void disable_upstream_logs(void) {
     WLog_SetLogLevel(WLog_GetRoot(), WLOG_OFF);
 }
 
-static jlong open_bridge(JNIEnv *env, jstring host, jint port, jstring user, jstring password,
+static jlong open_bridge(JNIEnv *env, jstring host, jint port, jstring user, jstring domain, jstring password,
                          jint w, jint h, jobject verifier, const char *private_directory) {
     pthread_once(&log_setup, disable_upstream_logs);
     freerdp *instance = freerdp_new();
@@ -326,7 +326,8 @@ static jlong open_bridge(JNIEnv *env, jstring host, jint port, jstring user, jst
     if (!b->verifier || !b->command || !b->coverage) goto fail;
     rdpSettings *s = b->base.settings;
     if (!configure(s, port, w, h, private_directory) || !set_text(env, s, FreeRDP_ServerHostname, host) ||
-        !set_text(env, s, FreeRDP_Username, user) || !set_text(env, s, FreeRDP_Password, password)) goto fail;
+        !set_text(env, s, FreeRDP_Username, user) || !set_text(env, s, FreeRDP_Domain, domain) ||
+        !set_text(env, s, FreeRDP_Password, password)) goto fail;
     const char *endpoint = freerdp_settings_get_string(s, FreeRDP_ServerHostname);
     if (!endpoint || !*endpoint) goto fail;
     const size_t len = strlen(endpoint) + 1;
@@ -341,14 +342,14 @@ fail:
 }
 
 JNIEXPORT jlong JNICALL JNI_RDP(nativeOpen)(JNIEnv *env, jclass cls, jstring host, jint port,
-        jstring user, jstring password, jint w, jint h, jobject verifier, jstring directory) {
+        jstring user, jstring domain, jstring password, jint w, jint h, jobject verifier, jstring directory) {
     (void)cls;
     if (!size_ok((uint32_t)w, (uint32_t)h) || port <= 0 || port > UINT16_MAX || !verifier || !directory) return 0;
     const char *private_directory = (*env)->GetStringUTFChars(env, directory, NULL);
     if (!private_directory) return 0;
     jlong handle = 0;
     if (evnc_rdp_home_init(private_directory))
-        handle = open_bridge(env, host, port, user, password, w, h, verifier, private_directory);
+        handle = open_bridge(env, host, port, user, domain, password, w, h, verifier, private_directory);
     (*env)->ReleaseStringUTFChars(env, directory, private_directory);
     return handle;
 }

@@ -20,5 +20,6 @@
     <string name="auth_rdp_missing_user">请输入 Windows 用户名。</string>
     <string name="auth_rdp_missing_password">请输入 Windows 登录密码。</string>
     <string name="auth_rdp_missing_account">请输入 Windows 用户名和登录密码。</string>
-    <string name="auth_rdp_rejected">Windows 拒绝了用户名或密码，请核对后重试。</string>
+    <string name="auth_rdp_rejected">Windows 未接受此登录。请核对用户名、账号密码和远程登录权限。</string>
+    <string name="profile_rdp_account_format">可输入用户名、域\\用户名或 user@example.com。域和用户名不能留空。</string>
 </resources>

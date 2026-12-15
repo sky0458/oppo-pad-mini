@@ -126,6 +126,7 @@ final class Ui {
             case RDP_NLA_UNAVAILABLE -> R.string.error_rdp_nla_unavailable;
             case RDP_AUTHENTICATION_FAILED -> R.string.error_rdp_authentication;
             case RDP_ACCOUNT_POLICY_DENIED -> R.string.error_rdp_account_policy;
+            case RDP_ACCOUNT_FORMAT_INVALID -> R.string.profile_rdp_account_format;
             case RDP_SESSION_INIT_FAILED -> R.string.error_rdp_session_init;
             case RDP_GRAPHICS_INIT_FAILED -> R.string.error_rdp_graphics_init;
             default -> R.string.error_internal;
