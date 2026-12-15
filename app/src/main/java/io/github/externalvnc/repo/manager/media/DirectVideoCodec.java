@@ -50,7 +50,7 @@ public final class DirectVideoCodec implements AutoCloseable {
 
     /**
      * Takes a dedicated configured format (including Annex B csd buffers); caller must not mutate
-     * it. The supplied queue must already be activated for generation and receive Annex B AUs.
+     * it. The supplied queue must be active for generation and receive four-byte-prefix AUs.
      * Never changes codec, profile, dimensions or chroma to rescue a failed qualification.
      */
     public DirectVideoCodec(String hardwareName, MediaFormat format, Surface surface,
@@ -139,8 +139,7 @@ public final class DirectVideoCodec implements AutoCloseable {
         ByteBuffer buffer = codec.getInputBuffer(index);
         if (buffer == null) return false;
         buffer.clear();
-        if (unit.payloadBytes() > buffer.remaining() || ticket == Long.MAX_VALUE) return false;
-        buffer.put(unit.payload());
+        if (ticket == Long.MAX_VALUE || !CodecAccessUnit.write(unit.payload(), buffer)) return false;
         // Codec echoes this ticket. No assumption about a shared RTP/platform clock.
         long stamp = ++ticket;
         decoding.put(stamp, unit.frameId());
