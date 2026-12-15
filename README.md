@@ -233,3 +233,9 @@ python3 scripts/analyze-performance.py capture.txt --overlap history.txt --forma
 ### 0.21.0 Windows RDP（签名测试候选）
 
 仅含 RDP 模块的候选包显示「新增 RDP 连接」。使用可信 Windows 主机与 NLA；默认验证系统证书链和主机名，或在添加配置前独立核对 SHA‑256 指纹。现有 Mac/VNC 配置不变。基础 RDP 画面限 1080p，Windows、Pad 和 HDMI 放行判据参见 [RDP 验收](docs/v0.21.0-rdp-validation.md)。
+
+### Apple 高性能屏幕共享（研究中，暂不可用）
+
+本分支仅实现了独立的登录准入规则，验证范围限于合成对端。尚未接通 Apple 的 High Performance 协议，不会开放媒体通道或出现在连接选项中，现有 VNC 和 RDP 不变。见[准入规则与验证边界](docs/hp-media-admission.md)。
+
+感谢 [Open Screen Sharing](https://github.com/nekohasekai/open-screen-sharing) 的作者和贡献者为此方向提供启发。本分支的准入代码和测试均独立编写，未使用其源码或生成的绑定，也不隶属于该项目或 Apple。

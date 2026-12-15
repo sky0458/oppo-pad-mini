@@ -2,7 +2,7 @@ name: Android CI
 run-name: Android CI / ${{ github.event_name == 'push' && github.event.head_commit.message || github.event_name }}
 on:
   push:
-    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, feat/extreme-interaction-v0.20.3, feat/extreme-efficiency-v0.20.4, feat/rdp-platform-v0.21.0, ci/selective-validation]
+    branches: [main, feat/native-network-rfb-v0.19.5, feat/gpu-pipeline-v0.20.0, feat/gpu-performance-v0.20.1, feat/pipeline-performance-v0.20.2, feat/extreme-interaction-v0.20.3, feat/extreme-efficiency-v0.20.4, feat/rdp-platform-v0.21.0, feat/apple-hp-cleanroom, ci/selective-validation]
   pull_request:
   workflow_dispatch:
     inputs:
