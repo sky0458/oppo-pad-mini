@@ -299,6 +299,9 @@ jobs:
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           sdkmanager="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f -print -quit)"
           "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
+          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+            "$sdkmanager" --sdk_root="$sdk_root" "cmake;3.22.1"
+          fi
       - name: Install shader compiler for packaged Vulkan backend
         if: contains(fromJSON('["android-quality","release-apk","debug-apk"]'), matrix.task)
         shell: bash
@@ -772,6 +775,7 @@ jobs:
           cache_args=()
 
           if [[ -f scripts/build-native-core.sh ]]; then native_args=(-PnativeCandidate=true); fi
+          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then native_args+=(-PrdpCandidate=true); fi
           for attempt in 1 2 3; do
             if gradle --no-daemon "${cache_args[@]}" --continue --console=plain "${native_args[@]}" :app:qualityGate :app:assembleDebug :app:assembleResolutionDiagnostic 2>&1 | tee "$RUNNER_TEMP/quality-gate.log"; then
               break
@@ -851,10 +855,15 @@ jobs:
         run: |
           set -euo pipefail
           export GITHUB_SHA="$SOURCE_SHA"
-          gradle --no-daemon --console=plain -PnativeCandidate=true :app:assembleRelease
+          rdp_args=()
+          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then rdp_args=(-PrdpCandidate=true); fi
+          gradle --no-daemon --console=plain -PnativeCandidate=true "${rdp_args[@]}" :app:assembleRelease
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
           test -s "$apk"
           python3 scripts/verify-native-apk.py "$apk"
+          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+            python3 scripts/verify-rdp-apk.py "$apk" --readelf "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          fi
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
           python3 - "$apk" <<'PY'
           import json, os, sys, zipfile
@@ -897,6 +906,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify-native-apk.py app/build/outputs/apk/debug/app-debug.apk
+          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+            python3 scripts/verify-rdp-apk.py app/build/outputs/apk/debug/app-debug.apk --readelf "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          fi
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
       - name: Upload debug APK
         if: matrix.task == 'android-quality' || matrix.task == 'debug-apk'
@@ -968,6 +980,14 @@ jobs:
             "$sdkmanager" --sdk_root="$sdk_root" "build-tools;35.0.0"
           fi
           printf 'ANDROID_HOME=%s\n' "$sdk_root" >> "$GITHUB_ENV"
+      - name: Install pinned ELF verifier for the RDP signed artifacts
+        if: needs.plan.outputs.version_name == '0.21.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" "ndk;27.2.12479018"
       - uses: actions/download-artifact@v4
         with:
           name: external-vnc-dev-debug-apk
@@ -1030,6 +1050,11 @@ jobs:
           apk="build/candidate/external-vnc-v${EXPECTED_VERSION_NAME}.apk"
           bash scripts/sign-test-apk.sh build/candidate-input/app-release-unsigned.apk "$apk"
           python3 scripts/verify-native-apk.py "$apk"
+          if [[ "$EXPECTED_VERSION_NAME" == "0.21.0" ]]; then
+            readelf="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+            python3 scripts/verify-rdp-apk.py "$apk" --readelf "$readelf"
+            python3 scripts/verify-rdp-apk.py build/test-apk/external-vnc-test.apk --readelf "$readelf"
+          fi
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
           "${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc' versionCode='${EXPECTED_VERSION_CODE}' versionName='${EXPECTED_VERSION_NAME}'"
           (cd build/candidate && sha256sum "external-vnc-v${EXPECTED_VERSION_NAME}.apk" > SHA256SUMS.txt)
@@ -1248,6 +1273,9 @@ jobs:
           set -euo pipefail
           if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/feat/rdp-platform-v0.21.0 ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           fi
       - name: Verify original signed APK, full matrix and same-SHA deep audit
         env:

@@ -165,6 +165,10 @@ def main():
                                f"versionCode='{release.code}' versionName='{release.version}'"),
             "Manifest mismatch")
     subprocess.run(["python3", "scripts/verify-native-apk.py", apk], check=True)
+    if release == RDP_PLATFORM:
+        readelf = (Path(env["ANDROID_HOME"]) / "ndk/27.2.12479018/toolchains/llvm/prebuilt"
+                   / "linux-x86_64/bin/llvm-readelf")
+        subprocess.run(["python3", "scripts/verify-rdp-apk.py", apk, "--readelf", readelf], check=True)
     check_head(sha, release)
     print(f"{release.tag} approved by {env['GITHUB_ACTOR']} for {sha}, candidate {candidate}, audit {audit}, "
           f"artifact {artifact['id']}, SHA256 {env['ACCEPTED_SHA256']}")
