@@ -469,7 +469,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
             if (display != null) sessions.setOutputRefreshRate(display.getRefreshRate());
             sessions.setOutputState(type, outputGeneration, visible, outputSwitching);
             sessions.input().focus(controlsFocused() && image.hasFrame() && !activeOutput().frame.showsPattern()
-                    && !activeOutput().frame.drawFailed());
+                    && !activeOutput().frame.drawFailed() && !outputSwitching);
         }
     }
 
@@ -768,6 +768,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         touchMode.apply(touchpad, pad);
         if (patternButton != null)
             patternButton.setText(activeOutput().frame.showsPattern() ? R.string.close_pattern : R.string.hdmi_pattern);
+        activeOutput().frame.requireOutputProof();
         activeOutput().redraw();
         updateInputFocus();
     }
@@ -846,6 +847,8 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     }
 
     private void nativeSurfaceChanged() {
+        DesktopOutput target = activeOutput();
+        if (target != null) target.frame.requireOutputProof();
         framePresenter.nativeSurfaceChanged(this, isDestroyed());
     }
 
@@ -910,7 +913,7 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
     private void logDrawnFrame(RemoteFrameView view, long sequence) {
         if (!resumed || activeOutput().frame != view || !sessions.attachedTo(this)) return;
         sessions.frameDrawn(image.frameEpoch, image.frameGeneration, sequence,
-                view.lastDrawDurationNs(), image.decodedAtNs);
+                view.lastDrawDurationNs(), image.decodedAtNs, sessions.outputRevision());
         if (!diagnostics.level().includes(LogLevel.DEBUG)) return;
         long now = SystemClock.uptimeMillis();
         if (lastDrawLogMs != 0 && now - lastDrawLogMs < 2000) return;
@@ -1517,6 +1520,11 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
         } else if (touchpad != null && touchpad.hasPointerCapture()) touchpad.releasePointerCapture();
     }
 
+    @Override public boolean acceptsInput() {
+        return inputTestPresentation != null ? controlsFocused()
+                : sessions != null && sessions.attachedTo(this) && sessions.acceptsInput();
+    }
+
     @Override public void absolute(int x, int y) { sessions.move(x, y); }
 
     @Override public void relative(InputSource source, float dx, float dy, long timeMs) {
@@ -1579,21 +1587,22 @@ public final class ViewerActivity extends AppCompatActivity implements DisplayMa
 
     private boolean handleCapturedPointer(View view, MotionEvent event) {
         if (!controlsFocused() || keyboardVisible || (!sessions.active() && inputTestPresentation == null)) return false;
+        if (!acceptsInput()) return true;
         captured(InputSource.CAPTURED_MOUSE, event.getHistorySize(), event.getEventTime());
-        switch (event.getActionMasked()) {
+        int action = event.getActionMasked();
+        if (action != MotionEvent.ACTION_CANCEL) {
+            int next = TouchpadView.mouseButtons(action, event.getButtonState(), event.getActionButton(), pressedButtons);
+            if (next != pressedButtons) buttons(next);
+        }
+        switch (action) {
             case MotionEvent.ACTION_MOVE:
             case MotionEvent.ACTION_HOVER_MOVE:
                 capturedMotion.captured(event, this);
                 return true;
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_UP:
-                buttons(TouchpadView.buttonMask(event.getButtonState()));
-                return true;
             case MotionEvent.ACTION_BUTTON_PRESS:
-                buttons(pressedButtons | TouchpadView.buttonMask(event.getActionButton()));
-                return true;
             case MotionEvent.ACTION_BUTTON_RELEASE:
-                buttons(pressedButtons & ~TouchpadView.buttonMask(event.getActionButton()));
                 return true;
             case MotionEvent.ACTION_SCROLL:
                 PointerSamples.wheel(event, this);

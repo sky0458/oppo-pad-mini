@@ -934,10 +934,20 @@ public final class SessionService {
     }
 
     public void frameDrawn(long epoch, long generation, long sequence, long drawNs, long decodedAtNs) {
+        frameDrawn(epoch, generation, sequence, drawNs, decodedAtNs, outputState.revision());
+    }
+
+    public long outputRevision() { return outputState.revision(); }
+
+    public void frameDrawn(long epoch, long generation, long sequence, long drawNs, long decodedAtNs, long revision) {
         Events events = current;
         if (events == null || state != State.CONNECTED || events.epoch != epoch
-                || events.generation != generation) return;
-        events.presentation.onDrawn(generation, outputState.revision(), sequence, drawNs, decodedAtNs);
+                || events.generation != generation || revision != outputState.revision()) return;
+        // Application-visible proof for this binding, not the physical FPS or
+        // feedback measurement. A reused Java bitmap can prove a new output.
+        if (sequence > 0 && sequence <= frameSync.appliedSequence())
+            outputState.recordInputProof(revision, epoch, generation);
+        events.presentation.onDrawn(generation, revision, sequence, drawNs, decodedAtNs);
     }
 
     public boolean keyboardFilterEnabled() { return keyboardFilterEnabled; }
@@ -963,10 +973,11 @@ public final class SessionService {
     public boolean attachedTo(Observer observer) { return output != null && output.observer == observer; }
     public boolean acceptsInput() {
         return liveConnection() && !current.inputCongested
-                && !displays.pending()
+                && !displays.pending() && outputState.acceptsInput(current.epoch, current.generation)
                 && frameSync.appliedGeneration() == current.generation && session.acceptsInput();
     }
     public void expectDraws(boolean value) {
+        if (!value && outputState.canPresent()) input.release();
         outputState.visibility(value);
         if (!value) mainThreadHeartbeat.reset();
         SessionTransportEvents.updateOutputProgress(current, clock.getAsLong(), true);
@@ -975,7 +986,9 @@ public final class SessionService {
     public void setOutputState(FramePipelineProgress.OutputType type, long generation,
                                boolean visible, boolean switching) {
         boolean wasVisible = outputState.visible();
+        boolean wasInteractive = outputState.canPresent() && !outputState.switching();
         boolean changed = outputState.update(type, generation, visible, switching);
+        if (!changed && wasInteractive && (!visible || switching)) input.release();
         if (!visible) mainThreadHeartbeat.reset();
         long now = clock.getAsLong();
         if (changed) outputBindingChanged(now);
@@ -997,6 +1010,7 @@ public final class SessionService {
     }
 
     private void outputBindingChanged(long now) {
+        input.release();
         displays.outputChanged();
         SessionTransportEvents.updateOutputProgress(current, now, true);
         snapshotCoordinator.cancel();
@@ -1033,6 +1047,9 @@ public final class SessionService {
     }
     public boolean key(int sym, boolean down) {
         return input.key(viewerSettings().keyboard.mapKeysym(sym), down);
+    }
+    public boolean hardwareKey(int sym, boolean down, boolean repeat, long ageMs) {
+        return input.hardwareKey(viewerSettings().keyboard.mapKeysym(sym), down, repeat, ageMs);
     }
     public void move(int x, int y) { input.move(x, y); }
     public void scrollSteps(boolean up, int steps) { input.scroll(up, steps); }

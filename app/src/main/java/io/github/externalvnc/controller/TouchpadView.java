@@ -30,7 +30,7 @@ final class TouchpadView extends View {
     private final PointerSamples mouseMotion = new PointerSamples();
     private Consumer<Boolean> captureListener;
     private boolean padOutput = true, directTouch;
-    private boolean ignoringMouseDown;
+    private boolean ignoringMouseDown, inputBlocked;
     private int mouseMask;
 
     TouchpadView(Context context, DesktopImage image, TouchGesture.Input input) {
@@ -99,6 +99,7 @@ final class TouchpadView extends View {
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(event);
+        if (!admit(event.getActionMasked())) return true;
         input.captured(padOutput && directTouch ? InputSource.DIRECT_TOUCH : InputSource.TOUCHPAD,
                 event.getHistorySize(), event.getEventTime());
         if (appleMode) {
@@ -188,15 +189,15 @@ final class TouchpadView extends View {
             input.resetPointerMotion();
             return true;
         }
+        if (!admit(action)) return true;
         input.captured(InputSource.SCREEN_MOUSE, event.getHistorySize(), event.getEventTime());
-        int mask = buttonMask(event.getButtonState());
+        int mask = mouseButtons(action, event.getButtonState(), event.getActionButton(), mouseMask);
         float x = event.getX(), y = event.getY();
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) requestFocus();
         if (padOutput) {
             DesktopViewport v = image.viewport(getWidth(), getHeight());
             if (!v.contains(x, y) && mouseMask == 0 && mask != 0) ignoringMouseDown = true;
             if (ignoringMouseDown) {
-                if (mask == 0) ignoringMouseDown = false;
+                if (buttonMask(event.getButtonState()) == 0) ignoringMouseDown = false;
                 return true;
             }
             if (mouseMask == 0 && !v.contains(x, y)) return true;
@@ -210,6 +211,30 @@ final class TouchpadView extends View {
         }
         if (action == MotionEvent.ACTION_SCROLL) PointerSamples.wheel(event, input);
         return true;
+    }
+
+    private boolean admit(int action) {
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) requestFocus();
+        if (input.acceptsInput()) {
+            inputBlocked = false;
+            return true;
+        }
+        if (!inputBlocked) cancelInput();
+        inputBlocked = true;
+        return false;
+    }
+
+    /** Observation of a held button after cancellation is not a new press. */
+    static int mouseButtons(int action, int state, int actionButton, int held) {
+        int mask = buttonMask(state);
+        int edge = buttonMask(actionButton);
+        return switch (action) {
+            case MotionEvent.ACTION_DOWN -> mask;
+            case MotionEvent.ACTION_BUTTON_PRESS -> held & mask | edge;
+            case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 0;
+            case MotionEvent.ACTION_BUTTON_RELEASE -> held & mask & ~edge;
+            default -> held & mask;
+        };
     }
 
     static int buttonMask(int androidButtons) {

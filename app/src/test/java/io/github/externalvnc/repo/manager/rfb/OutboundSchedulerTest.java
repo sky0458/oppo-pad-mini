@@ -32,6 +32,48 @@ public class OutboundSchedulerTest {
                 "WHEEL/3/1/8/1", "WHEEL/3/1/16/1", "MOVE/4/1/0/1"), wire);
     }
 
+    @Test public void dragSamplesRemainOrderedAndHoverMergeDoesNotCrossWindow() {
+        AtomicLong clock = new AtomicLong(1);
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<Integer> xs = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> xs.add(work.x),
+                new SessionMetrics(clock::get), clock::get);
+        assertEquals(ACCEPTED, queue.offer(work(MOVE, 1, 0, 0, 1), false));
+        clock.addAndGet(17_000_000L);
+        assertEquals(ACCEPTED, queue.offer(work(MOVE, 2, 0, 0, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(INPUT, 2, 1, 0, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(MOVE, 3, 1, 0, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(MOVE, 4, 1, 0, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(INPUT, 4, 0, 0, 1), true));
+        writer.remove().run();
+        assertEquals(List.of(1, 2, 2, 3, 4, 4), xs);
+    }
+
+    @Test public void saturatedSemanticInputPreemptsHoverWithoutMovingTheBarriers() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<Integer> xs = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> xs.add(work.x),
+                new SessionMetrics(() -> 1), () -> 1);
+        assertEquals(ACCEPTED, queue.offer(work(MOVE, -9, 0, 0, 1), false));
+        for (int i = 0; i < 111; i++) assertEquals(ACCEPTED, queue.offer(work(INPUT, i, 1, 0, 1), false));
+        assertEquals(ACCEPTED, queue.offer(work(INPUT, 111, 1, 0, 1), false));
+        writer.remove().run();
+        assertEquals(java.util.stream.IntStream.range(0, 112).boxed().toList(), xs);
+    }
+
+    @Test public void wheelCapacityRejectsEntireActionWithoutSilentPartialAdmission() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<Integer> sent = new ArrayList<>();
+        var queue = new OutboundScheduler(writer::add, work -> sent.add(work.count),
+                new SessionMetrics(() -> 1), () -> 1);
+        int cap = OutboundScheduler.MAX_PENDING_WHEEL;
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, cap - 2), false));
+        assertEquals(REJECTED, queue.offer(work(WHEEL, 3, 0, 16, 3), false));
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 16, 2), false));
+        writer.remove().run();
+        assertEquals(cap, sent.stream().mapToInt(Integer::intValue).sum());
+    }
+
     @Test public void blockedWriterCannotFillReservedReleaseOrCloseSlotsWithNormalEvents() {
         ArrayDeque<Runnable> writer = new ArrayDeque<>();
         SessionMetrics metrics = new SessionMetrics(() -> 1);
@@ -46,6 +88,27 @@ public class OutboundSchedulerTest {
         queue.stop();
         writer.remove().run();
         assertEquals(0, metrics.snapshot(false).inputDepth());
+    }
+
+    @Test public void outputBoundaryCancelsQueuedOldMotionWithoutDiscardingAcceptedEdges() {
+        ArrayDeque<Runnable> writer = new ArrayDeque<>();
+        List<String> sent = new ArrayList<>();
+        SessionMetrics metrics = new SessionMetrics(() -> 1);
+        var queue = new OutboundScheduler(writer::add, work -> sent.add(work.kind + "/" + work.x),
+                metrics, () -> 1);
+        queue.offer(work(MOVE, 7, 0, 0, 1), false);
+        queue.offer(work(INPUT, 7, 1, 0, 1), false);
+        queue.offer(work(MOVE, 8, 1, 0, 1), false);
+        queue.offer(work(WHEEL, 8, 1, 8, 9), false);
+        queue.offer(work(CONTROL, 0, 0, 0, 1), true);
+        queue.cancelPointerMotion();
+        queue.offer(work(INPUT, 8, 0, 0, 1), true);
+        queue.offer(work(MOVE, 12, 0, 0, 1), false);
+        writer.remove().run();
+        assertEquals(List.of("INPUT/7", "CONTROL/0", "INPUT/8", "MOVE/12"), sent);
+        assertTrue(metrics.interaction().summary().contains("MOVE_CANCELLED=2"));
+        assertTrue(metrics.interaction().summary().contains("WHEEL_CANCELLED=9"));
+        assertTrue(metrics.interaction().summary().contains("pendingWheel=0"));
     }
 
     @Test public void discardingOldTouchpadWheelKeepsPhysicalWheelAndInputBarriers() {
@@ -99,12 +162,13 @@ public class OutboundSchedulerTest {
             sent.add(work.kind + "/" + work.count);
             clock.addAndGet(OutboundScheduler.WHEEL_MAX_AGE_NS);
         }, metrics, clock::get);
-        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, 520), false));
+        assertEquals(REJECTED, queue.offer(work(WHEEL, 3, 0, 8, 520), false));
+        assertEquals(ACCEPTED, queue.offer(work(WHEEL, 3, 0, 8, OutboundScheduler.MAX_PENDING_WHEEL), false));
         assertEquals(REJECTED, queue.offer(work(WHEEL, 3, 0, 8, 1), false));
         assertEquals(ACCEPTED, queue.offer(work(INPUT, 0, 0, 0, 1), true));
         writer.remove().run();
         assertEquals(List.of("WHEEL/8", "INPUT/1"), sent);
-        assertTrue(metrics.interaction().summary().contains("WHEEL_REJECTED=9"));
+        assertTrue(metrics.interaction().summary().contains("WHEEL_REJECTED=521"));
         assertTrue(metrics.interaction().summary().contains("WHEEL_EXPIRED=504"));
         assertTrue(metrics.interaction().summary().contains("pendingWheel=0"));
     }

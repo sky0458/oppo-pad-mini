@@ -51,6 +51,41 @@ public class RfbInputWireTest {
         assertArrayEquals(bytes.toByteArray(), trace.bytes.toByteArray());
     }
 
+    @Test public void schedulerPreservesRealDragCoordinatesAndClickWireEdges() throws IOException {
+        var trace = new Trace();
+        var metrics = new SessionMetrics(() -> 1);
+        var wire = new RfbInputWire(() -> new DataOutputStream(trace), metrics);
+        var pointer = new RfbPointerInput(wire);
+        var tasks = new java.util.ArrayDeque<Runnable>();
+        var scheduler = new OutboundScheduler(tasks::add, work -> {
+            try { work.write.run(work.count); }
+            catch (IOException error) { throw new java.io.UncheckedIOException(error); }
+        }, metrics, () -> 1);
+        var move = OutboundScheduler.Kind.MOVE;
+        var input = OutboundScheduler.Kind.INPUT;
+        scheduler.offer(pointer.pointer(move, 1, 2, 0, false, null), false);
+        scheduler.offer(pointer.pointer(move, 3, 4, 0, false, null), false);
+        scheduler.offer(pointer.pointer(input, 3, 4, 1, false, null), false);
+        scheduler.offer(pointer.pointer(move, 5, 7, 1, false, null), false);
+        scheduler.offer(pointer.pointer(move, 8, 10, 1, false, null), false);
+        scheduler.offer(pointer.pointer(input, 8, 10, 0, false, null), true);
+        scheduler.offer(pointer.click(12, 14, 0, 4), false);
+        tasks.remove().run();
+
+        var expected = new ByteArrayOutputStream();
+        var reference = new DataOutputStream(expected);
+        referencePointer(reference, 3, 4, 0);
+        referencePointer(reference, 3, 4, 1);
+        referencePointer(reference, 5, 7, 1);
+        referencePointer(reference, 8, 10, 1);
+        referencePointer(reference, 8, 10, 0);
+        referencePointer(reference, 12, 14, 4);
+        referencePointer(reference, 12, 14, 0);
+        assertArrayEquals(expected.toByteArray(), trace.bytes.toByteArray());
+        assertEquals(6, trace.flushes);
+        assertFalse(wire.held());
+    }
+
     private static final class Trace extends OutputStream {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         int writes, flushes;

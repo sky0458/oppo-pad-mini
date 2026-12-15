@@ -9,6 +9,7 @@ import io.github.externalvnc.common.InputSource;
 /** One touchscreen gesture. Local coordinates are converted against the image visible at touch-down. */
 public final class TouchGesture {
     public interface Input {
+        default boolean acceptsInput() { return true; }
         void absolute(int x, int y);
         void relative(InputSource source, float dx, float dy, long timeMs);
         default void resetPointerMotion() { }

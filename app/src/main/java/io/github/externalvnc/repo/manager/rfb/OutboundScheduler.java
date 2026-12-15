@@ -21,7 +21,7 @@ final class OutboundScheduler {
     static final long WHEEL_MAX_AGE_NS = TimeUnit.MILLISECONDS.toNanos(160);
     static final long TOUCHPAD_MAX_AGE_NS = TimeUnit.MILLISECONDS.toNanos(80);
     static final long CRITICAL_WAIT_NS = TimeUnit.MILLISECONDS.toNanos(8);
-    private static final long WHEEL_MERGE_NS = TimeUnit.MILLISECONDS.toNanos(16);
+    private static final long MERGE_WINDOW_NS = TimeUnit.MILLISECONDS.toNanos(16);
     enum Kind {
         MOVE, WHEEL, TOUCHPAD_WHEEL, INPUT, INCREMENTAL_REFRESH, CONTROL, CLEANUP;
 
@@ -60,10 +60,12 @@ final class OutboundScheduler {
 
         private boolean merges(Work next) {
             if (kind != next.kind || buttons != next.buttons) return false;
-            if (kind == Kind.MOVE) return true;
+            if (kind == Kind.MOVE) return hover();
             return kind.wheel() && direction == next.direction && x == next.x && y == next.y
-                    && count + next.count <= WHEEL_BATCH;
+                    && next.count <= WHEEL_BATCH - count;
         }
+
+        boolean hover() { return kind == Kind.MOVE && buttons == 0; }
 
         Work takeWheelBatch() {
             count -= WHEEL_BATCH;
@@ -102,7 +104,7 @@ final class OutboundScheduler {
     synchronized InputResult offer(Work next, boolean priority) {
         if (stopped) return InputResult.CLOSED;
         long now = clock.getAsLong();
-        if (next.kind.wheel() && pendingWheel == MAX_PENDING_WHEEL) discardExpired(now);
+        if (next.kind.wheel() && next.count > MAX_PENDING_WHEEL - pendingWheel) discardExpired(now);
         Work tail = queue.peekLast();
         boolean merge = coalescible(tail, next, now);
         if (!admit(next, priority, merge)) return reject(next);
@@ -119,20 +121,33 @@ final class OutboundScheduler {
 
     private boolean admit(Work next, boolean priority, boolean merge) {
         int limit = next.kind == Kind.CLEANUP ? CAPACITY : priority ? CAPACITY - 1 : CAPACITY - RESERVED;
-        return (merge || queue.size() < limit) && (!next.kind.wheel() || reserveWheel(next));
+        if (!merge && queue.size() >= limit && !replaceHover(next, limit)) return false;
+        return !next.kind.wheel() || reserveWheel(next);
+    }
+
+    private boolean replaceHover(Work next, int limit) {
+        if (queue.size() != limit || !(next.kind == Kind.INPUT || next.kind == Kind.CLEANUP
+                || next.kind == Kind.MOVE && next.buttons != 0)) return false;
+        // Absolute pointer edges carry their own coordinates. Never evict a
+        // drag sample, key, button, wheel or control message.
+        var pending = queue.iterator();
+        boolean removed = false;
+        while (!removed && pending.hasNext()) {
+            if (pending.next().hover()) {
+                pending.remove();
+                removed = true;
+            }
+        }
+        if (removed) interaction.count(Event.MOVE_PREEMPTED, 1);
+        return removed;
     }
 
     private static boolean coalescible(Work tail, Work next, long now) {
-        return tail != null && tail.merges(next) && (!next.kind.wheel() || now - tail.queuedAt <= WHEEL_MERGE_NS);
+        return tail != null && tail.merges(next) && now - tail.queuedAt <= MERGE_WINDOW_NS;
     }
 
     private boolean reserveWheel(Work next) {
-        int available = MAX_PENDING_WHEEL - pendingWheel;
-        if (available == 0) return false;
-        if (next.count > available) {
-            interaction.count(Event.WHEEL_REJECTED, next.count - available);
-            next.count = available;
-        }
+        if (next.count <= 0 || next.count > MAX_PENDING_WHEEL - pendingWheel) return false;
         pendingWheel += next.count;
         interaction.count(Event.WHEEL_QUEUED, next.count);
         interaction.pendingWheel(pendingWheel);
@@ -165,7 +180,18 @@ final class OutboundScheduler {
         recordDepth();
     }
 
-    synchronized void discardWheels() { discardWheel(null); }
+    /** Only for an input boundary, never a pressure policy. Keep semantic
+     * edges in FIFO so the writer's matching release can follow them. */
+    synchronized void cancelPointerMotion() {
+        if (queue.removeIf(this::cancelMotion)) recordDepth();
+    }
+
+    private boolean cancelMotion(Work work) {
+        if (work.kind.wheel()) consumeWheel(work.count, Event.WHEEL_CANCELLED);
+        else if (work.kind == Kind.MOVE) interaction.count(Event.MOVE_CANCELLED, 1);
+        else return false;
+        return true;
+    }
 
     synchronized void discardWheel(Kind kind) {
         if (pendingWheel == 0) return;

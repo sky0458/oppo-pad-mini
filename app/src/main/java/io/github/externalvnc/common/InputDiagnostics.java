@@ -8,7 +8,10 @@ public final class InputDiagnostics {
     private static final long WINDOW_NS = SessionMetrics.WINDOW_NS;
     private static final int WINDOWS = 10;
     private static final long RETENTION_INTERVAL_NS = 10_000_000_000L;
-    public enum Event { MERGED, REJECTED, WHEEL_QUEUED, WHEEL_SENT, WHEEL_CANCELLED, WHEEL_EXPIRED, WHEEL_REJECTED, WHEEL_PREEMPTED }
+    public enum Event {
+        MERGED, REJECTED, WHEEL_QUEUED, WHEEL_SENT, WHEEL_CANCELLED, WHEEL_EXPIRED, WHEEL_REJECTED, WHEEL_PREEMPTED,
+        MOVE_PREEMPTED, MOVE_CANCELLED, STALE_HARDWARE_KEY
+    }
     public enum Stage { CAPTURE_AGE, CONVERSION, ADMISSION, WRITER_WAIT, WRITE, FLUSH, CURSOR_CALLBACK }
 
     private static final int[] LIMIT_MS = {1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 40, 50, 75, 100, 150, 250, 500, 1000};

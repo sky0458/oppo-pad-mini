@@ -106,7 +106,7 @@ public final class RfbClient implements RemoteConnection {
     private final Object terminationLock = new Object();
     private final Object messageBoundaryLock = new Object();
     private boolean inMessage;
-    private volatile boolean closing, writingInput;
+    private volatile boolean closing, writingInput, changingInputGeometry;
     private volatile long lastInteraction, lastProtocol, messageSince, waitingForSeedSince, lastPixel;
     private record TrustedSeed(long generation, long atNs) { }
     private volatile TrustedSeed lastTrustedSeed;
@@ -776,11 +776,12 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized void setPointerViewport(int x, int y, int w, int h) {
         PointerBounds next = PointerBounds.of(x, y, w, h);
         if (pointerBounds.equals(next)) return;
-        resetPointerMotion();
-        outbound.discardWheels();
+        // Release the old interaction before publishing new clipping bounds.
+        // Reposition only as hover, never carry a drag across a local crop.
+        releaseInput();
         pointerBounds = next;
         int adjustedX = clampPointerX(cursorX), adjustedY = clampPointerY(cursorY);
-        if (adjustedX != cursorX || adjustedY != cursorY) sendPointer(adjustedX, adjustedY, buttonMask);
+        if (adjustedX != cursorX || adjustedY != cursorY) sendAbsoluteMove(adjustedX, adjustedY);
     }
 
     private int clampPointerX(int x) {
@@ -913,6 +914,9 @@ public final class RfbClient implements RemoteConnection {
     @Override public void trimFrameBuffers() { pixelPlane.trimBuffers(); }
 
     private void resize(int w, int h) throws IOException {
+        // The server already changed coordinates. The pixel pool may need to
+        // retire a lease before publishing the new frame generation.
+        changingInputGeometry = true;
         long nextGeneration = pixelPlane.resize(w, h);
         framebuffer.lock();
         try {
@@ -921,10 +925,9 @@ public final class RfbClient implements RemoteConnection {
                 width = w;
                 height = h;
                 frameSize = new FrameSize(w, h, nextGeneration);
-                resetPointerMotion();
-                outbound.discardWheels();
                 cursorX = clampPointerX(w / 2);
                 cursorY = clampPointerY(h / 2);
+                releaseInput();
             }
             waitingForSeedSince = now;
             applyApplePushReceipt(applePush.onFramebufferResized(now), null);
@@ -935,6 +938,7 @@ public final class RfbClient implements RemoteConnection {
             listener.onFramebufferGeometryChanged(w, h,
                     appleDisplayInfo2Seen && appleActiveDisplayId >= 0 ? appleActiveDisplayId : null);
             listener.onPointerMoved(cursorX, cursorY, w, h);
+            changingInputGeometry = false;
         } finally {
             framebuffer.unlock();
         }
@@ -1218,13 +1222,15 @@ public final class RfbClient implements RemoteConnection {
         }
     }
 
+    private boolean inputOpen() { return ready.get() && !closing && !changingInputGeometry; }
+
     private InputResult submit(Work work, boolean release) {
-        if (!ready.get() || closing) return InputResult.CLOSED;
+        if (!inputOpen()) return InputResult.CLOSED;
         InputResult result = outbound.offer(work, release);
         if (result.accepted() && work.meaningful) {
             pipeline.recordMeaningfulInputAccepted(work.inputKind, pipeline.nowNs());
         }
-        if (result == InputResult.REJECTED && work.kind != Kind.MOVE && !work.kind.wheel()) signalBacklog();
+        if (result == InputResult.REJECTED && !work.hover() && !work.kind.wheel()) signalBacklog();
         return result;
     }
 
@@ -1237,7 +1243,7 @@ public final class RfbClient implements RemoteConnection {
     }
 
     synchronized InputResult sendPointer(int x, int y, int buttons) {
-        if (!ready.get() || closing) return InputResult.CLOSED;
+        if (!inputOpen()) return InputResult.CLOSED;
         updateCursor(x, y);
         int previous = buttonMask;
         boolean buttonChanged = buttons != previous;
@@ -1262,14 +1268,14 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized void resetPointerMotion() { pointerInput.reset(); }
 
     @Override public synchronized InputResult sendRelativeMove(float dx, float dy) {
-        if (!ready.get() || closing) return InputResult.CLOSED;
+        if (!inputOpen()) return InputResult.CLOSED;
         int wholeX = pointerInput.accumulateX(dx), wholeY = pointerInput.accumulateY(dy);
         if (wholeX == 0 && wholeY == 0) return InputResult.IGNORED;
         return sendAbsoluteMove(PointerBounds.advance(cursorX, wholeX), PointerBounds.advance(cursorY, wholeY));
     }
 
     @Override public synchronized InputResult sendAbsoluteMove(int x, int y) {
-        if (!ready.get() || closing) return InputResult.CLOSED;
+        if (!inputOpen()) return InputResult.CLOSED;
         updateCursor(x, y);
         boolean dragging = buttonMask != 0;
         return submit(pointerInput.pointer(Kind.MOVE, cursorX, cursorY, buttonMask,
@@ -1277,6 +1283,8 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public synchronized InputResult click(int button) {
+        if (!inputOpen()) return InputResult.CLOSED;
+        if ((buttonMask & button) != 0) return InputResult.IGNORED;
         lastLocalPointerNs = System.nanoTime();
         return submit(pointerInput.click(cursorX, cursorY, buttonMask, button), false);
     }
@@ -1332,6 +1340,16 @@ public final class RfbClient implements RemoteConnection {
             requests.offer(RefreshReason.APPLE_REARM, generation);
     }
 
+    @Override public synchronized InputResult sendHardwareKey(int keysym, boolean pressed, boolean repeat) {
+        if (!inputOpen()) return InputResult.CLOSED;
+        boolean held = keysDown.held(keysym);
+        if (repeat && (!pressed || !held)) return InputResult.IGNORED;
+        // A duplicated initial physical edge (e.g. filter/view handoff) is
+        // not Android auto-repeat and must not become another wire press.
+        if (pressed && !repeat && held) return InputResult.COALESCED;
+        return sendKey(keysym, pressed);
+    }
+
     @Override public synchronized InputResult sendKey(int keysym, boolean pressed) {
         boolean pulse = appleServer && pressed && keysDown.repeatPulse(keysym);
         return keysDown.send(keysym, pressed, (wire, down) -> submit(
@@ -1343,10 +1361,9 @@ public final class RfbClient implements RemoteConnection {
     }
 
     @Override public synchronized void releaseInput() {
-        if (closing || !ready.get()) return;
         resetPointerMotion();
-        outbound.discardWheels();
-        if (keysDown.isEmpty() && buttonMask == 0) return;
+        outbound.cancelPointerMotion();
+        if (closing || !ready.get() || keysDown.isEmpty() && buttonMask == 0) return;
         if (queueRelease(false)) clearInput();
         else signalBacklog();
     }
@@ -1374,7 +1391,7 @@ public final class RfbClient implements RemoteConnection {
     @Override public synchronized void closeAfterInput() {
         if (closing || closed.get()) return;
         closing = true;
-        outbound.discardWheels();
+        outbound.cancelPointerMotion();
         if (ready.get() && queueRelease(true)) {
             clearInput();
             synchronized (terminationLock) {

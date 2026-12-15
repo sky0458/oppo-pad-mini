@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Remote input marker</title>
+<style>
+body { margin: 2rem; color: white; background: #202020; font: 24px system-ui; }
+#marker { font: bold 100px monospace; text-align: center; margin: 1rem; }
+#bits { display: flex; border: 6px solid #ff0; height: 14vh; }
+.bit { flex: 1; }
+#target { height: 35vh; background: #424242; display:grid; place-items:center; touch-action:none; }
+</style>
+<h1>Remote input marker</h1>
+<p>Click this window to focus it. Trigger the selected action only in the test window.</p>
+<label>Action <select id="mode"><option>key</option><option>click</option><option>drag</option><option>move</option><option>wheel</option></select></label>
+<div id="marker" aria-live="off">00000</div>
+<div id="bits" aria-hidden="true"></div>
+<div id="target">Pointer measurement area</div>
+<script>
+"use strict";
+const marker = document.querySelector("#marker"), bits = document.querySelector("#bits");
+const mode = document.querySelector("#mode"), target = document.querySelector("#target");
+for (let i = 0; i < 16; i++) {
+  const col = document.createElement("span");
+  col.className = "bit";
+  bits.append(col);
+}
+let ordinal = 0, frame = 0, rendered = 0, pressed = false;
+const show = () => {
+  frame = 0;
+  rendered = ordinal;
+  marker.textContent = String(rendered).padStart(5, "0");
+  for (let i = 0; i < 16; i++) {
+    bits.children[i].style.backgroundColor = (rendered & (1 << (15 - i))) ? "#fff" : "#000";
+  }
+};
+function accept(action) {
+  if (mode.value !== action || ordinal === 65535) return;
+  ordinal++;
+  if (!frame) frame = requestAnimationFrame(show);
+}
+show();
+document.addEventListener("keydown", event => {
+  if (event.target === mode || mode.value !== "key") return;
+  event.preventDefault();
+  accept("key");
+});
+target.addEventListener("pointerdown", event => {
+  pressed = true;
+  target.setPointerCapture(event.pointerId);
+  accept("click");
+});
+target.addEventListener("pointermove", () => accept(pressed ? "drag" : "move"));
+for (const kind of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  target.addEventListener(kind, () => { pressed = false; });
+}
+window.addEventListener("blur", () => { pressed = false; });
+target.addEventListener("wheel", event => {
+  event.preventDefault();
+  accept("wheel");
+}, { passive: false });
+</script>

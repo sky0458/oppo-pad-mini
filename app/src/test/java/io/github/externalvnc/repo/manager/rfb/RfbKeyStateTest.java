@@ -109,21 +109,25 @@ public class RfbKeyStateTest {
         keys.send('A', false, wire);
         keys.send('1', false, wire);
         assertTrue(keys.isEmpty());
-        assertEquals(List.of(LEFT, (int) 'A', (int) 'A', (int) '!', (int) '!', -LEFT,
+        assertEquals(List.of(LEFT, (int) 'A', (int) '!', -LEFT,
                 -(int) 'A', -(int) '!'), events);
     }
 
-    @Test public void rejectedAliasDoesNotCreateAdditionalWireOwner() {
+    @Test public void aliasDoesNotTransmitSecondDownAndHeldModifiersDoNotRepeat() {
         var keys = new RfbKeyState();
-        RfbKeyState.Sender accepted = (sym, down) -> InputResult.ACCEPTED;
-        keys.send(RIGHT, true, accepted);
-        keys.send('a', true, accepted);
-        assertEquals(InputResult.REJECTED, keys.send('A', true, (sym, down) -> InputResult.REJECTED));
-        assertEquals(InputResult.ACCEPTED, keys.send('a', false, (sym, down) -> {
-            assertEquals('A', sym);
-            assertFalse(down);
+        var events = new ArrayList<Integer>();
+        RfbKeyState.Sender wire = (sym, down) -> {
+            events.add(down ? sym : -sym);
             return InputResult.ACCEPTED;
-        }));
+        };
+        keys.send(RIGHT, true, wire);
+        assertEquals(InputResult.COALESCED, keys.send(RIGHT, true, wire));
+        keys.send('a', true, wire);
+        assertEquals(InputResult.COALESCED, keys.send('A', true, wire));
+        assertEquals(InputResult.COALESCED, keys.send('a', true, wire));
+        assertEquals(InputResult.COALESCED, keys.send('a', false, wire));
+        assertEquals(InputResult.ACCEPTED, keys.send('A', false, wire));
+        assertEquals(List.of(RIGHT, (int) 'A', -(int) 'A'), events);
         assertEquals(List.of(RIGHT), keys.snapshot());
     }
 

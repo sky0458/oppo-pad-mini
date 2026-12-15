@@ -30,6 +30,8 @@ public final class SessionInput {
     private final Supplier<InputDiagnostics> metrics;
     private final LongSupplier clock;
     private final Supplier<InputSettings> settings;
+    private long keyboardFenceNs;
+    private boolean keyboardFenceSet;
 
     SessionInput(RemoteSession session, DisplayScopeController scope,
                         BooleanSupplier admitted, Supplier<SessionCursor.Position> cursor,
@@ -89,6 +91,19 @@ public final class SessionInput {
     }
 
     boolean key(int sym, boolean down) { return admit() && session.key(sym, down); }
+
+    boolean hardwareKey(int sym, boolean down, boolean repeat, long ageMs) {
+        if (!admit() || sym == 0) return false;
+        // Compare elapsed intervals, not Android uptime and nanoTime origins.
+        // The age describes this edge's eventTime, not getDownTime (which may
+        // refer to a different key during chording).
+        if (keyboardFenceSet && ageMs > TimeUnit.NANOSECONDS.toMillis(clock.getAsLong() - keyboardFenceNs)) {
+            InputDiagnostics diagnostics = metrics.get();
+            if (diagnostics != null) diagnostics.count(InputDiagnostics.Event.STALE_HARDWARE_KEY, 1);
+            return true;
+        }
+        return session.hardwareKey(sym, down, repeat);
+    }
 
     public void move(int x, int y) {
         if (!admit()) return;
@@ -182,6 +197,8 @@ public final class SessionInput {
     public void relative(float dx, float dy) { if (admit()) session.moveRelative(dx, dy); }
 
     void reset() {
+        keyboardFenceNs = clock.getAsLong();
+        keyboardFenceSet = true;
         resetMotion();
         resetScroll(false, true);
         resetScroll(true, true);

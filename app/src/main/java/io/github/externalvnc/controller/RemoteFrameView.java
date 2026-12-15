@@ -41,6 +41,9 @@ final class RemoteFrameView extends View {
     long lastDrawnFrame() { return lastDrawnFrame; }
     long lastDrawDurationNs() { return lastDrawDurationNs; }
 
+    /** The same bitmap can establish a newly bound output after it is drawn again. */
+    void requireOutputProof() { lastDrawnFrame = 0; }
+
     void retryDrawing() {
         failedImage = null;
         invalidate();

@@ -23,10 +23,13 @@ final class RfbKeyState {
         int wire = previous != null ? previous : shifted(raw);
         // Distinct raw symbols can collapse to one wire identity (e.g. Shift+a and A).
         // Keep the wire key held until its last accepted raw owner releases.
-        if (!down && hasOtherOwner(raw, wire)) {
-            held.remove(raw);
+        if (hasOtherOwner(raw, wire)) {
+            if (down) held.put(raw, wire);
+            else held.remove(raw);
             return InputResult.COALESCED;
         }
+        // An already-held modifier/lock key is one edge, not a new action.
+        if (down && previous != null && modifierOrLock(wire)) return InputResult.COALESCED;
         InputResult result = sender.send(wire, down);
         if (result.accepted()) {
             if (down) held.put(raw, wire);
@@ -35,10 +38,16 @@ final class RfbKeyState {
         return result;
     }
 
+    boolean held(int raw) { return held.containsKey(raw); }
+
     /** A repeated down from the same sole raw owner, never a modifier or alias transition. */
     boolean repeatPulse(int raw) {
         Integer wire = held.get(raw);
         return wire != null && repeatable(wire) && !hasOtherOwner(raw, wire);
+    }
+
+    private static boolean modifierOrLock(int sym) {
+        return sym >= 0xffe1 && sym <= 0xffee || sym == 0xff7f || sym == 0xff14;
     }
 
     private static boolean repeatable(int sym) {

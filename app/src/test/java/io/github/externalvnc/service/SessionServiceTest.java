@@ -27,6 +27,7 @@ import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.ViewerSettings;
 import io.github.externalvnc.common.DesktopEvents;
 import io.github.externalvnc.common.EndpointFamily;
+import io.github.externalvnc.common.FramePipelineProgress;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.BusinessException;
@@ -155,6 +156,91 @@ public class SessionServiceTest {
                 service.frameDrawn(seed.epoch, seed.generation, seed.sequence + subsequentDraw);
             }
             assertEquals(256, frameTrace.size());
+        }
+    }
+
+    @Test public void newOutputDoesNotForwardInputBeforeItsFirstFrameProof() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            Output viewer = new Output();
+            service.attach(viewer);
+            profile("profile", server.port(), "", AuthMode.AUTO);
+            service.start("profile", null);
+            dispatchUntil(() -> viewer.frame != null);
+            SessionService.Frame seed = viewer.frame;
+            service.setOutputState(FramePipelineProgress.OutputType.PAD, 1, true, false);
+            service.focus(true);
+            service.frameApplied(seed, 1);
+            assertFalse(service.acceptsInput());
+            service.frameDrawn(seed.epoch, seed.generation, seed.sequence);
+            assertTrue(service.acceptsInput());
+            assertTrue(service.key(0xffe1, true));
+            dispatchUntil(() -> server.input.contains("key 65505 1"));
+
+            long oldRevision = service.outputRevision();
+            service.setOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, true);
+            assertFalse(service.acceptsInput());
+            assertFalse(service.key('a', true));
+            dispatchUntil(() -> server.input.contains("key 65505 0"));
+            service.setOutputState(FramePipelineProgress.OutputType.HDMI, 2, true, false);
+            service.frameDrawn(seed.epoch, seed.generation, seed.sequence, 0, 0, oldRevision);
+            assertFalse(service.acceptsInput());
+            service.frameDrawn(seed.epoch, seed.generation, seed.sequence);
+            assertTrue(service.acceptsInput());
+            assertTrue(service.key('b', true));
+            assertTrue(service.key('b', false));
+            dispatchUntil(() -> server.input.contains("key 98 0"));
+            assertEquals(List.of("key 65505 1", "key 65505 0", "key 98 1", "key 98 0"), server.input);
+        }
+    }
+
+    @Test public void physicalRepeatDoesNotInventPressOrDuplicateInitialDownAcrossFocusChanges() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            Output viewer = new Output();
+            service.attach(viewer);
+            profile("profile", server.port(), "", AuthMode.AUTO);
+            service.start("profile", null);
+            dispatchUntil(() -> viewer.frame != null);
+            service.frameApplied(viewer.frame, 1);
+            service.focus(true);
+            assertTrue(service.hardwareKey('a', true, true, 0));
+            assertTrue(service.hardwareKey('a', true, false, 0));
+            assertTrue(service.hardwareKey('a', true, false, 0));
+            assertTrue(service.hardwareKey('a', true, true, 0));
+            assertTrue(service.hardwareKey('a', false, false, 0));
+            dispatchUntil(() -> server.input.contains("key 97 0"));
+
+            service.focus(false);
+            service.focus(true);
+            assertTrue(service.hardwareKey('a', true, true, 0));
+            assertTrue(service.hardwareKey('x', true, false, 60_000));
+            assertTrue(service.hardwareKey('b', true, false, 0));
+            assertTrue(service.hardwareKey('b', false, false, 0));
+            dispatchUntil(() -> server.input.contains("key 98 0"));
+            assertEquals(List.of("key 97 1", "key 97 1", "key 97 0", "key 98 1", "key 98 0"), server.input);
+        }
+    }
+
+    @Test public void changingCropDoesNotCarryADragOrAClickIntoNewCoordinates() throws Exception {
+        try (LoopbackDesktop server = new LoopbackDesktop()) {
+            Output viewer = new Output();
+            service.attach(viewer);
+            profile("profile", server.port(), "", AuthMode.AUTO);
+            service.start("profile", null);
+            dispatchUntil(() -> viewer.frame != null);
+            service.frameApplied(viewer.frame, 1);
+            service.focus(true);
+            service.move(1, 1);
+            service.input().buttons(1);
+            dispatchUntil(() -> server.input.contains("pointer 1 1 1"));
+            service.input().click(1); // No new click while the same button is already held.
+            service.input().viewport(4, 1, 4, 3);
+            dispatchUntil(() -> server.input.contains("pointer 0 4 1"));
+            service.input().click(1);
+            assertTrue(service.key('b', true));
+            assertTrue(service.key('b', false));
+            dispatchUntil(() -> server.input.contains("key 98 0"));
+            assertEquals(List.of("pointer 0 1 1", "pointer 1 1 1", "pointer 0 1 1",
+                    "pointer 0 4 1", "pointer 1 4 1", "pointer 0 4 1", "key 98 1", "key 98 0"), server.input);
         }
     }
 

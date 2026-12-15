@@ -86,6 +86,11 @@ public interface RemoteConnection extends AutoCloseable {
     default InputResult pinchZoom(boolean zoomIn, TrackpadPinchAction action) { return InputResult.IGNORED; }
     default InputResult horizontalScroll(boolean left, int steps) { return InputResult.IGNORED; }
     InputResult sendKey(int keysym, boolean pressed);
+
+    /** Repeat belongs to an already admitted physical press, never a new logical key. */
+    default InputResult sendHardwareKey(int keysym, boolean pressed, boolean repeat) {
+        return repeat ? InputResult.IGNORED : sendKey(keysym, pressed);
+    }
     default boolean allowsTrafficExperiment(TrafficExperiment experiment) { return false; }
     default boolean requestApplePushThrottle(int intervalMs, boolean experimentalAuthorized,
                                              long baselineBps, double baselineFps) { return false; }

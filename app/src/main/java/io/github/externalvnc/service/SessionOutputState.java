@@ -9,7 +9,8 @@ final class SessionOutputState {
     private long viewerGeneration;
     private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean visible, visibilityKnown, nativeSurfaceCapable;
-    private boolean switching;
+    private boolean switching, viewerControlsBound;
+    private long inputProofRevision = -1L, inputProofEpoch, inputProofGeneration;
     private int refreshLimit = 90;
 
     boolean update(OutputType requested, long generation, boolean visible, boolean switching) {
@@ -19,6 +20,7 @@ final class SessionOutputState {
         type = next;
         viewerGeneration = nextGeneration;
         visibility(visible);
+        viewerControlsBound = true;
         this.switching = switching;
         if (changed) rebind();
         return changed;
@@ -38,6 +40,18 @@ final class SessionOutputState {
     boolean visible() { return visible; }
     boolean canPresent() { return !visibilityKnown || visible; }
     boolean switching() { return switching; }
+
+    boolean acceptsInput(long epoch, long generation) {
+        return canPresent() && !switching && (!viewerControlsBound
+                || inputProofRevision == revision() && inputProofEpoch == epoch && inputProofGeneration == generation);
+    }
+
+    void recordInputProof(long proofRevision, long epoch, long generation) {
+        if (!canPresent() || proofRevision != revision()) return;
+        inputProofRevision = proofRevision;
+        inputProofEpoch = epoch;
+        inputProofGeneration = generation;
+    }
 
     void publish(FramePipelineProgress pipeline, long now) {
         pipeline.recordOutputState(type, revision(), visible, switching, now);
