@@ -21,7 +21,6 @@ import java.util.function.Consumer;
 
 import io.github.externalvnc.R;
 import io.github.externalvnc.common.ConnectionProfile;
-import io.github.externalvnc.common.RemoteProtocol;
 
 final class ConnectionCards extends RecyclerView.Adapter<ConnectionCards.Card> {
     private final Consumer<ConnectionProfile> connect;

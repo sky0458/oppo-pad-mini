@@ -20,6 +20,6 @@ final class TailnetNetwork implements TcpDialer.NetworkAccess {
     }
 
     @Override public Socket openSocket(InetAddress address) throws IOException {
-        return route.networkFor(address).getSocketFactory().createSocket();
+        return route.openSocket(address);
     }
 }

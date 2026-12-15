@@ -54,6 +54,18 @@ public class AppleHpNetworkTest {
                 assertThrows(BusinessException.class, selected::requireActiveHandle).code());
     }
 
+    @Test public void specificGatewayRouteMustNotBeTreatedAsDirectLan() throws Exception {
+        var manager = connectivity();
+        InetAddress local = InetAddress.getByName("172.29.235.8");
+        InetAddress gateway = InetAddress.getByName("172.29.235.1");
+        LinkProperties links = links("wlan0", "172.29.235.2/24", local, 24);
+        links.addRoute(new RouteInfo(new IpPrefix(local, 32), gateway, "wlan0"));
+        Dns dns = activate(manager, links, false);
+        dns.answers = new InetAddress[]{local};
+        assertEquals(Code.APPLE_HP_ROUTE_UNAVAILABLE, assertThrows(BusinessException.class,
+                () -> AppleHpNetwork.resolve(manager, ConnectionMode.DIRECT, "local.invalid")).code());
+    }
+
     @Test public void directDoesNotBypassVpnAndTailnetCannotUsePublicSubnetRoute() throws Exception {
         var manager = connectivity();
         InetAddress node = InetAddress.getByName("100.64.0.8");

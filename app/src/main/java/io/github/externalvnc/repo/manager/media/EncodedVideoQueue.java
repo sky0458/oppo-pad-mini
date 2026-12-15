@@ -47,10 +47,7 @@ public final class EncodedVideoQueue {
     public synchronized Admission offer(Unit unit, long nowNs) {
         if (!owns(unit.decoderGeneration())) return Admission.STALE;
         if (needsRestart) return Admission.RESTART_REQUIRED;
-        // The first sync AU may itself announce a discontinuity. A fresh
-        // generation has no decoder references to invalidate in that case.
-        if ((synced && unit.discontinuity()) || !valid(unit) || expiredHead(nowNs)
-                || expired(unit, nowNs)) return invalidate();
+        if (breaksContinuity(unit, nowNs)) return invalidate();
         if (!synced && !unit.sync()) return Admission.WAITING_FOR_SYNC;
         int size = unit.payloadBytes();
         if (units.size() == MAX_UNITS || size > MAX_BYTES - bytes) return invalidate();
@@ -86,6 +83,11 @@ public final class EncodedVideoQueue {
     public synchronized int queuedUnits() { return units.size(); }
 
     private boolean owns(long expectedGeneration) { return active && expectedGeneration == generation; }
+
+    private boolean breaksContinuity(Unit unit, long nowNs) {
+        // A fresh generation has no prior references to invalidate.
+        return (synced && unit.discontinuity()) || !valid(unit) || expiredHead(nowNs) || expired(unit, nowNs);
+    }
 
     private static boolean valid(Unit unit) {
         return unit.payloadBytes() > 0 && unit.payloadBytes() <= MAX_BYTES && unit.frameId() > 0

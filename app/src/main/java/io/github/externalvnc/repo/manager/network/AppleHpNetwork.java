@@ -13,22 +13,16 @@ import io.github.externalvnc.common.TailnetAddresses;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 /** An Apple HP attempt can only own one scoped endpoint and one Android network. */
 public final class AppleHpNetwork {
-    private final ConnectivityManager connectivity;
-    private final ConnectionMode mode;
-    private final Network network;
     private final InetAddress address;
-    private final TailnetRoute tailnet;
+    private final LongSupplier handle;
 
-    private AppleHpNetwork(ConnectivityManager connectivity, ConnectionMode mode, Network network,
-                           InetAddress address, TailnetRoute tailnet) {
-        this.connectivity = connectivity;
-        this.mode = mode;
-        this.network = network;
+    private AppleHpNetwork(InetAddress address, LongSupplier handle) {
         this.address = address;
-        this.tailnet = tailnet;
+        this.handle = handle;
     }
 
     /** Resolves only on the selected Android Network; does not open or scan any socket. */
@@ -43,7 +37,7 @@ public final class AppleHpNetwork {
         if (addresses.length == 0) throw new BusinessException(Code.APPLE_HP_DNS_FAILED);
         for (InetAddress candidate : addresses) {
             if (allowedAddress(mode, candidate) && onLink(links, candidate))
-                return checked(connectivity, mode, active, candidate, null);
+                return checked(candidate, () -> lanHandle(connectivity, active, candidate));
         }
         throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
     }
@@ -52,14 +46,13 @@ public final class AppleHpNetwork {
         var route = new TailnetRoute(connectivity);
         for (InetAddress candidate : route.resolveWithoutDnsDetails(host)) {
             if (allowedAddress(ConnectionMode.TAILSCALE, candidate))
-                return checked(connectivity, ConnectionMode.TAILSCALE, route.networkFor(candidate), candidate, route);
+                return checked(candidate, () -> route.networkHandleFor(candidate));
         }
         throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
     }
 
-    private static AppleHpNetwork checked(ConnectivityManager cm, ConnectionMode mode, Network active,
-                                          InetAddress address, TailnetRoute tailnet) {
-        var pinned = new AppleHpNetwork(cm, mode, active, address, tailnet);
+    private static AppleHpNetwork checked(InetAddress address, LongSupplier handle) {
+        var pinned = new AppleHpNetwork(address, handle);
         pinned.requireActiveHandle();
         return pinned;
     }
@@ -86,6 +79,12 @@ public final class AppleHpNetwork {
         return links;
     }
 
+    private static long lanHandle(ConnectivityManager manager, Network network, InetAddress address) {
+        if (!onLink(requireLan(manager, network), address))
+            throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
+        return network.getNetworkHandle();
+    }
+
     private static boolean onLink(LinkProperties links, InetAddress target) {
         RouteInfo best = null;
         for (RouteInfo candidate : links.getRoutes()) {
@@ -94,8 +93,10 @@ public final class AppleHpNetwork {
                 best = candidate;
             }
         }
-        return best != null && !best.isDefaultRoute() && !best.hasGateway()
-                && (Build.VERSION.SDK_INT < 33 || best.getType() == RouteInfo.RTN_UNICAST);
+        if (best == null || best.isDefaultRoute()
+                || (Build.VERSION.SDK_INT >= 33 && best.getType() != RouteInfo.RTN_UNICAST)) return false;
+        InetAddress gateway = best.getGateway();
+        return gateway == null || gateway.isAnyLocalAddress();
     }
 
     static boolean allowedAddress(ConnectionMode mode, InetAddress address) {
@@ -114,14 +115,8 @@ public final class AppleHpNetwork {
      * stop the attempt after a change. A handle alone isn't evidence of native socket binding.
      */
     public long requireActiveHandle() {
-        if (mode == ConnectionMode.TAILSCALE) {
-            if (tailnet == null || !network.equals(tailnet.networkFor(address)))
-                throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
-        } else if (!onLink(requireLan(connectivity, network), address)) {
-            throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
-        }
-        long handle = network.getNetworkHandle();
-        if (handle == 0) throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
-        return handle;
+        long active = handle.getAsLong();
+        if (active == 0) throw new BusinessException(Code.APPLE_HP_ROUTE_UNAVAILABLE);
+        return active;
     }
 }

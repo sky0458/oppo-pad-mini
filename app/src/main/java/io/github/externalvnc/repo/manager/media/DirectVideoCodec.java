@@ -34,7 +34,7 @@ public final class DirectVideoCodec implements AutoCloseable {
     private static final int IN_FLIGHT = 8;
     private final long generation, outputToken;
     private final int expectedWidth, expectedHeight;
-    private final EncodedVideoQueue queue;
+    private final EncodedVideoQueue queue = new EncodedVideoQueue();
     private final Listener listener;
     private final HandlerThread thread = new HandlerThread("hp-direct-video");
     private final Handler handler;
@@ -50,17 +50,17 @@ public final class DirectVideoCodec implements AutoCloseable {
 
     /**
      * Takes a dedicated configured format (including Annex B csd buffers); caller must not mutate
-     * it. The supplied queue must be active for generation and receive four-byte-prefix AUs.
+     * it. This codec owns the queue; offer sends four-byte-prefix AUs without waiting.
      * Never changes codec, profile, dimensions or chroma to rescue a failed qualification.
      */
     public DirectVideoCodec(String hardwareName, MediaFormat format, Surface surface,
-                            EncodedVideoQueue queue, long generation, long outputToken, Listener listener) {
+                            int fps, long generation, long outputToken, Listener listener) {
         if (generation <= 0 || outputToken <= 0) throw new IllegalArgumentException("Missing video scope");
         expectedWidth = format.getInteger(MediaFormat.KEY_WIDTH);
         expectedHeight = format.getInteger(MediaFormat.KEY_HEIGHT);
         if (expectedWidth <= 0 || expectedHeight <= 0) throw new IllegalArgumentException("Missing video size");
         Objects.requireNonNull(surface);
-        this.queue = Objects.requireNonNull(queue);
+        queue.begin(generation, fps);
         this.listener = Objects.requireNonNull(listener);
         this.generation = generation;
         this.outputToken = outputToken;
@@ -103,7 +103,15 @@ public final class DirectVideoCodec implements AutoCloseable {
         return false;
     }
 
-    public void signalInput() {
+    public EncodedVideoQueue.Admission offer(EncodedVideoQueue.Unit unit, long nowNs) {
+        if (closing.get()) return EncodedVideoQueue.Admission.STALE;
+        var status = queue.offer(unit, nowNs);
+        if (status == EncodedVideoQueue.Admission.ACCEPTED
+                || status == EncodedVideoQueue.Admission.RESTART_REQUIRED) signalInput();
+        return status;
+    }
+
+    private void signalInput() {
         if (!closing.get() && wakeQueued.compareAndSet(false, true)) handler.post(() -> {
             wakeQueued.set(false);
             feedSafely();

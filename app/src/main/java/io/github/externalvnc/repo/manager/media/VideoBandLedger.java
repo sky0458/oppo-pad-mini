@@ -113,7 +113,7 @@ public final class VideoBandLedger {
                 List<Long> merged = new ArrayList<>(bands);
                 for (int band = 0; band < bands; band++) {
                     long ticket = frame.latest[band];
-                    merged.add(ticket != 0 ? ticket : baseline.bandTickets().get(band));
+                    merged.add(ticket != 0 ? Long.valueOf(ticket) : baseline.bandTickets().get(band));
                 }
                 baseline = new Snapshot(epoch, frame.id, merged);
                 return baseline;

@@ -72,6 +72,21 @@ public class RdpProfileTest {
         assertFalse(service.hasPassword(old.id));
     }
 
+    @Test public void movingHpToTailnetDoesNotInheritTheDirectPassword() {
+        var passwords = new TestPasswords();
+        var service = new ProfileService(new SavedProfiles(new ProfileRepository(context)),
+                new SavedPasswords(passwords), null);
+        var old = service.save(null, "", "172.29.235.8", "5900", "tester", AuthMode.AUTO, ConnectionMode.DIRECT,
+                "fixture-secret", true, RemoteProtocol.APPLE_HP, "");
+        assertThrows(BusinessException.class, () -> service.save(old.id, "", "172.29.235.8", "5900",
+                "tester", AuthMode.AUTO, ConnectionMode.TAILSCALE, "", true, RemoteProtocol.APPLE_HP, ""));
+        assertEquals(ConnectionMode.DIRECT, service.find(old.id).connectionMode);
+        service.save(old.id, "", "172.29.235.8", "5900", "tester", AuthMode.AUTO, ConnectionMode.TAILSCALE,
+                "", false, RemoteProtocol.APPLE_HP, "");
+        assertEquals(ConnectionMode.TAILSCALE, service.find(old.id).connectionMode);
+        assertFalse(service.hasPassword(old.id));
+    }
+
     private static final class TestPasswords implements PasswordStore {
         private String password;
         @Override public boolean hasSavedPassword(String id) { return password != null; }

@@ -10,17 +10,27 @@ import android.os.Build;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.BusinessException.Code;
 import io.github.externalvnc.common.TailnetAddresses;
+import java.io.IOException;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Owns one connection attempt's Tailnet choice, DNS and specific-subnet policy for every protocol. */
 public final class TailnetRoute {
-    private final ConnectivityManager connectivity;
+    private final Supplier<Network> activeNetwork;
+    private final Function<Network, LinkProperties> networkLinks;
+    private final Function<Network, NetworkCapabilities> networkCapabilities;
     private Network vpn;
 
-    public TailnetRoute(ConnectivityManager connectivity) { this.connectivity = connectivity; }
+    public TailnetRoute(ConnectivityManager connectivity) {
+        activeNetwork = connectivity::getActiveNetwork;
+        networkLinks = connectivity::getLinkProperties;
+        networkCapabilities = connectivity::getNetworkCapabilities;
+    }
 
     public InetAddress[] resolve(String host) { return resolve(host, true); }
 
@@ -30,17 +40,26 @@ public final class TailnetRoute {
         if (!TailnetAddresses.isSupportedHost(host))
             throw new BusinessException(Code.TAILNET_ADDRESS_INVALID);
         boolean magicDns = TailnetAddresses.isMagicDnsName(host);
-        vpn = connectivity.getActiveNetwork();
-        requireVpn();
+        Network selected = activeNetwork.get();
+        vpn = selected;
+        requireVpn(selected);
         InetAddress[] answers;
+        UnknownHostException dnsFailure = null;
         try {
-            answers = vpn.getAllByName(TailnetAddresses.unbracket(host));
+            answers = selected.getAllByName(TailnetAddresses.unbracket(host));
         } catch (UnknownHostException error) {
-            requireVpn();
-            Code code = magicDns ? Code.TAILNET_DNS_FAILED : Code.TAILNET_ADDRESS_INVALID;
-            throw new BusinessException(code, exposeDnsCause ? error : null);
+            answers = new InetAddress[0];
+            dnsFailure = error;
         }
-        LinkProperties links = requireVpn();
+        LinkProperties links = requireVpn(selected);
+        if (dnsFailure != null) {
+            Code code = magicDns ? Code.TAILNET_DNS_FAILED : Code.TAILNET_ADDRESS_INVALID;
+            throw new BusinessException(code, exposeDnsCause ? dnsFailure : null);
+        }
+        return reachable(magicDns, links, answers);
+    }
+
+    private static InetAddress[] reachable(boolean magicDns, LinkProperties links, InetAddress[] answers) {
         List<InetAddress> reachable = new ArrayList<>();
         boolean hasSupportedAddress = false;
         for (InetAddress address : answers) {
@@ -53,16 +72,25 @@ public final class TailnetRoute {
         return reachable.toArray(new InetAddress[0]);
     }
 
-    public Network networkFor(InetAddress address) {
-        if (!hasRoute(requireVpn(), address)) throw new BusinessException(Code.TAILNET_ROUTE_UNAVAILABLE);
-        return vpn;
+    public Socket openSocket(InetAddress address) throws IOException {
+        return checkedNetwork(address).getSocketFactory().createSocket();
     }
 
-    private LinkProperties requireVpn() {
-        if (vpn == null || !vpn.equals(connectivity.getActiveNetwork()))
+    long networkHandleFor(InetAddress address) {
+        return checkedNetwork(address).getNetworkHandle();
+    }
+
+    private Network checkedNetwork(InetAddress address) {
+        Network active = activeNetwork.get();
+        if (!hasRoute(requireVpn(active), address)) throw new BusinessException(Code.TAILNET_ROUTE_UNAVAILABLE);
+        return active;
+    }
+
+    private LinkProperties requireVpn(Network sample) {
+        if (sample == null || !sample.equals(vpn) || !sample.equals(activeNetwork.get()))
             throw new BusinessException(Code.TAILNET_VPN_UNAVAILABLE);
-        NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(vpn);
-        LinkProperties links = connectivity.getLinkProperties(vpn);
+        NetworkCapabilities capabilities = networkCapabilities.apply(sample);
+        LinkProperties links = networkLinks.apply(sample);
         if (capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && links != null) {
             for (LinkAddress local : links.getLinkAddresses()) {
                 if (TailnetAddresses.isNodeAddress(local.getAddress())) return links;
