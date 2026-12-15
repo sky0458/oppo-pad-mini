@@ -1,5 +1,6 @@
 package io.github.externalvnc.repo.manager.hp;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -85,7 +86,9 @@ final class LoopbackCertificates {
         args.addAll(List.of(options));
         args.addAll(List.of("-storetype", "PKCS12", "-keystore", store.toString(),
                 "-storepass:env", PASSWORD_ENV, "-keypass:env", PASSWORD_ENV));
-        var builder = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        // Android's javac stubs do not expose JDK Redirect.DISCARD, even in JVM tests.
+        var sink = new File(File.separatorChar == '\\' ? "NUL" : "/dev/null");
+        var builder = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(sink);
         builder.environment().clear();
         builder.environment().put(PASSWORD_ENV, password);
         Process process = builder.start();
