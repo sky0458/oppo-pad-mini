@@ -92,7 +92,11 @@ final class ConnectionCards extends RecyclerView.Adapter<ConnectionCards.Card> {
                 ? context.getString(R.string.profile_default_title, profile.name) : profile.name);
         String host = profile.host;
         if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";
-        int auth = profile.protocol == RemoteProtocol.RDP ? R.string.profile_rdp_auth : Ui.authLabel(profile.authMode);
+        int auth = switch (profile.protocol) {
+            case VNC -> Ui.authLabel(profile.authMode);
+            case RDP -> R.string.profile_rdp_auth;
+            case APPLE_HP -> R.string.profile_apple_hp;
+        };
         card.detail.setText(context.getString(R.string.profile_details,
                 host + ":" + profile.port, context.getString(Ui.connectionLabel(profile.connectionMode)),
                 context.getString(auth)));

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_apple_hp">Mac · Apple 高性能屏幕共享</string>
+    <string name="error_apple_hp_unavailable">这个安装包未启用 Apple 高性能屏幕共享。没有改用其他协议或发送凭据。</string>
+</resources>

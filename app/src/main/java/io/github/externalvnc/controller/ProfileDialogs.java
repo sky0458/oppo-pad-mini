@@ -51,6 +51,12 @@ final class ProfileDialogs {
             show.accept(editRdp(context, profile, hasPassword, rdp));
             return;
         }
+        if (profile != null && profile.protocol == RemoteProtocol.APPLE_HP) {
+            show.accept(new MaterialAlertDialogBuilder(context).setTitle(R.string.profile_apple_hp)
+                    .setMessage(R.string.error_apple_hp_unavailable)
+                    .setPositiveButton(android.R.string.ok, null).create());
+            return;
+        }
         AlertDialog editor = edit(context, profile, hasPassword,
                 (name, host, port, username, mode, connectionMode, password, remember) ->
                         save.submit(name, host, port, username, mode, connectionMode, password, remember,

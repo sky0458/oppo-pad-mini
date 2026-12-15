@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import io.github.externalvnc.common.InputResult;
 import io.github.externalvnc.common.OperationIdentity.SessionIdentity;
+import io.github.externalvnc.repo.manager.remote.RemoteConnections;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
 
@@ -53,10 +54,10 @@ public class RdpTransportBuffersTest {
 
     @Test public void vncFactoryRemainsIndependentAndRdpIsFailClosedWhenNotPackaged() {
         var vncCalls = new AtomicLong();
-        var routes = new DesktopConnections((profile, u, pw, m, events) -> {
+        var routes = new RemoteConnections((profile, u, pw, m, events) -> {
             vncCalls.incrementAndGet();
             return null;
-        }, false, () -> { throw new AssertionError("VNC and disabled RDP must not initialize RDP storage"); });
+        }, null, null);
         var mode = io.github.externalvnc.common.ConnectionMode.DIRECT;
         var auth = io.github.externalvnc.common.AuthMode.AUTO;
         var vnc = new io.github.externalvnc.common.ConnectionProfile("profile-a", "Mac", "localhost", 5900,

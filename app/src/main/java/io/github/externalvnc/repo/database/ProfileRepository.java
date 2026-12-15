@@ -111,8 +111,8 @@ public final class ProfileRepository implements ProfileStore {
             RemoteProtocol protocol = value.has("protocol")
                     ? RemoteProtocol.valueOf(value.getString("protocol")) : RemoteProtocol.VNC;
             String pin = value.has("serverCertificateSha256") ? value.getString("serverCertificateSha256") : "";
-            if (protocol == RemoteProtocol.RDP && value.getInt("port") != port)
-                throw new JSONException("Invalid RDP port");
+            if (protocol != RemoteProtocol.VNC && value.getInt("port") != port)
+                throw new JSONException("Invalid remote protocol port");
             return new ConnectionProfile(id, name, host, port, username, authMode(value), connectionMode,
                     value.optLong("createdAt", System.currentTimeMillis()), value.optLong("lastConnectedAt", 0),
                     protocol, pin);

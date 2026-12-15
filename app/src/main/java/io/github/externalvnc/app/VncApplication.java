@@ -18,7 +18,8 @@ import io.github.externalvnc.repo.database.ProfileRepository;
 import io.github.externalvnc.repo.database.CredentialVault;
 import io.github.externalvnc.service.ProfileService;
 import io.github.externalvnc.repo.manager.rfb.RfbConnections;
-import io.github.externalvnc.repo.manager.rdp.DesktopConnections;
+import io.github.externalvnc.repo.manager.rdp.RdpConnections;
+import io.github.externalvnc.repo.manager.remote.RemoteConnections;
 import io.github.externalvnc.service.SessionService;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.DiagnosticContext;
@@ -57,9 +58,9 @@ public final class VncApplication extends Application {
         profiles = new ProfileService(savedProfiles, savedPasswords, preferences);
         Handler main = new Handler(Looper.getMainLooper());
         ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
-        RemoteSession session = new RemoteSession(new DesktopConnections(
-                new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC), BuildConfig.RDP_CANDIDATE,
-                this::getNoBackupFilesDir));
+        RemoteSession session = new RemoteSession(new RemoteConnections(
+                new RfbConnections(connectivity, BuildConfig.RESOLUTION_DIAGNOSTIC),
+                BuildConfig.RDP_CANDIDATE ? new RdpConnections(this::getNoBackupFilesDir) : null, null));
         sessions = new SessionService(session, savedProfiles, savedPasswords, preferences,
                 Executors.newSingleThreadExecutor(), main::post,
                 new SessionDiagnosticAdapter(this, diagnostics, this::rendererRequest),

@@ -23,8 +23,7 @@ public final class ConnectionProfile {
                              RemoteProtocol protocol, String serverCertificateSha256) {
         this.protocol = java.util.Objects.requireNonNull(protocol);
         this.serverCertificateSha256 = normalizeCertificatePin(serverCertificateSha256);
-        if (protocol == RemoteProtocol.RDP && !validRdpMetadata(host, username, authMode, connectionMode)
-                || protocol == RemoteProtocol.VNC && !this.serverCertificateSha256.isEmpty())
+        if (!validProtocolMetadata(protocol, host, port, username, authMode, connectionMode))
             throw new IllegalArgumentException("Invalid protocol metadata");
         this.id = id;
         this.name = name;
@@ -37,10 +36,13 @@ public final class ConnectionProfile {
         this.lastConnectedAt = lastConnectedAt;
     }
 
-    private static boolean validRdpMetadata(String host, String username, AuthMode authMode, ConnectionMode connectionMode) {
-        // AUTO is only the legacy profile field's neutral value; RDP has its own NLA handshake.
-        return connectionMode == ConnectionMode.DIRECT && authMode == AuthMode.AUTO
-                && !host.trim().isEmpty() && !username.trim().isEmpty();
+    private boolean validProtocolMetadata(RemoteProtocol wire, String host, int port, String username,
+                                          AuthMode authMode, ConnectionMode connectionMode) {
+        if (wire == RemoteProtocol.VNC) return serverCertificateSha256.isEmpty();
+        // AUTO only preserves the legacy field's neutral value, not a wire fallback policy.
+        return authMode == AuthMode.AUTO && !host.isBlank() && !username.isBlank()
+                && port >= 1 && port <= 65535 && connectionMode != null
+                && (wire != RemoteProtocol.RDP || connectionMode == ConnectionMode.DIRECT);
     }
 
     public ConnectionProfile connectedAt(long timestamp) {

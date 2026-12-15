@@ -48,7 +48,7 @@ public final class ProfileService {
     }
 
     private ConnectionProfile persist(ConnectionProfile old, ConnectionProfile updated, String password, boolean remember) {
-        retireOldRdpCredentials(old, updated, password, remember);
+        retireOldEndpointCredentials(old, updated, password, remember);
         profiles.save(updated);
         try {
             passwords.update(updated.id, password, remember);
@@ -60,9 +60,9 @@ public final class ProfileService {
         return updated;
     }
 
-    private void retireOldRdpCredentials(ConnectionProfile old, ConnectionProfile updated, String password,
-                                         boolean remember) {
-        if (old == null || updated.protocol != RemoteProtocol.RDP || updated.sameCredentialEndpoint(old)
+    private void retireOldEndpointCredentials(ConnectionProfile old, ConnectionProfile updated, String password,
+                                              boolean remember) {
+        if (old == null || updated.protocol == RemoteProtocol.VNC || updated.sameCredentialEndpoint(old)
                 || !passwords.has(old.id)) return;
         if (remember && password.isEmpty()) throw new BusinessException(BusinessException.Code.CREDENTIAL_WRITE);
         // Clear before exposing the new endpoint, even if the profile write later fails.

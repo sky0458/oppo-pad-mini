@@ -97,6 +97,7 @@ final class Ui {
 
     private static int remoteConnectionFailure(BusinessException.Code code) {
         return switch (code) {
+            case APPLE_HP_UNAVAILABLE -> R.string.error_apple_hp_unavailable;
             case TAILNET_ADDRESS_INVALID -> R.string.error_tailnet_address;
             case TAILNET_VPN_UNAVAILABLE -> R.string.error_tailnet_vpn;
             case TAILNET_DNS_FAILED -> R.string.error_tailnet_dns;
