@@ -135,7 +135,8 @@ final class FixtureClip implements AutoCloseable {
             }
             if (input.hasRemaining()) throw new IOException("Fixture leftover bytes");
         }
-        return target.flip();
+        target.flip();
+        return target;
     }
 
     @Override public void close() {
