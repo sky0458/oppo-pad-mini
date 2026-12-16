@@ -59,7 +59,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plan:
-    if: ${{ !inputs.publish_0202 && !inputs.publish_0203 && !inputs.publish_0204 && !inputs.publish_0210 }}
+    if: ${{ github.ref != 'refs/heads/feat/apple-hp-rust-gpl-lab' && github.head_ref != 'feat/apple-hp-rust-gpl-lab' && !inputs.publish_0202 && !inputs.publish_0203 && !inputs.publish_0204 && !inputs.publish_0210 }}
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.plan.outputs.source }}

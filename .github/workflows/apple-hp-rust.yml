@@ -1,0 +1,36 @@
+name: Apple HP Rust source checks
+
+on:
+  push:
+    branches: [feat/apple-hp-rust-gpl-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-source:
+    if: ${{ github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/apple-hp-rust-gpl-lab' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain and Android std targets
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal -c clippy -c rustfmt
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: Rust warning, formatting, and host protocol checks
+        working-directory: native/apple-hp
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --release
+      - name: Android four-ABI source typecheck (no JNI, linking, or APK)
+        working-directory: native/apple-hp
+        run: |
+          for target in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            cargo check --locked --release --target "$target"
+          done

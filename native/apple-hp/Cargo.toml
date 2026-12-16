@@ -1,0 +1,17 @@
+[package]
+name = "apple-hp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+sha2 = "=0.10.9"
+subtle = { version = "=2.6.1", default-features = false }
+crypto-bigint = { version = "=0.5.5", features = ["zeroize"] }
+pbkdf2 = "=0.12.2"
+rand_chacha = "=0.3.1"
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+rsa = { version = "=0.9.10", default-features = false, features = ["std"] }
+zeroize = "=1.8.2"
