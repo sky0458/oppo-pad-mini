@@ -1,14 +1,14 @@
-# 压缩视频单元交接与重置（合成验证）
+# 压缩视频单元交接、背压与重置
 
-[VideoDecodeHandoff](../app/src/main/java/io/github/externalvnc/repo/manager/hp/VideoDecodeHandoff.java) 是 [有界队列](hp-access-unit-queue.md) 的一个包内、不对外注册的同步消费端。当前没有连接适配器、解码器实例、输出路径或 Apple 协议实现。
+[VideoDecodeHandoff](../app/src/main/java/io/github/externalvnc/repo/manager/hp/VideoDecodeHandoff.java) 是 [有界队列](hp-access-unit-queue.md) 的包内同步消费端。每次最多处理一个单元，不开线程、计时器或等待循环。没有连接适配器、真实解码器或输出接入。
 
-- 一次调用只取当前作用域的一个单元。可信起点要求先完成重置及配置，再提交单元；同一依赖链后续连续交付不重复重置。重入不会提前取出下一单元。跳过必要的输入时，先丢弃依赖链并重新等待可信起点。
-- 交接约束除会话和媒体代次外，还有仅属于当前队列的依赖链身份。同一代次内超载、断代或重新起步也会更换这项身份。重置返回后再核对，一旦落后于当前链就不再提交；已经提交的输入不能撤回，若期间切换也不会报告当前链成功。
-- 重置或提交明确失败，或抛出异常导致结果不明，立即废弃仍对应的依赖链，并保留原异常。迟到失败不得清空新链。上游只有在消费方具备输入条件时才应调用交接；失败不是稍后重试的信号。
-- 消费方只能在本次同步调用内读取只读载荷，不能把视图留给未知时长的后台预队列。返回成功仅指输入被接收，不代表已解码、已显示或可以解锁输入。
+- 只在解码器确认接收后移除队首。明确未提交的 `WOULD_BLOCK` 保留原单元、序号和初始驻留时间，不复制载荷，也不重置已配置的同一依赖链。由未来的后台媒体所有者在解码器有输入条件时重试，不在 UI 线程轮询，也不把 `WOULD_BLOCK` 当作缺帧。
+- 作用域包含会话、媒体代次及队列内的依赖链身份。同一媒体代次换链也必须重新配置。未来 Android 适配器要为每次配置分配更新的解码器实例代次，不能用媒体代次代替它；入队序号也不是显示时间戳。
+- 重置和提交回调返回后重核是否仍是**同一队首**且未过期。超载、过期、断代或真正的拒绝会使依赖链失效，必须等可信起点。结果不明的异常原样传播并仅废弃对应旧链。已提交的输入不能撤回，过期或失效的返回不算当前链成功，之后仍须隔离旧解码输出。
+- 队列只有一个同步借用，即使多个交接对象引用它也不能越过队首。同步视图不得在返回后保留；旧头若在回调内被淘汰，仍计入条数和字节预算直到释放。队列和同步借用的合计受原上限约束，不是传输组包和解码器的总内存上限。
 
 ## 验证与来源
 
-[交接测试](../app/src/test/java/io/github/externalvnc/repo/manager/hp/VideoDecodeHandoffTest.java) 自行生成顺序编号的单字节访问单元。记录型解码替身核对接收内容、只读性、重置和提交顺序，不解析视频流、不产生像素。测试覆盖超载重同步、拒绝与异常、不重复重置、旧代次不取帧、重置期间切代或换链、迟到成功以及缺失输入。原 Android CI 是 JVM/Robolectric 和 APK/Native 构建验证，没有 Android 设备或模拟器解码运行时，因此这些用例不证明真实视频解码。
+[交接测试](../app/src/test/java/io/github/externalvnc/repo/manager/hp/VideoDecodeHandoffTest.java) 延续自生成编号载荷和记录型解码替身，覆盖两类短暂背压（起点及依赖单元）、原始期限、已失效的提交、重入及错误传播。[队列测试](../app/src/test/java/io/github/externalvnc/repo/manager/hp/VideoAccessQueueTest.java) 检查旧借用撤销后仍占用上限。它们不解析视频或产生像素。
 
-来源仅为本项目 `83836156ea66ade554a378be282166421c1c5887` 的队列契约、合成测试，以及 [Android 官方 MediaCodec 文档](https://developer.android.com/reference/android/media/MediaCodec#flush()) 对未来适配的提醒。例如异步刷新后的启动、失效的输出缓冲回调和配置数据恢复都要由真正的适配器处理，不能把这里的重置等同于一次平台方法调用。
+[AOSP MediaCodec API](https://developer.android.com/reference/android/media/MediaCodec#dequeueInputBuffer(long)) 定义无可用输入缓冲时返回 `-1`。本项目原有 `AndroidVideoDecoder` 把它报告为 `WOULD_BLOCK`；[独立 AVC 诊断](hp-android-media-proof.md) 已仅在输入接受后推进，不改该入口，也不将其与这里的队列拼接。CI 只验证纯 Java 契约和 Android 构建，不验证真实 codec 在此交接路径上的运行，亦不证明 Apple 协议、可见画面、Pad 或 HDMI 性能。

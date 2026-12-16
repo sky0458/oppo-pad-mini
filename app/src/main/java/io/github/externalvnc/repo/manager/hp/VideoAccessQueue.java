@@ -28,7 +28,7 @@ final class VideoAccessQueue {
     /** A queue-local identity, replaced only when a verified restart starts a new chain. */
     static final class Chain { private Chain() { } }
 
-    /** A dequeued unit belongs to the consumer. Each read-only view has an independent cursor. */
+    /** One borrowed head. Read-only views have independent cursors and may not outlive the attempt. */
     static final class Ready {
         private final Stream stream;
         private final long ordinal;
@@ -64,6 +64,7 @@ final class VideoAccessQueue {
     private long lastOrdinal;
     private int bytes;
     private Chain chain;
+    private Ready delivery;
 
     VideoAccessQueue(Stream initial, int unitLimit, int byteLimit, long maxResidenceNs, LongSupplier clock) {
         if (unitLimit <= 0 || byteLimit <= 0 || maxResidenceNs <= 0)
@@ -84,7 +85,7 @@ final class VideoAccessQueue {
      *
      * <p>ACCEPTED transfers exclusive ownership of the whole payload array without copying.
      * The caller must not retain or mutate that array; every other result leaves it with the
-     * caller. Size bounds apply to this queue, not to input assembly or dequeued data.
+     * caller. Size bounds include an outstanding delivery, not input assembly or codec memory.
      */
     Offer offer(Stream source, long ordinal, boolean verifiedRestart, byte[] payload) {
         requireOwner();
@@ -104,9 +105,9 @@ final class VideoAccessQueue {
             return Offer.INVALID_SIZE;
         }
         if (chain == null && !verifiedRestart) return Offer.WAITING_FOR_RESTART;
-        if (buffered.size() >= unitLimit || size > byteLimit - bytes) {
+        if (!fits(size)) {
             discardChain();
-            if (!verifiedRestart) return Offer.OVER_LIMIT;
+            if (!verifiedRestart || !fits(size)) return Offer.OVER_LIMIT;
         }
         boolean restart = chain == null;
         if (restart) chain = new Chain();
@@ -115,17 +116,38 @@ final class VideoAccessQueue {
         return Offer.ACCEPTED;
     }
 
-    /**
-     * Consume in order. A restart delivery requires the consumer to reset or re-create the
-     * decoder as appropriate before submitting it. On rejection, invalidate before taking
-     * another unit. Rendered output and decoder callbacks still need their own scope validation.
-     */
-    Ready take(Stream expected) {
-        if (!matchesStream(expected)) return null;
+    /** Borrow without dequeuing. There can be only one delivery across all consumers. */
+    Ready borrowNext(Stream expected) {
+        if (!matchesStream(expected) || delivery != null) return null;
         expire(clock.getAsLong());
-        Ready unit = buffered.pollFirst();
-        if (unit != null) bytes -= unit.payload.length;
-        return unit;
+        delivery = buffered.peekFirst();
+        return delivery;
+    }
+
+    boolean deliveryInProgress() {
+        requireOwner();
+        return delivery != null;
+    }
+
+    boolean isCurrentHead(Ready unit) {
+        requireOwner();
+        // An obsolete callback must not even expire the replacement chain.
+        if (unit == null || delivery != unit || buffered.peekFirst() != unit) return false;
+        expire(clock.getAsLong());
+        return buffered.peekFirst() == unit;
+    }
+
+    boolean acceptDelivery(Ready unit) {
+        if (!isCurrentHead(unit)) return false;
+        buffered.removeFirst();
+        bytes -= unit.payload.length;
+        return true;
+    }
+
+    void releaseDelivery(Ready unit) {
+        requireOwner();
+        if (unit == null || delivery != unit) throw new IllegalStateException("Mismatched media delivery");
+        delivery = null;
     }
 
     boolean matchesStream(Stream expected) {
@@ -158,10 +180,24 @@ final class VideoAccessQueue {
         if (stream.equals(expected)) discardChain();
     }
 
-    /** Retained data. Age is evaluated on admission and before delivery, not by a timer. */
+    /** Retained data including a revoked head until its synchronous borrower returns. */
     Backlog backlog() {
         requireOwner();
-        return new Backlog(buffered.size(), bytes);
+        Ready detached = detachedDelivery();
+        return new Backlog(buffered.size() + (detached == null ? 0 : 1),
+                bytes + (detached == null ? 0 : detached.payload.length));
+    }
+
+    private boolean fits(int size) {
+        Ready detached = detachedDelivery();
+        int unitBudget = unitLimit - (detached == null ? 0 : 1);
+        int byteBudget = byteLimit - (detached == null ? 0 : detached.payload.length);
+        return buffered.size() < unitBudget && size <= byteBudget - bytes;
+    }
+
+    private Ready detachedDelivery() {
+        // If still in the queue the loan is already counted.
+        return buffered.peekFirst() == delivery ? null : delivery;
     }
 
     private void expire(long now) {

@@ -6,23 +6,29 @@ import io.github.externalvnc.repo.manager.hp.VideoAccessQueue.Stream;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 
-/** One synchronous consumer on the queue owner. No codec or output route is registered. */
+/** One synchronous attempt on the media owner, off the UI thread. No codec or output route is registered. */
 final class VideoDecodeHandoff {
     enum Result {
-        SUBMITTED, NO_UNIT, STALE, BUSY, NEEDS_RESTART, RESET_REJECTED, SUBMIT_REJECTED
+        SUBMITTED, WOULD_BLOCK, NO_UNIT, STALE, BUSY, NEEDS_RESTART, RESET_REJECTED, SUBMIT_REJECTED
     }
+
+    enum Input { ACCEPTED, WOULD_BLOCK, REJECTED }
 
     interface Decoder {
         /** Complete the reset and establish the already verified configuration before returning true. */
         boolean reset(Stream stream);
 
-        /** Use the read-only buffer synchronously. True is input acceptance, not decoded output. */
-        boolean submit(Stream stream, long ordinal, ByteBuffer bytes);
+        /**
+         * Use the read-only buffer only during this call. ACCEPTED is not decoded output.
+         * WOULD_BLOCK promises that no input was submitted; the owner can retry the same head
+         * when the decoder can accept input, without resetting or spinning on this result.
+         */
+        Input submit(Stream stream, long ordinal, ByteBuffer bytes);
     }
 
     private final VideoAccessQueue queue;
     private final Decoder decoder;
-    private boolean busy;
+    private Chain configuredChain;
     private Chain submittedChain;
     private long submittedOrdinal;
 
@@ -33,35 +39,41 @@ final class VideoDecodeHandoff {
 
     Result submitNext(Stream expected) {
         if (!queue.matchesStream(expected)) return Result.STALE;
-        if (busy) return Result.BUSY;
-        busy = true;
+        if (queue.deliveryInProgress()) return Result.BUSY;
+        Ready unit = queue.borrowNext(expected);
+        if (unit == null) return Result.NO_UNIT;
         try {
-            Ready unit = queue.take(expected);
-            return unit == null ? Result.NO_UNIT : send(unit);
+            return send(unit);
         } finally {
-            busy = false;
+            queue.releaseDelivery(unit);
         }
     }
 
     private Result send(Ready unit) {
-        boolean accepted = false;
+        boolean keepChain = false;
         try {
-            if (unit.resetBeforeDecode()) {
+            boolean restart = unit.resetBeforeDecode();
+            if (!restart && !continuesDecoderHistory(unit)) return Result.NEEDS_RESTART;
+            if (restart && configuredChain != unit.chain()) {
                 boolean reset = decoder.reset(unit.stream());
-                if (!queue.matchesChain(unit)) return Result.STALE;
+                if (!queue.isCurrentHead(unit)) return Result.STALE;
                 if (!reset) return Result.RESET_REJECTED;
-            } else if (!continuesDecoderHistory(unit)) {
-                return Result.NEEDS_RESTART;
+                configuredChain = unit.chain();
             }
-            accepted = decoder.submit(unit.stream(), unit.ordinal(), unit.bytes());
-            if (!queue.matchesChain(unit)) return Result.STALE;
-            if (!accepted) return Result.SUBMIT_REJECTED;
-            submittedChain = unit.chain();
-            submittedOrdinal = unit.ordinal();
-            return Result.SUBMITTED;
+            Input input = Objects.requireNonNull(decoder.submit(unit.stream(), unit.ordinal(), unit.bytes()));
+            if (input == Input.ACCEPTED) {
+                if (!queue.acceptDelivery(unit)) return Result.STALE;
+                submittedChain = unit.chain();
+                submittedOrdinal = unit.ordinal();
+                keepChain = true;
+                return Result.SUBMITTED;
+            }
+            if (!queue.isCurrentHead(unit)) return Result.STALE;
+            keepChain = input == Input.WOULD_BLOCK;
+            return keepChain ? Result.WOULD_BLOCK : Result.SUBMIT_REJECTED;
         } finally {
             // Also invalidate an ambiguous exception, but never discard a replacement chain.
-            if (!accepted) queue.rejectDelivery(unit);
+            if (!keepChain) queue.rejectDelivery(unit);
         }
     }
 

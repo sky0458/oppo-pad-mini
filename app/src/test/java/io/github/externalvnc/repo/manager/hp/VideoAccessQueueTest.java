@@ -25,7 +25,7 @@ public class VideoAccessQueueTest {
 
     @Test public void firstDeliveryNeedsAnIndependentlyVerifiedStartAndPreservesOrder() {
         assertEquals(Offer.WAITING_FOR_RESTART, put(1, false, 3));
-        assertNull(queue.take(INITIAL));
+        assertNull(take(queue, INITIAL));
         assertEquals(Offer.ACCEPTED, put(2, true, 4));
         assertEquals(Offer.ACCEPTED, put(3, false, 5));
         assertEquals(Offer.ACCEPTED, put(4, false, 2));
@@ -135,7 +135,7 @@ public class VideoAccessQueueTest {
         assertFalse(queue.replaceStream(INITIAL, nextTransport));
         assertFalse(queue.replaceStream(nextGeneration, nextGeneration));
         queue.discontinuity(INITIAL);
-        assertNull(queue.take(INITIAL));
+        assertNull(take(queue, INITIAL));
         assertEquals(nextGeneration, next(nextGeneration, 2, true).stream());
         assertEquals(Offer.ACCEPTED, queue.offer(nextGeneration, 3, false, new byte[2]));
         assertTrue(queue.replaceStream(nextGeneration, nextTransport));
@@ -145,12 +145,46 @@ public class VideoAccessQueueTest {
         assertEquals(nextTransport, next(nextTransport, 1, true).stream());
     }
 
+    @Test public void revokedLoanRetainsItsBytesAndDoesNotInvalidateReplacement() {
+        assertEquals(Offer.ACCEPTED, put(1, true, 8));
+        var retired = queue.borrowNext(INITIAL);
+        assertNotNull(retired);
+        assertNull(queue.borrowNext(INITIAL));
+        var replacement = new Stream(INITIAL.session(), 4);
+        assertTrue(queue.replaceStream(INITIAL, replacement));
+        assertEquals(new Backlog(1, 8), queue.backlog());
+
+        assertEquals(Offer.OVER_LIMIT, queue.offer(replacement, 1, true, new byte[5]));
+        assertEquals(Offer.ACCEPTED, queue.offer(replacement, 2, true, new byte[4]));
+        assertEquals(new Backlog(2, 12), queue.backlog());
+        assertFalse(queue.acceptDelivery(retired));
+        queue.rejectDelivery(retired);
+        queue.releaseDelivery(retired);
+
+        assertEquals(new Backlog(1, 4), queue.backlog());
+        next(replacement, 2, true);
+        assertEmpty(replacement);
+    }
+
+    @Test public void aRevokedLoanStillOccupiesAUnitSlotUntilRelease() {
+        var one = new VideoAccessQueue(INITIAL, 1, 12, 30, now::get);
+        assertEquals(Offer.ACCEPTED, one.offer(INITIAL, 1, true, new byte[1]));
+        var retired = one.borrowNext(INITIAL);
+        assertNotNull(retired);
+        one.discontinuity(INITIAL);
+        assertEquals(Offer.OVER_LIMIT, one.offer(INITIAL, 2, true, new byte[1]));
+        assertEquals(new Backlog(1, 1), one.backlog());
+        one.releaseDelivery(retired);
+        assertEquals(Offer.OLD_ORDINAL, one.offer(INITIAL, 2, true, new byte[1]));
+        assertEquals(Offer.ACCEPTED, one.offer(INITIAL, 3, true, new byte[1]));
+    }
+
     @Test public void aNonOwnerCannotDequeueOrMutateBufferedUnits() throws Exception {
         assertEquals(Offer.ACCEPTED, put(1, true, 2));
         var other = Executors.newSingleThreadExecutor();
         try {
             other.submit(() -> {
-                assertThrows(IllegalStateException.class, () -> queue.take(INITIAL));
+                assertThrows(IllegalStateException.class, () -> take(queue, INITIAL));
                 assertThrows(IllegalStateException.class, () -> put(2, false, 2));
                 assertThrows(IllegalStateException.class, () -> queue.discontinuity(INITIAL));
             }).get(10, TimeUnit.SECONDS);
@@ -166,7 +200,7 @@ public class VideoAccessQueueTest {
         assertEquals(Offer.ACCEPTED, put(1, true, 2));
         var foreign = new VideoAccessQueue(INITIAL, 3, 12, 30, now::get);
         assertEquals(Offer.ACCEPTED, foreign.offer(INITIAL, 1, true, new byte[2]));
-        var unit = foreign.take(INITIAL);
+        var unit = take(foreign, INITIAL);
         assertNotNull(unit);
         assertFalse(queue.matchesChain(unit));
         queue.rejectDelivery(unit);
@@ -192,11 +226,20 @@ public class VideoAccessQueueTest {
     }
 
     private VideoAccessQueue.Ready next(Stream stream, long ordinal, boolean resetBeforeDecode) {
-        var ready = queue.take(stream);
+        var ready = take(queue, stream);
         assertNotNull(ready);
         assertEquals(ordinal, ready.ordinal());
         assertEquals(resetBeforeDecode, ready.resetBeforeDecode());
         return ready;
+    }
+
+    private static VideoAccessQueue.Ready take(VideoAccessQueue queue, Stream stream) {
+        var unit = queue.borrowNext(stream);
+        if (unit != null) {
+            assertTrue(queue.acceptDelivery(unit));
+            queue.releaseDelivery(unit);
+        }
+        return unit;
     }
 
     private void assertEmpty() {
@@ -204,7 +247,7 @@ public class VideoAccessQueueTest {
     }
 
     private void assertEmpty(Stream stream) {
-        assertNull(queue.take(stream));
+        assertNull(take(queue, stream));
         assertEquals(new Backlog(0, 0), queue.backlog());
     }
 }
