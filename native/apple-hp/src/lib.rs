@@ -14,3 +14,7 @@ pub mod transport;
 
 #[cfg(all(test, unix))]
 mod handshake_test;
+
+pub mod control_records;
+
+pub mod negotiation;

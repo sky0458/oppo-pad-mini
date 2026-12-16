@@ -48,6 +48,7 @@ impl RecordKeys {
     pub fn reader(&self) -> RecordReader {
         RecordReader {
             state: State::new(self),
+            pending: 0..0,
         }
     }
 
@@ -100,6 +101,7 @@ impl State {
 
 pub struct RecordReader {
     state: State,
+    pending: Range<usize>,
 }
 
 impl RecordReader {
@@ -109,6 +111,31 @@ impl RecordReader {
         let parsed = self.decode(src);
         let body = self.state.abandon_on_error(parsed)?;
         Ok(&self.state.scratch[body])
+    }
+
+    pub(crate) fn read_plain(
+        &mut self,
+        src: &mut impl Read,
+        data: &mut [u8],
+    ) -> Result<usize, Error> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        // Empty framing records are allowed but cannot keep one read alive
+        // forever (also bounded by the underlying setup deadline).
+        for _ in 0..16 {
+            if !self.pending.is_empty() {
+                let n = data.len().min(self.pending.len());
+                data[..n].copy_from_slice(
+                    &self.state.scratch[self.pending.start..self.pending.start + n],
+                );
+                self.pending.start += n;
+                return Ok(n);
+            }
+            let result = self.decode(src);
+            self.pending = self.state.abandon_on_error(result)?;
+        }
+        self.state.abandon_on_error(Err(Error::InvalidRecord))
     }
 
     fn decode(&mut self, src: &mut impl Read) -> Result<Range<usize>, Error> {

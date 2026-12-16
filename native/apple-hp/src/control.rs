@@ -15,6 +15,7 @@ const FLAG_CONTROL: u32 = 2;
 const FLAG_SESSION_CHOICE: u32 = 4;
 const FLAG_CAPTURE_DENIED: u32 = 8;
 const CLIENT_VIRTUAL_DISPLAY: u8 = 0x1d;
+const CLIENT_AUTO_UPDATE: u8 = 0x09;
 const CLIENT_MEDIA_STREAM: u8 = 0x1c;
 const MAX_SERVER_NAME: u32 = 1 << 20;
 const MAX_SESSION_REPLY: usize = u16::MAX as usize;
@@ -35,9 +36,10 @@ pub struct SessionOffer {
 /// not yet an encrypted ready session: no media, legacy pixels, or input send
 /// method is exposed here.
 pub struct ControlGranted<T> {
-    io: T,
-    wrap_key: Zeroizing<[u8; 16]>,
-    initial_size: (u16, u16),
+    pub(crate) io: T,
+    pub(crate) wrap_key: Zeroizing<[u8; 16]>,
+    pub(crate) initial_size: (u16, u16),
+    pub(crate) auto_probe: bool,
 }
 
 impl<T> ControlGranted<T> {
@@ -112,6 +114,7 @@ impl<T: Read + Write> Authenticated<'_, T> {
             io,
             wrap_key,
             initial_size: initial.dimensions,
+            auto_probe: initial.auto_probe,
         })
     }
 }
@@ -119,6 +122,7 @@ impl<T: Read + Write> Authenticated<'_, T> {
 struct ServerInit {
     dimensions: (u16, u16),
     flags: u32,
+    auto_probe: bool,
 }
 
 fn parse_server_init(io: &mut impl Read) -> Result<ServerInit, Error> {
@@ -142,6 +146,7 @@ fn parse_server_init(io: &mut impl Read) -> Result<ServerInit, Error> {
     Ok(ServerInit {
         dimensions: (width, height),
         flags,
+        auto_probe: bit(CLIENT_AUTO_UPDATE),
     })
 }
 
@@ -215,7 +220,7 @@ fn read_system_decision(io: &mut impl Read) -> Result<(), Error> {
     Ok(())
 }
 
-fn discard(io: &mut impl Read, mut size: usize) -> Result<(), Error> {
+pub(crate) fn discard(io: &mut impl Read, mut size: usize) -> Result<(), Error> {
     let mut scratch = [0_u8; 512];
     while size != 0 {
         let chunk = size.min(scratch.len());

@@ -37,6 +37,8 @@ pub enum Error {
     NoControlPermission,
     InvalidSessionSelection,
     InvalidRecord,
+    UnexpectedControl,
+    MediaRejected,
     EndpointNotAllowed,
     AlreadyStarted,
     Deadline,

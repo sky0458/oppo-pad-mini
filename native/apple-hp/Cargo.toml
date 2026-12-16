@@ -18,3 +18,5 @@ zeroize = "=1.8.2"
 aes = { version = "=0.8.4", features = ["zeroize"] }
 cbc = "=0.1.2"
 sha1 = "=0.10.6"
+flate2 = "=1.1.11"
+plist = { version = "=1.8.0", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
