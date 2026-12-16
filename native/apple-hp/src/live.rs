@@ -7,6 +7,7 @@ use crate::{
     admission::Error,
     control_records::ProtectedControl,
     negotiation::{ConfirmedVideoPort, NegotiatedVideo},
+    presentation::DecoderQueue,
     secure_video::{Codec, PacketPlane, Received},
     transport::{CancelHandle, OwnedTcp},
 };
@@ -39,6 +40,7 @@ pub struct LiveVideo {
     control: ControlGuard,
     setup_deadline: Instant,
     announced_source: Option<u32>,
+    decoder: DecoderQueue,
 }
 
 struct ControlGuard {
@@ -102,6 +104,7 @@ impl NegotiatedVideo<OwnedTcp> {
             return Err(Error::Cancelled);
         }
         let udp = video_socket(local, peer, &port)?;
+        let decoder = DecoderQueue::authorized(stop.clone());
         let control = ControlGuard::spawn(control, stop)?;
         Ok(LiveVideo {
             udp,
@@ -109,6 +112,7 @@ impl NegotiatedVideo<OwnedTcp> {
             control,
             setup_deadline,
             announced_source,
+            decoder,
         })
     }
 }
@@ -130,13 +134,38 @@ fn video_socket(
 }
 
 impl LiveVideo {
+    /// Clones the handle, not the queue. A session always has one delivery
+    /// owner. New codecs/Surfaces use a fresh binding on that same queue.
+    pub fn decoder_feed(&self) -> DecoderQueue {
+        self.decoder.clone()
+    }
+
+    pub fn run_to_decoder(self) -> Result<(), Error> {
+        let decoder = self.decoder.clone();
+        self.run_owned(Some(&decoder), |event, now, until| {
+            decoder.accept(event, now, until)
+        })
+    }
+
     pub fn run(self, mut sink: impl FnMut(VideoEvent<'_>)) -> Result<(), Error> {
+        self.run_owned(None, |event, _, _| {
+            sink(event);
+            true
+        })
+    }
+
+    fn run_owned(
+        self,
+        destination: Option<&DecoderQueue>,
+        mut sink: impl FnMut(VideoEvent<'_>, Instant, Instant) -> bool,
+    ) -> Result<(), Error> {
         let Self {
             udp,
             mut packets,
             mut control,
             setup_deadline,
             announced_source,
+            decoder,
         } = self;
         let result = receive_loop(
             &udp,
@@ -144,12 +173,14 @@ impl LiveVideo {
             &control.stop,
             setup_deadline,
             announced_source,
+            destination,
             &mut sink,
         );
         // The socket is retired and the control worker has actually stopped
         // before the caller receives any terminal/retired signal.
         drop(udp);
         let control_result = control.retire();
+        decoder.retire();
         match (result, control_result) {
             (Err(Error::Cancelled), Err(e)) if e != Error::Cancelled => Err(e),
             (result, _) => result,
@@ -163,7 +194,8 @@ fn receive_loop(
     stop: &CancelHandle,
     deadline: Instant,
     announced_source: Option<u32>,
-    sink: &mut impl FnMut(VideoEvent<'_>),
+    destination: Option<&DecoderQueue>,
+    sink: &mut impl FnMut(VideoEvent<'_>, Instant, Instant) -> bool,
 ) -> Result<(), Error> {
     let mut buffer = vec![0_u8; MAX_UDP_BUFFER];
     let mut outgoing = Vec::with_capacity(32);
@@ -179,6 +211,11 @@ fn receive_loop(
             return Err(Error::Cancelled);
         }
         let now = Instant::now();
+        if destination.is_some_and(|q| q.waiting_for_anchor(now)) {
+            // The local decoder lost its chain (e.g. expired lease or
+            // hardware retirement), even while authenticated UDP is healthy.
+            progress.invalidate(now);
+        }
         if progress.expired(now, deadline, last_media, MAX_RECOVERY) {
             return Err(Error::Deadline);
         }
@@ -236,10 +273,13 @@ fn receive_loop(
                             let mut expired = false;
                             a.push(packet, current, |event| {
                                 let at = Instant::now();
-                                if progress.expired(at, deadline, prior_media, MAX_RECOVERY) {
+                                let until = progress.until(deadline, prior_media, MAX_RECOVERY);
+                                if at >= until {
                                     expired = true;
                                 } else {
-                                    delivered |= deliver(event, at, stop, sink, &mut progress);
+                                    delivered |=
+                                        deliver(event, at, until, stop, sink, &mut progress);
+                                    expired |= Instant::now() >= until;
                                 }
                             });
                             if expired {
@@ -278,16 +318,22 @@ fn receive_loop(
                 return Err(Error::Deadline);
             }
             let mut expired = false;
+            let mut delivered = false;
             a.tick(now, |event| {
                 let at = Instant::now();
-                if progress.expired(at, deadline, last_media, MAX_RECOVERY) {
+                let until = progress.until(deadline, last_media, MAX_RECOVERY);
+                if at >= until {
                     expired = true;
                 } else {
-                    let _ = deliver(event, at, stop, sink, &mut progress);
+                    delivered |= deliver(event, at, until, stop, sink, &mut progress);
+                    expired |= Instant::now() >= until;
                 }
             });
             if expired {
                 return Err(Error::Deadline);
+            }
+            if delivered {
+                accepted_source = tentative.map(|(source, _, _)| source);
             }
         }
     }
@@ -331,21 +377,25 @@ impl VideoProgress {
         last_media: Instant,
         recovery: Duration,
     ) -> bool {
+        now >= self.until(setup, last_media, recovery)
+    }
+
+    fn until(&self, setup: Instant, last_media: Instant, recovery: Duration) -> Instant {
         if !self.started {
-            return now >= setup;
+            return setup;
         }
-        now.saturating_duration_since(last_media) >= NO_AUTHENTICATED_MEDIA
-            || self
-                .recovery_since
-                .is_some_and(|lost| now.saturating_duration_since(lost) >= recovery)
+        let media_limit = last_media + NO_AUTHENTICATED_MEDIA;
+        self.recovery_since
+            .map_or(media_limit, |lost| media_limit.min(lost + recovery))
     }
 }
 
 fn deliver(
     event: Assembled<'_>,
     at: Instant,
+    until: Instant,
     stop: &CancelHandle,
-    sink: &mut impl FnMut(VideoEvent<'_>),
+    sink: &mut impl FnMut(VideoEvent<'_>, Instant, Instant) -> bool,
     progress: &mut VideoProgress,
 ) -> bool {
     if stop.cancelled() {
@@ -354,15 +404,18 @@ fn deliver(
     match event {
         Assembled::FormatPending(epoch) => {
             progress.invalidate(at);
-            sink(VideoEvent::FormatPending(epoch));
+            sink(VideoEvent::FormatPending(epoch), at, until);
         }
         Assembled::Lost(reason) => {
             progress.invalidate(at);
-            sink(VideoEvent::Discontinuity(reason));
+            sink(VideoEvent::Discontinuity(reason), at, until);
         }
-        Assembled::Unit(unit) if progress.observe_access_unit(unit.sync_candidate) => {
-            sink(VideoEvent::AccessUnit(unit));
-            return true;
+        Assembled::Unit(unit) if !progress.waiting_for_anchor() || unit.sync_candidate => {
+            let sync_candidate = unit.sync_candidate;
+            if sink(VideoEvent::AccessUnit(unit), at, until) && Instant::now() < until {
+                return progress.observe_access_unit(sync_candidate);
+            }
+            progress.invalidate(at);
         }
         Assembled::Unit(_) => (),
     }
@@ -459,18 +512,86 @@ mod tests {
             &stop,
             Instant::now() + Duration::from_secs(2),
             Some(0x01020304),
-            &mut |event| {
+            None,
+            &mut |event, _, _| {
                 if let VideoEvent::AccessUnit(unit) = event {
                     consumed += 1;
                     assert_eq!(unit.annex_b, &[0, 0, 0, 1, 0x65, 0x80, 0xff]);
                     assert!(unit.sync_candidate);
                     stop.cancel();
                 }
+                true
             },
         );
         assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(consumed, 1);
         service.join().unwrap();
+    }
+
+    #[test]
+    fn expired_decoder_chain_requests_recovery_on_the_same_live_socket() {
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(peer.local_addr().unwrap()).unwrap();
+        peer.connect(client.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(RECEIVE_POLL)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let key: [u8; 46] = std::array::from_fn(|i| i as u8);
+        let codec = SupportedVideo {
+            avc: true,
+            hevc: false,
+        };
+        let source = 0x01020304;
+        let stop = CancelHandle::default();
+        let live = LiveVideo {
+            udp: client,
+            packets: PacketPlane::new(&key, &key, codec, 11, Some(source)),
+            control: ControlGuard {
+                stop: stop.clone(),
+                worker: None,
+            },
+            setup_deadline: Instant::now() + Duration::from_secs(2),
+            announced_source: Some(source),
+            decoder: DecoderQueue::authorized(stop.clone()),
+        };
+        let q = live.decoder_feed();
+        let second_handle = live.decoder_feed();
+        let remote = thread::spawn(move || {
+            let mut d = [0; 64];
+            let mut plane = PacketPlane::new(&key, &key, codec, source, None);
+            let mut feedback = |expected: &[u8]| {
+                let n = peer.recv(&mut d).unwrap();
+                let Received::Feedback(decoded) = plane.receive(&mut d[..n]).unwrap() else {
+                    panic!("not SRTCP");
+                };
+                assert_eq!(decoded, expected);
+            };
+            feedback(&receiver_report(11));
+            feedback(&keyframe_request(11));
+            peer.send(&ENCRYPTED_AU).unwrap();
+            let wait = Instant::now() + Duration::from_millis(200);
+            let first = loop {
+                if let Ok(frame) = q.borrow(Instant::now()) {
+                    break frame;
+                }
+                assert!(Instant::now() < wait);
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert!(first.sync_candidate);
+            let same = second_handle.borrow(Instant::now()).unwrap();
+            assert_eq!(first.ticket, same.ticket);
+
+            // No codec consumed this lease. Normal healthy network state
+            // alone cannot retain it or prevent recovery feedback.
+            feedback(&keyframe_request(11));
+            assert!(matches!(
+                q.borrow(Instant::now()),
+                Err(crate::presentation::QueueError::Unavailable)
+            ));
+            stop.cancel();
+        });
+        assert_eq!(live.run_to_decoder(), Err(Error::Cancelled));
+        remote.join().unwrap();
     }
 
     #[test]

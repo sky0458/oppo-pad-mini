@@ -28,6 +28,7 @@ pub struct CancelHandle(Arc<Attempt>);
 struct Attempt {
     started: AtomicBool,
     stopped: AtomicBool,
+    delivery_fence: Mutex<()>,
     interrupt_socket: Mutex<Option<TcpStream>>,
 }
 
@@ -35,7 +36,10 @@ impl CancelHandle {
     /// Interrupt active reads/writes; a connect not yet completed has its own
     /// bounded timeout. This handle is not reused across connection attempts.
     pub fn cancel(&self) {
-        self.0.stopped.store(true, Ordering::Release);
+        {
+            let _delivery = self.delivery_fence();
+            self.0.stopped.store(true, Ordering::Release);
+        }
         let socket = self.slot().take();
         if let Some(socket) = socket {
             let _ = socket.shutdown(Shutdown::Both);
@@ -44,6 +48,17 @@ impl CancelHandle {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.0.stopped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn delivery_fence(&self) -> MutexGuard<'_, ()> {
+        self.0
+            .delivery_fence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn try_delivery_fence(&self) -> Option<MutexGuard<'_, ()>> {
+        self.0.delivery_fence.try_lock().ok()
     }
 
     fn slot(&self) -> MutexGuard<'_, Option<TcpStream>> {

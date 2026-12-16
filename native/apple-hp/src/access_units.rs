@@ -31,6 +31,7 @@ pub struct AccessUnit<'a> {
     pub codec: Codec,
     pub generation: u64,
     pub pts_us: i64,
+    pub first_arrival: Instant,
     /// A complete structural IDR/BLA candidate, not decoding/presentation proof.
     pub sync_candidate: bool,
 }
@@ -296,8 +297,11 @@ impl Assembler {
             self.drop_current(reason, output);
             return;
         }
-        let measured = self.current;
-        if let Some(timestamp) = measured.filter(|_| self.picture) {
+        let measured = self
+            .current
+            .filter(|_| self.picture)
+            .zip(self.current_since);
+        if let Some((timestamp, first_arrival)) = measured {
             let have_parameters = !self.parameters[0].is_empty()
                 && !self.parameters[1].is_empty()
                 && (self.codec == Codec::Avc || !self.parameters[2].is_empty());
@@ -316,6 +320,7 @@ impl Assembler {
                     codec: self.codec,
                     generation: self.generation,
                     pts_us: ticks.saturating_mul(1_000_000) / CLOCK_HZ,
+                    first_arrival,
                     sync_candidate: self.sync,
                 }));
             }
