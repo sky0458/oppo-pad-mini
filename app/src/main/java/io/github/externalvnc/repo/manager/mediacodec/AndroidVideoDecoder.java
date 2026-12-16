@@ -6,6 +6,7 @@ import android.media.MediaFormat;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A single-owner, synchronous Android AVC decoder for already-validated local input.
@@ -24,9 +25,10 @@ final class AndroidVideoDecoder implements AutoCloseable {
     private final Thread owner = Thread.currentThread();
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private final int maxUnitBytes;
+    private final AtomicBoolean outputBorrowed = new AtomicBoolean();
     private MediaCodec codec;
     private long generation, lastPresentationUs = -1;
-    private boolean endQueued, delivering, closed;
+    private boolean endQueued, closed;
 
     AndroidVideoDecoder(int maxUnitBytes) {
         if (maxUnitBytes <= 0) throw new IllegalArgumentException("Expected a positive access-unit limit");
@@ -111,7 +113,7 @@ final class AndroidVideoDecoder implements AutoCloseable {
 
     private void deliver(int index, FrameSink sink) throws IOException {
         MediaCodec active = codec;
-        delivering = true;
+        outputBorrowed.set(true);
         try {
             if (info.size <= 0 || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return;
             try (Image image = active.getOutputImage(index)) {
@@ -119,8 +121,11 @@ final class AndroidVideoDecoder implements AutoCloseable {
                 sink.accept(info.presentationTimeUs, image);
             }
         } finally {
-            delivering = false;
-            active.releaseOutputBuffer(index, false);
+            try {
+                active.releaseOutputBuffer(index, false);
+            } finally {
+                outputBorrowed.set(false);
+            }
         }
     }
 
@@ -150,6 +155,6 @@ final class AndroidVideoDecoder implements AutoCloseable {
 
     private void requireOwner() {
         if (Thread.currentThread() != owner) throw new IllegalStateException("Decoder called outside its owner");
-        if (delivering) throw new IllegalStateException("Decoder operation during a borrowed output callback");
+        if (outputBorrowed.get()) throw new IllegalStateException("Decoder operation during a borrowed output callback");
     }
 }
