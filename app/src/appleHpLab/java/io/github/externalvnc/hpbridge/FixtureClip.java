@@ -9,44 +9,51 @@ import io.github.externalvnc.R;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
-/** Exactly the pre-existing repository-generated AVC fixture, not a remote feed. */
+/** Exactly the lab-only repository-generated 720p30 AVC fixture, not a remote feed. */
 final class FixtureClip implements AutoCloseable {
+    static final int WIDTH = 1280, HEIGHT = 720, FPS = 30;
+    private static final int GOP = 12, COUNT = 24;
+    private static final long STEP_MS = 33;
     private static final int SAMPLE_LIMIT = 65_536;
     private static final byte[] START = {0, 0, 0, 1};
     private final byte[] sps, pps;
     private final ByteBuffer[] annex;
+    private final long[] ptsUs;
     private int position;
     private int generation = 1;
     private int restarts;
     private long nextAt;
 
-    private FixtureClip(byte[] sps, byte[] pps, ByteBuffer[] annex) {
+    private FixtureClip(byte[] sps, byte[] pps, ByteBuffer[] annex, long[] ptsUs) {
         this.sps = sps;
         this.pps = pps;
         this.annex = annex;
+        this.ptsUs = ptsUs;
     }
 
     static FixtureClip open(Context context) throws IOException {
         MediaExtractor media = new MediaExtractor();
-        try (var afd = context.getResources().openRawResourceFd(R.raw.hp_codec_proof)) {
+        try (var afd = context.getResources().openRawResourceFd(R.raw.hp_offline_720p_v2)) {
             if (afd == null) throw new IOException("Fixture not packaged as a raw resource");
             media.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
             if (media.getTrackCount() != 1) throw new IOException("Fixture track count");
             MediaFormat format = media.getTrackFormat(0);
             if (!MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME))
-                    || format.getInteger(MediaFormat.KEY_WIDTH) != 64
-                    || format.getInteger(MediaFormat.KEY_HEIGHT) != 64)
+                    || format.getInteger(MediaFormat.KEY_WIDTH) != WIDTH
+                    || format.getInteger(MediaFormat.KEY_HEIGHT) != HEIGHT)
                 throw new IOException("Fixture format");
             byte[] sps = nal(format.getByteBuffer("csd-0"), 7);
             byte[] pps = nal(format.getByteBuffer("csd-1"), 8);
             media.selectTrack(0);
             ByteBuffer raw = ByteBuffer.allocateDirect(SAMPLE_LIMIT);
-            ByteBuffer[] samples = new ByteBuffer[8];
+            ByteBuffer[] samples = new ByteBuffer[COUNT];
+            long[] pts = new long[COUNT];
             for (int i = 0; i < samples.length; i++) {
                 raw.clear();
                 int n = media.readSampleData(raw, 0);
-                if (n <= 0 || n > SAMPLE_LIMIT || media.getSampleTime() != i * 125_000L
-                        || ((media.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0) != (i % 4 == 0)) {
+                pts[i] = media.getSampleTime();
+                if (n <= 0 || n > SAMPLE_LIMIT || pts[i] != expectedPts(i)
+                        || ((media.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0) != (i % GOP == 0)) {
                     throw new IOException("Fixture sample sequence");
                 }
                 raw.position(0).limit(n);
@@ -54,7 +61,7 @@ final class FixtureClip implements AutoCloseable {
                 media.advance();
             }
             if (media.getSampleTime() != -1) throw new IOException("Extra fixture sample");
-            return new FixtureClip(sps, pps, samples);
+            return new FixtureClip(sps, pps, samples, pts);
         } finally {
             media.release();
         }
@@ -67,39 +74,46 @@ final class FixtureClip implements AutoCloseable {
 
     void advanceGeneration() {
         if (generation != 1) return;
-        position = 4; // New, independently decodable GOP; frames 3/4 deliberately not fed.
+        position = GOP; // Always re-enter at the second independently decodable GOP.
         generation = 2;
         restarts = 0;
         nextAt = 0;
     }
 
     void pump(long attempt, boolean notYetBound) throws IOException {
-        int end = generation == 1 ? 2 : 8;
+        int end = generation * GOP;
         long now = SystemClock.uptimeMillis();
         if (now < nextAt) return;
         if (position >= end) {
-            if (generation == 2 || !notYetBound || restarts++ >= 3) return;
+            if (!notYetBound || restarts++ >= 3) return;
             // An initial hardware configure may have outlived its first AU.
             // No motion or credentials here: this is explicitly local data.
-            position = 0;
+            position = (generation - 1) * GOP;
         }
         ByteBuffer sample = annex[position];
         int result = HpNative.feedFixture(attempt, sample, sample.limit(),
-                125_000L * position, position % 4 == 0, generation);
+                ptsUs[position], position % GOP == 0, generation);
         if (result == HpNative.WAIT && restarts++ < 3) {
-            position = generation == 1 ? 0 : 4;
+            position = (generation - 1) * GOP;
             nextAt = now + 20;
             return;
         }
-        if (result != HpNative.OK) throw new IOException("Fixture native queue rejected a known complete sample");
+        if (result != HpNative.OK) throw new HpOfflineTrace.NativeStatus(result);
         position++;
-        nextAt = now + 125;
+        nextAt = now + STEP_MS;
+    }
+
+    static long expectedPts(int sample) {
+        // Exact 1 MHz MP4 track values (nearest microsecond at 30 fps).
+        return (sample * 1_000_000L + FPS / 2) / FPS;
     }
 
     static int marker(long pts, int generation) {
-        if (pts < 0 || pts % 125_000 != 0) return -1;
-        long n = pts / 125_000 + 1;
-        if ((generation == 1 && n >= 1 && n <= 2) || (generation == 2 && n >= 5 && n <= 8)) return (int)n;
+        if (generation < 1 || generation > 2) return -1;
+        int start = (generation - 1) * GOP;
+        for (int i = 0; i < GOP; i++) {
+            if (pts == expectedPts(start + i)) return (generation == 1 ? 1 : 9) + i % 7;
+        }
         return -1;
     }
 
@@ -141,6 +155,6 @@ final class FixtureClip implements AutoCloseable {
 
     @Override public void close() {
         // MediaExtractor was retired before publication. Direct buffers are
-        // bounded by the eight known samples and released with this object.
+        // bounded by the twenty-four known samples and released with this object.
     }
 }

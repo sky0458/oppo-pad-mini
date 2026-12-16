@@ -55,7 +55,7 @@ jobs:
           android="$ANDROID_HOME/build-tools/35.0.0"
           python3 scripts/verify-apple-hp-lab-apk.py "$apk" --sha "$GITHUB_SHA" --readelf "$llvm/llvm-readelf" --nm "$llvm/llvm-nm" --aapt "$android/aapt"
           "$android/zipalign" -c -P 16 -v 4 "$apk"
-          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab'"
+          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v2'"
           "$android/apksigner" verify --min-sdk-version 26 --print-certs "$apk" > "$RUNNER_TEMP/hp-cert.txt"
           sha="$(keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)"
           grep -F "Signer #1 certificate SHA-256 digest: $sha" "$RUNNER_TEMP/hp-cert.txt"

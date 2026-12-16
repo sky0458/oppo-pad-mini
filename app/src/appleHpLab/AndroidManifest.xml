@@ -14,7 +14,7 @@
         <activity
             android:name="io.github.externalvnc.hpbridge.AppleHpActivity"
             android:exported="true"
-            android:label="Apple HP 本地验证"
+            android:label="Apple HP 本地验证 v2"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

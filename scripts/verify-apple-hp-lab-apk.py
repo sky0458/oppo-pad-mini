@@ -11,8 +11,8 @@ import zipfile
 from pathlib import Path
 
 ABIS = {"arm64-v8a": "AArch64", "armeabi-v7a": "ARM", "x86": "Intel 80386", "x86_64": "Advanced Micro Devices X86-64"}
-PACKAGE = "io.github.externalvnc.applehp.lab"
-FIXTURE = "975b2320f695737b9346757bf9768751f1cbe768e959fe2515546c5ee94cfa42"
+PACKAGE = "io.github.externalvnc.applehp.lab.v2"
+FIXTURE = "579453d68a801c586ecb6e8b789cb4db98a938dc8b8be4ed112a0af0450dba42"
 PREFIX = "Java_io_github_externalvnc_hpbridge_HpNative_"
 JNI = {"JNI_OnLoad"} | {PREFIX + m for m in (
     "open", "status", "choose", "cancel", "retire", "poll", "csd", "bind", "submit",
@@ -76,9 +76,9 @@ def main():
         names = apk.namelist()
         if len(names) != len(set(names)):
             raise ValueError("APK has ambiguous duplicate file names")
-        fixtures = [i for i in names if i.endswith("/hp_codec_proof.mp4")]
-        if len(fixtures) != 1 or hashlib.sha256(apk.read(fixtures[0])).hexdigest() != FIXTURE:
-            raise ValueError("Existing self-generated fixture mismatch")
+        fixtures = [i for i in names if i.endswith("/hp_offline_720p_v2.mp4")]
+        if any(i.endswith("/hp_codec_proof.mp4") for i in names) or len(fixtures) != 1 or hashlib.sha256(apk.read(fixtures[0])).hexdigest() != FIXTURE:
+            raise ValueError("Offline v2 self-generated fixture mismatch")
         ident = json.loads(apk.read("assets/external-vnc-build.json"))
         for key, value in {"commitSha": args.sha, "applicationId": PACKAGE, "worktree": "CLEAN",
                            "buildType": "appleHpLab"}.items():
