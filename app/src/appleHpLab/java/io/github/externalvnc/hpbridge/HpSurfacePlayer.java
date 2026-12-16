@@ -52,7 +52,7 @@ final class HpSurfacePlayer {
     private TextureView view;
     private Target mainTarget;
     private DisplayReceipt waiting;
-    private ProbeLatch pendingLatch;
+    private Identity pendingFixture;
     private boolean displayCommitPosted;
     // Worker-only state unless explicitly published.
     private Target target;
@@ -67,16 +67,15 @@ final class HpSurfacePlayer {
     private HpOfflineTrace proof;
     private long fixtureDeadlineMs;
     private boolean firstFixturePassed;
+    private int successorMask;
     private OfflineCompletion completion;
     private volatile Identity published;
 
-    private record ProbeLatch(Identity id, OfflineSurfaceProbe.Sample sample) { }
-
     private record DisplayReceipt(Identity id, long serial, long pts, long untilMs,
-                                  OfflineSurfaceProbe.Sample sample) {
+                                  OfflineSurfaceProbe.Sample sample, long visibleRelease) {
         long surfaceTimeNs() { return sample == null ? pts * 1_000L : sample.surfaceNs(); }
     }
-    private record OfflineCompletion(HpOfflineTrace trace, int evidence, long intent) { }
+    private record OfflineCompletion(HpOfflineTrace trace, int evidence, int successorMask, long intent) { }
 
     private static final class Target {
         final TextureView view;
@@ -160,6 +159,7 @@ final class HpSurfacePlayer {
                 if (id > 0) {
                     failedBuilds = 0;
                     firstFixturePassed = false;
+                    successorMask = 0;
                     fixtureDeadlineMs = SystemClock.uptimeMillis() + MAX_FIXTURE_GENERATION_MS;
                 } else {
                     proof.fail(1, 0, null);
@@ -278,7 +278,7 @@ final class HpSurfacePlayer {
                 if (shown != null && shown.target == mine && shown.probe != null) {
                     shown.probe.mark(OfflineSurfaceProbe.VIEW_UPDATE);
                 }
-                if (waiting != null || pendingLatch != null) scheduleDisplayCommit(0);
+                if (waiting != null || pendingFixture != null) scheduleDisplayCommit(0);
             }
         });
         layer.addView(next, 0, new FrameLayout.LayoutParams(-1, -1));
@@ -322,7 +322,7 @@ final class HpSurfacePlayer {
                 completion = null;
                 if (done != null && !platformFault && !closed.get()) {
                     if (userIntent.get() == done.intent) {
-                        done.trace.passTwoGenerations(done.evidence);
+                        done.trace.passTwoGenerations(done.evidence, done.successorMask);
                     } else {
                         stoppedMessage = "已取消本地验证。";
                     }
@@ -384,14 +384,17 @@ final class HpSurfacePlayer {
         }
         if (running != null) {
             drain(running);
-            if (!running.committed && SystemClock.uptimeMillis() >= running.firstFrameDeadline) {
+            long now = SystemClock.uptimeMillis();
+            if (!running.committed && (now >= running.firstFrameDeadline ||
+                    (running.id.probe != null && running.id.probe.expired(now)))) {
+                if (running.id.probe != null) running.id.probe.mark(OfflineSurfaceProbe.PROBE_EXPIRED);
                 at(Stage.SURFACE_DEADLINE);
                 throw new IOException("Current generation did not reach Surface consumption");
             }
         }
-        // Do not pile up compressed fixture units during a Surface sample.
-        // Previously enqueued units can still be submitted; no TTL is extended.
-        if (fixture != null && (running == null || running.id.probe.active(SystemClock.uptimeMillis()) == null)
+        // Feed only until A, or until one B after A's own real sampling.
+        // Already queued units may be submitted but never create a third Surface release.
+        if (fixture != null && (running == null || running.id.probe.canTakeOutput(SystemClock.uptimeMillis()))
                 && (running != null || prepared != null || !target.used)) {
             at(Stage.FEED);
             fixture.pump(attempt, running == null);
@@ -540,7 +543,7 @@ final class HpSurfacePlayer {
 
     private void drain(Running r) throws IOException {
         OfflineSurfaceProbe probe = r.id.probe;
-        if (probe != null && probe.active(SystemClock.uptimeMillis()) != null) return;
+        if (probe != null && !probe.canTakeOutput(SystemClock.uptimeMillis())) return;
         for (int i = 0; i < 4; i++) {
             at(Stage.OUTPUT_DEQUEUE);
             int slot = r.codec.dequeueOutputBuffer(r.info, 0);
@@ -567,30 +570,37 @@ final class HpSurfacePlayer {
                 continue;
             }
             long pts = r.info.presentationTimeUs;
-            OfflineSurfaceProbe.Sample sample = null;
+            OfflineSurfaceProbe.Proposal proposal = null;
             if (probe != null) {
-                sample = probe.reserve(pts, System.nanoTime(), SystemClock.uptimeMillis(),
-                        Math.min(r.firstFrameDeadline, fixtureDeadlineMs));
-                if (sample == null) {
+                if (userIntent.get() != r.id.userIntent || closed.get() || r.id.target.detached.get()) {
                     r.codec.releaseOutputBuffer(slot, false);
                     return;
                 }
+                proposal = probe.propose(pts, System.nanoTime(), SystemClock.uptimeMillis(),
+                        Math.min(r.firstFrameDeadline, fixtureDeadlineMs));
+                if (proposal == null || FixtureClip.marker(pts, r.id.fixtureGeneration) < 0) {
+                    r.codec.releaseOutputBuffer(slot, false);
+                    continue;
+                }
             }
-            int result = HpNative.releaseOutput(attempt, r.id.binding, pts, r.codec, slot,
-                    sample == null ? 0 : sample.surfaceNs());
-            nativeDetail(result);
+            long result = HpNative.releaseOutput(attempt, r.id.binding, pts, r.codec, slot,
+                    proposal == null ? 0 : proposal.sample().surfaceNs(),
+                    proposal == null ? 0 : proposal.consumedFirst());
+            if (result <= 0) nativeDetail((int)result);
             if (result == HpNative.FAILED) throw new IOException("Ambiguous platform Surface release");
-            if (result != HpNative.OK) {
-                if (sample != null) probe.abandon(sample);
+            if (result <= 0) {
                 r.codec.releaseOutputBuffer(slot, false);
                 continue;
             }
+            OfflineSurfaceProbe.Sample sample = proposal == null ? null : proposal.sample();
             markSample(r.id, sample, HpOfflineTrace.SURFACE_RELEASE);
-            if (sample != null) {
-                probe.released(sample, SystemClock.uptimeMillis());
-                // A vendor may only report OnFrameRendered after consumption.
-                // Kick actual TextureView sampling even without that callback.
-                postLatch(new ProbeLatch(r.id, sample));
+            if (proposal != null) {
+                if (!probe.released(proposal, result, SystemClock.uptimeMillis())) {
+                    throw new IOException("Actual release no longer has its offline claim");
+                }
+                // Kick TextureView after the physical release, independently
+                // of OnFrameRendered (which may not arrive until reuse).
+                postFixtureStep(r.id, OfflineSurfaceProbe.RELEASE_KICK);
                 return;
             }
         }
@@ -601,37 +611,44 @@ final class HpSurfacePlayer {
                 owner.id.target.detached.get()) return;
         long now = SystemClock.uptimeMillis();
         OfflineSurfaceProbe probe = owner.id.probe;
-        OfflineSurfaceProbe.Sample sample = probe == null ? null : probe.active(now);
         if (probe != null) {
-            probe.observeCallback(sample, pts, renderedNs, now, System.nanoTime(),
+            if (userIntent.get() != owner.id.userIntent || closed.get() || stopping) return;
+            probe.observeCallback(probe.active(now), pts, renderedNs, now, System.nanoTime(),
                     HpOfflineTrace.VERIFIED_FIXTURE_MARKER);
-        }
-        if (pts < 0 || pts > Long.MAX_VALUE / 1_000L) return;
-        if (probe != null && (sample == null || sample.mediaPtsUs() != pts)) {
-            probe.mark(OfflineSurfaceProbe.CALLBACK_FOR_OTHER_SAMPLE);
+            if (owner.committed) return;
+            OfflineSurfaceProbe.Released first = probe.callbackSubject(pts, now);
+            if (first == null) {
+                probe.mark(OfflineSurfaceProbe.CALLBACK_FOR_OTHER_SAMPLE);
+                return;
+            }
+            long receipt = HpNative.rendered(attempt, owner.id.binding, pts, first.nativeTicket());
+            if (receipt <= 0 || !probe.rendered(first, receipt, SystemClock.uptimeMillis())) {
+                probe.mark(OfflineSurfaceProbe.RUST_RECEIPT_REJECTED);
+                return;
+            }
+            // A delayed receipt still belongs to A, never to the current B.
+            markSample(owner.id, first.sample(), HpOfflineTrace.MATCHED_RENDER_CALLBACK);
+            postFixtureStep(owner.id, OfflineSurfaceProbe.MAIN_RECEIPT);
             return;
         }
-        long serial = HpNative.rendered(attempt, owner.id.binding, pts);
-        if (serial <= 0 && probe != null) probe.mark(OfflineSurfaceProbe.RUST_RECEIPT_REJECTED);
+        if (pts < 0 || pts > Long.MAX_VALUE / 1_000L) return;
+        long serial = HpNative.rendered(attempt, owner.id.binding, pts, 0);
         if (serial > 0 && !owner.committed) {
-            markSample(owner.id, sample, HpOfflineTrace.MATCHED_RENDER_CALLBACK);
-            DisplayReceipt result = new DisplayReceipt(owner.id, serial, pts,
-                    sample == null ? now + 500 : sample.untilMs(), sample);
+            DisplayReceipt result = new DisplayReceipt(owner.id, serial, pts, now + 500, null, 0);
             main.post(() -> {
                 if (!canCommit(result)) return;
                 if (waiting != null && waiting.id == result.id && waiting.serial > result.serial) return;
-                if (probe != null) probe.mark(OfflineSurfaceProbe.MAIN_RECEIPT);
                 waiting = result;
                 scheduleDisplayCommit(0);
             });
         }
     }
 
-    private void postLatch(ProbeLatch latch) {
+    private void postFixtureStep(Identity id, int evidence) {
         main.post(() -> {
-            if (!isCurrentSample(latch.id, latch.sample)) return;
-            latch.id.probe.mark(OfflineSurfaceProbe.RELEASE_KICK);
-            pendingLatch = latch;
+            if (!isCurrentTarget(id) || id.probe.snapshot(SystemClock.uptimeMillis()) == null) return;
+            id.probe.mark(evidence);
+            pendingFixture = id;
             scheduleDisplayCommit(0);
         });
     }
@@ -651,8 +668,9 @@ final class HpSurfacePlayer {
     }
 
     private boolean canCommit(DisplayReceipt r) {
-        return r.sample == null ? isCurrentTarget(r.id) && SystemClock.uptimeMillis() < r.untilMs
-                : isCurrentSample(r.id, r.sample);
+        long now = SystemClock.uptimeMillis();
+        return isCurrentTarget(r.id) && (r.sample == null ? now < r.untilMs
+                : r.id.probe.authorizes(r.sample, r.serial, r.visibleRelease, now));
     }
 
     private void scheduleDisplayCommit(long delayMs) {
@@ -674,37 +692,44 @@ final class HpSurfacePlayer {
     private boolean displayStep() {
         if (waiting != null && !canCommit(waiting)) waiting = null;
         if (waiting != null) return commitWhenReady(waiting);
-        ProbeLatch latch = pendingLatch;
-        if (latch == null) return false;
-        if (!isCurrentSample(latch.id, latch.sample)) {
-            pendingLatch = null;
+        Identity id = pendingFixture;
+        if (id == null) return false;
+        var pair = isCurrentTarget(id) ? id.probe.snapshot(SystemClock.uptimeMillis()) : null;
+        if (pair == null) {
+            pendingFixture = null;
             return false;
         }
-        // Latch independently of the decoder's callback. This cannot reveal.
-        if (!readFixtureView(latch.id, latch.sample)) return isCurrentSample(latch.id, latch.sample);
-        pendingLatch = null;
+        var selected = pair.current();
+        var sample = selected.sample();
+        if (pair.firstReceipt() > 0) {
+            return commitWhenReady(new DisplayReceipt(id, pair.firstReceipt(), sample.mediaPtsUs(),
+                    sample.untilMs(), sample, selected.nativeTicket()));
+        }
+        // This proves only the current surface pixels while still covered.
+        // Worker may then release B; no callback or reveal is made up here.
+        if (!readFixtureView(id, sample)) return isCurrentSample(id, sample);
+        pendingFixture = null;
         return false;
     }
 
     private boolean commitWhenReady(DisplayReceipt r) {
         long want = r.surfaceTimeNs();
         if (r.sample != null) {
-            if (!readFixtureView(r.id, r.sample)) return canCommit(r);
+            if (!readFixtureView(r.id, r.sample)) return isCurrentSample(r.id, r.sample);
         } else {
             long actual = r.id.target.texture.getTimestamp();
             if (actual != want) return actual < want;
         }
         if (!canCommit(r) || r.id.target.texture.getTimestamp() != want) return false;
-        boolean[] revealed = {false};
-        int committed = HpNative.reveal(r.id.attempt, r.id.binding, r.serial, () -> {
-            if (!canCommit(r) || r.id.target.texture.getTimestamp() != want) return;
+        int committed = HpNative.reveal(r.id.attempt, r.id.binding, r.serial, r.visibleRelease, () -> {
+            if (!canCommit(r) || r.id.target.texture.getTimestamp() != want) return false;
             waiting = null;
-            pendingLatch = null;
+            pendingFixture = null;
             cover.setVisibility(View.INVISIBLE);
-            revealed[0] = true;
             markSample(r.id, r.sample, HpOfflineTrace.CURRENT_REVEAL);
+            return true;
         });
-        if (committed == HpNative.OK && revealed[0]) {
+        if (committed == HpNative.OK) {
             video.post(() -> {
                 try {
                     visible(r);
@@ -715,7 +740,8 @@ final class HpSurfacePlayer {
                 }
             });
         }
-        return committed == HpNative.WAIT && waiting == r;
+        return committed == HpNative.WAIT && (r.sample == null ? waiting == r
+                : pendingFixture == r.id && isCurrentSample(r.id, r.sample));
     }
 
     /** Read only the synthetic fixture. Nothing outside this method samples pixels. */
@@ -769,6 +795,7 @@ final class HpSurfacePlayer {
         if (fixture == null) {
             tell("当前画面已进入 Android Surface。此切片不开放远程键鼠。", 0, false);
         } else if (r.id.fixtureGeneration == 1) {
+            if (r.id.probe.usedSuccessor()) successorMask |= 1;
             firstFixturePassed = true;
             fixture.advanceGeneration();
             if (proof != null) proof.nextGeneration();
@@ -777,7 +804,8 @@ final class HpSurfacePlayer {
         } else if (r.id.fixtureGeneration == 2 && firstFixturePassed && proof != null) {
             long completeIntent = r.id.userIntent + 1;
             if (!userIntent.compareAndSet(r.id.userIntent, completeIntent)) return;
-            completion = new OfflineCompletion(proof, r.id.evidence.get(), completeIntent);
+            if (r.id.probe.usedSuccessor()) successorMask |= 2;
+            completion = new OfflineCompletion(proof, r.id.evidence.get(), successorMask, completeIntent);
             end("本地硬解已验证：两代实际 Surface 消费，已退役。未测 Apple HP、键鼠或 HDMI。");
         }
     }
@@ -864,7 +892,7 @@ final class HpSurfacePlayer {
 
     private void putCover() {
         waiting = null;
-        pendingLatch = null;
+        pendingFixture = null;
         cover.setVisibility(View.VISIBLE);
     }
 

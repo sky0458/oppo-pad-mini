@@ -54,6 +54,8 @@ struct Inner {
     state: Mutex<Queue>,
     transition: Mutex<()>,
     authorized_owner: Option<CancelHandle>,
+    #[cfg(feature = "android-local-media-test")]
+    fixture_committed_epoch: AtomicU64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -151,6 +153,8 @@ impl DecoderQueue {
             inner: Arc::new(Inner {
                 authorized_owner,
                 transition: Mutex::new(()),
+                #[cfg(feature = "android-local-media-test")]
+                fixture_committed_epoch: AtomicU64::new(0),
                 state: Mutex::new(Queue {
                     scope: scope.unwrap_or(0),
                     epoch: 1,
@@ -381,6 +385,34 @@ impl DecoderQueue {
         now: Instant,
         release: impl FnOnce() -> Result<(), QueueError>,
     ) -> Result<(), QueueError> {
+        self.release_scoped(binding, ticket, None, now, release)
+    }
+
+    /// This second Surface release is only for a synthetic, local fixture.
+    /// A must still be a genuine pending release in the exact same scope.
+    #[cfg(feature = "android-local-media-test")]
+    pub fn release_local_fixture_successor(
+        &self,
+        binding: CodecBinding,
+        first: Ticket,
+        successor: Ticket,
+        now: Instant,
+        release: impl FnOnce() -> Result<(), QueueError>,
+    ) -> Result<(), QueueError> {
+        if self.inner.authorized_owner.is_some() {
+            return Err(QueueError::Stale);
+        }
+        self.release_scoped(binding, successor, Some(first), now, release)
+    }
+
+    fn release_scoped(
+        &self,
+        binding: CodecBinding,
+        ticket: Ticket,
+        after: Option<Ticket>,
+        now: Instant,
+        release: impl FnOnce() -> Result<(), QueueError>,
+    ) -> Result<(), QueueError> {
         let _transition = self.transition();
         let _delivery = self
             .inner
@@ -396,6 +428,22 @@ impl DecoderQueue {
             }
             if !q.matches(binding) {
                 return Err(QueueError::Stale);
+            }
+            if let Some(first) = after {
+                if q.rendered.is_some()
+                    || first.serial >= ticket.serial
+                    || q.submitted
+                        .iter()
+                        .filter(|r| r.released)
+                        .map(|r| r.ticket)
+                        .ne([first])
+                    || !q
+                        .submitted
+                        .iter()
+                        .any(|r| r.ticket == first && r.until > now)
+                {
+                    return Err(QueueError::Stale);
+                }
             }
             let record = q
                 .submitted
@@ -496,6 +544,61 @@ impl DecoderQueue {
         }
         commit();
         true
+    }
+
+    /// Offline-only two-fact gate. A is a real MediaCodec receipt. The
+    /// selected still-current release is independently sampled by Java.
+    /// B's release is never converted into a MediaCodec receipt for B.
+    #[cfg(feature = "android-local-media-test")]
+    pub fn with_current_local_fixture_pair_on_main(
+        &self,
+        first: RenderedFrame,
+        visible: Ticket,
+        now: Instant,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<bool, QueueError> {
+        if self.inner.authorized_owner.is_some() {
+            return Err(QueueError::Stale);
+        }
+        let _transition = self
+            .inner
+            .transition
+            .try_lock()
+            .map_err(|_| QueueError::Unavailable)?;
+        {
+            let q = self
+                .inner
+                .state
+                .try_lock()
+                .map_err(|_| QueueError::Unavailable)?;
+            let now = now.max(Instant::now());
+            if q.terminal {
+                return Err(QueueError::Terminal);
+            }
+            if !q.matches(first.binding)
+                || q.expired(now)
+                || self.inner.fixture_committed_epoch.load(Ordering::Relaxed) == first.binding.epoch
+                || q.rendered
+                    .is_none_or(|r| r.ticket != first.ticket || r.until <= now)
+            {
+                return Err(QueueError::Stale);
+            }
+            match q.submitted.iter().rev().find(|r| r.released) {
+                Some(r) if r.ticket == visible && r.until > now => (),
+                None if visible == first.ticket => (),
+                _ => return Err(QueueError::Stale),
+            }
+        }
+        if commit() {
+            // Serialize with the same Surface release, reset and stopping
+            // transitions. No shared data lock is held across the UI call.
+            self.inner
+                .fixture_committed_epoch
+                .store(first.binding.epoch, Ordering::Relaxed);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Tell the same live owner that a configured codec/Surface was lost.
@@ -793,6 +896,52 @@ mod tests {
         let (binding, t) = configure(&q, 2, next);
         submit(&q, binding, t, next);
         assert!(q.rendered(binding, t, next + RENDER_WINDOW).is_none());
+    }
+
+    #[cfg(feature = "android-local-media-test")]
+    #[test]
+    fn fixture_successor_uses_original_deadline_and_cannot_authorize_a_live_queue() {
+        let now = Instant::now();
+        for local in [true, false] {
+            let q = if local {
+                DecoderQueue::new_local_media_fixture()
+            } else {
+                DecoderQueue::authorized(CancelHandle::default())
+            };
+            let (binding, a) = configure(&q, 1, now);
+            submit(&q, binding, a, now);
+            assert!(offer(&q, 1, 43, false, now, now));
+            let b = q.borrow(now).unwrap().ticket;
+            q.submit_to(binding, b, now, &mut [0; 8], |_, _| Ok(()))
+                .unwrap();
+
+            if local {
+                assert_eq!(
+                    q.release_local_fixture_successor(
+                        binding,
+                        a,
+                        b,
+                        now + RENDER_WINDOW * 2,
+                        || panic!("expired A must not release B")
+                    ),
+                    Err(QueueError::Stale)
+                );
+            } else {
+                assert_eq!(
+                    q.release_local_fixture_successor(binding, a, b, now, || panic!(
+                        "no local release authorization for a remote owner"
+                    )),
+                    Err(QueueError::Stale)
+                );
+                let first = q.rendered(binding, a, now).unwrap();
+                assert_eq!(
+                    q.with_current_local_fixture_pair_on_main(first, a, now, || panic!(
+                        "no local reveal authorization for a remote owner"
+                    )),
+                    Err(QueueError::Stale)
+                );
+            }
+        }
     }
 
     #[test]

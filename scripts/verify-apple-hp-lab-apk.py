@@ -12,6 +12,8 @@ from pathlib import Path
 
 ABIS = {"arm64-v8a": "AArch64", "armeabi-v7a": "ARM", "x86": "Intel 80386", "x86_64": "Advanced Micro Devices X86-64"}
 PACKAGE = "io.github.externalvnc.applehp.lab.v4"
+VERSION_CODE = 43
+VERSION_NAME = "0.21.0-apple-hp-lab-v5"
 FIXTURE = "579453d68a801c586ecb6e8b789cb4db98a938dc8b8be4ed112a0af0450dba42"
 PREFIX = "Java_io_github_externalvnc_hpbridge_HpNative_"
 JNI = {"JNI_OnLoad"} | {PREFIX + m for m in (
@@ -60,8 +62,8 @@ def main():
     args = parser.parse_args()
     badging = output(args.aapt, "dump", "badging", str(args.apk))
     manifests = output(args.aapt, "dump", "xmltree", str(args.apk), "AndroidManifest.xml")
-    if f"package: name='{PACKAGE}'" not in badging:
-        raise ValueError("APK manifest does not use the isolated ID")
+    if f"package: name='{PACKAGE}' versionCode='{VERSION_CODE}' versionName='{VERSION_NAME}'" not in badging:
+        raise ValueError("APK must keep the same isolated ID and carry V5 version identity")
     launches = re.findall(r"^launchable-activity: name='([^']+)'", badging, re.MULTILINE)
     if launches != ["io.github.externalvnc.hpbridge.AppleHpActivity"]:
         raise ValueError(f"Unexpected inherited launcher: {launches}")
@@ -81,7 +83,7 @@ def main():
             raise ValueError("Offline v2 self-generated fixture mismatch")
         ident = json.loads(apk.read("assets/external-vnc-build.json"))
         for key, value in {"commitSha": args.sha, "applicationId": PACKAGE, "worktree": "CLEAN",
-                           "buildType": "appleHpLab"}.items():
+                           "buildType": "appleHpLab", "versionCode": VERSION_CODE, "versionName": VERSION_NAME}.items():
             if ident.get(key) != value:
                 raise ValueError(f"Incorrect lab build {key}: {ident.get(key)!r}")
         expected = {f"lib/{abi}/libpad_apple_hp.so" for abi in ABIS}

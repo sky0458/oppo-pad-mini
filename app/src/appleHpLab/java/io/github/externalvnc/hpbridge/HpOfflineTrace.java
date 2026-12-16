@@ -33,7 +33,7 @@ final class HpOfflineTrace {
     static final int MATCHED_RENDER_CALLBACK = 8;
     static final int MATCHED_TEXTURE_TIME = 16;
     static final int LOCAL_BITMAP = 32;
-    static final int VERIFIED_FIXTURE_MARKER = 64;
+    static final int VERIFIED_FIXTURE_MARKER = OfflineSurfaceProbe.OWN_MARKER;
     static final int CURRENT_REVEAL = 128;
 
     static final class NativeStatus extends IOException {
@@ -98,14 +98,17 @@ final class HpOfflineTrace {
                 + " minWidth=" + (minWidth == Integer.MAX_VALUE ? -1 : minWidth)
                 + " minHeight=" + (minHeight == Integer.MAX_VALUE ? -1 : minHeight)
                 + " evidence=" + evidence + (probe == null ? "" :
-                    " surfaceTrace=" + probe.bits() + " lastFrameEvidence=" + probe.lastFrameBits()
+                    " surfaceTrace=" + probe.bits() + " firstFrameEvidence=" + probe.firstFrameBits()
+                    + " lastFrameEvidence=" + probe.lastFrameBits()
                     + " " + probe.callbackSummary()) + codec);
     }
 
-    void passTwoGenerations(int evidence) {
+    void passTwoGenerations(int evidence, int successorMask) {
         if (reported) return;
         reported = true;
         Log.i(TAG, "result=PASS generation=2 elapsedMs=" + (SystemClock.uptimeMillis() - startMs)
-                + " evidence=" + evidence);
+                + " evidence=" + evidence + " g1Ack=A g1Visible=" + ((successorMask & 1) != 0 ? "B" : "A")
+                + " g2Ack=A g2Visible=" + ((successorMask & 2) != 0 ? "B" : "A")
+                + " pairedGenerations=" + Integer.bitCount(successorMask));
     }
 }

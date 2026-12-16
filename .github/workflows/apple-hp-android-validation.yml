@@ -1,6 +1,4 @@
-# Validate the unchanged offline Surface gate and the receipt audit.
-# DRAFT: intentionally outside .github/workflows. Activation is separate
-# approval; source pushes currently run only the Rust checks.
+# Runner-only verification of the fixture pair; same offline application ID.
 name: Apple HP Android lab link and APK verification
 on:
   push:
@@ -56,7 +54,7 @@ jobs:
           android="$ANDROID_HOME/build-tools/35.0.0"
           python3 scripts/verify-apple-hp-lab-apk.py "$apk" --sha "$GITHUB_SHA" --readelf "$llvm/llvm-readelf" --nm "$llvm/llvm-nm" --aapt "$android/aapt"
           "$android/zipalign" -c -P 16 -v 4 "$apk"
-          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v4'"
+          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v4' versionCode='43' versionName='0.21.0-apple-hp-lab-v5'"
           "$android/apksigner" verify --min-sdk-version 26 --print-certs "$apk" > "$RUNNER_TEMP/hp-cert.txt"
           sha="$(keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)"
           grep -F "Signer #1 certificate SHA-256 digest: $sha" "$RUNNER_TEMP/hp-cert.txt"

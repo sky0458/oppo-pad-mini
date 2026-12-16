@@ -67,11 +67,11 @@ android {
             appleHpLab {
                 initWith debug
                 applicationIdSuffix '.applehp.lab.v4'
-                versionNameSuffix '-apple-hp-lab-v4'
+                versionNameSuffix '-apple-hp-lab-v5'
                 signingConfig signingConfigs.appleHpLabKey
                 buildConfigField 'boolean', 'APPLE_HP_LOCAL_PROOF', 'true'
                 matchingFallbacks = ['debug']
-                manifestPlaceholders.appLabel = 'Pad Apple HP Lab v4'
+                manifestPlaceholders.appLabel = 'Pad Apple HP Lab V5'
             }
         }
         resolutionDiagnostic {
@@ -199,6 +199,11 @@ def readGit = { List<String> arguments, Closure decode ->
 def checkoutSha = readGit(['rev-parse', 'HEAD']) { sha -> sha ==~ /[0-9a-f]{40}/ ? sha : 'UNKNOWN' }
 def worktreeStatus = readGit(['status', '--porcelain']) { status -> status.isEmpty() ? 'CLEAN' : 'DIRTY' }
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    if (variant.buildType == 'appleHpLab') {
+        // Same isolated package and expected signer. Only this validation
+        // variant advances beyond the already-installed version code 42.
+        variant.outputs.each { it.versionCode.set(43) }
+    }
     def version = variant.outputs.first()
     def task = tasks.register("generate${variant.name.capitalize()}BuildIdentity", GenerateBuildIdentity) {
         outputs.upToDateWhen { false }

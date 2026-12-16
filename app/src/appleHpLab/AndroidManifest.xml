@@ -14,7 +14,7 @@
         <activity
             android:name="io.github.externalvnc.hpbridge.AppleHpActivity"
             android:exported="true"
-            android:label="Apple HP 离线回执诊断 v4"
+            android:label="Apple HP 离线验证 V5"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

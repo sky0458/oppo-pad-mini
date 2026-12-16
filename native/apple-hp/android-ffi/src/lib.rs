@@ -120,6 +120,23 @@ fn with_decoder<T>(
     result
 }
 
+#[cfg(feature = "local-media-test")]
+fn with_fixture_decoder<T>(
+    id: i64,
+    run: impl FnOnce(&mut Decoder, &DecoderQueue) -> Result<T, i32>,
+) -> Result<T, i32> {
+    let s = active(id).ok_or(STALE)?;
+    if s.stopping.load(Ordering::Acquire) {
+        return Err(CLOSED);
+    }
+    let q = match lock(&s.source).as_ref() {
+        Some(Source::Fixture { queue, .. }) => queue.clone(),
+        _ => return Err(STALE),
+    };
+    let result = run(&mut lock(&s.codec), &q);
+    result
+}
+
 /// Validated JNI-boundary copy. Callers may not retain the view after this
 /// native call or mutate it concurrently, and must supply a live allocation.
 unsafe fn read<'a>(data: *const u8, len: usize, cap: usize) -> Option<&'a [u8]> {
@@ -468,6 +485,96 @@ extern "C" fn pad_hp_reveal(
     })
 }
 
+#[cfg(feature = "local-media-test")]
+#[no_mangle]
+extern "C" fn pad_hp_fixture_release_output(
+    id: i64,
+    binding: i64,
+    pts: i64,
+    consumed_first: i64,
+    context: *mut c_void,
+    release: Option<CommitPrimitive>,
+) -> i64 {
+    code_result(i64::from(FAILED), || {
+        let Some(release) = release else {
+            return i64::from(FAILED);
+        };
+        with_fixture_decoder(id, |d, q| {
+            d.release_fixture(q, binding, pts, consumed_first, || {
+                primitive(release(context))
+            })
+        })
+        .unwrap_or_else(i64::from)
+    })
+}
+
+#[cfg(feature = "local-media-test")]
+#[no_mangle]
+extern "C" fn pad_hp_fixture_rendered(id: i64, binding: i64, pts: i64, released: i64) -> i64 {
+    code_result(i64::from(FAILED), || {
+        with_fixture_decoder(id, |d, q| d.fixture_rendered(q, binding, pts, released))
+            .unwrap_or_else(i64::from)
+    })
+}
+
+#[cfg(feature = "local-media-test")]
+#[no_mangle]
+extern "C" fn pad_hp_fixture_reveal(
+    id: i64,
+    binding: i64,
+    receipt_a: i64,
+    visible_release: i64,
+    context: *mut c_void,
+    apply: Option<CommitPrimitive>,
+) -> i32 {
+    code_result(FAILED, || {
+        let Some(apply) = apply else {
+            return FAILED;
+        };
+        let s = {
+            let Ok(r) = registry().try_lock() else {
+                return WAIT;
+            };
+            let Some(s) = r.active.as_ref().filter(|s| s.id == id).cloned() else {
+                return STALE;
+            };
+            s
+        };
+        if s.stopping.load(Ordering::Acquire) {
+            return CLOSED;
+        }
+        let q = {
+            let Ok(source) = s.source.try_lock() else {
+                return WAIT;
+            };
+            let Some(Source::Fixture { queue, .. }) = source.as_ref() else {
+                return STALE;
+            };
+            queue.clone()
+        };
+        let (proof, visible) = {
+            let Ok(d) = s.codec.try_lock() else {
+                return WAIT;
+            };
+            let Some(proof) = d.fixture_receipt(binding, receipt_a, visible_release) else {
+                return STALE;
+            };
+            proof
+        };
+        let mut result = FAILED;
+        let result_of_gate =
+            q.with_current_local_fixture_pair_on_main(proof, visible, Instant::now(), || {
+                if s.stopping.load(Ordering::Acquire) {
+                    result = CLOSED;
+                    return false;
+                }
+                result = apply(context);
+                result == OK
+            });
+        result_of_gate.map_or_else(decoder::code, |_| result)
+    })
+}
+
 #[no_mangle]
 extern "C" fn pad_hp_current(id: i64, binding: i64) -> i32 {
     code_result(FAILED, || {
@@ -581,6 +688,7 @@ mod tests {
     use std::{mem::MaybeUninit, ptr, sync::atomic::AtomicUsize};
 
     static COMMITS: AtomicUsize = AtomicUsize::new(0);
+    static TEST_REGISTRY: Mutex<()> = Mutex::new(());
 
     extern "C" fn input(_: *mut c_void, size: usize, pts: i64, sync: i32) -> i32 {
         if size == 6 && pts == 0 && sync == 1 {
@@ -598,6 +706,8 @@ mod tests {
 
     #[test]
     fn one_bridge_binding_needs_actual_release_before_receipt_and_stop_revokes_it() {
+        let _only = TEST_REGISTRY.lock().unwrap();
+        COMMITS.store(0, Ordering::Relaxed);
         let sps = [0x67, 1_u8];
         let pps = [0x68, 2_u8];
         let data = [0, 0, 0, 1, 0x65, 0x80];
@@ -675,5 +785,152 @@ mod tests {
             assert_eq!(pad_hp_retire(next), OK);
             assert_eq!(COMMITS.load(Ordering::Relaxed), 3);
         }
+    }
+
+    extern "C" fn valid_fixture_input(_: *mut c_void, size: usize, pts: i64, _: i32) -> i32 {
+        if size == 6 && pts >= 0 {
+            OK
+        } else {
+            FAILED
+        }
+    }
+
+    extern "C" fn predicate_not_ready(_: *mut c_void) -> i32 {
+        WAIT
+    }
+
+    fn fixture_sample(id: i64, binding: i64, pts: i64, generation: i64) -> i64 {
+        let bytes = [0, 0, 0, 1, 0x65, 0x80];
+        let mut offer = MaybeUninit::<Offer>::uninit();
+        let mut dst = [0; 16];
+        // SAFETY: all the fixed local allocations outlive their synchronous
+        // FFI calls. The successful offer fills every field.
+        unsafe {
+            assert_eq!(
+                pad_hp_feed_fixture(
+                    id,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    pts,
+                    i32::from(binding == 0),
+                    generation
+                ),
+                OK
+            );
+            assert_eq!(pad_hp_offer(id, offer.as_mut_ptr()), OK);
+            let offer = offer.assume_init();
+            assert_eq!(offer.pts, pts);
+            let binding = if binding == 0 {
+                pad_hp_bind(id, offer.lease)
+            } else {
+                binding
+            };
+            assert!(binding > 0);
+            assert_eq!(
+                pad_hp_submit(
+                    id,
+                    binding,
+                    offer.lease,
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                    ptr::null_mut(),
+                    Some(valid_fixture_input)
+                ),
+                OK
+            );
+            assert_eq!(&dst[..6], &bytes);
+            binding
+        }
+    }
+
+    #[test]
+    fn fixture_bridge_joins_late_a_only_to_independently_released_current_b() {
+        let _only = TEST_REGISTRY.lock().unwrap();
+        COMMITS.store(0, Ordering::Relaxed);
+        let sps = [0x67, 1];
+        let pps = [0x68, 2];
+        let context = ptr::null_mut();
+        // SAFETY: input CSD lives through the synchronous native creation.
+        let id = unsafe { pad_hp_fixture(sps.as_ptr(), sps.len(), pps.as_ptr(), pps.len()) };
+        assert!(id > 0);
+        let binding = fixture_sample(id, 0, 0, 1);
+        let a = pad_hp_fixture_release_output(id, binding, 0, 0, context, Some(commit));
+        assert!(a > 0);
+        fixture_sample(id, binding, 33_333, 1);
+        assert_eq!(
+            pad_hp_fixture_release_output(id, binding, 33_333, 0, context, Some(commit)),
+            i64::from(STALE)
+        );
+        assert_eq!(
+            pad_hp_fixture_release_output(id, binding, 33_333, a + 100, context, Some(commit)),
+            i64::from(STALE)
+        );
+        let b = pad_hp_fixture_release_output(id, binding, 33_333, a, context, Some(commit));
+        assert!(b > a);
+        fixture_sample(id, binding, 66_667, 1);
+        assert_eq!(
+            pad_hp_fixture_release_output(id, binding, 66_667, a, context, Some(commit)),
+            i64::from(STALE)
+        );
+        assert_eq!(COMMITS.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            pad_hp_fixture_rendered(id, binding, 33_333, b),
+            i64::from(STALE)
+        );
+        assert_eq!(
+            pad_hp_fixture_rendered(id, binding, 33_333_000, a),
+            i64::from(STALE)
+        );
+        assert_eq!(
+            pad_hp_fixture_rendered(id, binding + 10, 0, a),
+            i64::from(STALE)
+        );
+        assert_eq!(
+            pad_hp_fixture_reveal(id, binding, a, b, context, Some(commit)),
+            STALE
+        );
+        assert_eq!(pad_hp_fixture_rendered(id, binding, 0, a), a);
+        assert_eq!(
+            pad_hp_fixture_reveal(id, binding, a, a, context, Some(commit)),
+            STALE
+        );
+        assert_eq!(
+            pad_hp_fixture_reveal(id, binding, a, b, context, Some(predicate_not_ready)),
+            WAIT
+        );
+        assert_eq!(COMMITS.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            pad_hp_fixture_reveal(id, binding, a, b, context, Some(commit)),
+            OK
+        );
+        assert_eq!(
+            pad_hp_fixture_reveal(id, binding, a, b, context, Some(commit)),
+            STALE
+        );
+        assert_eq!(COMMITS.load(Ordering::Relaxed), 3);
+
+        // A genuine new generation cannot consume a late receipt from the previous binding.
+        assert_eq!(pad_hp_retire_codec(id, binding), OK);
+        let next = fixture_sample(id, 0, 400_000, 2);
+        let new_a = pad_hp_fixture_release_output(id, next, 400_000, 0, context, Some(commit));
+        assert!(new_a > b && next != binding);
+        assert_eq!(pad_hp_fixture_rendered(id, next, 0, a), i64::from(STALE));
+        assert_eq!(pad_hp_fixture_rendered(id, next, 400_000, new_a), new_a);
+        fixture_sample(id, next, 433_333, 2);
+        assert_eq!(
+            pad_hp_fixture_release_output(id, next, 433_333, new_a, context, Some(commit)),
+            i64::from(STALE)
+        );
+        assert_eq!(
+            pad_hp_fixture_reveal(id, next, new_a, new_a, context, Some(commit)),
+            OK
+        );
+        pad_hp_cancel(id);
+        assert_eq!(
+            pad_hp_fixture_reveal(id, next, new_a, new_a, context, Some(commit)),
+            CLOSED
+        );
+        assert_eq!(pad_hp_retire(id), OK);
+        assert_eq!(COMMITS.load(Ordering::Relaxed), 5);
     }
 }
