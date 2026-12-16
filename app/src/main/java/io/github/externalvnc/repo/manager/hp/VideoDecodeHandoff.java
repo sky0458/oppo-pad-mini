@@ -52,29 +52,37 @@ final class VideoDecodeHandoff {
     private Result send(Ready unit) {
         boolean keepChain = false;
         try {
-            boolean restart = unit.resetBeforeDecode();
-            if (!restart && !continuesDecoderHistory(unit)) return Result.NEEDS_RESTART;
-            if (restart && configuredChain != unit.chain()) {
-                boolean reset = decoder.reset(unit.stream());
-                if (!queue.isCurrentHead(unit)) return Result.STALE;
-                if (!reset) return Result.RESET_REJECTED;
-                configuredChain = unit.chain();
-            }
-            Input input = Objects.requireNonNull(decoder.submit(unit.stream(), unit.ordinal(), unit.bytes()));
-            if (input == Input.ACCEPTED) {
-                if (!queue.acceptDelivery(unit)) return Result.STALE;
-                submittedChain = unit.chain();
-                submittedOrdinal = unit.ordinal();
-                keepChain = true;
-                return Result.SUBMITTED;
-            }
-            if (!queue.isCurrentHead(unit)) return Result.STALE;
-            keepChain = input == Input.WOULD_BLOCK;
-            return keepChain ? Result.WOULD_BLOCK : Result.SUBMIT_REJECTED;
+            Result result = prepareAndSubmit(unit);
+            keepChain = result == Result.SUBMITTED || result == Result.WOULD_BLOCK;
+            return result;
         } finally {
             // Also invalidate an ambiguous exception, but never discard a replacement chain.
             if (!keepChain) queue.rejectDelivery(unit);
         }
+    }
+
+    private Result prepareAndSubmit(Ready unit) {
+        boolean restart = unit.resetBeforeDecode();
+        if (!restart && !continuesDecoderHistory(unit)) return Result.NEEDS_RESTART;
+        if (restart && configuredChain != unit.chain()) {
+            boolean reset = decoder.reset(unit.stream());
+            if (!queue.isCurrentHead(unit)) return Result.STALE;
+            if (!reset) return Result.RESET_REJECTED;
+            configuredChain = unit.chain();
+        }
+        return submitInput(unit);
+    }
+
+    private Result submitInput(Ready unit) {
+        Input input = Objects.requireNonNull(decoder.submit(unit.stream(), unit.ordinal(), unit.bytes()));
+        if (input == Input.ACCEPTED) {
+            if (!queue.acceptDelivery(unit)) return Result.STALE;
+            submittedChain = unit.chain();
+            submittedOrdinal = unit.ordinal();
+            return Result.SUBMITTED;
+        }
+        if (!queue.isCurrentHead(unit)) return Result.STALE;
+        return input == Input.WOULD_BLOCK ? Result.WOULD_BLOCK : Result.SUBMIT_REJECTED;
     }
 
     private boolean continuesDecoderHistory(Ready unit) {
