@@ -1,0 +1,7 @@
+PAD_APPLE_HP_1 {
+    global:
+        JNI_OnLoad;
+        Java_io_github_externalvnc_hpbridge_HpNative_*;
+    local:
+        *;
+};

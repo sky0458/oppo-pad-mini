@@ -43,6 +43,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-hp-android"
+version = "0.1.0"
+dependencies = [
+ "apple-hp",
+ "zeroize",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

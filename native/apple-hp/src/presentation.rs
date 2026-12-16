@@ -56,6 +56,7 @@ struct Inner {
     authorized_owner: Option<CancelHandle>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct CodecFormat {
     pub codec: Codec,
     /// The bridge checks complete parameter-set references and hardware
@@ -90,6 +91,7 @@ struct Queued {
 struct Receipt {
     ticket: Ticket,
     until: Instant,
+    released: bool,
 }
 
 struct Leased {
@@ -117,6 +119,28 @@ pub enum QueueError {
 impl DecoderQueue {
     pub(crate) fn authorized(owner: CancelHandle) -> Self {
         Self::new(Some(owner))
+    }
+
+    /// Non-network and never eligible for live input; only compiled into the
+    /// explicitly enabled Android fixture build.
+    #[cfg(feature = "android-local-media-test")]
+    pub fn new_local_media_fixture() -> Self {
+        Self::new(None)
+    }
+
+    #[cfg(feature = "android-local-media-test")]
+    pub fn offer_local_media_fixture(&self, unit: AccessUnit<'_>, now: Instant) -> bool {
+        if self.inner.authorized_owner.is_some() {
+            return false;
+        }
+        self.accept(VideoEvent::AccessUnit(unit), now, now + MAX_AGE)
+    }
+
+    #[cfg(feature = "android-local-media-test")]
+    pub fn retire_local_media_fixture(&self) {
+        if self.inner.authorized_owner.is_none() {
+            self.retire();
+        }
     }
 
     fn new(authorized_owner: Option<CancelHandle>) -> Self {
@@ -246,8 +270,32 @@ impl DecoderQueue {
         dst: &mut [u8],
         commit_slot: impl FnOnce(usize, i64) -> Result<(), QueueError>,
     ) -> Result<(), QueueError> {
-        self.copy_slot(binding, ticket, now, dst)?;
-        self.commit_slot(binding, ticket, now, commit_slot)
+        self.submit_with_copy(
+            binding,
+            ticket,
+            now,
+            |bytes| {
+                dst.get_mut(..bytes.len())
+                    .ok_or(QueueError::Destination)?
+                    .copy_from_slice(bytes);
+                Ok(())
+            },
+            commit_slot,
+        )
+    }
+
+    /// The destination view may be created entirely inside this copy closure
+    /// so no borrowed Java direct-buffer view outlives actual submission.
+    pub fn submit_with_copy(
+        &self,
+        binding: CodecBinding,
+        ticket: Ticket,
+        now: Instant,
+        copy: impl FnOnce(&[u8]) -> Result<(), QueueError>,
+        commit: impl FnOnce(usize, i64) -> Result<(), QueueError>,
+    ) -> Result<(), QueueError> {
+        self.copy_slot(binding, ticket, now, copy)?;
+        self.commit_slot(binding, ticket, now, commit)
     }
 
     fn copy_slot(
@@ -255,7 +303,7 @@ impl DecoderQueue {
         binding: CodecBinding,
         ticket: Ticket,
         now: Instant,
-        dst: &mut [u8],
+        copy: impl FnOnce(&[u8]) -> Result<(), QueueError>,
     ) -> Result<(), QueueError> {
         // The copy is bounded by the 8 MiB pool. No second source copy or
         // uncounted old-generation Arc outlives this data lock.
@@ -271,11 +319,7 @@ impl DecoderQueue {
         if self.cancelled() {
             return Err(QueueError::Terminal);
         }
-        let n = unit.bytes.len();
-        dst.get_mut(..n)
-            .ok_or(QueueError::Destination)?
-            .copy_from_slice(&unit.bytes);
-        Ok(())
+        copy(&unit.bytes)
     }
 
     fn commit_slot(
@@ -322,8 +366,71 @@ impl DecoderQueue {
         q.submitted.push_back(Receipt {
             ticket,
             until: now + RENDER_WINDOW,
+            released: false,
         });
         Ok(())
+    }
+
+    /// Atomically release one previously queued output to the bound Surface.
+    /// This is still not a render receipt. The platform uses only the actual
+    /// releaseOutputBuffer call here and handles absent slots outside.
+    pub fn release_to_surface(
+        &self,
+        binding: CodecBinding,
+        ticket: Ticket,
+        now: Instant,
+        release: impl FnOnce() -> Result<(), QueueError>,
+    ) -> Result<(), QueueError> {
+        let _transition = self.transition();
+        let _delivery = self
+            .inner
+            .authorized_owner
+            .as_ref()
+            .map(CancelHandle::delivery_fence);
+        {
+            let mut q = self.lock();
+            let now = now.max(Instant::now());
+            q.expire(now);
+            if q.terminal {
+                return Err(QueueError::Terminal);
+            }
+            if !q.matches(binding) {
+                return Err(QueueError::Stale);
+            }
+            let record = q
+                .submitted
+                .iter_mut()
+                .find(|r| r.ticket == ticket && r.until > now && !r.released)
+                .ok_or(QueueError::Stale)?;
+            record.released = true;
+        }
+        if !matches!(catch_unwind(AssertUnwindSafe(release)), Ok(Ok(()))) {
+            self.lock().reset();
+            return Err(QueueError::Platform);
+        }
+        Ok(())
+    }
+
+    /// Only used on the codec owner to decide whether to retire its actual
+    /// codec instance. Presentation still requires the separate atomic gate.
+    pub fn current_codec(&self, binding: CodecBinding, now: Instant) -> bool {
+        let _transition = self.transition();
+        let mut q = self.lock();
+        q.expire(now.max(Instant::now()));
+        q.matches(binding)
+    }
+
+    /// An unusable CodecFormat presented to the adapter before any codec was
+    /// successfully bound can be marked for the same live recovery path.
+    pub fn reject_format(&self, ticket: Ticket, now: Instant) -> bool {
+        let _transition = self.transition();
+        let mut q = self.lock();
+        q.expire(now.max(Instant::now()));
+        if q.codec_bound || q.waiting(ticket).is_err() {
+            return false;
+        }
+        q.reset();
+        true
     }
 
     /// The adapter reports a matched *actual* platform callback for its
@@ -342,7 +449,10 @@ impl DecoderQueue {
         if !q.matches(binding) || q.rendered.is_some_and(|r| ticket.serial <= r.ticket.serial) {
             return None;
         }
-        let position = q.submitted.iter().position(|r| r.ticket == ticket)?;
+        let position = q
+            .submitted
+            .iter()
+            .position(|r| r.ticket == ticket && r.released)?;
         let receipt = q.submitted[position];
         q.submitted.drain(..=position);
         q.rendered = Some(receipt);
@@ -576,6 +686,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(&dst[..IDR.len()], IDR);
+        assert!(q.rendered(binding, ticket, now).is_none());
+        q.release_to_surface(binding, ticket, now, || Ok(()))
+            .unwrap();
     }
 
     #[test]
@@ -634,8 +747,11 @@ mod tests {
             let before_change = now + MAX_AGE / 3;
             assert_eq!(q.borrow(before_change).unwrap().ticket, ticket);
             let mut dst = [0; 8];
-            q.copy_slot(binding, ticket, before_change, &mut dst)
-                .unwrap();
+            q.copy_slot(binding, ticket, before_change, |bytes| {
+                dst[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
             assert_eq!(&dst[..IDR.len()], IDR);
             let (commit_time, expected) = match problem {
                 0 => {

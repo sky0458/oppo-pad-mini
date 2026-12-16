@@ -26,6 +26,8 @@ abstract class GenerateBuildIdentity extends DefaultTask {
 }
 
 configurations { robolectricSdk }
+def appleHpLabEnabled = providers.gradleProperty('appleHpLab').orElse('false').get().toBoolean()
+def appleHpLabKeystore = providers.environmentVariable('APPLE_HP_LAB_KEYSTORE')
 
 android {
     namespace 'io.github.externalvnc'
@@ -40,12 +42,38 @@ android {
         versionCode 42
         versionName '0.21.0'
         buildConfigField 'boolean', 'RESOLUTION_DIAGNOSTIC', 'false'
+        buildConfigField 'boolean', 'APPLE_HP_LOCAL_PROOF', 'false'
         manifestPlaceholders.appLabel = '@string/app_name'
     }
 
     buildFeatures { buildConfig true }
 
+    if (appleHpLabEnabled) {
+        signingConfigs {
+            appleHpLabKey {
+                if (!appleHpLabKeystore.isPresent())
+                    throw new GradleException('Apple HP lab needs its separate temporary signing store')
+                storeFile file(appleHpLabKeystore.get())
+                storePassword 'android'
+                storeType 'pkcs12'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
+    }
+
     buildTypes {
+        if (appleHpLabEnabled) {
+            appleHpLab {
+                initWith debug
+                applicationIdSuffix '.applehp.lab'
+                versionNameSuffix '-apple-hp-lab'
+                signingConfig signingConfigs.appleHpLabKey
+                buildConfigField 'boolean', 'APPLE_HP_LOCAL_PROOF', 'true'
+                matchingFallbacks = ['debug']
+                manifestPlaceholders.appLabel = 'Pad Apple HP Lab'
+            }
+        }
         resolutionDiagnostic {
             initWith debug
             applicationIdSuffix '.diagnostic'
@@ -81,6 +109,30 @@ android {
         htmlReport true
         xmlReport true
         disable 'GradleDependency', 'AndroidGradlePluginVersion', 'NewerVersionAvailable'
+    }
+}
+
+// Disabled in normal application builds. The JNI output and the test
+// fixture never enter main/debug/release or the earlier diagnostic variant.
+if (appleHpLabEnabled) {
+    def nativeHp = layout.buildDirectory.dir('generated/appleHpLab')
+    def hpFixture = layout.buildDirectory.dir('generated/appleHpLabFixture')
+    def makeHp = tasks.register('buildAppleHpLabNative', Exec) {
+        workingDir rootProject.projectDir
+        inputs.files(rootProject.fileTree('native/apple-hp') { exclude 'target/**' })
+        inputs.file(rootProject.file('scripts/build-apple-hp-lab.sh'))
+        inputs.property('ndkVersion', '27.2.12479018')
+        outputs.dir(nativeHp.map { it.dir('jniLibs') })
+        commandLine 'bash', 'scripts/build-apple-hp-lab.sh', nativeHp.get().asFile.absolutePath
+    }
+    def makeFixture = tasks.register('copyAppleHpSelfGeneratedFixture', Copy) {
+        from('src/resolutionDiagnostic/res/raw') { include 'hp_codec_proof.mp4' }
+        into(hpFixture.map { it.dir('raw') })
+    }
+    android.sourceSets.appleHpLab.jniLibs.srcDir(nativeHp.map { it.dir('jniLibs') })
+    android.sourceSets.appleHpLab.res.srcDir(hpFixture)
+    tasks.configureEach {
+        if (name == 'preAppleHpLabBuild') dependsOn makeHp, makeFixture
     }
 }
 

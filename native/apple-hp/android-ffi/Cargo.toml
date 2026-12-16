@@ -1,0 +1,17 @@
+[package]
+name = "apple-hp-android"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+local-media-test = ["apple-hp/android-local-media-test"]
+
+[dependencies]
+apple-hp = { path = ".." }
+zeroize = "=1.8.2"

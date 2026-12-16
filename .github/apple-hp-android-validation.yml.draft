@@ -1,0 +1,69 @@
+# DRAFT: intentionally outside .github/workflows. Activation is separate
+# approval; source pushes currently run only the Rust checks.
+name: Apple HP Android lab link and APK verification
+on:
+  push:
+    branches: [feat/apple-hp-rust-gpl-lab]
+    paths: [.github/workflows/apple-hp-android-validation.yml]
+permissions:
+  contents: read
+jobs:
+  lab:
+    if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/apple-hp-rust-gpl-lab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify branch identity and pinned Android/Linux tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          test -x "$JAVA_HOME_17_X64/bin/java"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$sdk" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          rustup toolchain install 1.85.1 --profile minimal
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          # Existing Gradle release channel, with official checksum verified.
+          curl --fail --silent --show-error --location https://services.gradle.org/distributions/gradle-8.9-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          # https://gradle.org/release-checksums/#8.9
+          echo "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab  $RUNNER_TEMP/gradle.zip" | sha256sum --check --status
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.9/bin" >> "$GITHUB_PATH"
+      - name: Build isolated lab package with ephemeral verification key
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/apple-hp-ephemeral.p12"
+          trap 'rm -f "$key"' EXIT
+          keytool -genkeypair -keystore "$key" -storetype PKCS12 -storepass android -keypass android             -dname 'CN=Apple HP Android Lab (ephemeral)' -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3
+          APPLE_HP_LAB_KEYSTORE="$key" gradle --no-daemon -PappleHpLab=true :app:assembleAppleHpLab
+          apk="$(find app/build/outputs/apk/appleHpLab -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$apk"
+          llvm="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          android="$ANDROID_HOME/build-tools/35.0.0"
+          python3 scripts/verify-apple-hp-lab-apk.py "$apk" --sha "$GITHUB_SHA" --readelf "$llvm/llvm-readelf" --nm "$llvm/llvm-nm" --aapt "$android/aapt"
+          "$android/zipalign" -c -P 16 -v 4 "$apk"
+          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab'"
+          "$android/apksigner" verify --min-sdk-version 26 --print-certs "$apk" > "$RUNNER_TEMP/hp-cert.txt"
+          sha="$(keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)"
+          grep -F "Signer #1 certificate SHA-256 digest: $sha" "$RUNNER_TEMP/hp-cert.txt"
+          rm -f "$key"
+          mkdir "$RUNNER_TEMP/hp-result"
+          cp "$apk" "$RUNNER_TEMP/hp-result/apple-hp-lab.apk"
+          cargo vendor --locked --versioned-dirs --manifest-path native/apple-hp/Cargo.toml             "$RUNNER_TEMP/hp-result/rust-dependency-source" > "$RUNNER_TEMP/hp-result/cargo-vendor-config.toml"
+          git archive --format tar.gz --prefix=apple-hp-source/ -o "$RUNNER_TEMP/hp-result/source-$GITHUB_SHA.tar.gz" "$GITHUB_SHA"
+          sha256sum "$apk"
+      # No upload-artifact, private key, device, GitHub write permission,
+      # release or deploy step. Any future artifact transfer requires
+      # separate approval and a confidential destination/envelope.

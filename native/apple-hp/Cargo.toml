@@ -23,3 +23,11 @@ plist = { version = "=1.8.0", default-features = false, features = ["enable_unst
 ctr = { version = "=0.9.2", features = ["zeroize"] }
 hmac = "=0.12.1"
 socket2 = { version = "=0.5.10", features = ["all"] }
+
+[features]
+# Explicitly enabled only by our separate developer/device-test app target.
+android-local-media-test = []
+
+[workspace]
+members = ["android-ffi"]
+resolver = "2"

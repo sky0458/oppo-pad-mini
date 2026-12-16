@@ -26,11 +26,11 @@ jobs:
         working-directory: native/apple-hp
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --release
-      - name: Android four-ABI source typecheck (no JNI, linking, or APK)
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features --release
+      - name: Android four-ABI Rust source typecheck (no NDK link or APK)
         working-directory: native/apple-hp
         run: |
           for target in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
-            cargo check --locked --release --target "$target"
+            cargo check --locked --workspace --all-features --release --target "$target"
           done
