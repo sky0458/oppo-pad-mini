@@ -1,4 +1,4 @@
-# Repeat the same offline validation after fixing Android's Buffer.flip return type.
+# Validate the same offline fixture and the single-sample Surface gate.
 # DRAFT: intentionally outside .github/workflows. Activation is separate
 # approval; source pushes currently run only the Rust checks.
 name: Apple HP Android lab link and APK verification
@@ -45,6 +45,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/test-apple-hp-offline-surface.sh
           key="$RUNNER_TEMP/apple-hp-ephemeral.p12"
           trap 'rm -f "$key"' EXIT
           keytool -genkeypair -keystore "$key" -storetype PKCS12 -storepass android -keypass android             -dname 'CN=Apple HP Android Lab (ephemeral)' -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3
@@ -55,7 +56,7 @@ jobs:
           android="$ANDROID_HOME/build-tools/35.0.0"
           python3 scripts/verify-apple-hp-lab-apk.py "$apk" --sha "$GITHUB_SHA" --readelf "$llvm/llvm-readelf" --nm "$llvm/llvm-nm" --aapt "$android/aapt"
           "$android/zipalign" -c -P 16 -v 4 "$apk"
-          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v2'"
+          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v3'"
           "$android/apksigner" verify --min-sdk-version 26 --print-certs "$apk" > "$RUNNER_TEMP/hp-cert.txt"
           sha="$(keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)"
           grep -F "Signer #1 certificate SHA-256 digest: $sha" "$RUNNER_TEMP/hp-cert.txt"

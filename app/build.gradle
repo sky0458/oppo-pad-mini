@@ -66,12 +66,12 @@ android {
         if (appleHpLabEnabled) {
             appleHpLab {
                 initWith debug
-                applicationIdSuffix '.applehp.lab.v2'
-                versionNameSuffix '-apple-hp-lab-v2'
+                applicationIdSuffix '.applehp.lab.v3'
+                versionNameSuffix '-apple-hp-lab-v3'
                 signingConfig signingConfigs.appleHpLabKey
                 buildConfigField 'boolean', 'APPLE_HP_LOCAL_PROOF', 'true'
                 matchingFallbacks = ['debug']
-                manifestPlaceholders.appLabel = 'Pad Apple HP Lab v2'
+                manifestPlaceholders.appLabel = 'Pad Apple HP Lab v3'
             }
         }
         resolutionDiagnostic {

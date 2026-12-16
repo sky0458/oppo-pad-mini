@@ -42,7 +42,7 @@ final class HpNative {
     static native int csd(long attempt, long lease, int part, ByteBuffer dst);
     static native long bind(long attempt, long lease);
     static native int submit(long attempt, long binding, long lease, MediaCodec codec, int slot, ByteBuffer dst);
-    static native int releaseOutput(long attempt, long binding, long pts, MediaCodec codec, int slot);
+    static native int releaseOutput(long attempt, long binding, long pts, MediaCodec codec, int slot, long surfaceNs);
     static native long rendered(long attempt, long binding, long pts);
     static native int reveal(long attempt, long binding, long receipt, Runnable commit);
     static native int current(long attempt, long binding);

@@ -78,6 +78,10 @@ final class HpOfflineTrace {
     }
 
     void fail(int generation, int evidence, Exception error) {
+        fail(generation, evidence, null, error);
+    }
+
+    void fail(int generation, int evidence, OfflineSurfaceProbe probe, Exception error) {
         if (reported) return;
         reported = true;
         int result = error instanceof NativeStatus e ? e.result : nativeReturn;
@@ -93,7 +97,8 @@ final class HpOfflineTrace {
                 + " size=" + supportedSize + " sizeRate=" + supportedSizeRate
                 + " minWidth=" + (minWidth == Integer.MAX_VALUE ? -1 : minWidth)
                 + " minHeight=" + (minHeight == Integer.MAX_VALUE ? -1 : minHeight)
-                + " evidence=" + evidence + codec);
+                + " evidence=" + evidence + (probe == null ? "" :
+                    " surfaceTrace=" + probe.bits() + " lastFrameEvidence=" + probe.lastFrameBits()) + codec);
     }
 
     void passTwoGenerations(int evidence) {
