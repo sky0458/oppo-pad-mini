@@ -39,6 +39,7 @@ pub enum Error {
     InvalidRecord,
     UnexpectedControl,
     MediaRejected,
+    MediaPortUnconfirmed,
     EndpointNotAllowed,
     AlreadyStarted,
     Deadline,

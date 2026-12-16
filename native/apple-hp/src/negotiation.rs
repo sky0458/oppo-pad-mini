@@ -2,7 +2,7 @@
 // Apple HP media control adapted from pinned nekohasekai/open-screen-sharing:
 // internal/rfb/media/{offer,reply,protobuf}.go. Only one SDR video leg is negotiated.
 
-use crate::{admission::Error, control_records::ProtectedControl};
+use crate::{admission::Error, control_records::ProtectedControl, secure_video::PacketPlane};
 use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression};
 use plist::{
     stream::{BinaryReader, Event},
@@ -43,6 +43,7 @@ pub struct NegotiatedVideo<T> {
     capabilities: SupportedVideo,
     answer: VideoAnswer,
     video_port: u16,
+    protected_port_confirmed: bool,
 }
 
 impl<T: Read + Write> NegotiatedVideo<T> {
@@ -50,7 +51,7 @@ impl<T: Read + Write> NegotiatedVideo<T> {
         self.answer
     }
 
-    pub fn video_port(&self) -> u16 {
+    pub fn proposed_video_port(&self) -> u16 {
         self.video_port
     }
 
@@ -58,9 +59,46 @@ impl<T: Read + Write> NegotiatedVideo<T> {
         self.capabilities
     }
 
+    /// Move these one-time media keys into a packet codec. No second writer
+    /// can be constructed from the same key/index pair. The caller must keep
+    /// the control owner alive and establish the authorized UDP path separately.
+    pub fn into_packet_plane(
+        self,
+    ) -> Result<(ProtectedControl<T>, ConfirmedVideoPort, PacketPlane), Error> {
+        if !self.protected_port_confirmed {
+            return Err(Error::MediaPortUnconfirmed);
+        }
+        let Self {
+            control,
+            secrets,
+            capabilities,
+            answer,
+            video_port,
+            ..
+        } = self;
+        let packets = PacketPlane::new(
+            &secrets.inbound,
+            &secrets.outbound,
+            capabilities,
+            secrets.source_id,
+            answer.expected_ssrc,
+        );
+        Ok((control, ConfirmedVideoPort(video_port), packets))
+    }
+
     pub fn abort(self) {
         self.control.abort();
         drop(self.secrets);
+    }
+}
+
+/// Port advertised on the authorized control connection and confirmed in
+/// protected records. Use it only with that same connection's endpoint.
+pub struct ConfirmedVideoPort(u16);
+
+impl ConfirmedVideoPort {
+    pub fn port(&self) -> u16 {
+        self.0
     }
 }
 
@@ -81,20 +119,24 @@ impl<T: Read + Write> ProtectedControl<T> {
     /// input available. The audio compatibility descriptor is receive-only
     /// on the remote side; the client never opens an audio leg.
     pub fn negotiate_video(mut self, codecs: SupportedVideo) -> Result<NegotiatedVideo<T>, Error> {
-        let ports = self.next_media_control()?;
+        let (ports, mut protected_port_confirmed) = self.next_media_event()?;
         let video_port = parse_ports(&ports)?;
         let Offer { wire, secrets } = make_offer(codecs)?;
         self.send_media_offer(&wire)?;
         let mut answer = None;
         for _ in 0..5 {
-            let response = self.next_media_control()?;
+            let (response, protected) = self.next_media_event()?;
             if response.get(2..4) == Some(&[0, 1]) {
                 // Identical repeats while an offer is outstanding are benign.
                 // A changed destination is not silently accepted or reoffered.
                 if parse_ports(&response)? != video_port {
                     return Err(Error::MediaRejected);
                 }
+                protected_port_confirmed |= protected;
                 continue;
+            }
+            if !protected {
+                return Err(Error::MediaRejected);
             }
             answer = Some(parse_answer(&response)?);
             break;
@@ -106,6 +148,7 @@ impl<T: Read + Write> ProtectedControl<T> {
             capabilities: codecs,
             answer,
             video_port,
+            protected_port_confirmed,
         })
     }
 }
@@ -438,11 +481,12 @@ fn plist_blob(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 fn inflate(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    ZlibDecoder::new(bytes)
+    let mut decoder = ZlibDecoder::new(bytes);
+    (&mut decoder)
         .take(MAX_INFLATED + 1)
         .read_to_end(out)
         .map_err(|_| Error::MediaRejected)?;
-    if out.len() as u64 > MAX_INFLATED {
+    if out.len() as u64 > MAX_INFLATED || decoder.total_in() != bytes.len() as u64 {
         return Err(Error::MediaRejected);
     }
     Ok(())

@@ -90,11 +90,15 @@ impl<T: Read + Write> ProtectedControl<T> {
     /// Before returning any early rectangles the record transition has completed.
     /// Any unsupported message/rekey or withdrawn permission is terminal.
     pub fn next_media_control(&mut self) -> Result<Box<[u8]>, Error> {
+        self.next_media_event().map(|(body, _)| body)
+    }
+
+    pub(crate) fn next_media_event(&mut self) -> Result<(Box<[u8]>, bool), Error> {
         if self.terminal {
             return Err(Error::UnexpectedControl);
         }
         if let Some(early) = self.early.pop_front() {
-            return Ok(early);
+            return Ok((early, false));
         }
         let result = self.receive();
         if result.is_err() {
@@ -102,7 +106,7 @@ impl<T: Read + Write> ProtectedControl<T> {
             let _ = self.io.take();
             self.early.clear();
         }
-        result
+        result.map(|body| (body, true))
     }
 
     fn receive(&mut self) -> Result<Box<[u8]>, Error> {
@@ -447,7 +451,7 @@ mod tests {
                 hevc: true,
             })
             .unwrap();
-        assert_eq!(negotiated.video_port(), 6000);
+        assert_eq!(negotiated.proposed_video_port(), 6000);
         assert_eq!(negotiated.answer().declared_size, Some((1280, 720)));
         let output = output.borrow();
         let start = start_messages(false).len() + SET_ENCRYPTION_2.len();
@@ -460,7 +464,42 @@ mod tests {
             usize::from(u16::from_be_bytes([sent[2], sent[3]]))
         );
         assert!(encrypted.is_empty());
-        negotiated.abort();
+        let (control, port, packet_plane) = negotiated.into_packet_plane().unwrap();
+        assert_eq!(port.port(), 6000);
+        assert_ne!(packet_plane.local_source(), 0);
+        control.abort();
+    }
+
+    #[test]
+    fn plaintext_port_is_only_a_hint_and_cannot_activate_packet_plane() {
+        use crate::negotiation::{
+            tests::{fixture_answer, ports},
+            SupportedVideo,
+        };
+        let mut peer = vec![0, 0, 0, 3];
+        rectangle(&mut peer, MEDIA_RECT, &ports());
+        rectangle(&mut peer, REKEY_RECT, &REKEY);
+        let (_, crypto) = RecordKeys::unwrap(&[0; 16], &REKEY);
+        let mut protected = Vec::new();
+        rectangle(&mut protected, MEDIA_RECT, &fixture_answer(1, true));
+        crypto
+            .writer()
+            .write_records(&mut peer, &protected)
+            .unwrap();
+        let (control, _) = preauthorised(peer, false);
+        let negotiated = control
+            .protect_initial_control()
+            .unwrap()
+            .negotiate_video(SupportedVideo {
+                avc: true,
+                hevc: false,
+            })
+            .unwrap();
+        assert_eq!(negotiated.proposed_video_port(), 6000);
+        assert!(matches!(
+            negotiated.into_packet_plane(),
+            Err(Error::MediaPortUnconfirmed)
+        ));
     }
 
     #[test]

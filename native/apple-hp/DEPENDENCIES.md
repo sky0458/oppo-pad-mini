@@ -19,6 +19,7 @@ Complete Cargo.lock package set, including build and target-conditional packages
 | [`crc32fast`](https://crates.io/crates/crc32fast/1.5.6) | `1.5.6` | `MIT OR Apache-2.0` |
 | [`crypto-bigint`](https://crates.io/crates/crypto-bigint/0.5.5) | `0.5.5` | `Apache-2.0 OR MIT` |
 | [`crypto-common`](https://crates.io/crates/crypto-common/0.1.7) | `0.1.7` | `MIT OR Apache-2.0` |
+| [`ctr`](https://crates.io/crates/ctr/0.9.2) | `0.9.2` | `MIT OR Apache-2.0` |
 | [`der`](https://crates.io/crates/der/0.7.10) | `0.7.10` | `Apache-2.0 OR MIT` |
 | [`deranged`](https://crates.io/crates/deranged/0.5.9) | `0.5.9` | `MIT OR Apache-2.0` |
 | [`digest`](https://crates.io/crates/digest/0.10.7) | `0.10.7` | `MIT OR Apache-2.0` |

@@ -18,3 +18,5 @@ mod handshake_test;
 pub mod control_records;
 
 pub mod negotiation;
+
+pub mod secure_video;
