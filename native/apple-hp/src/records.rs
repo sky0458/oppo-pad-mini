@@ -113,6 +113,10 @@ impl RecordReader {
         Ok(&self.state.scratch[body])
     }
 
+    pub(crate) fn has_buffered_plain(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(crate) fn read_plain(
         &mut self,
         src: &mut impl Read,

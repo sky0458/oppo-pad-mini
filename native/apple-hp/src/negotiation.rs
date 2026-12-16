@@ -124,22 +124,36 @@ impl<T: Read + Write> ProtectedControl<T> {
         let Offer { wire, secrets } = make_offer(codecs)?;
         self.send_media_offer(&wire)?;
         let mut answer = None;
-        for _ in 0..5 {
-            let (response, protected) = self.next_media_event()?;
+        for _ in 0..6 {
+            if protected_port_confirmed && answer.is_some() {
+                break;
+            }
+            let (response, protected) = match self.next_media_event() {
+                Err(Error::Transport(
+                    std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::UnexpectedEof,
+                )) if !protected_port_confirmed && answer.is_some() => {
+                    return Err(Error::MediaPortUnconfirmed);
+                }
+                result => result?,
+            };
             if response.get(2..4) == Some(&[0, 1]) {
-                // Identical repeats while an offer is outstanding are benign.
-                // A changed destination is not silently accepted or reoffered.
+                // Same port may be repeated on either side of the answer.
+                // Its first protected confirmation is the actionable one.
                 if parse_ports(&response)? != video_port {
                     return Err(Error::MediaRejected);
                 }
                 protected_port_confirmed |= protected;
                 continue;
             }
-            if !protected {
+            if !protected || answer.is_some() {
                 return Err(Error::MediaRejected);
             }
             answer = Some(parse_answer(&response)?);
-            break;
+        }
+        if !protected_port_confirmed {
+            return Err(Error::MediaPortUnconfirmed);
         }
         let answer = answer.ok_or(Error::MediaRejected)?;
         Ok(NegotiatedVideo {

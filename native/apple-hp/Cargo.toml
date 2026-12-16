@@ -22,3 +22,4 @@ flate2 = "=1.1.11"
 plist = { version = "=1.8.0", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 ctr = { version = "=0.9.2", features = ["zeroize"] }
 hmac = "=0.12.1"
+socket2 = { version = "=0.5.10", features = ["all"] }

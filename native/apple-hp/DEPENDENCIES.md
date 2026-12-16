@@ -1,6 +1,6 @@
 # Locked Rust source dependencies
 
-Complete Cargo.lock package set, including build and target-conditional packages. The source CI does not link or distribute an Android binary. For an eventual binary, select and retain each included crate’s original copyright and license notices and verify the actual ABI-specific closure.
+Complete Cargo.lock package set, including build and target-conditional packages. The source CI does not link or distribute an Android binary. For an eventual binary, select and retain each included crate’s original copyright and license notices and verify the actual ABI-specific closure. Socket2 supports other targets in its upstream manifest; the locked Windows packages are not built or linked for Android.
 
 | Package | Version | License (crate manifest) |
 | --- | --- | --- |
@@ -62,6 +62,7 @@ Complete Cargo.lock package set, including build and target-conditional packages
 | [`signature`](https://crates.io/crates/signature/2.2.0) | `2.2.0` | `Apache-2.0 OR MIT` |
 | [`simd-adler32`](https://crates.io/crates/simd-adler32/0.3.10) | `0.3.10` | `MIT` |
 | [`smallvec`](https://crates.io/crates/smallvec/1.16.6) | `1.16.6` | `MIT OR Apache-2.0` |
+| [`socket2`](https://crates.io/crates/socket2/0.5.10) | `0.5.10` | `MIT OR Apache-2.0` |
 | [`spin`](https://crates.io/crates/spin/0.9.9) | `0.9.9` | `MIT` |
 | [`spki`](https://crates.io/crates/spki/0.7.3) | `0.7.3` | `Apache-2.0 OR MIT` |
 | [`subtle`](https://crates.io/crates/subtle/2.6.1) | `2.6.1` | `BSD-3-Clause` |
@@ -74,6 +75,16 @@ Complete Cargo.lock package set, including build and target-conditional packages
 | [`unicode-ident`](https://crates.io/crates/unicode-ident/1.0.27) | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | [`version_check`](https://crates.io/crates/version_check/0.9.5) | `0.9.5` | `MIT/Apache-2.0` |
 | [`wasi`](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1) | `0.11.1+wasi-snapshot-preview1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
+| [`windows-sys`](https://crates.io/crates/windows-sys/0.52.0) | `0.52.0` | `MIT OR Apache-2.0` |
+| [`windows-targets`](https://crates.io/crates/windows-targets/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_aarch64_gnullvm`](https://crates.io/crates/windows_aarch64_gnullvm/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_aarch64_msvc`](https://crates.io/crates/windows_aarch64_msvc/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_i686_gnu`](https://crates.io/crates/windows_i686_gnu/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_i686_gnullvm`](https://crates.io/crates/windows_i686_gnullvm/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_i686_msvc`](https://crates.io/crates/windows_i686_msvc/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_x86_64_gnu`](https://crates.io/crates/windows_x86_64_gnu/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_x86_64_gnullvm`](https://crates.io/crates/windows_x86_64_gnullvm/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
+| [`windows_x86_64_msvc`](https://crates.io/crates/windows_x86_64_msvc/0.52.6) | `0.52.6` | `MIT OR Apache-2.0` |
 | [`zerocopy`](https://crates.io/crates/zerocopy/0.8.66) | `0.8.66` | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | [`zerocopy-derive`](https://crates.io/crates/zerocopy-derive/0.8.66) | `0.8.66` | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | [`zeroize`](https://crates.io/crates/zeroize/1.8.2) | `1.8.2` | `Apache-2.0 OR MIT` |

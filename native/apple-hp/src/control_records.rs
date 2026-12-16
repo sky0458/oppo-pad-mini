@@ -148,6 +148,37 @@ impl<T: Read + Write> ProtectedControl<T> {
     }
 }
 
+impl ProtectedControl<crate::transport::OwnedTcp> {
+    pub(crate) fn authorized_socket(&self) -> Result<&crate::transport::OwnedTcp, Error> {
+        self.io.as_ref().ok_or(Error::UnexpectedControl)
+    }
+
+    pub(crate) fn watch_control(mut self) -> Result<(), Error> {
+        let stop = self.authorized_socket()?.stop_handle();
+        while !stop.cancelled() {
+            let io = self.io.as_mut().ok_or(Error::UnexpectedControl)?;
+            // Idle runtime control stays cancellable. If a peer starts a
+            // message, the transport budgets its completion from its first byte.
+            io.start_next_control_message(
+                self.reader.has_buffered_plain()
+                    || self.progress.left != 0
+                    || self.progress.until_end,
+            )?;
+            let mut stream = RecordStream {
+                socket: io,
+                records: &mut self.reader,
+            };
+            match next_event(&mut stream, &mut self.progress)? {
+                Event::Metadata => (),
+                // Re-negotiation is not implemented for the initial single
+                // running generation. Never continue using retired metadata.
+                Event::Media(_) | Event::Rekey(_) => return Err(Error::UnexpectedControl),
+            };
+        }
+        Err(Error::Cancelled)
+    }
+}
+
 struct RecordStream<'a, T> {
     socket: &'a mut T,
     records: &'a mut RecordReader,
@@ -258,7 +289,7 @@ fn next_event(io: &mut impl Read, frame: &mut Rectangles) -> Result<Event, Error
     }
 }
 
-fn start_messages(auto_probe: bool) -> Vec<u8> {
+pub(crate) fn start_messages(auto_probe: bool) -> Vec<u8> {
     let mut prelude = [0_u8; 66];
     prelude[0] = 0x21;
     prelude[3] = 62;
@@ -435,8 +466,8 @@ mod tests {
         rectangle(&mut peer, REKEY_RECT, &REKEY);
         let (_, crypto) = RecordKeys::unwrap(&[0; 16], &REKEY);
         let mut protected = Vec::new();
-        rectangle(&mut protected, MEDIA_RECT, &ports());
         rectangle(&mut protected, MEDIA_RECT, &fixture_answer(1, true));
+        rectangle(&mut protected, MEDIA_RECT, &ports());
         crypto
             .writer()
             .write_records(&mut peer, &protected)
@@ -487,19 +518,15 @@ mod tests {
             .write_records(&mut peer, &protected)
             .unwrap();
         let (control, _) = preauthorised(peer, false);
-        let negotiated = control
-            .protect_initial_control()
-            .unwrap()
-            .negotiate_video(SupportedVideo {
-                avc: true,
-                hevc: false,
-            })
-            .unwrap();
-        assert_eq!(negotiated.proposed_video_port(), 6000);
-        assert!(matches!(
-            negotiated.into_packet_plane(),
-            Err(Error::MediaPortUnconfirmed)
-        ));
+        let negotiated =
+            control
+                .protect_initial_control()
+                .unwrap()
+                .negotiate_video(SupportedVideo {
+                    avc: true,
+                    hevc: false,
+                });
+        assert!(matches!(negotiated, Err(Error::MediaPortUnconfirmed)));
     }
 
     #[test]

@@ -4,11 +4,13 @@ use crate::{
     admission::{verify_advertised_key, EnrolledKey, Error},
     control::{ControlGranted, SessionChoice, SessionOffer},
 };
+use socket2::{SockRef, TcpKeepalive};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender},
         Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
@@ -16,6 +18,7 @@ use std::{
 
 const SCREEN_SHARING_PORT: u16 = 5900;
 const MAX_SETUP: Duration = Duration::from_secs(45);
+const CONTROL_MESSAGE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_CONNECT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
@@ -39,7 +42,7 @@ impl CancelHandle {
         }
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.0.stopped.load(Ordering::Acquire)
     }
 
@@ -62,12 +65,12 @@ pub struct ControlRequest<'a> {
 }
 
 /// This intentionally runs on a connection worker, not Android's UI thread.
-/// The chooser must respect the absolute deadline or return promptly on
-/// cancellation. The returned state is pre-media and cannot yet send input.
+/// A one-shot prompt is handed off without blocking the UI, and the worker's
+/// wait obeys the same absolute setup deadline. This state cannot yet send input.
 pub fn open_stock_control(
     request: ControlRequest<'_>,
     stop: &CancelHandle,
-    choose: impl FnOnce(SessionOffer, Instant) -> Option<SessionChoice>,
+    choices: &SyncSender<SessionPrompt>,
 ) -> Result<ControlGranted<OwnedTcp>, Error> {
     if !allowed(request.endpoint) {
         return Err(Error::EndpointNotAllowed);
@@ -92,7 +95,7 @@ pub fn open_stock_control(
         let auth = pinned.authenticate_account(request.username, request.password, stopped)?;
         let grant = auth.initialize_control(
             request.client_label,
-            |offered| choose(offered, deadline),
+            |offered| wait_for_choice(choices, offered, deadline, stop),
             stopped,
         )?;
         if stopped() {
@@ -110,17 +113,77 @@ pub fn open_stock_control(
     }
 }
 
+/// One prompt from the current connection; no account name or password.
+pub struct SessionPrompt {
+    pub offer: SessionOffer,
+    pub deadline: Instant,
+    response: SyncSender<SessionChoice>,
+}
+
+impl SessionPrompt {
+    /// Called only after an explicit selection by the user. A successful
+    /// submission only acknowledges the local choice, not system permission.
+    pub fn choose(self, choice: SessionChoice) -> bool {
+        let offered = match choice {
+            SessionChoice::SharedConsole => self.offer.shared_console,
+            SessionChoice::OwnSession => self.offer.own_session,
+        };
+        offered && Instant::now() < self.deadline && self.response.try_send(choice).is_ok()
+    }
+}
+
+fn wait_for_choice(
+    choices: &SyncSender<SessionPrompt>,
+    offer: SessionOffer,
+    deadline: Instant,
+    stop: &CancelHandle,
+) -> Option<SessionChoice> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    choices
+        .try_send(SessionPrompt {
+            offer,
+            deadline,
+            response: tx,
+        })
+        .ok()?;
+    while !stop.cancelled() {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+            Ok(choice) => return Some(choice),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
 /// Owns the connection while the setup deadline is active. The only clone is
 /// private and exists so cancelling can use shutdown to interrupt the owner.
 pub struct OwnedTcp {
     socket: TcpStream,
     stop: CancelHandle,
     deadline: Instant,
+    control: Option<ControlTiming>,
+}
+
+struct ControlTiming {
+    budget: Duration,
+    after_first_byte: Option<Instant>,
 }
 
 impl OwnedTcp {
-    fn install(socket: TcpStream, stop: CancelHandle, deadline: Instant) -> Result<Self, Error> {
+    pub(crate) fn install(
+        socket: TcpStream,
+        stop: CancelHandle,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
         socket.set_nodelay(true)?;
+        let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(5));
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        let keepalive = keepalive
+            .with_interval(Duration::from_secs(5))
+            .with_retries(3);
+        SockRef::from(&socket).set_tcp_keepalive(&keepalive)?;
         {
             let mut slot = stop.slot();
             if stop.cancelled() {
@@ -132,14 +195,55 @@ impl OwnedTcp {
             socket,
             stop,
             deadline,
+            control: None,
         })
+    }
+
+    pub(crate) fn addresses(&self) -> Result<(SocketAddr, SocketAddr), Error> {
+        Ok((self.socket.local_addr()?, self.socket.peer_addr()?))
+    }
+
+    pub(crate) fn stop_handle(&self) -> CancelHandle {
+        self.stop.clone()
+    }
+
+    pub(crate) fn original_deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn start_next_control_message(
+        &mut self,
+        already_started: bool,
+    ) -> Result<(), Error> {
+        if self.stop.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let after_first_byte = if already_started {
+            self.control
+                .as_ref()
+                .and_then(|t| t.after_first_byte)
+                .or_else(|| Some(Instant::now() + CONTROL_MESSAGE_BUDGET))
+        } else {
+            None
+        };
+        self.control = Some(ControlTiming {
+            budget: CONTROL_MESSAGE_BUDGET,
+            after_first_byte,
+        });
+        Ok(())
     }
 
     fn before_io(&self) -> io::Result<Duration> {
         if self.stop.cancelled() {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        self.deadline
+        let deadline = match &self.control {
+            Some(timing) => timing
+                .after_first_byte
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+            None => self.deadline,
+        };
+        deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| io::ErrorKind::TimedOut.into())
@@ -148,8 +252,29 @@ impl OwnedTcp {
 
 impl Read for OwnedTcp {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.before_io()?))?;
-        self.socket.read(data)
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.stop.cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        if let Some(timing) = self
+            .control
+            .as_mut()
+            .filter(|t| t.after_first_byte.is_none())
+        {
+            // Quiet control is open-ended and cancellable (and has kernel TCP
+            // keepalive). The strict absolute budget starts with the first byte.
+            self.socket.set_read_timeout(None)?;
+            let n = self.socket.read(&mut data[..1])?;
+            if n != 0 {
+                timing.after_first_byte = Some(Instant::now() + timing.budget);
+            }
+            Ok(n)
+        } else {
+            self.socket.set_read_timeout(Some(self.before_io()?))?;
+            self.socket.read(data)
+        }
     }
 }
 
@@ -264,5 +389,61 @@ mod tests {
         ] {
             assert!(!allowed(no.parse().unwrap()));
         }
+    }
+    #[test]
+    fn a_late_or_cancelled_android_choice_cannot_open_the_waiting_attempt() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        let stop = CancelHandle::default();
+        let offer = SessionOffer {
+            shared_console: true,
+            own_session: false,
+        };
+        let outcome = wait_for_choice(&send, offer, now + Duration::from_millis(60), &stop);
+        assert!(outcome.is_none());
+        let stale = receive.try_recv().unwrap();
+        assert!(!stale.choose(SessionChoice::SharedConsole));
+
+        let cancel = stop.clone();
+        let t = thread::spawn(move || {
+            wait_for_choice(
+                &send,
+                offer,
+                Instant::now() + Duration::from_secs(3),
+                &cancel,
+            )
+        });
+        let prompt = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        stop.cancel();
+        assert_eq!(t.join().unwrap(), None);
+        assert!(!prompt.choose(SessionChoice::SharedConsole));
+    }
+    #[test]
+    fn healthy_control_idle_outlasts_partial_read_budget() {
+        let (our, mut server) = local();
+        let stop = CancelHandle::default();
+        let mut transport =
+            OwnedTcp::install(our, stop, Instant::now() + Duration::from_secs(2)).unwrap();
+        transport.control = Some(ControlTiming {
+            budget: Duration::from_millis(55),
+            after_first_byte: None,
+        });
+        let peer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            server.write_all(&[8, 9]).unwrap();
+            server.write_all(&[10]).unwrap();
+            thread::sleep(Duration::from_millis(140));
+        });
+        let mut bytes = [0; 2];
+        transport.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [8, 9]);
+        transport.control.as_mut().unwrap().after_first_byte = None;
+        let error = transport.read_exact(&mut bytes).unwrap_err().kind();
+        assert!(matches!(
+            error,
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        assert_eq!(bytes[0], 10);
+        peer.join().unwrap();
     }
 }
