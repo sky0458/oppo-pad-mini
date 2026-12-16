@@ -1,13 +1,17 @@
 # Locked Rust source dependencies
 
-Complete Cargo.lock package set, including build and target-conditional packages. The audited source CI does not link or distribute an Android binary. For an eventual binary, select and retain each included crate’s original copyright and license notices and verify the actual ABI-specific closure.
+Complete Cargo.lock package set, including build and target-conditional packages. The source CI does not link or distribute an Android binary. For an eventual binary, select and retain each included crate’s original copyright and license notices and verify the actual ABI-specific closure.
 
 | Package | Version | License (crate manifest) |
 | --- | --- | --- |
+| [`aes`](https://crates.io/crates/aes/0.8.4) | `0.8.4` | `MIT OR Apache-2.0` |
 | [`autocfg`](https://crates.io/crates/autocfg/1.5.2) | `1.5.2` | `Apache-2.0 OR MIT` |
 | [`base64ct`](https://crates.io/crates/base64ct/1.8.3) | `1.8.3` | `Apache-2.0 OR MIT` |
 | [`block-buffer`](https://crates.io/crates/block-buffer/0.10.4) | `0.10.4` | `MIT OR Apache-2.0` |
+| [`block-padding`](https://crates.io/crates/block-padding/0.3.3) | `0.3.3` | `MIT OR Apache-2.0` |
+| [`cbc`](https://crates.io/crates/cbc/0.1.2) | `0.1.2` | `MIT OR Apache-2.0` |
 | [`cfg-if`](https://crates.io/crates/cfg-if/1.0.5) | `1.0.5` | `MIT OR Apache-2.0` |
+| [`cipher`](https://crates.io/crates/cipher/0.4.4) | `0.4.4` | `MIT OR Apache-2.0` |
 | [`const-oid`](https://crates.io/crates/const-oid/0.9.6) | `0.9.6` | `Apache-2.0 OR MIT` |
 | [`cpufeatures`](https://crates.io/crates/cpufeatures/0.2.17) | `0.2.17` | `MIT OR Apache-2.0` |
 | [`crypto-bigint`](https://crates.io/crates/crypto-bigint/0.5.5) | `0.5.5` | `Apache-2.0 OR MIT` |
@@ -17,6 +21,7 @@ Complete Cargo.lock package set, including build and target-conditional packages
 | [`generic-array`](https://crates.io/crates/generic-array/0.14.7) | `0.14.7` | `MIT` |
 | [`getrandom`](https://crates.io/crates/getrandom/0.2.17) | `0.2.17` | `MIT OR Apache-2.0` |
 | [`hmac`](https://crates.io/crates/hmac/0.12.1) | `0.12.1` | `MIT OR Apache-2.0` |
+| [`inout`](https://crates.io/crates/inout/0.1.4) | `0.1.4` | `MIT OR Apache-2.0` |
 | [`lazy_static`](https://crates.io/crates/lazy_static/1.5.1) | `1.5.1` | `MIT OR Apache-2.0` |
 | [`libc`](https://crates.io/crates/libc/0.2.191) | `0.2.191` | `MIT OR Apache-2.0` |
 | [`libm`](https://crates.io/crates/libm/0.2.16) | `0.2.16` | `MIT` |
@@ -34,6 +39,7 @@ Complete Cargo.lock package set, including build and target-conditional packages
 | [`rand_chacha`](https://crates.io/crates/rand_chacha/0.3.1) | `0.3.1` | `MIT OR Apache-2.0` |
 | [`rand_core`](https://crates.io/crates/rand_core/0.6.4) | `0.6.4` | `MIT OR Apache-2.0` |
 | [`rsa`](https://crates.io/crates/rsa/0.9.10) | `0.9.10` | `MIT OR Apache-2.0` |
+| [`sha1`](https://crates.io/crates/sha1/0.10.6) | `0.10.6` | `MIT OR Apache-2.0` |
 | [`sha2`](https://crates.io/crates/sha2/0.10.9) | `0.10.9` | `MIT OR Apache-2.0` |
 | [`signature`](https://crates.io/crates/signature/2.2.0) | `2.2.0` | `Apache-2.0 OR MIT` |
 | [`smallvec`](https://crates.io/crates/smallvec/1.16.6) | `1.16.6` | `MIT OR Apache-2.0` |

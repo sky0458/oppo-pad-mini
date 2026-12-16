@@ -5,3 +5,12 @@ pub mod admission;
 
 mod groups;
 mod srp;
+
+pub mod control;
+
+pub mod records;
+
+pub mod transport;
+
+#[cfg(all(test, unix))]
+mod handshake_test;

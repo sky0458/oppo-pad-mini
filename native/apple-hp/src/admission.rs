@@ -32,6 +32,14 @@ pub enum Error {
     AuthenticationRejected,
     EntropyUnavailable,
     Cancelled,
+    InvalidServerInit,
+    MissingHighPerformance,
+    NoControlPermission,
+    InvalidSessionSelection,
+    InvalidRecord,
+    EndpointNotAllowed,
+    AlreadyStarted,
+    Deadline,
 }
 
 impl From<io::Error> for Error {
@@ -73,12 +81,14 @@ impl<T> PinnedPeer<T> {
 
 /// The peer's SRP proof and final authentication result were both checked.
 /// The app must still obtain control permission and process any session choice.
-pub struct Authenticated<T> {
-    io: T,
-    wrap_key: Zeroizing<[u8; 16]>,
+pub struct Authenticated<'secret, T> {
+    pub(crate) io: T,
+    pub(crate) wrap_key: Zeroizing<[u8; 16]>,
+    pub(crate) username: &'secret str,
+    pub(crate) password: &'secret [u8],
 }
 
-impl<T> Authenticated<T> {
+impl<T> Authenticated<'_, T> {
     pub fn abort(self) {
         drop(self.io);
         drop(self.wrap_key);
@@ -89,12 +99,12 @@ impl<T: Read + Write> PinnedPeer<T> {
     /// Continue on the same pinned transport. No alternate authentication mode
     /// or reconnect is available. Call from the connection worker, never UI.
     /// The caller owns and is responsible for erasing the borrowed password.
-    pub fn authenticate_account(
+    pub fn authenticate_account<'secret>(
         self,
-        username: &str,
-        password: &[u8],
+        username: &'secret str,
+        password: &'secret [u8],
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<Authenticated<T>, Error> {
+    ) -> Result<Authenticated<'secret, T>, Error> {
         let Self {
             mut io,
             advertised_der,
@@ -164,11 +174,16 @@ impl<T: Read + Write> PinnedPeer<T> {
             return Err(Error::AuthenticationRejected);
         }
         check_cancelled(&mut cancelled)?;
-        Ok(Authenticated { io, wrap_key })
+        Ok(Authenticated {
+            io,
+            wrap_key,
+            username,
+            password,
+        })
     }
 }
 
-fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<(), Error> {
+pub(crate) fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<(), Error> {
     if cancelled() {
         Err(Error::Cancelled)
     } else {
@@ -263,7 +278,7 @@ pub fn verify_advertised_key<T: Read + Write>(
     })
 }
 
-fn read<const N: usize>(io: &mut impl Read) -> Result<[u8; N], Error> {
+pub(crate) fn read<const N: usize>(io: &mut impl Read) -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     io.read_exact(&mut bytes)?;
     Ok(bytes)

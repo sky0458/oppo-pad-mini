@@ -15,3 +15,6 @@ rand_chacha = "=0.3.1"
 rand_core = { version = "=0.6.4", features = ["getrandom"] }
 rsa = { version = "=0.9.10", default-features = false, features = ["std"] }
 zeroize = "=1.8.2"
+aes = { version = "=0.8.4", features = ["zeroize"] }
+cbc = "=0.1.2"
+sha1 = "=0.10.6"
