@@ -127,6 +127,16 @@ public class ArchitectureRulesTest {
     }
 
     @Test
+    public void localCodecAdapterMustNotReachNetworkOrRemoteProtocols() {
+        noClasses()
+                .that().resideInAPackage(BASE + ".repo.manager.mediacodec..")
+                .should().dependOnClassesThat().resideInAnyPackage(
+                        BASE + ".repo.manager.rfb..", BASE + ".repo.manager.rdp..", BASE + ".repo.manager.hp..",
+                        "java.net..", "javax.net..", "java.nio.channels..", "android.net..")
+                .check(productionClasses);
+    }
+
+    @Test
     public void rfbProtocolAndCodecsMustRemainPureJavaExceptConnectivityAdapters() {
         noClasses()
                 .that().resideInAPackage(BASE + ".repo.manager.rfb..")

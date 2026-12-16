@@ -1,0 +1,11 @@
+<resources>
+    <string name="hp_codec_title">本地视频解码诊断</string>
+    <string name="hp_codec_purpose">只解码内置测试视频，不联网、不连接 Apple。测试 Android MediaCodec 重建前后的帧内容。</string>
+    <string name="hp_codec_run">运行本地解码</string>
+    <string name="hp_codec_running">正在解码及核对帧标记…</string>
+    <string name="hp_codec_waiting">还未运行</string>
+    <string name="hp_codec_cancelled">已离开诊断页，本次运行已取消。</string>
+    <string name="hp_codec_passed">实际解码与重建验证通过</string>
+    <string name="hp_codec_failed">解码或重建验证未通过</string>
+    <string name="hp_codec_copy">复制诊断结果</string>
+</resources>

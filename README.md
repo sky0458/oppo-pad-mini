@@ -238,4 +238,6 @@ python3 scripts/analyze-performance.py capture.txt --overlap history.txt --forma
 
 本分支仅实现了独立的登录准入、有界压缩单元队列及解码交接规则，验证范围限于合成输入和记录型解码替身。尚未接通 Apple 的 High Performance 协议，不会开放媒体通道或出现在连接选项中，现有 VNC 和 RDP 不变。见[登录准入](docs/hp-media-admission.md)、[单元队列](docs/hp-access-unit-queue.md)和[解码交接](docs/hp-video-decode-handoff.md)。
 
+独立的[本地视频诊断 APK](docs/hp-android-media-proof.md) 可在 Android 上用内置自生成视频检查真实解码、代次隔离和重建；不使用任何远端会话，亦不是 Apple High Performance 客户端。
+
 感谢 [Open Screen Sharing](https://github.com/nekohasekai/open-screen-sharing) 的作者和贡献者为此方向提供启发。本分支的准入代码和测试均独立编写，未使用其源码或生成的绑定，也不隶属于该项目或 Apple。

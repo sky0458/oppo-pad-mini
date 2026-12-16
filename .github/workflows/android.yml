@@ -918,6 +918,40 @@ jobs:
           overwrite: true
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - name: Verify local media diagnostic APK and ordinary APK isolation
+        if: matrix.task == 'android-quality'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="${ANDROID_HOME}/build-tools/35.0.0"
+          apk=app/build/outputs/apk/resolutionDiagnostic/app-resolutionDiagnostic.apk
+          ordinary=app/build/outputs/apk/debug/app-debug.apk
+          "${bin}/zipalign" -c -P 16 -v 4 "$apk"
+          "${bin}/apksigner" verify --verbose --print-certs "$apk"
+          badging=$("${bin}/aapt" dump badging "$apk")
+          grep -F "package: name='io.github.externalvnc.diagnostic'" <<< "$badging"
+          manifest=$("${bin}/aapt" dump xmltree "$apk" AndroidManifest.xml)
+          grep -F 'io.github.externalvnc.app.HpCodecDiagnosticActivity' <<< "$manifest"
+          ordinary_manifest=$("${bin}/aapt" dump xmltree "$ordinary" AndroidManifest.xml)
+          if grep -Fq 'io.github.externalvnc.app.HpCodecDiagnosticActivity' <<< "$ordinary_manifest"; then
+            echo 'Local media launcher was included in the ordinary APK' >&2
+            exit 1
+          fi
+          python3 - "$apk" "$ordinary" <<'PY'
+          import hashlib, json, os, sys, zipfile
+          fixture = "res/raw/hp_codec_proof.mp4"
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              build = json.loads(apk.read("assets/external-vnc-build.json"))
+              assert build["commitSha"] == os.environ["SOURCE_SHA"], build
+              assert build["worktree"] == "CLEAN", build
+              assert build["applicationId"] == "io.github.externalvnc.diagnostic", build
+              assert build["buildType"] == "resolutionDiagnostic", build
+              assert apk.getinfo(fixture).compress_type == zipfile.ZIP_STORED
+              assert hashlib.sha256(apk.read(fixture)).hexdigest() == "975b2320f695737b9346757bf9768751f1cbe768e959fe2515546c5ee94cfa42"
+          with zipfile.ZipFile(sys.argv[2]) as apk:
+              assert fixture not in apk.namelist()
+          PY
+          sha256sum "$apk" | tee "$RUNNER_TEMP/local-media-diagnostic-apk.log"
       - name: Upload resolution diagnostic APK
         if: matrix.task == 'android-quality'
         uses: actions/upload-artifact@v4
