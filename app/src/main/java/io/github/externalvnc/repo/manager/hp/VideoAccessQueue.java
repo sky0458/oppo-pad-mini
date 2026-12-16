@@ -25,17 +25,23 @@ final class VideoAccessQueue {
 
     record Backlog(int units, int bytes) { }
 
+    /** A queue-local identity, replaced only when a verified restart starts a new chain. */
+    static final class Chain { private Chain() { } }
+
     /** A dequeued unit belongs to the consumer. Each read-only view has an independent cursor. */
     static final class Ready {
         private final Stream stream;
         private final long ordinal;
+        private final Chain chain;
         private final long admittedAtNs;
         private final byte[] payload;
         private final boolean resetBeforeDecode;
 
-        private Ready(Stream stream, long ordinal, long admittedAtNs, byte[] payload, boolean resetBeforeDecode) {
+        private Ready(Stream stream, long ordinal, Chain chain, long admittedAtNs,
+                      byte[] payload, boolean resetBeforeDecode) {
             this.stream = stream;
             this.ordinal = ordinal;
+            this.chain = chain;
             this.admittedAtNs = admittedAtNs;
             this.payload = payload;
             this.resetBeforeDecode = resetBeforeDecode;
@@ -43,6 +49,7 @@ final class VideoAccessQueue {
 
         Stream stream() { return stream; }
         long ordinal() { return ordinal; }
+        Chain chain() { return chain; }
         boolean resetBeforeDecode() { return resetBeforeDecode; }
         ByteBuffer bytes() { return ByteBuffer.wrap(payload).asReadOnlyBuffer(); }
     }
@@ -56,7 +63,7 @@ final class VideoAccessQueue {
     private Stream stream;
     private long lastOrdinal;
     private int bytes;
-    private boolean awaitingRestart = true;
+    private Chain chain;
 
     VideoAccessQueue(Stream initial, int unitLimit, int byteLimit, long maxResidenceNs, LongSupplier clock) {
         if (unitLimit <= 0 || byteLimit <= 0 || maxResidenceNs <= 0)
@@ -96,14 +103,15 @@ final class VideoAccessQueue {
             discardChain();
             return Offer.INVALID_SIZE;
         }
-        if (awaitingRestart && !verifiedRestart) return Offer.WAITING_FOR_RESTART;
+        if (chain == null && !verifiedRestart) return Offer.WAITING_FOR_RESTART;
         if (buffered.size() >= unitLimit || size > byteLimit - bytes) {
             discardChain();
             if (!verifiedRestart) return Offer.OVER_LIMIT;
         }
-        buffered.addLast(new Ready(stream, ordinal, now, payload, awaitingRestart));
+        boolean restart = chain == null;
+        if (restart) chain = new Chain();
+        buffered.addLast(new Ready(stream, ordinal, chain, now, payload, restart));
         bytes += size;
-        awaitingRestart = false;
         return Offer.ACCEPTED;
     }
 
@@ -112,12 +120,27 @@ final class VideoAccessQueue {
      * decoder as appropriate before submitting it. On rejection, invalidate before taking
      * another unit. Rendered output and decoder callbacks still need their own scope validation.
      */
-    Ready take() {
-        requireOwner();
+    Ready take(Stream expected) {
+        if (!matchesStream(expected)) return null;
         expire(clock.getAsLong());
         Ready unit = buffered.pollFirst();
         if (unit != null) bytes -= unit.payload.length;
         return unit;
+    }
+
+    boolean matchesStream(Stream expected) {
+        requireOwner();
+        return stream.equals(expected);
+    }
+
+    /** Detect a discontinuity even when the logical stream identity did not change. */
+    boolean matchesChain(Ready unit) {
+        requireOwner();
+        return chain == unit.chain;
+    }
+
+    void rejectDelivery(Ready unit) {
+        if (matchesChain(unit)) discardChain();
     }
 
     /** The owner supplies a fresh identity; delayed signals from replaced streams are ignored. */
@@ -151,7 +174,7 @@ final class VideoAccessQueue {
     private void discardChain() {
         buffered.clear();
         bytes = 0;
-        awaitingRestart = true;
+        chain = null;
     }
 
     private void requireOwner() {

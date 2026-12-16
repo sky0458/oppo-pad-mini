@@ -25,7 +25,7 @@ public class VideoAccessQueueTest {
 
     @Test public void firstDeliveryNeedsAnIndependentlyVerifiedStartAndPreservesOrder() {
         assertEquals(Offer.WAITING_FOR_RESTART, put(1, false, 3));
-        assertNull(queue.take());
+        assertNull(queue.take(INITIAL));
         assertEquals(Offer.ACCEPTED, put(2, true, 4));
         assertEquals(Offer.ACCEPTED, put(3, false, 5));
         assertEquals(Offer.ACCEPTED, put(4, false, 2));
@@ -135,13 +135,14 @@ public class VideoAccessQueueTest {
         assertFalse(queue.replaceStream(INITIAL, nextTransport));
         assertFalse(queue.replaceStream(nextGeneration, nextGeneration));
         queue.discontinuity(INITIAL);
-        assertEquals(nextGeneration, next(2, true).stream());
+        assertNull(queue.take(INITIAL));
+        assertEquals(nextGeneration, next(nextGeneration, 2, true).stream());
         assertEquals(Offer.ACCEPTED, queue.offer(nextGeneration, 3, false, new byte[2]));
         assertTrue(queue.replaceStream(nextGeneration, nextTransport));
-        assertEmpty();
+        assertEmpty(nextTransport);
         assertEquals(Offer.WRONG_STREAM, queue.offer(nextGeneration, 4, true, new byte[2]));
         assertEquals(Offer.ACCEPTED, queue.offer(nextTransport, 1, true, new byte[2]));
-        assertEquals(nextTransport, next(1, true).stream());
+        assertEquals(nextTransport, next(nextTransport, 1, true).stream());
     }
 
     @Test public void aNonOwnerCannotDequeueOrMutateBufferedUnits() throws Exception {
@@ -149,7 +150,7 @@ public class VideoAccessQueueTest {
         var other = Executors.newSingleThreadExecutor();
         try {
             other.submit(() -> {
-                assertThrows(IllegalStateException.class, queue::take);
+                assertThrows(IllegalStateException.class, () -> queue.take(INITIAL));
                 assertThrows(IllegalStateException.class, () -> put(2, false, 2));
                 assertThrows(IllegalStateException.class, () -> queue.discontinuity(INITIAL));
             }).get(10, TimeUnit.SECONDS);
@@ -159,6 +160,17 @@ public class VideoAccessQueueTest {
             other.shutdownNow();
             assertTrue(other.awaitTermination(10, TimeUnit.SECONDS));
         }
+    }
+
+    @Test public void rejectedDeliveryFromAnotherQueueCannotClearThisChain() {
+        assertEquals(Offer.ACCEPTED, put(1, true, 2));
+        var foreign = new VideoAccessQueue(INITIAL, 3, 12, 30, now::get);
+        assertEquals(Offer.ACCEPTED, foreign.offer(INITIAL, 1, true, new byte[2]));
+        var unit = foreign.take(INITIAL);
+        assertNotNull(unit);
+        assertFalse(queue.matchesChain(unit));
+        queue.rejectDelivery(unit);
+        next(1, true);
     }
 
     @Test public void invalidBudgetsAndIncompleteStreamIdentityFailEarly() {
@@ -176,7 +188,11 @@ public class VideoAccessQueueTest {
     }
 
     private VideoAccessQueue.Ready next(long ordinal, boolean resetBeforeDecode) {
-        var ready = queue.take();
+        return next(INITIAL, ordinal, resetBeforeDecode);
+    }
+
+    private VideoAccessQueue.Ready next(Stream stream, long ordinal, boolean resetBeforeDecode) {
+        var ready = queue.take(stream);
         assertNotNull(ready);
         assertEquals(ordinal, ready.ordinal());
         assertEquals(resetBeforeDecode, ready.resetBeforeDecode());
@@ -184,7 +200,11 @@ public class VideoAccessQueueTest {
     }
 
     private void assertEmpty() {
-        assertNull(queue.take());
+        assertEmpty(INITIAL);
+    }
+
+    private void assertEmpty(Stream stream) {
+        assertNull(queue.take(stream));
         assertEquals(new Backlog(0, 0), queue.backlog());
     }
 }
