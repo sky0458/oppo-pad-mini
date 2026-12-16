@@ -98,7 +98,8 @@ final class HpOfflineTrace {
                 + " minWidth=" + (minWidth == Integer.MAX_VALUE ? -1 : minWidth)
                 + " minHeight=" + (minHeight == Integer.MAX_VALUE ? -1 : minHeight)
                 + " evidence=" + evidence + (probe == null ? "" :
-                    " surfaceTrace=" + probe.bits() + " lastFrameEvidence=" + probe.lastFrameBits()) + codec);
+                    " surfaceTrace=" + probe.bits() + " lastFrameEvidence=" + probe.lastFrameBits()
+                    + " " + probe.callbackSummary()) + codec);
     }
 
     void passTwoGenerations(int evidence) {

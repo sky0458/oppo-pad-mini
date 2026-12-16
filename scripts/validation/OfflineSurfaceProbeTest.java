@@ -91,12 +91,12 @@ final class OfflineSurfaceProbeTest {
         var first = required(a.reserve(0, 1000, 10, 900));
         first.mark(4); // Release.
         first.mark(8); // Codec callback.
-        a.released(first);
+        a.released(first, 10);
         check(first.bits() == 12 && a.lastFrameBits() == 12);
         var second = required(a.reserve(33_333, 1001, 250, 900));
         check(a.lastFrameBits() == 12 && second.bits() == 0);
         second.mark(4 | 16 | 32 | 64); // Real release, timestamp, readback and marker, not callback.
-        a.released(second);
+        a.released(second, 250);
         check(first.bits() == 12 && a.lastFrameBits() == 116);
     }
 

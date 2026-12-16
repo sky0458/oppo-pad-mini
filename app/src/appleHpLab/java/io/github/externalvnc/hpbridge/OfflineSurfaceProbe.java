@@ -32,6 +32,7 @@ final class OfflineSurfaceProbe {
     }
 
     private final AtomicInteger progress = new AtomicInteger();
+    private final OfflineCallbackLedger callbacks = new OfflineCallbackLedger();
     private volatile Sample pending;
     private Sample lastReleased; // read/written only on the codec worker, for the one terminal log record
     private long lastSurfaceNs; // worker only
@@ -60,7 +61,18 @@ final class OfflineSurfaceProbe {
         if (pending == sample) pending = null;
     }
 
-    void released(Sample sample) { lastReleased = sample; }
+    void observeSubmission(long ptsUs, long beforeMs) { callbacks.recordSubmission(ptsUs, beforeMs); }
+
+    void released(Sample sample, long nowMs) {
+        lastReleased = sample;
+        callbacks.recordRelease(sample, nowMs);
+    }
+
+    void observeCallback(Sample active, long ptsUs, long renderedNs, long nowMs, long nowNs, int consumedBit) {
+        callbacks.recordCallback(active, ptsUs, renderedNs, nowMs, nowNs, consumedBit);
+    }
+
+    String callbackSummary() { return callbacks.summary(); }
 
     int lastFrameBits() { return lastReleased == null ? 0 : lastReleased.bits(); }
 

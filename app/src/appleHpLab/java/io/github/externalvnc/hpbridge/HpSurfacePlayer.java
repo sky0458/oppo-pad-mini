@@ -429,6 +429,8 @@ final class HpSurfacePlayer {
         ByteBuffer dst = running.codec.getInputBuffer(slot);
         if (dst == null || !dst.isDirect()) throw new IOException("No hardware codec input buffer");
         at(Stage.SUBMIT);
+        OfflineSurfaceProbe audit = running.id.probe;
+        long submitStartedMs = audit == null ? 0 : SystemClock.uptimeMillis();
         int submitted = HpNative.submit(attempt, running.id.binding, offer[0], running.codec, slot, dst);
         nativeDetail(submitted);
         if (submitted != HpNative.OK) {
@@ -440,6 +442,7 @@ final class HpSurfacePlayer {
             }
             return;
         }
+        if (audit != null) audit.observeSubmission(offer[2], submitStartedMs);
         drain(running);
     }
 
@@ -517,7 +520,7 @@ final class HpSurfacePlayer {
         Running fresh = new Running(id, ready.codec, ready.width, ready.height);
         try {
             at(Stage.LISTENER);
-            ready.codec.setOnFrameRenderedListener((actual, pts, ns) -> onRendered(fresh, actual, pts), video);
+            ready.codec.setOnFrameRenderedListener((actual, pts, ns) -> onRendered(fresh, actual, pts, ns), video);
         } catch (RuntimeException error) {
             HpNative.retireCodec(attempt, binding);
             throw error;
@@ -584,7 +587,7 @@ final class HpSurfacePlayer {
             }
             markSample(r.id, sample, HpOfflineTrace.SURFACE_RELEASE);
             if (sample != null) {
-                probe.released(sample);
+                probe.released(sample, SystemClock.uptimeMillis());
                 // A vendor may only report OnFrameRendered after consumption.
                 // Kick actual TextureView sampling even without that callback.
                 postLatch(new ProbeLatch(r.id, sample));
@@ -593,12 +596,17 @@ final class HpSurfacePlayer {
         }
     }
 
-    private void onRendered(Running owner, MediaCodec actual, long pts) {
+    private void onRendered(Running owner, MediaCodec actual, long pts, long renderedNs) {
         if (running != owner || owner.codec != actual || published != owner.id ||
-                owner.id.target.detached.get() || pts < 0 || pts > Long.MAX_VALUE / 1_000L) return;
+                owner.id.target.detached.get()) return;
         long now = SystemClock.uptimeMillis();
         OfflineSurfaceProbe probe = owner.id.probe;
         OfflineSurfaceProbe.Sample sample = probe == null ? null : probe.active(now);
+        if (probe != null) {
+            probe.observeCallback(sample, pts, renderedNs, now, System.nanoTime(),
+                    HpOfflineTrace.VERIFIED_FIXTURE_MARKER);
+        }
+        if (pts < 0 || pts > Long.MAX_VALUE / 1_000L) return;
         if (probe != null && (sample == null || sample.mediaPtsUs() != pts)) {
             probe.mark(OfflineSurfaceProbe.CALLBACK_FOR_OTHER_SAMPLE);
             return;
