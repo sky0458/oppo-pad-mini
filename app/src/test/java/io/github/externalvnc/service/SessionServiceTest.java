@@ -33,6 +33,7 @@ import io.github.externalvnc.common.QualitySettings;
 import io.github.externalvnc.common.FrameRegion;
 import io.github.externalvnc.common.FrameRefreshState;
 import io.github.externalvnc.common.BusinessException;
+import io.github.externalvnc.common.RemoteProtocol;
 import io.github.externalvnc.domain.RemoteSession;
 import io.github.externalvnc.domain.SavedPasswords;
 import io.github.externalvnc.domain.SavedProfiles;
@@ -41,6 +42,8 @@ import io.github.externalvnc.repo.ProfileStore;
 import io.github.externalvnc.repo.PasswordStore;
 import io.github.externalvnc.repo.ViewerSettingsStore;
 import io.github.externalvnc.fixture.LoopbackDesktop;
+import io.github.externalvnc.repo.RemoteConnection;
+import io.github.externalvnc.repo.manager.rdp.DesktopConnections;
 import io.github.externalvnc.repo.manager.rfb.RfbClient;
 import static org.junit.Assert.*;
 
@@ -54,8 +57,14 @@ public class SessionServiceTest {
     private final List<String> frameTrace = new CopyOnWriteArrayList<>();
     private volatile boolean traceEnabled;
     private QualitySettings initialQuality;
-    private final SessionService service = createService(new RemoteSession((profile, user, pass, mode, events) ->
+    private final SessionService service = createService(dispatched((profile, user, pass, mode, events) ->
             new RfbClient(profile.host, profile.port, user, pass, mode, events)), reader);
+
+    private static RemoteSession dispatched(RemoteConnection.Factory vnc) {
+        return new RemoteSession(new DesktopConnections(vnc, false, () -> {
+            throw new AssertionError("Disabled RDP opened its private directory");
+        }));
+    }
 
     private SessionService createService(RemoteSession session, Executor executor) {
         return createService(session, executor, null);
@@ -693,6 +702,19 @@ public class SessionServiceTest {
             List<Job> due = jobs.stream().filter(job -> job.deadline <= nanos.get()).toList();
             for (Job job : due) if (jobs.remove(job)) job.task.run();
         }
+    }
+
+    @Test public void unavailableRdpDoesNotFallBackOrScheduleAReader() {
+        SessionService viewer = createService(dispatched((profile, user, pass, mode, events) -> {
+            throw new AssertionError("An RDP profile was sent to VNC");
+        }), unused -> { throw new AssertionError("Disabled RDP scheduled a reader"); });
+        profiles.put("rdp", new ConnectionProfile("rdp", "rdp", "127.0.0.1", 3389, "tester", AuthMode.AUTO,
+                ConnectionMode.DIRECT, 0, 0, RemoteProtocol.RDP, ""));
+
+        viewer.start("rdp", new ConnectionCredentials(null, null, "fixture-password"));
+
+        assertEquals(SessionService.State.FAILED, viewer.state());
+        assertEquals(BusinessException.Code.RDP_UNAVAILABLE, viewer.failure().code());
     }
 
     @Test public void missingExplicitCredentialsFailBeforeOpeningTransport() {

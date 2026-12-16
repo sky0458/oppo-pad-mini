@@ -4,7 +4,6 @@ import io.github.externalvnc.common.AuthMode;
 import io.github.externalvnc.common.BusinessException;
 import io.github.externalvnc.common.ConnectionProfile;
 import io.github.externalvnc.common.DesktopEvents;
-import io.github.externalvnc.common.RemoteProtocol;
 import io.github.externalvnc.repo.RemoteConnection;
 import java.io.File;
 import java.util.function.Supplier;
@@ -23,8 +22,13 @@ public final class DesktopConnections implements RemoteConnection.Factory {
 
     @Override public RemoteConnection create(ConnectionProfile profile, String user, String password,
                                              AuthMode mode, DesktopEvents events) {
-        if (profile.protocol != RemoteProtocol.RDP) return vnc.create(profile, user, password, mode, events);
-        if (!rdpEnabled) throw new BusinessException(BusinessException.Code.RDP_UNAVAILABLE);
-        return new RdpClient(profile, user, password, events, appPrivateDirectory);
+        // Exhaustive by design: a new protocol cannot inherit VNC routing.
+        return switch (profile.protocol) {
+            case VNC -> vnc.create(profile, user, password, mode, events);
+            case RDP -> {
+                if (!rdpEnabled) throw new BusinessException(BusinessException.Code.RDP_UNAVAILABLE);
+                yield new RdpClient(profile, user, password, events, appPrivateDirectory);
+            }
+        };
     }
 }
