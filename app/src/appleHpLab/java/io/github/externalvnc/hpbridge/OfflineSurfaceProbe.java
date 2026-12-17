@@ -8,6 +8,12 @@ final class OfflineSurfaceProbe {
     // Start before the accepted native submit. Rust still checks its
     // original 1 second submitted receipt window; this does not extend it.
     private static final long MAX_PAIR_MS = 900;
+    private static final long FIXTURE_CODEC_ORIGIN_US = 1_000_000L;
+
+    static long codecTicketForFixture(long mediaPtsUs) {
+        return mediaPtsUs >= 0 && mediaPtsUs <= Long.MAX_VALUE - FIXTURE_CODEC_ORIGIN_US
+                ? mediaPtsUs + FIXTURE_CODEC_ORIGIN_US : -1;
+    }
     static final int OWN_MARKER = 64;
 
     static final int RELEASE_KICK = 1;
@@ -26,7 +32,11 @@ final class OfflineSurfaceProbe {
     static final int RUST_RECEIPT_REJECTED = 8192;
     static final int SUCCESSOR_RELEASED = 16384;
 
-    record Sample(long mediaPtsUs, long surfaceNs, long untilMs, AtomicInteger frameEvidence) {
+    record Sample(long mediaPtsUs, long codecPtsUs, long surfaceNs, long untilMs, AtomicInteger frameEvidence) {
+        Sample(long ptsUs, long surfaceNs, long untilMs, AtomicInteger frameEvidence) {
+            this(ptsUs, ptsUs, surfaceNs, untilMs, frameEvidence);
+        }
+
         void mark(int flag) { set(frameEvidence, flag); }
         int bits() { return frameEvidence.get(); }
 
@@ -60,13 +70,13 @@ final class OfflineSurfaceProbe {
         listener.ran(phase, current, within);
     }
 
-    void observeListenerEntry(long originalPts, long nowMs, int gates) {
+    void observeListenerEntry(long codecPts, long nowMs, int gates) {
         // The expired pair is readable for attribution, never for an actual receipt.
         Pair p = pair;
         OfflineListenerAudit.Pts relation = OfflineListenerAudit.Pts.UNRELEASED;
         if (p != null) {
-            if (p.first.sample.mediaPtsUs == originalPts) relation = OfflineListenerAudit.Pts.A;
-            else if (p.current != p.first && p.current.sample.mediaPtsUs == originalPts)
+            if (p.first.sample.codecPtsUs == codecPts) relation = OfflineListenerAudit.Pts.A;
+            else if (p.current != p.first && p.current.sample.codecPtsUs == codecPts)
                 relation = OfflineListenerAudit.Pts.B;
             else relation = OfflineListenerAudit.Pts.OTHER;
         }
@@ -100,18 +110,23 @@ final class OfflineSurfaceProbe {
                 nowMs < p.first.sample.untilMs && consumed(p.first));
     }
 
-    Proposal propose(long mediaPtsUs, long surfaceNs, long nowMs, long generationUntilMs) {
-        if (!canTakeOutput(nowMs) || mediaPtsUs < 0 || surfaceNs <= 0) return null;
+    Proposal propose(long codecPtsUs, long surfaceNs, long nowMs, long generationUntilMs) {
+        if (!canTakeOutput(nowMs) || codecPtsUs < 0 || surfaceNs <= 0) return null;
         Pair prior = pair;
-        long submitted = callbacks.beforeSubmission(mediaPtsUs);
+        // Look up the exact stamp accepted at input, never invert an arbitrary output PTS.
+        var accepted = callbacks.submission(codecPtsUs);
+        if (accepted == null) return null;
+        long submitted = accepted.beforeMs();
+        long mediaPtsUs = accepted.mediaPtsUs();
         if (submitted < 0 || submitted > nowMs || nowMs - submitted >= MAX_PAIR_MS) return null;
         long until = Math.min(generationUntilMs, submitted + MAX_PAIR_MS);
         if (prior != null) {
-            if (mediaPtsUs <= prior.first.sample.mediaPtsUs || surfaceNs <= prior.first.sample.surfaceNs) return null;
+            if (mediaPtsUs <= prior.first.sample.mediaPtsUs || codecPtsUs <= prior.first.sample.codecPtsUs
+                    || surfaceNs <= prior.first.sample.surfaceNs) return null;
             until = Math.min(until, prior.first.sample.untilMs);
         }
         if (nowMs >= until) return null;
-        Sample sample = new Sample(mediaPtsUs, surfaceNs, until, new AtomicInteger());
+        Sample sample = new Sample(mediaPtsUs, codecPtsUs, surfaceNs, until, new AtomicInteger());
         return new Proposal(this, prior, sample, prior == null ? 0 : prior.first.nativeTicket);
     }
 
@@ -125,13 +140,13 @@ final class OfflineSurfaceProbe {
         callbacks.recordRelease(proposal.sample, nowMs);
         pair = prior == null ? new Pair(newFrame, newFrame, 0) : new Pair(prior.first, newFrame, 0);
         if (prior != null) mark(SUCCESSOR_RELEASED);
-        else listener.firstReleased(proposal.sample.mediaPtsUs() == 0);
+        else listener.firstReleased(proposal.sample.mediaPtsUs() == 0, proposal.sample.codecPtsUs() == 0);
         return true;
     }
 
-    Released callbackSubject(long ptsUs, long nowMs) {
+    Released callbackSubject(long codecPtsUs, long nowMs) {
         Pair p = snapshot(nowMs);
-        return p == null || p.firstReceipt != 0 || p.first.sample.mediaPtsUs != ptsUs ? null : p.first;
+        return p == null || p.firstReceipt != 0 || p.first.sample.codecPtsUs != codecPtsUs ? null : p.first;
     }
 
     boolean rendered(Released first, long actualReceipt, long nowMs) {
@@ -149,6 +164,10 @@ final class OfflineSurfaceProbe {
     }
 
     void observeSubmission(long ptsUs, long beforeMs) { callbacks.recordSubmission(ptsUs, beforeMs); }
+
+    void observeSubmission(long mediaPtsUs, long codecPtsUs, long beforeMs) {
+        callbacks.recordSubmission(mediaPtsUs, codecPtsUs, beforeMs);
+    }
 
     void observeCallback(Sample active, long ptsUs, long renderedNs, long nowMs, long nowNs, int consumedBit) {
         callbacks.recordCallback(active, ptsUs, renderedNs, nowMs, nowNs, consumedBit);

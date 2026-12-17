@@ -12,7 +12,8 @@ public final class OfflineListenerAuditTest {
         staleBindingAndOtherAttemptStaySeparate();
         markersAndAuditNeverSupplyReceipt();
         categoriesAreBounded();
-        System.out.println("Offline listener observations: 5 host checks passed; no Android callbacks fabricated");
+        fixtureTicketIsAnExactSeparateDomain();
+        System.out.println("Offline listener observations: 6 host checks passed; no Android callbacks fabricated");
     }
 
     private static void liveHandlerWithoutListenerEntry() {
@@ -105,8 +106,49 @@ public final class OfflineListenerAuditTest {
         has(probe.listener(), "listenerRawUnreleased=255");
     }
 
+    private static void fixtureTicketIsAnExactSeparateDomain() {
+        var probe = new OfflineSurfaceProbe();
+        long aCodec = OfflineSurfaceProbe.codecTicketForFixture(0);
+        long bCodec = OfflineSurfaceProbe.codecTicketForFixture(33333);
+        require(aCodec == 1000000 && bCodec - aCodec == 33333);
+        require(OfflineSurfaceProbe.codecTicketForFixture(-1) < 0
+                && OfflineSurfaceProbe.codecTicketForFixture(Long.MAX_VALUE) < 0);
+        probe.observeSubmission(0, aCodec, 5);
+        require(probe.propose(0, 800, 10, 1000) == null); // original media PTS is not an output ticket
+        require(probe.propose(aCodec + 1, 800, 10, 1000) == null);
+        var a = probe.propose(aCodec, 800, 10, 1000);
+        require(a.sample().mediaPtsUs() == 0 && a.sample().codecPtsUs() == aCodec);
+        require(probe.released(a, 10, 10));
+        a.sample().mark(OfflineSurfaceProbe.OWN_MARKER);
+        probe.observeSubmission(33333, bCodec, 12);
+        var b = probe.propose(bCodec, 900, 15, 1000);
+        require(b.sample().mediaPtsUs() == 33333 && b.sample().surfaceNs() == 900);
+        require(probe.released(b, 11, 15));
+        b.sample().mark(OfflineSurfaceProbe.OWN_MARKER);
+        probe.observeListenerEntry(aCodec, 16, 0);
+        probe.observeListenerEntry(0, 17, 0);
+        probe.observeCallback(probe.active(18), aCodec, 100, 18, 100, OfflineSurfaceProbe.OWN_MARKER);
+        // Compatibility with the prior summaries: "NonZero" still refers to original media time.
+        has(probe.callbackSummary(), "cbOldDistinctNonZero=0");
+        has(probe.callbackSummary(), "cbOldConsumed1Nz900=0");
+        has(probe.listener(), "listenerAZero=1");
+        has(probe.listener(), "listenerACodecZero=0");
+        has(probe.listener(), "listenerRawA=1");
+        has(probe.listener(), "listenerRawOther=1");
+        require(probe.callbackSubject(0, 16) == null && probe.callbackSubject(800, 16) == null
+                && probe.callbackSubject(bCodec, 16) == null);
+        var receipt = probe.callbackSubject(aCodec, 16);
+        require(receipt.nativeTicket() == 10 && receipt.sample().mediaPtsUs() == 0);
+        require(!probe.authorizes(b.sample(), 10, 11, 16));
+        require(probe.callbackSubject(aCodec, 905) == null);
+    }
+
     private static void has(OfflineListenerAudit audit, String expected) {
-        require((" " + audit.summary() + " ").contains(" " + expected + " "));
+        has(audit.summary(), expected);
+    }
+
+    private static void has(String summary, String expected) {
+        require((" " + summary + " ").contains(" " + expected + " "));
     }
 
     private static void require(boolean truth) {

@@ -205,8 +205,8 @@ def checkoutSha = readGit(['rev-parse', 'HEAD']) { sha -> sha ==~ /[0-9a-f]{40}/
 def worktreeStatus = readGit(['status', '--porcelain']) { status -> status.isEmpty() ? 'CLEAN' : 'DIRTY' }
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     if (variant.buildType == 'appleHpLab') {
-        // Same V4 identity and lab only: code 45 follows the installed code 44.
-        variant.outputs.each { it.versionCode.set(45) }
+        // Same V4 identity and lab only: code 46 follows the installed code 45.
+        variant.outputs.each { it.versionCode.set(46) }
     }
     def version = variant.outputs.first()
     def task = tasks.register("generate${variant.name.capitalize()}BuildIdentity", GenerateBuildIdentity) {

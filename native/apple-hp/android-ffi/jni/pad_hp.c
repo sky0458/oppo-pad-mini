@@ -155,11 +155,26 @@ typedef struct {
     jint index;
 } callback;
 
+typedef struct {
+    callback cb;
+    jlong offered_media_pts;
+    jlong codec_ticket_pts;
+} input_callback;
+
 static int32_t put_input(void *ptr, size_t n, int64_t pts, int32_t sync) {
-    callback *c = ptr;
+    input_callback *in = ptr;
+    callback *c = &in->cb;
     JNIEnv *e = c->env;
     if (n == 0 || n > LIMIT_CODEC_INPUT || pts < 0) return BAD;
-    (*e)->CallVoidMethod(e, c->object, queue_input, c->index, 0, (jint)n, (jlong)pts,
+    jlong codec_pts = (jlong)pts;
+#ifdef PAD_HP_LOCAL_FIXTURE
+    // The decoder lease and Rust ledger keep original media PTS. Only the
+    // actual fixture codec submit uses the separate observed ticket domain.
+    if (in->offered_media_pts != pts || in->codec_ticket_pts <= pts
+        || in->codec_ticket_pts - pts != INT64_C(1000000)) return BAD;
+    codec_pts = in->codec_ticket_pts;
+#endif
+    (*e)->CallVoidMethod(e, c->object, queue_input, c->index, 0, (jint)n, codec_pts,
         sync != 0 ? AVC_KEY : 0);
     return (*e)->ExceptionCheck(e) ? BAD : OK;
 }
@@ -189,12 +204,12 @@ static int32_t apply_view(void *ptr) {
 }
 
 JNIEXPORT jint JNICALL HP(submit)(JNIEnv *e, jclass cls, jlong id, jlong binding,
-    jlong lease, jobject codec, jint slot, jobject target) {
+    jlong lease, jobject codec, jint slot, jobject target, jlong media_pts, jlong codec_pts) {
     (void)cls;
     if (codec == NULL || slot < 0) return BAD;
     size_t n = 0;
     uint8_t *p = direct(e, target, LIMIT_CODEC_INPUT, &n);
-    callback c = { e, codec, slot };
+    input_callback c = { { e, codec, slot }, media_pts, codec_pts };
     return p == NULL ? BAD : pad_hp_submit(id, binding, lease, p, n, &c, put_input);
 }
 JNIEXPORT jlong JNICALL HP(releaseOutput)(JNIEnv *e, jclass cls, jlong id,

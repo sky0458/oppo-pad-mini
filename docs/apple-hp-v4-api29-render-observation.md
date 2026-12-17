@@ -40,3 +40,35 @@ that notifications can be delayed or batched and that per-frame delivery is
 guaranteed only from Android 14 while the codec is executing. No tag or pixels
 substitute for the original callback. These fields do not change the
 success criterion and do not turn the code-44 failures into a pass.
+
+## Code 46: one fixture-only timeline comparison
+
+Code 45 had two more real API 29 timeouts (1069 and 1000 ms). The ordinary
+Handler ran all three witnesses inside the existing windows in both runs,
+without even one Java render-listener entry. The first media PTS was 0;
+the second was nonzero and produced no callback either. Both frames again
+had independent exact positive Surface tags and their own marker pixels.
+The first PTS being zero is not a proven cause.
+
+Change only the offline MediaCodec input time domain by adding a fixed
+1,000,000 microseconds to each original, already ordered fixture media PTS.
+Keep the gaps, reference units, real release schedule rule, independent
+monotonic nanosecond Surface tags and deadline. A codec output must match
+an exact codec timestamp recorded after accepted submit, retaining the
+original media PTS from that same binding. Only an actual callback whose
+raw codec timestamp equals recorded A's codec ticket can advance A. Rust
+still receives A's original media PTS and release ticket; neither output
+nor callbacks are normalized from guessed values. `listenerAZero` reports
+the original media PTS, and `listenerACodecZero` the actual codec ticket.
+The non-fixture JNI path still submits the original authorized media PTS.
+
+The [upstream Android decoder](https://github.com/nekohasekai/open-screen-sharing/blob/da5b851dc45c7f396a89cafaadcb6fb311c7f26a/OpenScreenSharingAndroid/src/main/java/io/nekohasekai/screensharing/session/VideoDecoder.kt#L231-L295)
+also separates a codec ticket from media time, but does not use our
+render-listener gate. This comparison takes no upstream rendering code,
+does not change the receiver protocol, and cannot turn a Surface pixel
+readback into a real codec callback. The old nonzero-media diagnostic counters
+still refer to the original media domain. Only a same-device outcome with
+both actual releases, both own pixel markers, a timely B witness and confirmed
+nonzero A codec time can test whether the origin change is sufficient to get
+A's callback. An earlier admission, codec or Surface failure is not comparable.
+Even a comparable failure says nothing about every codec or Android version.

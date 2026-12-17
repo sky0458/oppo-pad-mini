@@ -42,7 +42,8 @@ final class HpNative {
     static native int poll(long attempt, long[] offer);
     static native int csd(long attempt, long lease, int part, ByteBuffer dst);
     static native long bind(long attempt, long lease);
-    static native int submit(long attempt, long binding, long lease, MediaCodec codec, int slot, ByteBuffer dst);
+    static native int submit(long attempt, long binding, long lease, MediaCodec codec, int slot, ByteBuffer dst,
+                             long mediaPtsUs, long codecPtsUs);
     static native long releaseOutput(long attempt, long binding, long pts, MediaCodec codec, int slot,
                                      long surfaceNs, long consumedFirst);
     static native long rendered(long attempt, long binding, long pts, long localRelease);

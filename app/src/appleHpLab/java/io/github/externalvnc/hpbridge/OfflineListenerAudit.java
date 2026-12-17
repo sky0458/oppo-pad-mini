@@ -20,7 +20,7 @@ final class OfflineListenerAudit {
     private final Attempt attempt;
     private final int[] ptsCounts = new int[Pts.values().length];
     private int requested, posted, ran, timely, stalePulse;
-    private int entered, eligible, gateMask, expired, firstAtZero = -1;
+    private int entered, eligible, gateMask, expired, firstAtZero = -1, firstCodecAtZero = -1;
 
     OfflineListenerAudit(Attempt attempt) { this.attempt = attempt; }
 
@@ -35,7 +35,10 @@ final class OfflineListenerAudit {
         if (!current) stalePulse |= phase;
     }
 
-    synchronized void firstReleased(boolean zero) { firstAtZero = zero ? 1 : 0; }
+    synchronized void firstReleased(boolean zero, boolean codecZero) {
+        firstAtZero = zero ? 1 : 0;
+        firstCodecAtZero = codecZero ? 1 : 0;
+    }
 
     synchronized void entry(int observedGates, Pts relation, boolean outsidePairBudget) {
         entered = increment(entered);
@@ -53,6 +56,7 @@ final class OfflineListenerAudit {
                 + " listenerRawOther=" + ptsCounts[Pts.OTHER.ordinal()]
                 + " listenerRawUnreleased=" + ptsCounts[Pts.UNRELEASED.ordinal()]
                 + " listenerRawAfterDeadline=" + expired + " listenerAZero=" + firstAtZero
+                + " listenerACodecZero=" + firstCodecAtZero
                 + " listenerAttemptNoncurrent=" + attempt.count()
                 + " listenerPulseRequest=" + requested + " listenerPulseAccepted=" + posted
                 + " listenerPulseRan=" + ran + " listenerPulseTimely=" + timely

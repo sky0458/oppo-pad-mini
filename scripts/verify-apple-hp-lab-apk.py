@@ -12,7 +12,7 @@ from pathlib import Path
 
 ABIS = {"arm64-v8a": "AArch64", "armeabi-v7a": "ARM", "x86": "Intel 80386", "x86_64": "Advanced Micro Devices X86-64"}
 PACKAGE = "io.github.externalvnc.applehp.lab.v4"
-VERSION_CODE = 45
+VERSION_CODE = 46
 VERSION_NAME = "0.21.0-apple-hp-lab-v4"
 FIXTURE = "579453d68a801c586ecb6e8b789cb4db98a938dc8b8be4ed112a0af0450dba42"
 PREFIX = "Java_io_github_externalvnc_hpbridge_HpNative_"

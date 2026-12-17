@@ -425,6 +425,10 @@ final class HpSurfacePlayer {
         }
         at(Stage.OFFER);
         if (offer[3] <= 0 || offer[3] > MAX_CODEC_INPUT) throw new IOException("Input size outside first-run mode");
+        OfflineSurfaceProbe audit = running.id.probe;
+        long mediaPts = offer[2];
+        long codecPts = audit == null ? mediaPts : OfflineSurfaceProbe.codecTicketForFixture(mediaPts);
+        if (codecPts < 0) throw new IOException("Input timestamp outside the codec ticket range");
         at(Stage.INPUT_DEQUEUE);
         int slot = running.codec.dequeueInputBuffer(0);
         if (slot < 0) return;
@@ -432,9 +436,9 @@ final class HpSurfacePlayer {
         ByteBuffer dst = running.codec.getInputBuffer(slot);
         if (dst == null || !dst.isDirect()) throw new IOException("No hardware codec input buffer");
         at(Stage.SUBMIT);
-        OfflineSurfaceProbe audit = running.id.probe;
         long submitStartedMs = audit == null ? 0 : SystemClock.uptimeMillis();
-        int submitted = HpNative.submit(attempt, running.id.binding, offer[0], running.codec, slot, dst);
+        int submitted = HpNative.submit(attempt, running.id.binding, offer[0], running.codec, slot, dst,
+                mediaPts, codecPts);
         nativeDetail(submitted);
         if (submitted != HpNative.OK) {
             if (fixture != null && proof != null) proof.retry(submitted);
@@ -445,7 +449,7 @@ final class HpSurfacePlayer {
             }
             return;
         }
-        if (audit != null) audit.observeSubmission(offer[2], submitStartedMs);
+        if (audit != null) audit.observeSubmission(mediaPts, codecPts, submitStartedMs);
         drain(running);
     }
 
@@ -599,12 +603,13 @@ final class HpSurfacePlayer {
                 }
                 proposal = probe.propose(pts, System.nanoTime(), SystemClock.uptimeMillis(),
                         Math.min(r.firstFrameDeadline, fixtureDeadlineMs));
-                if (proposal == null || FixtureClip.marker(pts, r.id.fixtureGeneration) < 0) {
+                if (proposal == null || FixtureClip.marker(proposal.sample().mediaPtsUs(), r.id.fixtureGeneration) < 0) {
                     r.codec.releaseOutputBuffer(slot, false);
                     continue;
                 }
             }
-            long result = HpNative.releaseOutput(attempt, r.id.binding, pts, r.codec, slot,
+            long mediaPts = proposal == null ? pts : proposal.sample().mediaPtsUs();
+            long result = HpNative.releaseOutput(attempt, r.id.binding, mediaPts, r.codec, slot,
                     proposal == null ? 0 : proposal.sample().surfaceNs(),
                     proposal == null ? 0 : proposal.consumedFirst());
             if (result <= 0) nativeDetail((int)result);
@@ -661,7 +666,8 @@ final class HpSurfacePlayer {
                 probe.mark(OfflineSurfaceProbe.CALLBACK_FOR_OTHER_SAMPLE);
                 return;
             }
-            long receipt = HpNative.rendered(attempt, owner.id.binding, pts, first.nativeTicket());
+            long receipt = HpNative.rendered(attempt, owner.id.binding,
+                    first.sample().mediaPtsUs(), first.nativeTicket());
             if (receipt <= 0 || !probe.rendered(first, receipt, SystemClock.uptimeMillis())) {
                 probe.mark(OfflineSurfaceProbe.RUST_RECEIPT_REJECTED);
                 return;

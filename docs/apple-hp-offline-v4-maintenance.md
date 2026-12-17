@@ -6,8 +6,8 @@ same repository-made AVC 1280×720@30 clip. This maintenance branch starts at
 V4 (`a7113eac33a70570631dbed6d982e7c48c0919d3`) and carries the local proof
 fix from `f476fbcb9ec6862877a742077b1406bf5f640790`; that experimental
 commit and the original V4 are unchanged. The displayed version name is
-`0.21.0-apple-hp-lab-v4`; the lab-only code is 45 so it can update the
-same-signed code 44. The production variant is unchanged.
+`0.21.0-apple-hp-lab-v4`; the lab-only code is 46 so it can update the
+same-signed code 45. The production variant is unchanged.
 
 The maintenance workflow explicitly builds an unsigned validation input,
 checks its APK identity, 16 KiB ZIP/ELF alignment, four ABIs, JNI exports and

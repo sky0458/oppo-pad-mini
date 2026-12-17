@@ -14,7 +14,9 @@ final class OfflineCallbackLedger {
 
     private record Released(OfflineSurfaceProbe.Sample sample, long releasedMs, long beforeSubmitMs) { }
     private final Released[] releases = new Released[CAP];
-    private final long[] submittedPts = new long[CAP];
+    record Submission(long mediaPtsUs, long codecPtsUs, long beforeMs) { }
+    private final long[] submittedMediaPts = new long[CAP];
+    private final long[] submittedCodecPts = new long[CAP];
     private final long[] beforeSubmitMs = new long[CAP];
     private int length, submittedLength;
     private int currentExact, expiredLatestExact, previousExact, consumedOneAfter, consumedManyAfter;
@@ -23,19 +25,34 @@ final class OfflineCallbackLedger {
     private int previousAge240, nsLike, tagLike, unknown, overflow, submitOverflow, handlerLate, invalidClock;
 
     void recordSubmission(long ptsUs, long beforeMs) {
+        recordSubmission(ptsUs, ptsUs, beforeMs);
+    }
+
+    void recordSubmission(long mediaPtsUs, long codecPtsUs, long beforeMs) {
         if (submittedLength == CAP) {
             submitOverflow = add(submitOverflow);
             return;
         }
-        submittedPts[submittedLength] = ptsUs;
+        submittedMediaPts[submittedLength] = mediaPtsUs;
+        submittedCodecPts[submittedLength] = codecPtsUs;
         beforeSubmitMs[submittedLength++] = beforeMs;
     }
 
-    long beforeSubmission(long ptsUs) {
+    private int submittedIndex(long codecPtsUs) {
         for (int i = submittedLength - 1; i >= 0; i--) {
-            if (submittedPts[i] == ptsUs) return beforeSubmitMs[i];
+            if (submittedCodecPts[i] == codecPtsUs) return i;
         }
-        return -1L;
+        return -1;
+    }
+
+    Submission submission(long codecPtsUs) {
+        int i = submittedIndex(codecPtsUs);
+        return i < 0 ? null : new Submission(submittedMediaPts[i], submittedCodecPts[i], beforeSubmitMs[i]);
+    }
+
+    long beforeSubmission(long codecPtsUs) {
+        int i = submittedIndex(codecPtsUs);
+        return i < 0 ? -1L : beforeSubmitMs[i];
     }
 
     void recordRelease(OfflineSurfaceProbe.Sample sample, long releasedMs) {
@@ -43,7 +60,7 @@ final class OfflineCallbackLedger {
             overflow = add(overflow);
             return;
         }
-        releases[length++] = new Released(sample, releasedMs, beforeSubmission(sample.mediaPtsUs()));
+        releases[length++] = new Released(sample, releasedMs, beforeSubmission(sample.codecPtsUs()));
     }
 
     void recordCallback(OfflineSurfaceProbe.Sample active, long ptsUs, long renderedNs,
@@ -56,11 +73,11 @@ final class OfflineCallbackLedger {
         for (int i = length - 1; i >= 0; i--) {
             Released entry = releases[i];
             OfflineSurfaceProbe.Sample sample = entry.sample;
-            if (ptsUs != sample.mediaPtsUs()) continue;
+            if (ptsUs != sample.codecPtsUs()) continue;
             boolean consumed = (sample.bits() & consumedBit) != 0;
             // Pre-JNI submit time is a conservative lower timestamp
             // bound, not a grant from the native receipt ledger.
-            boolean timelyNonZero = ptsUs != 0 && submitOverflow == 0 && entry.beforeSubmitMs >= 0 &&
+            boolean timelyNonZero = sample.mediaPtsUs() != 0 && submitOverflow == 0 && entry.beforeSubmitMs >= 0 &&
                     observedMs >= entry.beforeSubmitMs &&
                     observedMs - entry.beforeSubmitMs <= WITH_HEADROOM_MS;
             if (sample == active) {
@@ -71,7 +88,7 @@ final class OfflineCallbackLedger {
             } else {
                 previousExact = add(previousExact);
                 distinctOlder |= 1 << i;
-                if (ptsUs != 0) distinctOlderNonZero |= 1 << i;
+                if (sample.mediaPtsUs() != 0) distinctOlderNonZero |= 1 << i;
                 if (observedMs >= entry.releasedMs && observedMs - entry.releasedMs >= AGE_BUCKET_MS) {
                     previousAge240 = add(previousAge240);
                 }
@@ -89,13 +106,13 @@ final class OfflineCallbackLedger {
         }
 
         // Unit/tag lookalikes are diagnostic hypotheses only, never converted
-        // or forwarded to Rust. Exact original PTS (including zero) wins above.
+        // or forwarded to Rust. Exact submitted codec PTS wins above.
         boolean nsMatch = false;
         boolean tagMatch = false;
         if (ptsUs > 0) {
             for (int i = 0; i < length; i++) {
                 OfflineSurfaceProbe.Sample sample = releases[i].sample;
-                nsMatch |= ptsUs % 1_000L == 0 && ptsUs / 1_000L == sample.mediaPtsUs();
+                nsMatch |= ptsUs % 1_000L == 0 && ptsUs / 1_000L == sample.codecPtsUs();
                 tagMatch |= ptsUs == sample.surfaceNs() || ptsUs == sample.surfaceNs() / 1_000L;
             }
         }
