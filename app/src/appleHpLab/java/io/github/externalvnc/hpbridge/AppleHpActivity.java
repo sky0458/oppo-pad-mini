@@ -34,7 +34,9 @@ public final class AppleHpActivity extends Activity {
         panel.setPadding(dp, dp, dp, dp);
         panel.setSaveEnabled(false);
         TextView banner = new TextView(this);
-        banner.setText("Apple 高性能屏幕共享 · Rust 实验");
+        banner.setText(BuildConfig.APPLE_HP_LOCAL_PROOF
+                ? "Apple HP · 离线两阶段验证\n" + BuildConfig.VERSION_NAME
+                : "Apple 高性能屏幕共享 · Rust 实验");
         panel.addView(banner);
         var remoteFields = new LinearLayout(this);
         remoteFields.setOrientation(LinearLayout.VERTICAL);

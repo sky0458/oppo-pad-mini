@@ -1,16 +1,13 @@
-# Validate the unchanged offline Surface gate and the receipt audit.
-# DRAFT: intentionally outside .github/workflows. Activation is separate
-# approval; source pushes currently run only the Rust checks.
-name: Apple HP Android lab link and APK verification
+# Runner-only verification of V4 source and unsigned staging. No device/signing.
+name: Apple HP V4 Android maintenance verification
 on:
   push:
-    branches: [feat/apple-hp-rust-gpl-lab]
-    paths: [.github/workflows/apple-hp-android-validation.yml]
+    branches: [maintenance/apple-hp-v4]
 permissions:
   contents: read
 jobs:
   lab:
-    if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/apple-hp-rust-gpl-lab'
+    if: github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/maintenance/apple-hp-v4'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -41,31 +38,24 @@ jobs:
           echo "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab  $RUNNER_TEMP/gradle.zip" | sha256sum --check --status
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/gradle-8.9/bin" >> "$GITHUB_PATH"
-      - name: Build isolated lab package with ephemeral verification key
+      - name: Build and verify the isolated unsigned V4 staging APK
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/test-apple-hp-offline-surface.sh
-          key="$RUNNER_TEMP/apple-hp-ephemeral.p12"
-          trap 'rm -f "$key"' EXIT
-          keytool -genkeypair -keystore "$key" -storetype PKCS12 -storepass android -keypass android             -dname 'CN=Apple HP Android Lab (ephemeral)' -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3
-          APPLE_HP_LAB_KEYSTORE="$key" gradle --no-daemon -PappleHpLab=true :app:assembleAppleHpLab
-          apk="$(find app/build/outputs/apk/appleHpLab -maxdepth 1 -type f -name '*.apk' -print -quit)"
-          test -n "$apk"
+          env -u APPLE_HP_LAB_KEYSTORE gradle --no-daemon -PappleHpLab=true -PappleHpLabUnsigned=true :app:assembleAppleHpLab
+          mapfile -t apks < <(find app/build/outputs/apk/appleHpLab -maxdepth 1 -type f -name '*.apk' -print)
+          test "${#apks[@]}" = 1
+          apk="${apks[0]}"
           llvm="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           android="$ANDROID_HOME/build-tools/35.0.0"
-          python3 scripts/verify-apple-hp-lab-apk.py "$apk" --sha "$GITHUB_SHA" --readelf "$llvm/llvm-readelf" --nm "$llvm/llvm-nm" --aapt "$android/aapt"
+          python3 scripts/verify-apple-hp-lab-apk.py "$apk" --sha "$GITHUB_SHA" --require-unsigned \
+            --readelf "$llvm/llvm-readelf" --nm "$llvm/llvm-nm" --aapt "$android/aapt"
           "$android/zipalign" -c -P 16 -v 4 "$apk"
-          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v4'"
-          "$android/apksigner" verify --min-sdk-version 26 --print-certs "$apk" > "$RUNNER_TEMP/hp-cert.txt"
-          sha="$(keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)"
-          grep -F "Signer #1 certificate SHA-256 digest: $sha" "$RUNNER_TEMP/hp-cert.txt"
-          rm -f "$key"
+          "$android/aapt" dump badging "$apk" | grep -F "package: name='io.github.externalvnc.applehp.lab.v4' versionCode='44' versionName='0.21.0-apple-hp-lab-v4'"
           mkdir "$RUNNER_TEMP/hp-result"
-          cp "$apk" "$RUNNER_TEMP/hp-result/apple-hp-lab.apk"
-          cargo vendor --locked --versioned-dirs --manifest-path native/apple-hp/Cargo.toml             "$RUNNER_TEMP/hp-result/rust-dependency-source" > "$RUNNER_TEMP/hp-result/cargo-vendor-config.toml"
+          cargo vendor --locked --versioned-dirs --manifest-path native/apple-hp/Cargo.toml \
+            "$RUNNER_TEMP/hp-result/rust-dependency-source" > "$RUNNER_TEMP/hp-result/cargo-vendor-config.toml"
           git archive --format tar.gz --prefix=apple-hp-source/ -o "$RUNNER_TEMP/hp-result/source-$GITHUB_SHA.tar.gz" "$GITHUB_SHA"
           sha256sum "$apk"
-      # No upload-artifact, private key, device, GitHub write permission,
-      # release or deploy step. Any future artifact transfer requires
-      # separate approval and a confidential destination/envelope.
+      # No keys, uploads, signing, release, device or deployment.

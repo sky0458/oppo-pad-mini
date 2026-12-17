@@ -34,6 +34,18 @@ pub(crate) struct Decoder {
     codec: Option<Bound>,
     inputs: VecDeque<Submitted>,
     rendered: Option<(i64, RenderedFrame)>,
+    #[cfg(feature = "local-media-test")]
+    fixture_first: Option<FixtureRelease>,
+    #[cfg(feature = "local-media-test")]
+    fixture_successor: Option<FixtureRelease>,
+}
+
+#[cfg(feature = "local-media-test")]
+#[derive(Clone, Copy)]
+struct FixtureRelease {
+    id: i64,
+    pts: i64,
+    ticket: Ticket,
 }
 
 struct Lease {
@@ -241,6 +253,97 @@ impl Decoder {
         Ok(())
     }
 
+    #[cfg(feature = "local-media-test")]
+    pub(crate) fn release_fixture(
+        &mut self,
+        queue: &DecoderQueue,
+        binding: i64,
+        pts: i64,
+        consumed_first: i64,
+        primitive: impl FnOnce() -> Result<(), QueueError>,
+    ) -> Result<i64, i32> {
+        let core = self
+            .codec
+            .as_ref()
+            .filter(|c| c.id == binding)
+            .ok_or(STALE)?
+            .core;
+        let input = self
+            .inputs
+            .iter_mut()
+            .find(|a| a.pts == pts && !a.released)
+            .ok_or(STALE)?;
+        let candidate = FixtureRelease {
+            id: input.id,
+            pts,
+            ticket: input.ticket,
+        };
+        match self.fixture_first {
+            None if consumed_first == 0 => {
+                queue
+                    .release_to_surface(core, candidate.ticket, Instant::now(), primitive)
+                    .map_err(code)?;
+                self.fixture_first = Some(candidate);
+            }
+            Some(first)
+                if consumed_first == first.id
+                    && self.fixture_successor.is_none()
+                    && self.rendered.is_none()
+                    && pts > first.pts
+                    && candidate.id > first.id =>
+            {
+                queue
+                    .release_local_fixture_successor(
+                        core,
+                        first.ticket,
+                        candidate.ticket,
+                        Instant::now(),
+                        primitive,
+                    )
+                    .map_err(code)?;
+                self.fixture_successor = Some(candidate);
+            }
+            _ => return Err(STALE),
+        }
+        input.released = true;
+        Ok(candidate.id)
+    }
+
+    #[cfg(feature = "local-media-test")]
+    pub(crate) fn fixture_rendered(
+        &mut self,
+        queue: &DecoderQueue,
+        binding: i64,
+        pts: i64,
+        actual_release: i64,
+    ) -> Result<i64, i32> {
+        if self
+            .fixture_first
+            .is_none_or(|first| first.id != actual_release || first.pts != pts)
+        {
+            return Err(STALE);
+        }
+        self.on_rendered(queue, binding, pts)
+    }
+
+    #[cfg(feature = "local-media-test")]
+    pub(crate) fn fixture_receipt(
+        &self,
+        binding: i64,
+        first_receipt: i64,
+        visible_release: i64,
+    ) -> Option<(RenderedFrame, Ticket)> {
+        let first = self.fixture_first.filter(|r| r.id == first_receipt)?;
+        let visible = self.fixture_successor.unwrap_or(first);
+        if visible.id != visible_release {
+            return None;
+        }
+        Some((
+            self.rendered_receipt(binding, first_receipt)?,
+            visible.ticket,
+        ))
+    }
+
     pub(crate) fn on_rendered(
         &mut self,
         queue: &DecoderQueue,
@@ -309,5 +412,10 @@ impl Decoder {
         self.lease = None;
         self.inputs.clear();
         self.rendered = None;
+        #[cfg(feature = "local-media-test")]
+        {
+            self.fixture_first = None;
+            self.fixture_successor = None;
+        }
     }
 }

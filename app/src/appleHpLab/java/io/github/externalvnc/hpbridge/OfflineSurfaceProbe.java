@@ -5,7 +5,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Offline validation only. One worker reserves; Main can only observe the exact live sample. */
 final class OfflineSurfaceProbe {
-    private static final long HOLD_MS = 240;
+    // Start before the accepted native submit. Rust still checks its
+    // original 1 second submitted receipt window; this does not extend it.
+    private static final long MAX_PAIR_MS = 900;
+    static final int OWN_MARKER = 64;
 
     static final int RELEASE_KICK = 1;
     static final int VIEW_UPDATE = 2;
@@ -21,6 +24,7 @@ final class OfflineSurfaceProbe {
     static final int PROBE_EXPIRED = 2048;
     static final int CALLBACK_FOR_OTHER_SAMPLE = 4096;
     static final int RUST_RECEIPT_REJECTED = 8192;
+    static final int SUCCESSOR_RELEASED = 16384;
 
     record Sample(long mediaPtsUs, long surfaceNs, long untilMs, AtomicInteger frameEvidence) {
         void mark(int flag) { set(frameEvidence, flag); }
@@ -31,42 +35,91 @@ final class OfflineSurfaceProbe {
         }
     }
 
+    record Released(Sample sample, long nativeTicket) { }
+    record Pair(Released first, Released current, long firstReceipt) { }
+    record Proposal(OfflineSurfaceProbe owner, Pair prior, Sample sample, long consumedFirst) { }
+
     private final AtomicInteger progress = new AtomicInteger();
     private final OfflineCallbackLedger callbacks = new OfflineCallbackLedger();
-    private volatile Sample pending;
-    private Sample lastReleased; // read/written only on the codec worker, for the one terminal log record
-    private long lastSurfaceNs; // worker only
+    // Only the codec worker writes this, after an actual successful
+    // native platform boundary. Main only reads it and samples the view.
+    private volatile Pair pair;
+
+    Pair snapshot(long nowMs) {
+        Pair p = pair;
+        return p != null && nowMs < p.current.sample.untilMs ? p : null;
+    }
 
     Sample active(long nowMs) {
-        Sample sample = pending;
-        return sample != null && nowMs < sample.untilMs ? sample : null;
+        Pair p = snapshot(nowMs);
+        return p == null ? null : p.current.sample;
     }
 
-    boolean owns(Sample sample, long nowMs) {
-        return sample != null && sample == active(nowMs);
+    boolean owns(Sample sample, long nowMs) { return sample != null && sample == active(nowMs); }
+
+    boolean expired(long nowMs) { return pair != null && snapshot(nowMs) == null; }
+
+    boolean usedSuccessor() {
+        Pair p = pair;
+        return p != null && p.current != p.first;
     }
 
-    Sample reserve(long mediaPtsUs, long surfaceNs, long nowMs, long generationUntilMs) {
-        if (active(nowMs) != null || mediaPtsUs < 0 || surfaceNs <= lastSurfaceNs ||
-                nowMs >= generationUntilMs) return null;
-        if (pending != null) mark(PROBE_EXPIRED);
-        Sample sample = new Sample(mediaPtsUs, surfaceNs, Math.min(generationUntilMs, nowMs + HOLD_MS),
-                new AtomicInteger());
-        lastSurfaceNs = surfaceNs;
-        pending = sample;
-        return sample;
+    private static boolean consumed(Released r) { return (r.sample.bits() & OWN_MARKER) != 0; }
+
+    boolean canTakeOutput(long nowMs) {
+        Pair p = pair;
+        return p == null || (p.first == p.current && p.firstReceipt == 0 &&
+                nowMs < p.first.sample.untilMs && consumed(p.first));
     }
 
-    void abandon(Sample sample) {
-        if (pending == sample) pending = null;
+    Proposal propose(long mediaPtsUs, long surfaceNs, long nowMs, long generationUntilMs) {
+        if (!canTakeOutput(nowMs) || mediaPtsUs < 0 || surfaceNs <= 0) return null;
+        Pair prior = pair;
+        long submitted = callbacks.beforeSubmission(mediaPtsUs);
+        if (submitted < 0 || submitted > nowMs || nowMs - submitted >= MAX_PAIR_MS) return null;
+        long until = Math.min(generationUntilMs, submitted + MAX_PAIR_MS);
+        if (prior != null) {
+            if (mediaPtsUs <= prior.first.sample.mediaPtsUs || surfaceNs <= prior.first.sample.surfaceNs) return null;
+            until = Math.min(until, prior.first.sample.untilMs);
+        }
+        if (nowMs >= until) return null;
+        Sample sample = new Sample(mediaPtsUs, surfaceNs, until, new AtomicInteger());
+        return new Proposal(this, prior, sample, prior == null ? 0 : prior.first.nativeTicket);
+    }
+
+    boolean released(Proposal proposal, long rustTicket, long nowMs) {
+        // This does not invent a release: the caller must already have
+        // completed the real Rust-guarded MediaCodec releaseOutputBuffer.
+        Pair prior = pair;
+        if (proposal.owner != this || rustTicket <= 0 || prior != proposal.prior ||
+                (prior != null && (rustTicket <= prior.first.nativeTicket || prior.firstReceipt != 0))) return false;
+        Released newFrame = new Released(proposal.sample, rustTicket);
+        callbacks.recordRelease(proposal.sample, nowMs);
+        pair = prior == null ? new Pair(newFrame, newFrame, 0) : new Pair(prior.first, newFrame, 0);
+        if (prior != null) mark(SUCCESSOR_RELEASED);
+        return true;
+    }
+
+    Released callbackSubject(long ptsUs, long nowMs) {
+        Pair p = snapshot(nowMs);
+        return p == null || p.firstReceipt != 0 || p.first.sample.mediaPtsUs != ptsUs ? null : p.first;
+    }
+
+    boolean rendered(Released first, long actualReceipt, long nowMs) {
+        Pair p = snapshot(nowMs);
+        if (p == null || p.first != first || p.firstReceipt != 0 || first.nativeTicket != actualReceipt) return false;
+        pair = new Pair(first, p.current, actualReceipt);
+        return true;
+    }
+
+    boolean authorizes(Sample visible, long firstReceipt, long visibleTicket, long nowMs) {
+        Pair p = snapshot(nowMs);
+        return p != null && p.firstReceipt > 0 && p.firstReceipt == firstReceipt &&
+                p.current.nativeTicket == visibleTicket && p.current.sample == visible &&
+                consumed(p.first) && consumed(p.current);
     }
 
     void observeSubmission(long ptsUs, long beforeMs) { callbacks.recordSubmission(ptsUs, beforeMs); }
-
-    void released(Sample sample, long nowMs) {
-        lastReleased = sample;
-        callbacks.recordRelease(sample, nowMs);
-    }
 
     void observeCallback(Sample active, long ptsUs, long renderedNs, long nowMs, long nowNs, int consumedBit) {
         callbacks.recordCallback(active, ptsUs, renderedNs, nowMs, nowNs, consumedBit);
@@ -74,7 +127,15 @@ final class OfflineSurfaceProbe {
 
     String callbackSummary() { return callbacks.summary(); }
 
-    int lastFrameBits() { return lastReleased == null ? 0 : lastReleased.bits(); }
+    int lastFrameBits() {
+        Pair p = pair;
+        return p == null ? 0 : p.current.sample.bits();
+    }
+
+    int firstFrameBits() {
+        Pair p = pair;
+        return p == null ? 0 : p.first.sample.bits();
+    }
 
     void observe(long ns, Sample sample) {
         mark(ns == sample.surfaceNs ? TAG_EXACT : ns == 0 ? TAG_ZERO :

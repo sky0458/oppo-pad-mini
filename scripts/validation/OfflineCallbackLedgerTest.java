@@ -15,14 +15,13 @@ final class OfflineCallbackLedgerTest {
 
     private static void distinguishesReuseFromCurrentAndExpired() {
         var ledger = new OfflineCallbackLedger();
-        var probe = new OfflineSurfaceProbe();
-        var a = open(ledger, probe, 0, 5_000_000_000L, 10);
+        var a = open(ledger, 0, 5_000_000_000L, 10);
         a.mark(MARKER);
         ledger.recordCallback(a, 0, NOW, 50, NOW, MARKER);
         ledger.recordCallback(null, 0, NOW, 250, NOW, MARKER);
-        var b = open(ledger, probe, 33_333, 5_100_000_000L, 251);
+        var b = open(ledger, 33_333, 5_100_000_000L, 251);
         ledger.recordCallback(b, 0, NOW - 51_000_000L, 256, NOW, MARKER);
-        var c = open(ledger, probe, 66_667, 5_500_000_000L, 491);
+        var c = open(ledger, 66_667, 5_500_000_000L, 491);
         ledger.recordCallback(c, 0, NOW, 492, NOW, MARKER);
         ledger.recordCallback(c, b.mediaPtsUs(), NOW, 495, NOW, MARKER);
         expect(ledger, "cbCur=1", "cbExp=1", "cbOld=3", "cbOldConsumed1=1",
@@ -31,8 +30,7 @@ final class OfflineCallbackLedgerTest {
 
     private static void classifiesPlausibleUnitAndTagMixupsWithoutMerging() {
         var ledger = new OfflineCallbackLedger();
-        var probe = new OfflineSurfaceProbe();
-        var a = open(ledger, probe, 33_333, 7_823_651_992L, 10);
+        var a = open(ledger, 33_333, 7_823_651_992L, 10);
         ledger.recordCallback(a, a.mediaPtsUs() * 1_000L, NOW, 20, NOW, MARKER);
         ledger.recordCallback(a, a.surfaceNs(), NOW, 21, NOW, MARKER);
         ledger.recordCallback(a, a.surfaceNs() / 1_000L, NOW, 22, NOW, MARKER);
@@ -43,12 +41,11 @@ final class OfflineCallbackLedgerTest {
 
     private static void doesNotRotateAwayKnownSamplesOnOverflow() {
         var ledger = new OfflineCallbackLedger();
-        var probe = new OfflineSurfaceProbe();
-        var first = open(ledger, probe, 0, 400_000_000L, 0);
+        var first = open(ledger, 0, 400_000_000L, 0);
         first.mark(MARKER);
         OfflineSurfaceProbe.Sample latest = first;
         for (int i = 1; i <= 12; i++) {
-            latest = open(ledger, probe, i * 33_333, 400_000_000L + i, i * 240L);
+            latest = open(ledger, i * 33_333, 400_000_000L + i, i * 240L);
         }
         ledger.recordCallback(latest, 0, NOW, 2_950, NOW, MARKER);
         ledger.recordCallback(latest, latest.mediaPtsUs(), NOW, 2_951, NOW, MARKER);
@@ -61,24 +58,23 @@ final class OfflineCallbackLedgerTest {
 
     private static void requiresOneSameFrameForEveryCriterion() {
         var ledger = new OfflineCallbackLedger();
-        var probe = new OfflineSurfaceProbe();
 
         // Zero from a correctly consumed sample plus a distinct nonzero
         // callback for different pixels is not joint evidence.
         ledger.recordSubmission(0, 0);
-        var a = open(ledger, probe, 0, 8_500_000_000L, 10);
+        var a = open(ledger, 0, 8_500_000_000L, 10);
         a.mark(MARKER);
         ledger.recordSubmission(33_333, 230);
-        var b = open(ledger, probe, 33_333, 8_600_000_000L, 250);
+        var b = open(ledger, 33_333, 8_600_000_000L, 250);
         ledger.recordCallback(b, a.mediaPtsUs(), NOW, 255, NOW, MARKER);
         ledger.recordSubmission(66_667, 480);
-        var c = open(ledger, probe, 66_667, 8_700_000_000L, 490);
+        var c = open(ledger, 66_667, 8_700_000_000L, 490);
         ledger.recordCallback(c, b.mediaPtsUs(), NOW, 495, NOW, MARKER);
         c.mark(MARKER);
-        ledger.recordCallback(probe.active(730), c.mediaPtsUs(), NOW, 730, NOW, MARKER);
+        ledger.recordCallback(null, c.mediaPtsUs(), NOW, 730, NOW, MARKER);
         expect(ledger, "cbExpConsumedNz900=1");
         ledger.recordSubmission(100_000, 720);
-        var d = open(ledger, probe, 100_000, 8_800_000_000L, 730);
+        var d = open(ledger, 100_000, 8_800_000_000L, 730);
         expect(ledger, "cbOldConsumed1Nz900=0", "cbOldConsumed2pNz900=0");
 
         // Callback is for c after precisely one later release, with original
@@ -86,8 +82,8 @@ final class OfflineCallbackLedgerTest {
         ledger.recordCallback(d, c.mediaPtsUs(), NOW, 770, NOW, MARKER);
         ledger.recordCallback(d, c.mediaPtsUs(), NOW, 771, NOW, MARKER);
         d.mark(MARKER);
-        var e = open(ledger, probe, 133_333, 8_900_000_000L, 970);
-        var f = open(ledger, probe, 166_667, 9_000_000_000L, 1210);
+        var e = open(ledger, 133_333, 8_900_000_000L, 970);
+        var f = open(ledger, 166_667, 9_000_000_000L, 1210);
         ledger.recordCallback(f, d.mediaPtsUs(), NOW, 1240, NOW, MARKER);
         e.mark(MARKER); // E was not tracked at submit time.
         ledger.recordCallback(f, e.mediaPtsUs(), NOW, 1241, NOW, MARKER);
@@ -95,10 +91,9 @@ final class OfflineCallbackLedgerTest {
         expect(ledger, "cbOldConsumed1Nz900=1", "cbOldConsumed2pNz900=1");
     }
 
-    private static OfflineSurfaceProbe.Sample open(OfflineCallbackLedger ledger, OfflineSurfaceProbe probe,
-                                                   long pts, long tag, long now) {
-        var frame = probe.reserve(pts, tag, now, 4_000);
-        if (frame == null) throw new AssertionError("expected a local slot");
+    private static OfflineSurfaceProbe.Sample open(OfflineCallbackLedger ledger, long pts, long tag, long now) {
+        var frame = new OfflineSurfaceProbe.Sample(pts, tag, now + 240,
+                new java.util.concurrent.atomic.AtomicInteger());
         ledger.recordRelease(frame, now);
         return frame;
     }

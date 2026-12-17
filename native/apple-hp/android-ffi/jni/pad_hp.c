@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum { OK = 1, BAD = -2, AVC_KEY = 1, LIMIT_CODEC_INPUT = 8388608, LIMIT_CSD = 67584 };
+enum { OK = 1, WAIT = 0, BAD = -2, AVC_KEY = 1, LIMIT_CODEC_INPUT = 8388608, LIMIT_CSD = 67584 };
 typedef struct {
     int64_t lease, codec, pts, len, sync, mime, format;
 } offer;
@@ -29,6 +29,9 @@ extern int32_t pad_hp_bad_format(int64_t, int64_t);
 #ifdef PAD_HP_LOCAL_FIXTURE
 extern int64_t pad_hp_fixture(const uint8_t *, size_t, const uint8_t *, size_t);
 extern int32_t pad_hp_feed_fixture(int64_t, const uint8_t *, size_t, int64_t, int32_t, int64_t);
+extern int64_t pad_hp_fixture_release_output(int64_t, int64_t, int64_t, int64_t, void *, platform_commit);
+extern int64_t pad_hp_fixture_rendered(int64_t, int64_t, int64_t, int64_t);
+extern int32_t pad_hp_fixture_reveal(int64_t, int64_t, int64_t, int64_t, void *, platform_commit);
 #endif
 
 static jmethodID queue_input, run_local;
@@ -44,8 +47,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass codec = (*e)->FindClass(e, "android/media/MediaCodec");
     if (codec == NULL) return JNI_ERR;
-    jclass runnable = (*e)->FindClass(e, "java/lang/Runnable");
-    if (runnable == NULL) return JNI_ERR;
+    jclass predicate = (*e)->FindClass(e, "java/util/function/BooleanSupplier");
+    if (predicate == NULL) return JNI_ERR;
     queue_input = (*e)->GetMethodID(e, codec, "queueInputBuffer", "(IIIJI)V");
     if (queue_input == NULL) return JNI_ERR;
 #ifdef PAD_HP_LOCAL_FIXTURE
@@ -55,7 +58,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     release_output = (*e)->GetMethodID(e, codec, "releaseOutputBuffer", "(IZ)V");
     if (release_output == NULL) return JNI_ERR;
 #endif
-    run_local = (*e)->GetMethodID(e, runnable, "run", "()V");
+    run_local = (*e)->GetMethodID(e, predicate, "getAsBoolean", "()Z");
     return run_local == NULL ? JNI_ERR : JNI_VERSION_1_6;
 }
 
@@ -181,8 +184,8 @@ static int32_t put_output(void *ptr) {
 static int32_t apply_view(void *ptr) {
     callback *c = ptr;
     JNIEnv *e = c->env;
-    (*e)->CallVoidMethod(e, c->object, run_local);
-    return (*e)->ExceptionCheck(e) ? BAD : OK;
+    jboolean applied = (*e)->CallBooleanMethod(e, c->object, run_local);
+    return (*e)->ExceptionCheck(e) ? BAD : applied == JNI_TRUE ? OK : WAIT;
 }
 
 JNIEXPORT jint JNICALL HP(submit)(JNIEnv *e, jclass cls, jlong id, jlong binding,
@@ -194,29 +197,43 @@ JNIEXPORT jint JNICALL HP(submit)(JNIEnv *e, jclass cls, jlong id, jlong binding
     callback c = { e, codec, slot };
     return p == NULL ? BAD : pad_hp_submit(id, binding, lease, p, n, &c, put_input);
 }
-JNIEXPORT jint JNICALL HP(releaseOutput)(JNIEnv *e, jclass cls, jlong id,
-    jlong binding, jlong pts, jobject codec, jint slot, jlong surface_ns) {
+JNIEXPORT jlong JNICALL HP(releaseOutput)(JNIEnv *e, jclass cls, jlong id,
+    jlong binding, jlong pts, jobject codec, jint slot, jlong surface_ns, jlong consumed_first) {
     (void)cls;
     if (codec == NULL || slot < 0) return BAD;
-#ifdef PAD_HP_LOCAL_FIXTURE
-    if (surface_ns <= 0) return BAD;
-#else
-    if (surface_ns != 0) return BAD;
-#endif
-    // The Rust gate still correlates the actual codec PTS, not the independent
-    // clock tag passed to the Surface primitive in the fixture-only build.
     release_callback r = { { e, codec, slot }, surface_ns };
+#ifdef PAD_HP_LOCAL_FIXTURE
+    if (surface_ns <= 0 || consumed_first < 0) return BAD;
+    // Only the platform uses the independent clock tag. The Rust gate
+    // tracks the original codec PTS and actual completed release.
+    return pad_hp_fixture_release_output(id, binding, pts, consumed_first, &r, put_output);
+#else
+    if (surface_ns != 0 || consumed_first != 0) return BAD;
     return pad_hp_release_output(id, binding, pts, &r, put_output);
+#endif
 }
-JNIEXPORT jlong JNICALL HP(rendered)(JNIEnv *e, jclass cls, jlong id, jlong binding, jlong pts) {
-    (void)e; (void)cls; return pad_hp_rendered(id, binding, pts);
+JNIEXPORT jlong JNICALL HP(rendered)(JNIEnv *e, jclass cls, jlong id, jlong binding, jlong pts, jlong release) {
+    (void)e; (void)cls;
+#ifdef PAD_HP_LOCAL_FIXTURE
+    if (release <= 0) return BAD;
+    return pad_hp_fixture_rendered(id, binding, pts, release);
+#else
+    if (release != 0) return BAD;
+    return pad_hp_rendered(id, binding, pts);
+#endif
 }
 JNIEXPORT jint JNICALL HP(reveal)(JNIEnv *e, jclass cls, jlong id, jlong binding,
-    jlong receipt, jobject apply) {
+    jlong receipt, jlong visible_release, jobject apply) {
     (void)cls;
     if (apply == NULL) return BAD;
     callback c = { e, apply, 0 };
+#ifdef PAD_HP_LOCAL_FIXTURE
+    if (visible_release <= 0) return BAD;
+    return pad_hp_fixture_reveal(id, binding, receipt, visible_release, &c, apply_view);
+#else
+    if (visible_release != 0) return BAD;
     return pad_hp_reveal(id, binding, receipt, &c, apply_view);
+#endif
 }
 JNIEXPORT jint JNICALL HP(current)(JNIEnv *e, jclass cls, jlong id, jlong binding) {
     (void)e; (void)cls; return pad_hp_current(id, binding);

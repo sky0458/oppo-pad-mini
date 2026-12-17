@@ -31,19 +31,19 @@ final class OfflineCallbackLedger {
         beforeSubmitMs[submittedLength++] = beforeMs;
     }
 
+    long beforeSubmission(long ptsUs) {
+        for (int i = submittedLength - 1; i >= 0; i--) {
+            if (submittedPts[i] == ptsUs) return beforeSubmitMs[i];
+        }
+        return -1L;
+    }
+
     void recordRelease(OfflineSurfaceProbe.Sample sample, long releasedMs) {
         if (length == CAP) {
             overflow = add(overflow);
             return;
         }
-        long before = -1L;
-        for (int i = submittedLength - 1; i >= 0; i--) {
-            if (submittedPts[i] == sample.mediaPtsUs()) {
-                before = beforeSubmitMs[i];
-                break;
-            }
-        }
-        releases[length++] = new Released(sample, releasedMs, before);
+        releases[length++] = new Released(sample, releasedMs, beforeSubmission(sample.mediaPtsUs()));
     }
 
     void recordCallback(OfflineSurfaceProbe.Sample active, long ptsUs, long renderedNs,

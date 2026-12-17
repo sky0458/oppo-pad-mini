@@ -28,6 +28,10 @@ abstract class GenerateBuildIdentity extends DefaultTask {
 configurations { robolectricSdk }
 def appleHpLabEnabled = providers.gradleProperty('appleHpLab').orElse('false').get().toBoolean()
 def appleHpLabKeystore = providers.environmentVariable('APPLE_HP_LAB_KEYSTORE')
+def appleHpLabUnsigned = providers.gradleProperty('appleHpLabUnsigned').orElse('false').get().toBoolean()
+if (appleHpLabEnabled && appleHpLabUnsigned && appleHpLabKeystore.isPresent()) {
+    throw new GradleException('Unsigned Apple HP staging must not receive a signing store')
+}
 
 android {
     namespace 'io.github.externalvnc'
@@ -48,7 +52,7 @@ android {
 
     buildFeatures { buildConfig true }
 
-    if (appleHpLabEnabled) {
+    if (appleHpLabEnabled && !appleHpLabUnsigned) {
         signingConfigs {
             appleHpLabKey {
                 if (!appleHpLabKeystore.isPresent())
@@ -68,7 +72,8 @@ android {
                 initWith debug
                 applicationIdSuffix '.applehp.lab.v4'
                 versionNameSuffix '-apple-hp-lab-v4'
-                signingConfig signingConfigs.appleHpLabKey
+                // Explicit staging only; do not inherit the default debug signer.
+                signingConfig = appleHpLabUnsigned ? null : signingConfigs.appleHpLabKey
                 buildConfigField 'boolean', 'APPLE_HP_LOCAL_PROOF', 'true'
                 matchingFallbacks = ['debug']
                 manifestPlaceholders.appLabel = 'Pad Apple HP Lab v4'
@@ -199,6 +204,11 @@ def readGit = { List<String> arguments, Closure decode ->
 def checkoutSha = readGit(['rev-parse', 'HEAD']) { sha -> sha ==~ /[0-9a-f]{40}/ ? sha : 'UNKNOWN' }
 def worktreeStatus = readGit(['status', '--porcelain']) { status -> status.isEmpty() ? 'CLEAN' : 'DIRTY' }
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    if (variant.buildType == 'appleHpLab') {
+        // Same V4 identity. Only this variant advances beyond the installed
+        // code 42 and the separately preserved code-43 experiment.
+        variant.outputs.each { it.versionCode.set(44) }
+    }
     def version = variant.outputs.first()
     def task = tasks.register("generate${variant.name.capitalize()}BuildIdentity", GenerateBuildIdentity) {
         outputs.upToDateWhen { false }

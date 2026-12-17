@@ -2,14 +2,14 @@ name: Apple HP Rust source checks
 
 on:
   push:
-    branches: [feat/apple-hp-rust-gpl-lab]
+    branches: [maintenance/apple-hp-v4]
 
 permissions:
   contents: read
 
 jobs:
   rust-source:
-    if: ${{ github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/feat/apple-hp-rust-gpl-lab' }}
+    if: ${{ github.repository == 'sky0458/oppo-pad-mini' && github.ref == 'refs/heads/maintenance/apple-hp-v4' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
