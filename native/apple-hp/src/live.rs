@@ -503,6 +503,9 @@ mod tests {
             corrupt[19] ^= 0x40;
             peer.send(&corrupt).unwrap();
             peer.send(&ENCRYPTED_AU).unwrap();
+            // Keep the socket owned by the join result until receive_loop exits.
+            // It may still send receiver feedback before it reads the queued AU.
+            peer
         });
         let stop = CancelHandle::default();
         let mut consumed = 0;
@@ -523,9 +526,9 @@ mod tests {
                 true
             },
         );
+        let _peer = service.join().unwrap();
         assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(consumed, 1);
-        service.join().unwrap();
     }
 
     #[test]
