@@ -49,6 +49,7 @@ final class HpOfflineTrace {
     private int hardwareAvc, supportedSize, supportedSizeRate;
     private int minWidth = Integer.MAX_VALUE, minHeight = Integer.MAX_VALUE;
     private boolean reported;
+    final OfflineListenerAudit.Attempt listenerAttempt = new OfflineListenerAudit.Attempt();
 
     HpOfflineTrace(long startMs) { this.startMs = startMs; }
 
@@ -100,7 +101,7 @@ final class HpOfflineTrace {
                 + " evidence=" + evidence + (probe == null ? "" :
                     " surfaceTrace=" + probe.bits() + " firstFrameEvidence=" + probe.firstFrameBits()
                     + " lastFrameEvidence=" + probe.lastFrameBits()
-                    + " " + probe.callbackSummary()) + codec);
+                    + " " + probe.callbackSummary() + " " + probe.listener().summary()) + codec);
     }
 
     void passTwoGenerations(int evidence, int successorMask) {

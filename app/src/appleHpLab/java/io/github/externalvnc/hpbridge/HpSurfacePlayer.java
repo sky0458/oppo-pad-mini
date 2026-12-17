@@ -389,7 +389,7 @@ final class HpSurfacePlayer {
                     (running.id.probe != null && running.id.probe.expired(now)))) {
                 if (running.id.probe != null) running.id.probe.mark(OfflineSurfaceProbe.PROBE_EXPIRED);
                 at(Stage.SURFACE_DEADLINE);
-                throw new IOException("Current generation did not reach Surface consumption");
+                throw new IOException("Current generation did not complete its presentation proof");
             }
         }
         // Feed only until A, or until one B after A's own real sampling.
@@ -519,7 +519,7 @@ final class HpSurfacePlayer {
         }
         Identity id = new Identity(attempt, binding, ready.target, runningIntent,
                 fixture == null ? 0 : fixture.generation(), fixture == null ? null : new AtomicInteger(),
-                fixture == null ? null : new OfflineSurfaceProbe());
+                fixture == null ? null : new OfflineSurfaceProbe(proof.listenerAttempt));
         Running fresh = new Running(id, ready.codec, ready.width, ready.height);
         try {
             at(Stage.LISTENER);
@@ -531,6 +531,27 @@ final class HpSurfacePlayer {
         prepared = null;
         running = fresh;
         published = id;
+        postListenerWitness(fresh, OfflineListenerAudit.LISTENER);
+    }
+
+    private void postListenerWitness(Running owner, int phase) {
+        OfflineSurfaceProbe probe = owner.id.probe;
+        if (probe == null) return;
+        boolean posted;
+        try {
+            posted = video.post(() -> {
+                long now = SystemClock.uptimeMillis();
+                boolean current = running == owner && published == owner.id && target == owner.id.target
+                        && !owner.id.target.detached.get() && runningIntent == userIntent.get()
+                        && !stopping && !closed.get();
+                probe.listenerPulseRan(phase, current, now,
+                        Math.min(owner.firstFrameDeadline, fixtureDeadlineMs));
+            });
+        } catch (RuntimeException unavailable) {
+            // This optional observation does not own a real platform operation.
+            posted = false;
+        }
+        probe.listener().posted(phase, posted);
     }
 
     private void dropPrepared(boolean replace) {
@@ -601,18 +622,37 @@ final class HpSurfacePlayer {
                 // Kick TextureView after the physical release, independently
                 // of OnFrameRendered (which may not arrive until reuse).
                 postFixtureStep(r.id, OfflineSurfaceProbe.RELEASE_KICK);
+                postListenerWitness(r, proposal.consumedFirst() == 0
+                        ? OfflineListenerAudit.AFTER_A : OfflineListenerAudit.AFTER_B);
                 return;
             }
         }
     }
 
     private void onRendered(Running owner, MediaCodec actual, long pts, long renderedNs) {
+        OfflineSurfaceProbe probe = owner.id.probe;
+        if (probe != null) {
+            // Attribute observations to the captured binding before the real admission checks.
+            int gates = 0;
+            if (Looper.myLooper() != video.getLooper()) {
+                gates = OfflineListenerAudit.WRONG_LOOPER;
+            } else {
+                if (running != owner) gates |= OfflineListenerAudit.WRONG_OWNER;
+                if (owner.codec != actual) gates |= OfflineListenerAudit.WRONG_CODEC;
+                if (published != owner.id) gates |= OfflineListenerAudit.WRONG_PUBLICATION;
+                if (target != owner.id.target) gates |= OfflineListenerAudit.WRONG_TARGET;
+                if (owner.id.target.detached.get()) gates |= OfflineListenerAudit.DETACHED;
+                if (userIntent.get() != owner.id.userIntent || closed.get() || stopping)
+                    gates |= OfflineListenerAudit.INACTIVE;
+            }
+            probe.observeListenerEntry(pts, SystemClock.uptimeMillis(), gates);
+        }
         if (running != owner || owner.codec != actual || published != owner.id ||
                 owner.id.target.detached.get()) return;
         long now = SystemClock.uptimeMillis();
-        OfflineSurfaceProbe probe = owner.id.probe;
         if (probe != null) {
             if (userIntent.get() != owner.id.userIntent || closed.get() || stopping) return;
+            probe.listener().passedExistingGuards();
             probe.observeCallback(probe.active(now), pts, renderedNs, now, System.nanoTime(),
                     HpOfflineTrace.VERIFIED_FIXTURE_MARKER);
             if (owner.committed) return;

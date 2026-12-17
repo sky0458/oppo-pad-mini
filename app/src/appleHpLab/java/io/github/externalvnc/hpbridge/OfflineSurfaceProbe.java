@@ -41,9 +41,37 @@ final class OfflineSurfaceProbe {
 
     private final AtomicInteger progress = new AtomicInteger();
     private final OfflineCallbackLedger callbacks = new OfflineCallbackLedger();
+    private final OfflineListenerAudit listener;
     // Only the codec worker writes this, after an actual successful
     // native platform boundary. Main only reads it and samples the view.
     private volatile Pair pair;
+
+    OfflineSurfaceProbe() { this(new OfflineListenerAudit.Attempt()); }
+
+    OfflineSurfaceProbe(OfflineListenerAudit.Attempt attempt) {
+        listener = new OfflineListenerAudit(attempt);
+    }
+
+    OfflineListenerAudit listener() { return listener; }
+
+    void listenerPulseRan(int phase, boolean current, long nowMs, long generationUntilMs) {
+        boolean within = nowMs < generationUntilMs
+                && (phase == OfflineListenerAudit.LISTENER || snapshot(nowMs) != null);
+        listener.ran(phase, current, within);
+    }
+
+    void observeListenerEntry(long originalPts, long nowMs, int gates) {
+        // The expired pair is readable for attribution, never for an actual receipt.
+        Pair p = pair;
+        OfflineListenerAudit.Pts relation = OfflineListenerAudit.Pts.UNRELEASED;
+        if (p != null) {
+            if (p.first.sample.mediaPtsUs == originalPts) relation = OfflineListenerAudit.Pts.A;
+            else if (p.current != p.first && p.current.sample.mediaPtsUs == originalPts)
+                relation = OfflineListenerAudit.Pts.B;
+            else relation = OfflineListenerAudit.Pts.OTHER;
+        }
+        listener.entry(gates, relation, p != null && nowMs >= p.current.sample.untilMs);
+    }
 
     Pair snapshot(long nowMs) {
         Pair p = pair;
@@ -97,6 +125,7 @@ final class OfflineSurfaceProbe {
         callbacks.recordRelease(proposal.sample, nowMs);
         pair = prior == null ? new Pair(newFrame, newFrame, 0) : new Pair(prior.first, newFrame, 0);
         if (prior != null) mark(SUCCESSOR_RELEASED);
+        else listener.firstReleased(proposal.sample.mediaPtsUs() == 0);
         return true;
     }
 
